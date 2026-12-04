@@ -1,0 +1,61 @@
+name: REVERSE Windows v85 exact ARM64 APK
+on:
+  push:
+    branches: [ci/v85-exact-arm64]
+    paths: [v85-source.zip]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git python3 curl build-essential autoconf automake libtool pkg-config perl unzip zip util-linux
+          sdkmanager --sdk_root="$ANDROID_HOME" --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+      - name: Verify and restore exact v85 sources
+        shell: bash
+        run: |
+          echo 'd69c791fb3aac3fdb4272a1f57a9d95b740f59d9f1129a88ba7807d790382740  v85-source.zip' | sha256sum -c -
+          root="$RUNNER_TEMP/reverse-v85"
+          mkdir -p "$root"
+          unzip -q v85-source.zip -d "$root"
+          cd "$root"
+          for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
+            git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
+            git -C "$repo" rev-parse HEAD
+            test -z "$(git -C "$repo" status --porcelain --untracked-files=normal)"
+          done
+          test "$(git -C Fuentes/Prime rev-parse HEAD)" = 7ae42f1ce270fedffb95a22d255a120c62254d01
+          test "$(git -C Fuentes/Prime/deps/mundo-X rev-parse HEAD)" = 78a1aa989f19f7640bf89480cb9a9c064eec53c2
+          python3 Fuentes/Prime/scripts/verify_deps.py
+      - name: Build and verify signed APK
+        shell: bash
+        run: |
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export QRAM_BUILD_JOBS=2
+          cd "$RUNNER_TEMP/reverse-v85"
+          bash compilar-v85.sh --separada
+          apk="salida-android-v85/REVERSE-Windows-v85-separada-arm64-v8a.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/v85-badging.txt"
+          grep -F "versionCode='85'" "$RUNNER_TEMP/v85-badging.txt"
+          unzip -l "$apk" | grep -F 'lib/arm64-v8a/libreverse_windows_android.so'
+          mkdir -p "$RUNNER_TEMP/v85-delivery"
+          cp "$apk" manifest-v85.json "$RUNNER_TEMP/v85-badging.txt" "$RUNNER_TEMP/v85-delivery/"
+          cd "$RUNNER_TEMP/v85-delivery"
+          sha256sum *.apk > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: REVERSE-Windows-v85-arm64
+          path: ${{ runner.temp }}/v85-delivery/
+          if-no-files-found: error
+          retention-days: 30
