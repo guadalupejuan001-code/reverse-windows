@@ -12,6 +12,22 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Una variable por APK: la primera solo añade la ráfaga de páginas
+          # de ceros; la segunda añade además turnos de 2048 pasos.
+          - apk: REVERSE-Windows-v82-reloj-ceros64-arm64-v8a.apk
+            suffix: .qramlab.relojceros
+            mark: relojceros
+            branch: apk/v82-reloj-ceros64
+            turn_steps: '512'
+          - apk: REVERSE-Windows-v82-reloj-ceros64-turnos2048-arm64-v8a.apk
+            suffix: .qramlab.relojcerosturnos
+            mark: relojcerosturnos
+            branch: apk/v82-reloj-ceros64-turnos2048
+            turn_steps: '2048'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,7 +56,7 @@ jobs:
         run: |
           test "$(find v82-reloj-source.parts -maxdepth 1 -name '*.bin' -type f | wc -l)" -eq 26
           LC_ALL=C cat v82-reloj-source.parts/*.bin > "$RUNNER_TEMP/v82-reloj-source.zip"
-          echo '55b5f0ee4f69dc6e063eb99d4cd4ccbdf4f6e571d01fcda0d7be15f20ffe54f6  v82-reloj-source.zip' | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          echo '7c217bbc6e93659d1a9558389e5dab72c1d9ef9cbe7aa2bf66b9e84eda4f7fbe  v82-reloj-source.zip' | (cd "$RUNNER_TEMP" && sha256sum -c -)
           root="$RUNNER_TEMP/reverse-v82"
           mkdir -p "$root"
           unzip -q "$RUNNER_TEMP/v82-reloj-source.zip" -d "$root"
@@ -50,7 +66,7 @@ jobs:
             git -C "$repo" rev-parse HEAD
             test -z "$(git -C "$repo" status --porcelain --untracked-files=normal)"
           done
-          test "$(git -C Fuentes/Prime rev-parse HEAD)" = 7550097f353071e452109113d15f8f1e4dd8f13c
+          test "$(git -C Fuentes/Prime rev-parse HEAD)" = bfca1524aefb2a66da3c2611df71d7f5a7011c89
           test "$(git -C Fuentes/Prime/deps/mundo-X rev-parse HEAD)" = 5510a3f3a9bb4487cee7a42dfb34b9894bf7b339
           test "$(git -C Fuentes/Prime/deps/GPU-VIRTUAL rev-parse HEAD)" = d97b64a838113480898bde75b423c0e7ff3916c4
           test "$(git -C Fuentes/Prime/deps/Virtual-qSSD- rev-parse HEAD)" = de67569bf1cbb37bff3eb283a417c09f61e1a854
@@ -64,11 +80,12 @@ jobs:
           export QRAM_CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
           export QRAM_RAM_BUS_BITS=256 QRAM_EXPERIMENTAL_RAM_READ_SPANS=ON QRAM_BUILD_JOBS=4
           export QRAM_WORK_CLOCK_STEPS_PER_SECOND=32000000 QRAM_CI_MULSUB32_HOOK=ON QRAM_JIT_CACHE_BUDGET_MIB=512
+          export QRAM_ZERO_FILL_BURST_PAGES=64 QRAM_WORK_CLOCK_TURN_STEPS='${{ matrix.turn_steps }}'
           export QRAM_BUILD_DIR="$RUNNER_TEMP/salida-android"
-          export QRAM_APK_OUTPUT="$QRAM_BUILD_DIR/REVERSE-Windows-v82-reloj-cache512-arm64-v8a.apk"
+          export QRAM_APK_OUTPUT="$QRAM_BUILD_DIR/${{ matrix.apk }}"
           mkdir -p "$QRAM_BUILD_DIR" "$RUNNER_TEMP/firma"
           # Paquete propio y clave desechable del runner: se instala junto a la v82 sin tocarla.
-          export QRAM_APK_PACKAGE_SUFFIX='.qramlab.relojcache'
+          export QRAM_APK_PACKAGE_SUFFIX='${{ matrix.suffix }}'
           export QRAM_KEYSTORE="$RUNNER_TEMP/firma/laboratorio.p12" QRAM_KEY_ALIAS=laboratorio
           QRAM_SIGNING_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
           export QRAM_SIGNING_PASSWORD
@@ -84,12 +101,16 @@ jobs:
           "$tools/zipalign" -c -P 16 4 "$apk"
           "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/badging.txt"
           grep -F "versionCode='82'" "$RUNNER_TEMP/badging.txt"
-          grep -F "relojcache" "$RUNNER_TEMP/badging.txt"
+          grep -F "${{ matrix.mark }}'" "$RUNNER_TEMP/badging.txt"
           unzip -l "$apk" | grep -F 'lib/arm64-v8a/libreverse_windows_android.so'
           evidence=$(find "$QRAM_BUILD_DIR/evidence" -mindepth 1 -maxdepth 1 -type d | head -1)
           grep -F 'REVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND:STRING=32000000' "$evidence/CMakeCache.txt"
           grep -F 'REVERSE_WINDOWS_CI_MULSUB32_HOOK:BOOL=ON' "$evidence/CMakeCache.txt"
           grep -F 'REVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB:STRING=512' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_ZERO_FILL_BURST_PAGES:STRING=64' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS:STRING=${{ matrix.turn_steps }}' "$evidence/CMakeCache.txt"
+          grep -c -F 'REVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64U' "$evidence/compile_commands.json"
+          grep -c -F 'REVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=${{ matrix.turn_steps }}U' "$evidence/compile_commands.json"
           grep -c -F 'REVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000ULL' "$evidence/compile_commands.json"
           grep -c -F 'MUNDO_X_CI_MULSUB32_HOOK=1' "$evidence/compile_commands.json"
           delivery="$RUNNER_TEMP/entrega"
@@ -101,7 +122,7 @@ jobs:
           cat SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: REVERSE-Windows-v82-reloj-de-trabajo-arm64
+          name: REVERSE-Windows-v82-${{ matrix.mark }}-arm64
           path: ${{ runner.temp }}/entrega/
           if-no-files-found: error
           retention-days: 30
@@ -115,12 +136,12 @@ jobs:
           cp *.apk SHA256SUMS.txt badging.txt "$RUNNER_TEMP/rama/"
           cd "$RUNNER_TEMP/rama"
           printf '%s\n' 'APK de laboratorio. Fuentes exactas y corrida en el commit de ci/v82-reloj-de-trabajo-arm64 que la generó.' 'No validada con un arranque de Windows.' > LEEME.md
-          git init -q -b apk/v82-reloj-cache512
+          git init -q -b '${{ matrix.branch }}'
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
           git commit -q -m "APK de laboratorio (corrida $GITHUB_RUN_ID)"
-          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" apk/v82-reloj-cache512
+          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" '${{ matrix.branch }}'
   arm64-tests:
     # The same sources compiled and run natively on ARM64, with the
     # translated-block cache really in use. Linux, not Android.
@@ -134,7 +155,7 @@ jobs:
         shell: bash
         run: |
           LC_ALL=C cat v82-reloj-source.parts/*.bin > "$RUNNER_TEMP/v82-reloj-source.zip"
-          echo '55b5f0ee4f69dc6e063eb99d4cd4ccbdf4f6e571d01fcda0d7be15f20ffe54f6  v82-reloj-source.zip' | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          echo '7c217bbc6e93659d1a9558389e5dab72c1d9ef9cbe7aa2bf66b9e84eda4f7fbe  v82-reloj-source.zip' | (cd "$RUNNER_TEMP" && sha256sum -c -)
           root="$RUNNER_TEMP/reverse-v82"
           mkdir -p "$root"
           unzip -q "$RUNNER_TEMP/v82-reloj-source.zip" -d "$root"
@@ -142,7 +163,7 @@ jobs:
           for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
             git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
           done
-          test "$(git -C Fuentes/Prime rev-parse HEAD)" = 7550097f353071e452109113d15f8f1e4dd8f13c
+          test "$(git -C Fuentes/Prime rev-parse HEAD)" = bfca1524aefb2a66da3c2611df71d7f5a7011c89
       - name: Build and run the tests on ARM64
         shell: bash
         run: |
@@ -153,7 +174,7 @@ jobs:
           out="$RUNNER_TEMP/arm64"
           mkdir -p "$out"
           pids=()
-          for name in jit_cache_governor_test work_clock_test ci_mulsub32_smp_test; do
+          for name in jit_cache_governor_test work_clock_test ci_mulsub32_smp_test zero_fill_burst_test; do
             c++ -std=c++17 -O2 -frounding-math -pthread "${def[@]}" "${inc[@]}" "tests/$name.cpp" -o "$out/$name" -lz &
             pids+=($!)
           done
@@ -164,6 +185,7 @@ jobs:
           "$out/jit_cache_governor_test" 2>&1 | tee "$out/jit.txt" || failed=1
           grep -F 'PRIME_JIT_CACHE_TRIM_PASS translated=1' "$out/jit.txt" || failed=1
           "$out/ci_mulsub32_smp_test" || failed=1
+          "$out/zero_fill_burst_test" || failed=1
           "$out/work_clock_test" --contract || failed=1
           "$out/work_clock_test" --threaded || failed=1
           "$out/work_clock_test" --broadcast || echo "::warning::the host-model broadcast test did not pass with translated blocks"
