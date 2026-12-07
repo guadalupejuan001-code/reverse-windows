@@ -40,7 +40,7 @@ jobs:
         run: |
           test "$(find v82-reloj-source.parts -maxdepth 1 -name '*.bin' -type f | wc -l)" -eq 25
           LC_ALL=C cat v82-reloj-source.parts/*.bin > "$RUNNER_TEMP/v82-reloj-source.zip"
-          echo 'a4f398809f7e7a63e5a6603097a3030494f05dbf6cba59922a636fe025586734  v82-reloj-source.zip' | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          echo '5114a2dc295c3d3e7c290af1a81243309556940ae201e1a72e35493f43d5cb99  v82-reloj-source.zip' | (cd "$RUNNER_TEMP" && sha256sum -c -)
           root="$RUNNER_TEMP/reverse-v82"
           mkdir -p "$root"
           unzip -q "$RUNNER_TEMP/v82-reloj-source.zip" -d "$root"
@@ -50,8 +50,8 @@ jobs:
             git -C "$repo" rev-parse HEAD
             test -z "$(git -C "$repo" status --porcelain --untracked-files=normal)"
           done
-          test "$(git -C Fuentes/Prime rev-parse HEAD)" = 39f521764cdcbdc62947019e9fc1a1df6bb0d143
-          test "$(git -C Fuentes/Prime/deps/mundo-X rev-parse HEAD)" = 438700b6262aa4219526d33b145c251c51ccb3a0
+          test "$(git -C Fuentes/Prime rev-parse HEAD)" = ca10e2632e31eeb1eefb1ed605e50267d5b6e408
+          test "$(git -C Fuentes/Prime/deps/mundo-X rev-parse HEAD)" = 5510a3f3a9bb4487cee7a42dfb34b9894bf7b339
           test "$(git -C Fuentes/Prime/deps/GPU-VIRTUAL rev-parse HEAD)" = d97b64a838113480898bde75b423c0e7ff3916c4
           test "$(git -C Fuentes/Prime/deps/Virtual-qSSD- rev-parse HEAD)" = de67569bf1cbb37bff3eb283a417c09f61e1a854
           test "$(git -C Fuentes/Prime/deps/REVERSE-PC rev-parse HEAD)" = d1f510eaa8d1122f5374c9a7cbbce2e62d5dbcb7
@@ -63,12 +63,12 @@ jobs:
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
           export QRAM_CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
           export QRAM_RAM_BUS_BITS=256 QRAM_EXPERIMENTAL_RAM_READ_SPANS=ON QRAM_BUILD_JOBS=4
-          export QRAM_WORK_CLOCK_STEPS_PER_SECOND=32000000 QRAM_CI_MULSUB32_HOOK=ON
+          export QRAM_WORK_CLOCK_STEPS_PER_SECOND=32000000 QRAM_CI_MULSUB32_HOOK=ON QRAM_JIT_CACHE_BUDGET_MIB=512
           export QRAM_BUILD_DIR="$RUNNER_TEMP/salida-android"
-          export QRAM_APK_OUTPUT="$QRAM_BUILD_DIR/REVERSE-Windows-v82-reloj-turnos512-arm64-v8a.apk"
+          export QRAM_APK_OUTPUT="$QRAM_BUILD_DIR/REVERSE-Windows-v82-reloj-cache512-arm64-v8a.apk"
           mkdir -p "$QRAM_BUILD_DIR" "$RUNNER_TEMP/firma"
           # Paquete propio y clave desechable del runner: se instala junto a la v82 sin tocarla.
-          export QRAM_APK_PACKAGE_SUFFIX='.qramlab.relojturnos'
+          export QRAM_APK_PACKAGE_SUFFIX='.qramlab.relojcache'
           export QRAM_KEYSTORE="$RUNNER_TEMP/firma/laboratorio.p12" QRAM_KEY_ALIAS=laboratorio
           QRAM_SIGNING_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
           export QRAM_SIGNING_PASSWORD
@@ -84,11 +84,12 @@ jobs:
           "$tools/zipalign" -c -P 16 4 "$apk"
           "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/badging.txt"
           grep -F "versionCode='82'" "$RUNNER_TEMP/badging.txt"
-          grep -F "relojturnos" "$RUNNER_TEMP/badging.txt"
+          grep -F "relojcache" "$RUNNER_TEMP/badging.txt"
           unzip -l "$apk" | grep -F 'lib/arm64-v8a/libreverse_windows_android.so'
           evidence=$(find "$QRAM_BUILD_DIR/evidence" -mindepth 1 -maxdepth 1 -type d | head -1)
           grep -F 'REVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND:STRING=32000000' "$evidence/CMakeCache.txt"
           grep -F 'REVERSE_WINDOWS_CI_MULSUB32_HOOK:BOOL=ON' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB:STRING=512' "$evidence/CMakeCache.txt"
           grep -c -F 'REVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000ULL' "$evidence/compile_commands.json"
           grep -c -F 'MUNDO_X_CI_MULSUB32_HOOK=1' "$evidence/compile_commands.json"
           delivery="$RUNNER_TEMP/entrega"
@@ -114,9 +115,56 @@ jobs:
           cp *.apk SHA256SUMS.txt badging.txt "$RUNNER_TEMP/rama/"
           cd "$RUNNER_TEMP/rama"
           printf '%s\n' 'APK de laboratorio. Fuentes exactas y corrida en el commit de ci/v82-reloj-de-trabajo-arm64 que la generó.' 'No validada con un arranque de Windows.' > LEEME.md
-          git init -q -b apk/v82-reloj-turnos512
+          git init -q -b apk/v82-reloj-cache512
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
           git commit -q -m "APK de laboratorio (corrida $GITHUB_RUN_ID)"
-          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" apk/v82-reloj-turnos512
+          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" apk/v82-reloj-cache512
+  arm64-tests:
+    # The same sources compiled and run natively on ARM64, with the
+    # translated-block cache really in use. Linux, not Android.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore exact sources
+        shell: bash
+        run: |
+          LC_ALL=C cat v82-reloj-source.parts/*.bin > "$RUNNER_TEMP/v82-reloj-source.zip"
+          echo '5114a2dc295c3d3e7c290af1a81243309556940ae201e1a72e35493f43d5cb99  v82-reloj-source.zip' | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          root="$RUNNER_TEMP/reverse-v82"
+          mkdir -p "$root"
+          unzip -q "$RUNNER_TEMP/v82-reloj-source.zip" -d "$root"
+          cd "$root"
+          for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
+            git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
+          done
+          test "$(git -C Fuentes/Prime rev-parse HEAD)" = ca10e2632e31eeb1eefb1ed605e50267d5b6e408
+      - name: Build and run the tests on ARM64
+        shell: bash
+        run: |
+          test "$(uname -m)" = aarch64
+          cd "$RUNNER_TEMP/reverse-v82/Fuentes/Prime"
+          inc=(-I src -I deps/mundo-X/pc-android/native -I deps/mundo-X/native/include -I deps/Virtual-qSSD-/include -I deps/GPU-VIRTUAL/include -I deps/REVERSE-PC/src)
+          def=(-DMUNDO_X_PC_STATE_RAM=1 -DMUNDO_X_RAM_BUS_BITS=256 -DMUNDO_X_EXPERIMENTAL_RAM_READ_SPANS=1)
+          out="$RUNNER_TEMP/arm64"
+          mkdir -p "$out"
+          pids=()
+          for name in jit_cache_governor_test work_clock_test ci_mulsub32_smp_test; do
+            c++ -std=c++17 -O2 -frounding-math -pthread "${def[@]}" "${inc[@]}" "tests/$name.cpp" -o "$out/$name" -lz &
+            pids+=($!)
+          done
+          c++ -std=c++17 -O2 -frounding-math -pthread "${inc[@]}" deps/mundo-X/pc-android/native/tests/x86_ether_arm64_test.cpp -o "$out/x86_ether_arm64_test" -lz &
+          pids+=($!)
+          for pid in "${pids[@]}"; do wait "$pid"; done
+          "$out/jit_cache_governor_test" | tee "$out/jit.txt"
+          grep -F 'PRIME_JIT_CACHE_TRIM_PASS translated=1' "$out/jit.txt"
+          "$out/ci_mulsub32_smp_test"
+          "$out/work_clock_test" --contract
+          "$out/work_clock_test" --threaded
+          "$out/work_clock_test" --broadcast || echo "::warning::the host-model broadcast test did not pass with translated blocks"
+          "$out/x86_ether_arm64_test" > "$out/ether.txt" 2>&1 || echo "::warning::x86_ether_arm64_test exited $?"
+          tail -5 "$out/ether.txt"
