@@ -1,0 +1,106 @@
+name: REVERSE Windows v82 reloj de trabajo ARM64 APK
+# Laboratorio. Reconstruye los cinco repositorios exactos desde
+# v82-reloj-source.parts (v82 + gancho CI + reloj de trabajo) y compila la APK
+# QRAM con scripts/construir-apk.sh. Paquete separado del de la v82 instalada.
+on:
+  push:
+    branches: [ci/v82-reloj-de-trabajo-arm64]
+    paths: ['v82-reloj-source.parts/**', '.github/workflows/v82-reloj-de-trabajo-arm64.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git python3 curl build-essential autoconf automake libtool pkg-config perl unzip zip util-linux
+      - name: Set up Android SDK and pinned native toolchain
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1'
+      - name: Verify Android toolchain
+        run: |
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -x "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+          test -x "$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+      - name: Verify and restore exact sources
+        shell: bash
+        run: |
+          test "$(find v82-reloj-source.parts -maxdepth 1 -name '*.bin' -type f | wc -l)" -eq 25
+          LC_ALL=C cat v82-reloj-source.parts/*.bin > "$RUNNER_TEMP/v82-reloj-source.zip"
+          echo '41bf5446bd3052c40cb8cbd58337ea56c190c942175c115e2c7fc00bc00910d0  v82-reloj-source.zip' | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          root="$RUNNER_TEMP/reverse-v82"
+          mkdir -p "$root"
+          unzip -q "$RUNNER_TEMP/v82-reloj-source.zip" -d "$root"
+          cd "$root"
+          for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
+            git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
+            git -C "$repo" rev-parse HEAD
+            test -z "$(git -C "$repo" status --porcelain --untracked-files=normal)"
+          done
+          test "$(git -C Fuentes/Prime rev-parse HEAD)" = 5f89194000f24d6abf470c37bf13f2d2ae35252d
+          test "$(git -C Fuentes/Prime/deps/mundo-X rev-parse HEAD)" = 438700b6262aa4219526d33b145c251c51ccb3a0
+          test "$(git -C Fuentes/Prime/deps/GPU-VIRTUAL rev-parse HEAD)" = d97b64a838113480898bde75b423c0e7ff3916c4
+          test "$(git -C Fuentes/Prime/deps/Virtual-qSSD- rev-parse HEAD)" = de67569bf1cbb37bff3eb283a417c09f61e1a854
+          test "$(git -C Fuentes/Prime/deps/REVERSE-PC rev-parse HEAD)" = d1f510eaa8d1122f5374c9a7cbbce2e62d5dbcb7
+          python3 Fuentes/Prime/scripts/verify_deps.py
+      - name: Build and verify signed APK
+        shell: bash
+        run: |
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+          export QRAM_CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          export QRAM_RAM_BUS_BITS=256 QRAM_EXPERIMENTAL_RAM_READ_SPANS=ON QRAM_BUILD_JOBS=4
+          export QRAM_WORK_CLOCK_STEPS_PER_SECOND=32000000 QRAM_CI_MULSUB32_HOOK=ON
+          export QRAM_BUILD_DIR="$RUNNER_TEMP/salida-android"
+          export QRAM_APK_OUTPUT="$QRAM_BUILD_DIR/REVERSE-Windows-v82-reloj-de-trabajo-arm64-v8a.apk"
+          mkdir -p "$QRAM_BUILD_DIR" "$RUNNER_TEMP/firma"
+          # Paquete propio y clave desechable del runner: se instala junto a la v82 sin tocarla.
+          export QRAM_APK_PACKAGE_SUFFIX='.qramlab.relojtrabajo'
+          export QRAM_KEYSTORE="$RUNNER_TEMP/firma/laboratorio.p12" QRAM_KEY_ALIAS=laboratorio
+          QRAM_SIGNING_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+          export QRAM_SIGNING_PASSWORD
+          keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$QRAM_KEYSTORE" -alias "$QRAM_KEY_ALIAS" \
+            -dname 'CN=REVERSE Windows laboratorio reloj de trabajo' -keyalg RSA -keysize 3072 \
+            -validity 3650 -storepass:env QRAM_SIGNING_PASSWORD -keypass:env QRAM_SIGNING_PASSWORD
+          prime="$RUNNER_TEMP/reverse-v82/Fuentes/Prime"
+          bash "$prime/scripts/construir-apk.sh" "$prime"
+          apk="$QRAM_APK_OUTPUT"
+          test -s "$apk"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/apksigner" verify --verbose --print-certs "$apk"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/badging.txt"
+          grep -F "versionCode='82'" "$RUNNER_TEMP/badging.txt"
+          grep -F "relojtrabajo" "$RUNNER_TEMP/badging.txt"
+          unzip -l "$apk" | grep -F 'lib/arm64-v8a/libreverse_windows_android.so'
+          evidence=$(find "$QRAM_BUILD_DIR/evidence" -mindepth 1 -maxdepth 1 -type d | head -1)
+          grep -F 'REVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND:STRING=32000000' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_CI_MULSUB32_HOOK:BOOL=ON' "$evidence/CMakeCache.txt"
+          grep -c -F 'REVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000ULL' "$evidence/compile_commands.json"
+          grep -c -F 'MUNDO_X_CI_MULSUB32_HOOK=1' "$evidence/compile_commands.json"
+          delivery="$RUNNER_TEMP/entrega"
+          mkdir -p "$delivery/evidence"
+          cp "$apk" "$RUNNER_TEMP/badging.txt" "$delivery/"
+          cp -r "$evidence"/. "$delivery/evidence/"
+          cd "$delivery"
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: REVERSE-Windows-v82-reloj-de-trabajo-arm64
+          path: ${{ runner.temp }}/entrega/
+          if-no-files-found: error
+          retention-days: 30
