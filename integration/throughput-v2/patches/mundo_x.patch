@@ -83,7 +83,7 @@ index 3530b7e0a618aaf4886e2ff46514b258ab921b90..c95152a71b5f2cb2a4dbd5a74c8a6671
  };
  
 diff --git a/pc-android/native/ether_state_ram.hpp b/pc-android/native/ether_state_ram.hpp
-index af9685217e11c0b31cfafaddb575f1490ac1bdd1..fd444789db0a070f3464b405c1f3c980bbdf2bea 100644
+index af9685217e11c0b31cfafaddb575f1490ac1bdd1..24c99efa0a0cde3751080b3c29141ff316aa3512 100644
 --- a/pc-android/native/ether_state_ram.hpp
 +++ b/pc-android/native/ether_state_ram.hpp
 @@ -32,6 +32,11 @@ static_assert(MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS == 0 ||
@@ -215,7 +215,7 @@ index af9685217e11c0b31cfafaddb575f1490ac1bdd1..fd444789db0a070f3464b405c1f3c980
      };
      for (auto it = first_change; it != last_change; ++it) {
        const auto begin = std::size_t(it->word()) * kPatternSize;
-@@ -2606,6 +2663,61 @@ class EtherStateRam {
+@@ -2606,6 +2663,62 @@ class EtherStateRam {
        address += chunk; count -= chunk;
      }
    }
@@ -227,11 +227,12 @@ index af9685217e11c0b31cfafaddb575f1490ac1bdd1..fd444789db0a070f3464b405c1f3c980
 +#endif
 +  bool try_write_existing_dense(std::uint64_t address, const std::uint8_t* source,
 +                                 std::size_t count, std::uint8_t* previous) {
-+    // A DMA-sized store reuses the page lookup performed during preflight.
-+    // COW, budget pressure, quantum bindings and larger stores retain the
-+    // ordinary allocating transaction. Keep this bounded stack frame out of
-+    // the tiny-operand write path.
-+    constexpr std::size_t max_bytes = 1U << 20;
++    // A store crossing at most two pages reuses its preflight lookups.
++    // Larger dense transfers retain the measured general path; caching their
++    // whole page list cost more than the repeated lookups on the ARM64 host.
++    // COW, budget pressure and quantum bindings also retain that transaction.
++    // Keep this bounded stack frame out of the single-page operand path.
++    constexpr std::size_t max_bytes = kPageSize;
 +    constexpr std::size_t max_pages = max_bytes / kPageSize + 1;
 +    if (count > max_bytes || allocated_bytes() > resident_payload_limit() ||
 +        quantum_intersects(address, count)) return false;
@@ -333,10 +334,10 @@ index f8eec66c3a4fe718ed12a1806f5e4584a19b2327..7af6ad9da183dd478f78c02433b6ea52
          detail::apply_basis<Bytes>(detail::load<Bytes>(source), detail::load<Bytes>(basis)));
 diff --git a/pc-android/native/tests/ether_throughput_test.cpp b/pc-android/native/tests/ether_throughput_test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..805c2fc4d4f4af7361f890552647d5980c9d745d
+index 0000000000000000000000000000000000000000..464a08411ce31112465a41977c6abd691d369f71
 --- /dev/null
 +++ b/pc-android/native/tests/ether_throughput_test.cpp
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,291 @@
 +#include "memory_fabric.hpp"
 +
 +#include <algorithm>
@@ -464,6 +465,16 @@ index 0000000000000000000000000000000000000000..805c2fc4d4f4af7361f890552647d598
 +      memory.read_block(base + page - 16, actual.data(), source_copy.size());
 +      need(std::equal(source_copy.begin(), source_copy.end(), actual.begin()),
 +          "borrowed cross-page store corrupted its captured source");
++    }
++    // Exercise the exact crossing-store cutoff and the first fallback size.
++    // Comparing the whole fixture also checks bytes outside the write range.
++    for (std::size_t count : {page, page + 1}) {
++      memory.write_block(base, first.data(), first.size());
++      auto wanted = first;
++      std::copy_n(second.data(), count, wanted.data() + 7);
++      memory.write_block(base + 7, second.data(), count);
++      memory.read_block(base, actual.data(), actual.size());
++      need(actual == wanted, "cross-page write cutoff changed data or neighbors");
 +    }
 +    // An undo request must capture the complete old range before mutation.
 +    std::vector<std::uint8_t> previous(3 * page + 17), expected(previous.size());
@@ -618,3 +629,17 @@ index 0000000000000000000000000000000000000000..805c2fc4d4f4af7361f890552647d598
 +    return 1;
 +  }
 +}
+diff --git a/pc-android/native/tests/pc_memory_fabric_test.cpp b/pc-android/native/tests/pc_memory_fabric_test.cpp
+index b5f76dee85652c1b88c62fa9d6481c8ef687e5a5..29fb8dbb089da0a1683e543ee01ef7b43746fb84 100644
+--- a/pc-android/native/tests/pc_memory_fabric_test.cpp
++++ b/pc-android/native/tests/pc_memory_fabric_test.cpp
+@@ -30,7 +30,8 @@ void test_ram_bus_transfers() {
+   using cosmic_pc::MemoryFabric;
+   constexpr auto beat = MemoryFabric::kRamBusBytes;
+   constexpr auto page = MemoryFabric::kPageSize;
+-  static_assert((beat == 8 || beat == 16 || beat == 32) && MemoryFabric::kRamBusBits == beat * 8);
++  static_assert((beat == 8 || beat == 16 || beat == 32 || beat == 64) &&
++                MemoryFabric::kRamBusBits == beat * 8);
+   constexpr auto burst = 2 * beat + 7;
+   constexpr std::uint8_t sentinel = 0xa5;
+ 
