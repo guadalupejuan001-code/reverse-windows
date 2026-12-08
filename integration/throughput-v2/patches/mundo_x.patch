@@ -333,10 +333,10 @@ index f8eec66c3a4fe718ed12a1806f5e4584a19b2327..7af6ad9da183dd478f78c02433b6ea52
          detail::apply_basis<Bytes>(detail::load<Bytes>(source), detail::load<Bytes>(basis)));
 diff --git a/pc-android/native/tests/ether_throughput_test.cpp b/pc-android/native/tests/ether_throughput_test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..d4e2060aec5bd2c15081778d25871f95f7ca8348
+index 0000000000000000000000000000000000000000..805c2fc4d4f4af7361f890552647d5980c9d745d
 --- /dev/null
 +++ b/pc-android/native/tests/ether_throughput_test.cpp
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,281 @@
 +#include "memory_fabric.hpp"
 +
 +#include <algorithm>
@@ -525,11 +525,21 @@ index 0000000000000000000000000000000000000000..d4e2060aec5bd2c15081778d25871f95
 +  std::vector<std::size_t> positions(calls);
 +  for (std::size_t i = 0; i < calls; ++i)
 +    positions[i] = i * step * stride + offset + (compact_write ? 512 : 0);
-+  // Every case is one explicitly counted pass through separated locations.
++  // Passes and unique locations are explicitly counted independently.
 +  // For small operands this samples the stated address span rather than
 +  // pretending to read all64MiB. Output and RAM reside over that whole span.
 +  const auto before = f.memory.allocated_pages();
 +  const auto retained = f.memory.allocated_bytes();
++  const auto source_buffers = operation == "write"
++      ? f.alternate.size() + (passes > 1 ? f.expected.size() : 0) : 0;
++  const auto poison_requested_output = [&] {
++    // Every requested byte must be replaced by this case's actual reader.
++    // A previous case's correct output cannot hide a skipped/partial read.
++    for (auto pos : positions)
++      for (std::size_t i = 0; i < count; ++i)
++        f.output[pos + i] = f.expected[pos + i] ^ 0xa5;
++  };
++  if (operation == "read") poison_requested_output();
 +  const auto started = Clock::now();
 +  if (operation == "read") {
 +    for (auto pos : positions) f.memory.read_block(base + pos, f.output.data() + pos, count);
@@ -542,6 +552,7 @@ index 0000000000000000000000000000000000000000..d4e2060aec5bd2c15081778d25871f95
 +  const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count();
 +  if (operation == "write") {
 +    for (auto pos : positions) std::memcpy(f.expected.data() + pos, f.alternate.data() + pos, count);
++    poison_requested_output(); // Verification reads also cannot reuse stale output.
 +    for (auto pos : positions) f.memory.read_block(base + pos, f.output.data() + pos, count);
 +  }
 +  std::uint64_t actual_hash = UINT64_C(1469598103934665603), expected_hash = actual_hash;
@@ -559,12 +570,13 @@ index 0000000000000000000000000000000000000000..d4e2060aec5bd2c15081778d25871f95
 +  std::cout << "{\"family\":\"qram\",\"case_id\":\"" << f.storage << '/' << operation << '/' << count
 +      << '/' << offset << '/' << f.extent << "\",\"operation\":\"" << operation << "\",\"storage\":\"" << f.storage
 +      << "\",\"count\":" << count << ",\"offset\":" << offset << ",\"logical_span_bytes\":" << f.extent
-+      << ",\"working_set_bytes\":" << retained + f.output.size() + (operation == "write" ? f.alternate.size() : 0)
++      << ",\"fixture_payload_bytes\":" << retained + f.output.size() + source_buffers
++      << ",\"working_set_kind\":\"allocated_fixture_payload\",\"unique_requested_bytes\":" << count * calls
 +      << ",\"retained_ram_bytes\":" << retained << ",\"iterations\":" << calls * passes << ",\"requested_bytes\":" << count * calls * passes
 +      << ",\"elapsed_ns\":" << elapsed << ",\"checksum\":\"" << actual_hash << "\",\"expected_checksum\":\"" << expected_hash
 +      << "\",\"exact\":true,\"materialized_pages_before\":" << before << ",\"materialized_pages_after\":" << f.memory.allocated_pages()
 +      << ",\"backing_reads\":" << metrics.backing_reads << ",\"backing_writes\":" << metrics.backing_writes
-+      << ",\"pass_count\":" << passes << ",\"source_buffers_bytes\":" << (operation == "write" ? f.alternate.size() : 0)
++      << ",\"pass_count\":" << passes << ",\"source_buffers_bytes\":" << source_buffers
 +      << ",\"destination_buffer_bytes\":" << f.output.size() << "}\n";
 +  // Make subsequent writes real mutations without reallocating or using a
 +  // cached answer. Reads later in the matrix compare against current bytes.
