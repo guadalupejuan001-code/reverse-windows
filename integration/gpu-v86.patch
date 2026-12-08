@@ -1,0 +1,3392 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 42185747d3cf32058feada32db24f1f112928093..109a1121a6d5cd9c3bb1773df1e2905b9a358d68 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -99,6 +99,15 @@ endif()
+ include(CTest)
+ if(BUILD_TESTING)
+   find_package(Python3 REQUIRED COMPONENTS Interpreter)
++  foreach(gpu_test IN ITEMS prime_vertex_assembly prime_display_blit)
++    add_executable(reverse_windows_${gpu_test}_test tests/${gpu_test}_test.cpp)
++    add_test(NAME reverse_windows_${gpu_test} COMMAND reverse_windows_${gpu_test}_test)
++  endforeach()
++  add_executable(reverse_windows_prime_gpu_display_test tests/prime_gpu_display_test.cpp)
++  target_link_libraries(reverse_windows_prime_gpu_display_test PRIVATE reverse_windows_component_headers)
++  add_test(NAME reverse_windows_prime_gpu_display COMMAND reverse_windows_prime_gpu_display_test)
++  set_tests_properties(reverse_windows_prime_gpu_display PROPERTIES TIMEOUT 60
++    ENVIRONMENT "EGL_PLATFORM=surfaceless;LIBGL_ALWAYS_SOFTWARE=1")
+   add_executable(reverse_windows_iso_reference_cache_test tests/iso_reference_cache_test.cpp)
+   target_link_libraries(reverse_windows_iso_reference_cache_test PRIVATE reverse_windows_component_headers)
+   add_test(NAME reverse_windows_iso_reference_cache COMMAND reverse_windows_iso_reference_cache_test)
+diff --git a/android/app/src/main/java/com/reversewindows/android/VmTelemetry.java b/android/app/src/main/java/com/reversewindows/android/VmTelemetry.java
+index 00f8affd425a1e68100a188262f7296a726218af..14890d139078cba00e28e3edbdb61f3bb06ed091 100644
+--- a/android/app/src/main/java/com/reversewindows/android/VmTelemetry.java
++++ b/android/app/src/main/java/com/reversewindows/android/VmTelemetry.java
+@@ -39,7 +39,7 @@ final class VmTelemetry extends LinearLayout {
+     private final TextView resident;
+     private final TextView occupancy;
+     private final ProgressBar meter;
+-    private final LinearLayout[] rows = new LinearLayout[25];
++    private final LinearLayout[] rows = new LinearLayout[30];
+     private final TextView[] keys = new TextView[rows.length];
+     private final TextView[] values = new TextView[rows.length];
+ 
+@@ -489,7 +489,11 @@ final class VmTelemetry extends LinearLayout {
+         String renderer = gpu == null ? "" : gpu.optString("renderer");
+         JSONObject uefi = snapshot.optJSONObject("uefi_boot");
+         boolean gop = uefi != null && uefi.optBoolean("gop_active");
+-        heading("Resolución del invitado", resolution(machine), gop ? "UEFI GOP" : machine.optString("video_kind"));
++        JSONObject display = gpu == null ? null : gpu.optJSONObject("display");
++        boolean c08Display = display != null && display.optBoolean("owned");
++        heading("Resolución del invitado", c08Display
++                ? display.optInt("width") + " × " + display.optInt("height") : resolution(machine),
++                c08Display ? "Pantalla C08" : gop ? "UEFI GOP" : machine.optString("video_kind"));
+         metric(0, "Cuadros del invitado", count(number(vbe, "frames")));
+         metric(1, "Framebuffer del invitado", "vbe32".equals(machine.optString("video_kind"))
+                 ? storage(number(machine, "video_bytes")) : UNKNOWN);
+@@ -542,7 +546,19 @@ final class VmTelemetry extends LinearLayout {
+         metric(23, "Población lógica de efectos", effects.optString("logical_population", UNKNOWN));
+         metric(24, "Efectos dibujados / agrupados", count(number(effects, "submitted"))
+                 + " / " + count(number(effects, "merged")));
+-        showRows(25);
++        if (display == null) { showRows(25); return; }
++        metric(25, "Salida del monitor", c08Display ? "C08 · superficie propia" : "Framebuffer de arranque");
++        metric(26, "Memoria de pantalla C08", storage(number(display, "resident_bytes")));
++        metric(27, "Bytes escritos a pantalla C08", storage(number(display, "bar_write_bytes")));
++        JSONObject pnp = snapshot.optJSONObject("windows_pnp");
++        JSONObject gpuNode = pnp == null ? null : pnp.optJSONObject("gpu");
++        String service = gpuNode == null ? "" : gpuNode.optString("service", "");
++        metric(28, "Controlador de la GPU en Windows", gpuNode == null ? "Sin datos PnP"
++                : service.isEmpty() ? "Sin servicio asignado" : service);
++        metric(29, "Problema PnP de la GPU", gpuNode == null ? UNKNOWN
++                : String.format(Locale.ROOT, "%d · estado 0x%08X",
++                        gpuNode.optInt("problem"), gpuNode.optLong("problem_status")));
++        showRows(30);
+     }
+ 
+     private void heading(String title, String value, String hint) {
+diff --git a/config/integration-manifest.json b/config/integration-manifest.json
+index d6759a61d96a9296eeffadd9c5f85996e87926ec..4fab3695ce815109f8276f2fa527beba45d5550f 100644
+--- a/config/integration-manifest.json
++++ b/config/integration-manifest.json
+@@ -6,10 +6,10 @@
+   "version_code": 5,
+   "application_id": "com.reversewindows.android.eter",
+   "qram_release": {
+-    "version_name": "1.0.0-beta.1-eter.3",
+-    "version_code": 82,
+-    "package_suffix": ".qramlab.esp18integrada.lecturas74.kd79",
+-    "label": "Windows Reverse Beta 1 · Depuración",
++    "version_name": "1.0.0-beta.1-gpu.1",
++    "version_code": 86,
++    "package_suffix": ".qramlab.gpu86",
++    "label": "Windows Reverse Beta 1 · GPU",
+     "base_revision": "0.8.0-esp.12.16-platform",
+     "capabilities": [
+       "acpi-pci-ecam",
+@@ -68,8 +68,19 @@
+       "nvme-recent-feature-completions",
+       "sha256-cross-page-round-constants",
+       "sha256-memory-rejection-diagnostics",
+-      "qram-resident-directory-record-scan"
+-    ]
++      "qram-resident-directory-record-scan",
++      "c08-independent-display-ownership",
++      "c08-vram-presentation",
++      "windows-gpu-pnp-diagnostics",
++      "wddm-indexed-instanced-profile"
++    ],
++    "gpu_base_prime": "7550097f353071e452109113d15f8f1e4dd8f13c",
++    "gpu_validation": {
++      "host_scanout": "tested",
++      "windows_driver_load": "requires-guest-validation",
++      "desktop_3d_acceleration": "not-implemented",
++      "d3d_profile": "identity-shader-triangles-offscreen"
++    }
+   },
+   "memory_backend": "g2ram",
+   "source_commits": {
+diff --git a/docs/gpu-v86-integration.md b/docs/gpu-v86-integration.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..77a40c3e8d6a01a8d633ea0a123733e760f14061
+--- /dev/null
++++ b/docs/gpu-v86-integration.md
+@@ -0,0 +1,99 @@
++# GPU v86: integración sobre el hito Windows Setup v82
++
++## Base y alcance
++
++Esta integración parte de Prime `7550097f353071e452109113d15f8f1e4dd8f13c`,
++la fuente archivada de la APK v82. Conserva los cuatro commits fijados en
++`config/dependencies.lock.json`, QRAM, QSSD, CPU y el reloj de trabajo.
++La APK de prueba usa el identificador `com.reversewindows.android.eter.qramlab.gpu86`
++(el script añade el sufijo al identificador base) y versión 86 para coexistir con
++la v82. Las aplicaciones conservan datos privados independientes: instalar esta
++APK no migra automáticamente el disco ni el estado de una VM en ejecución.
++
++El objetivo entregado es una salida de pantalla C08 con ownership explícito,
++un miniport de pantalla alternativo, más geometría en el UMD experimental y
++diagnóstico de la selección PnP. **No constituye un controlador Direct3D general
++ni demuestra aceleración 3D del escritorio de Windows.**
++
++## Pantalla del dispositivo virtual
++
++`RWGPU_CAP_SCANOUT` anuncia una extensión compatible con el protocolo existente.
++El registro `DISPLAY_OWNED` diferencia la salida C08 de la salida del firmware.
++
++| Operación | Contrato |
++|---|---|
++| `DISPLAY_ACQUIRE` (26) | Copia el framebuffer GOP actual a una superficie independiente C08 y publica ownership al finalizar. |
++| `DISPLAY_RELEASE` (27) | Libera la superficie C08; la captura vuelve al GOP que sigue existiendo. |
++| `PRESENT_VRAM` (28) | Copia una imagen BGRX de VRAM lógica al scanout adquirido; valida rango, tamaño y modo antes de modificar píxeles. |
++| BAR0 con ownership | Lee/escribe los píxeles C08; las escrituras de BasicDisplay al GOP no los pisan. |
++| BAR0 sin ownership | Mantiene el alias GOP de la base v82. |
++
++El tamaño está limitado al BAR de 16 MiB y al máximo de protocolo de 1920×1080.
++El modo inicial es el GOP que ya existe; no se inventan modos que el huésped no
++pueda presentar. Las escrituras registran páginas y rangos de bytes modificados.
++La canalización existente GPU-VIRTUAL/QSSD convierte esos cambios en rectángulos
++para Android. Un cambio de propietario o generación obliga a refrescar la imagen.
++Un reset completo o la desactivación de la decodificación PCI de memoria libera
++ownership. Un reset del motor de render no cambia por sí solo la salida.
++
++La superficie visible ocupa memoria materializada del anfitrión, por ejemplo
++3 MiB para 1024×768×4. Este cambio no sustituye la representación existente de
++VRAM lógica ni implementa almacenamiento generativo por semilla de texturas.
++
++## Perfiles Windows alternativos
++
++Los tres perfiles corresponden al mismo PCI `1b36:c083`; Windows selecciona uno.
++
++- `ReversePrimeDisplay`: miniport Display-Only WDDM 1.3; un monitor, modo fijo,
++  copias de rectángulos sucios y movimientos desde una superficie sombra.
++  Windows puede renderizar por software y presentar por C08. No incluye UMD 3D.
++- `ReversePrimeRender`: conserva el puente KMD/UMD experimental, con geometría
++  indexada e instanciada dentro del perfil limitado de shaders identidad y
++  triángulos. Las escenas se verifican mediante readback y ticket del scheduler.
++  DXGI Present sigue sin estar implementado como salida de escritorio.
++- `ReversePrimeGpu`: transporte WDM privado para probar DMA y comandos del
++  dispositivo. No se anuncia como WDDM.
++
++La incorporación de `DrawIndexed`, `DrawInstanced` y `DrawIndexedInstanced` valida
++buffers, índices de 16/32 bits, desplazamientos, vértice base con signo y tasas
++por instancia antes de alterar el lote. El límite es 12288 vértices materializados.
++Los accesos fuera del recurso se rechazan explícitamente en este perfil de
++desarrollo; no se reclama conformidad completa con la lectura cero de Direct3D.
++También se corrige la lectura de un render target que sólo recibió un clear.
++
++## Diagnóstico y evidencia
++
++`windows_pnp.gpu` busca el ID PCI exacto y distingue dispositivo ausente,
++servicio sin seleccionar y lectura fallida. Publica estado, código de problema
++y NTSTATUS. `guest_gpu.display` publica propietario, modo, memoria residente,
++adquisiciones/liberaciones, bytes escritos al BAR y presentaciones desde VRAM.
++La pantalla de telemetría Android muestra estos datos.
++
++Las pruebas relevantes son:
++
++1. `reverse_windows_prime_gpu_display`: PCI/MMIO reales del emulador; separación
++   GOP/C08, 500 escrituras de byte comparadas con imagen completa, DMA a VRAM,
++   presentaciones válidas/inválidas y devolución de ownership.
++2. `reverse_windows_prime_display_blit`: imagen completa, ocho direcciones de
++   solapamiento, 1200 cuadros aleatorios, padding y errores sin mutación parcial.
++3. `reverse_windows_prime_vertex_assembly`: índices, strides, base vertex y
++   divisores de instancias con límites y validación atómica.
++4. `reverse_windows_boot_wait_probe`: lectura PnP acotada y reconocimiento exacto.
++5. `reverse_windows_prime_gpu_guest` y `reverse_windows_prime_vbe_guest`:
++   regresión de los caminos ya existentes.
++6. `prime_render_umd_test.exe`: callbacks D3D reales del UMD sobre un transporte
++   de prueba en Windows. No equivale a instalar el KMD en la VM.
++
++La compilación Windows comprueba firmas y catálogos de los paquetes. La carga
++real en el Windows de X, los cambios de energía de ese invitado y la imagen en
++el teléfono requieren una ejecución posterior allí. Las herramientas de
++`guest/windows/README-GPU.md` verifican servicio, error PnP y bytes instalados;
++un INF sólo almacenado no se presenta como un dispositivo funcionando.
++
++## Trabajo que queda
++
++El siguiente hito 3D necesita ampliar shaders, constantes, texturas y samplers,
++completar la ruta DXGI/presentación y la gestión de recursos/fences exigida por
++Windows, y verificar la integración conjunta sobre el Adreno real. El DOD y el
++Render son perfiles alternativos de esta primera entrega: no deben describirse
++como una única GPU que ya renderiza y presenta todo el escritorio por hardware.
+diff --git a/guest/windows/Install-PrimeGpu.ps1 b/guest/windows/Install-PrimeGpu.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b8888b69b9b6e82dc84b20a932ae32bb99ec9b3
+--- /dev/null
++++ b/guest/windows/Install-PrimeGpu.ps1
+@@ -0,0 +1,164 @@
++#requires -Version 5.1
++[CmdletBinding()]
++param(
++    [ValidateSet('Render', 'Display', 'Transport')]
++    [string]$Profile = 'Render',
++    [string]$PackageRoot = $PSScriptRoot,
++    [ValidatePattern('^[A-Fa-f0-9]{40}$')]
++    [string]$ExpectedCertificateThumbprint
++)
++
++$ErrorActionPreference = 'Stop'
++Set-StrictMode -Version Latest
++if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or
++    ![Environment]::Is64BitProcess) {
++    throw 'Run the x64 PowerShell in the Windows x64 guest.'
++}
++$principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())
++if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
++    throw 'Administrator PowerShell is required to install the selected Prime GPU driver.'
++}
++
++# Read the current kernel policy, not a BCD setting awaiting a reboot.
++# Microsoft: NtQuerySystemInformation / SYSTEM_CODEINTEGRITY_INFORMATION.
++if (!('PrimeGpuInstall.CodeIntegrity' -as [type])) {
++    Add-Type -TypeDefinition @'
++using System;
++using System.Runtime.InteropServices;
++namespace PrimeGpuInstall {
++    public static class CodeIntegrity {
++        [StructLayout(LayoutKind.Sequential)]
++        private struct Info { public uint Length; public uint Options; }
++        [DllImport("ntdll.dll")]
++        private static extern int NtQuerySystemInformation(int kind, ref Info value, uint size, out uint returned);
++        public static uint Options() {
++            var value = new Info { Length = 8 };
++            uint returned;
++            int status = NtQuerySystemInformation(103, ref value, 8, out returned);
++            if (status < 0 || returned != 8)
++                throw new InvalidOperationException("Code Integrity query failed: NTSTATUS 0x" + ((uint)status).ToString("X8"));
++            return value.Options;
++        }
++    }
++}
++'@
++}
++$ciOptions = [PrimeGpuInstall.CodeIntegrity]::Options()
++if (($ciOptions -band 2) -eq 0) {
++    Write-Output 'PRIME_GPU_TESTSIGNING_REQUIRED: this boot does not allow test-signed drivers.'
++    Write-Output 'In the installed Windows guest, enable the next test boot separately:'
++    Write-Output '  bcdedit.exe /set "{current}" testsigning on'
++    Write-Output 'Then restart the guest when ready and run this installer again. This script changes neither BCD nor Code Integrity policy and does not restart Windows.'
++    throw 'Installation stopped before changing the certificate stores or driver store.'
++}
++if (($ciOptions -band 1) -eq 0) {
++    throw 'Code Integrity enforcement is disabled in this boot. Restore it; this package requires signed drivers, not disabled integrity checks.'
++}
++
++$profiles = @{
++    Render = @{ Folder = 'wddm-package'; Service = 'ReversePrimeRender'; Inf = 'ReversePrimeRender.inf'; Catalog = 'ReversePrimeRender.cat' }
++    Display = @{ Folder = 'display-package'; Service = 'ReversePrimeDisplay'; Inf = 'ReversePrimeDisplay.inf'; Catalog = 'ReversePrimeDisplay.cat' }
++    Transport = @{ Folder = 'wdm-package'; Service = 'ReversePrimeGpu'; Inf = 'ReversePrimeGpu.inf'; Catalog = 'ReversePrimeGpu.cat' }
++}
++$selected = $profiles[$Profile]
++$folder = [IO.Path]::GetFullPath($PackageRoot)
++if (!(Test-Path -LiteralPath (Join-Path $folder 'PrimeGpu-Package.json'))) {
++    $folder = Join-Path $folder $selected.Folder
++}
++$devices = @(Get-CimInstance -ClassName Win32_PnPEntity |
++    Where-Object { $_.PNPDeviceID -match '^PCI\\VEN_1B36&DEV_C083(?:&|\\)' })
++if ($devices.Count -ne 1) {
++    throw "PRIME_GPU_DEVICE_COUNT expected=1 actual=$($devices.Count) pci=1b36:c083. No driver was installed."
++}
++$device = $devices[0]
++$otherPrimeServices = @('ReversePrimeGpu', 'ReversePrimeRender', 'ReversePrimeDisplay') |
++    Where-Object { $_ -ne $selected.Service }
++if ($device.Service -in $otherPrimeServices) {
++    $oldDriver = @(Get-CimInstance -ClassName Win32_PnPSignedDriver |
++        Where-Object { $_.DeviceID -eq $device.PNPDeviceID } | Select-Object -ExpandProperty InfName)
++    Write-Output "PRIME_GPU_PROFILE_CONFLICT current=$($device.Service) requested=$($selected.Service) inf=$($oldDriver -join ',')"
++    if ($oldDriver.Count -eq 1 -and $oldDriver[0] -match '^oem[0-9]+\.inf$') {
++        Write-Output "To switch this adapter, remove that package explicitly and then rerun this installer: pnputil.exe /delete-driver $($oldDriver[0]) /uninstall"
++    }
++    throw 'Render, Display and Transport are alternative drivers for the same PCI device. Only one profile can own it.'
++}
++
++$manifestPath = Join-Path $folder 'PrimeGpu-Package.json'
++$manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
++if ($manifest.schema -ne 'reverse-prime-gpu-package-v1' -or $manifest.profile -ne $Profile -or
++    !$manifest.test_signed -or $manifest.hardware_id -ne 'PCI\VEN_1B36&DEV_C083' -or
++    $manifest.inf -ne $selected.Inf -or $manifest.driver_catalog -ne $selected.Catalog) {
++    throw 'The selected directory does not contain the expected test-signed Prime GPU package.'
++}
++$certPath = Join-Path $folder 'PrimeVGC-Development-Test.cer'
++$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($certPath)
++if ($cert.Subject -ne 'CN=REVERSE PrimeVGC Development Test' -or $cert.Issuer -ne $cert.Subject -or
++    $cert.Thumbprint -ne $manifest.certificate_thumbprint -or
++    (Get-FileHash -LiteralPath $certPath -Algorithm SHA256).Hash -ne $manifest.certificate_sha256 -or
++    $cert.HasPrivateKey -or (Get-Date) -lt $cert.NotBefore -or (Get-Date) -gt $cert.NotAfter) {
++    throw 'The package development certificate is mismatched, expired, or contains a private key.'
++}
++if ($ExpectedCertificateThumbprint -and $cert.Thumbprint -ne $ExpectedCertificateThumbprint) {
++    throw 'The certificate does not match the fingerprint supplied from the build receipt.'
++}
++foreach ($entry in $manifest.files) {
++    if ([IO.Path]::GetFileName([string]$entry.name) -ne $entry.name -or $entry.name -in @('.', '..')) {
++        throw 'The package manifest contains an invalid member path.'
++    }
++    $member = Join-Path $folder $entry.name
++    if ((Get-FileHash -LiteralPath $member -Algorithm SHA256).Hash -ne $entry.sha256) {
++        throw "Package hash mismatch: $($entry.name)"
++    }
++}
++
++# CAT is PKCS#7 SignedData. Validate its cryptographic signature against the
++# exact exported certificate before trusting any certificate on this guest.
++try { Add-Type -AssemblyName System.Security.Cryptography.Pkcs } catch { Add-Type -AssemblyName System.Security }
++function Assert-CatalogSignature([string]$Path) {
++    $cms = New-Object System.Security.Cryptography.Pkcs.SignedCms
++    $cms.Decode([IO.File]::ReadAllBytes($Path))
++    if ($cms.SignerInfos.Count -ne 1 -or !$cms.SignerInfos[0].Certificate -or
++        $cms.SignerInfos[0].Certificate.Thumbprint -ne $cert.Thumbprint) {
++        throw "Unexpected catalog signer: $Path"
++    }
++    $cms.CheckSignature($true)
++}
++$contents = Join-Path $folder 'PrimeGpu-Contents.cat'
++Assert-CatalogSignature $contents
++Assert-CatalogSignature (Join-Path $folder $selected.Catalog)
++$validation = Test-FileCatalog -Path $folder -CatalogFilePath $contents -Detailed -FilesToSkip 'PrimeGpu-Contents.cat'
++if ($validation.Status -ne 'Valid' -or $validation.HashAlgorithm -ne 'SHA256') {
++    throw 'The signed package-content catalog does not match the exact files being installed.'
++}
++
++$addedStores = New-Object 'System.Collections.Generic.List[string]'
++try {
++    foreach ($store in @('Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher')) {
++        $certificateEntry = Join-Path $store $cert.Thumbprint
++        if (!(Test-Path $certificateEntry)) {
++            Import-Certificate -FilePath $certPath -CertStoreLocation $store -Confirm:$false | Out-Null
++            $addedStores.Add($certificateEntry)
++        }
++    }
++    foreach ($catalog in @($contents, (Join-Path $folder $selected.Catalog))) {
++        $signature = Get-AuthenticodeSignature -LiteralPath $catalog
++        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
++            throw "Catalog trust verification failed: $catalog ($($signature.Status))"
++        }
++    }
++    Write-Output "Installing profile=$Profile pci=1b36:c083 certificate=$($cert.Thumbprint)"
++    & "$env:WINDIR\System32\pnputil.exe" /add-driver (Join-Path $folder $selected.Inf) /install
++    $installCode = $LASTEXITCODE
++    if ($installCode -notin @(0, 3010)) { throw "PnPUtil failed with exit code $installCode" }
++} catch {
++    # Undo only trust entries this invocation added; keep pre-existing stores.
++    foreach ($entry in $addedStores) { Remove-Item $entry -ErrorAction Continue }
++    throw
++}
++if ($installCode -eq 3010) {
++    Write-Output 'PRIME_GPU_REBOOT_REQUIRED: the package was staged but activation requires a guest restart. No restart was performed; run Verify-PrimeGpu.ps1 after restarting.'
++    exit 3010
++}
++# PnPUtil can stage a lower-ranked driver without selecting it. Always verify
++# the actual service and CM problem code; never print success for staging alone.
++& (Join-Path $folder 'Verify-PrimeGpu.ps1') -Profile $Profile -PackageRoot $folder
+diff --git a/guest/windows/README-GPU.md b/guest/windows/README-GPU.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9628195b0f87056d0b0d9045a049df7d2ed5190
+--- /dev/null
++++ b/guest/windows/README-GPU.md
+@@ -0,0 +1,55 @@
++# Prime C08: paquetes de desarrollo para Windows x64
++
++Los tres paquetes son **alternativos para el mismo dispositivo** `PCI\VEN_1B36&DEV_C083`:
++
++| Perfil | Directorio | Función |
++|---|---|---|
++| `Render` | `wddm-package` | UMD/KMD WDDM para la escena Direct3D admitida. Se comprueban píxeles y un ticket nuevo del planificador. |
++| `Display` | `display-package` | Miniport WDDM de pantalla: un monitor y el modo de framebuffer disponible. Presentación por copia; no incorpora un UMD 3D. |
++| `Transport` | `wdm-package` | Transporte PCI privado para transferencias y la escena PrimeVGC. No es un adaptador WDDM. |
++
++**Display requiere la APK nueva con las operaciones de adquisición/liberación de scanout. La v82 preservada no anuncia esa capacidad.** Un driver instalado no añade por sí solo las operaciones que faltan en el dispositivo anfitrión. El modo GOP/VBE continúa siendo la referencia de arranque.
++
++## Compilar y verificar el paquete
++
++En un Developer PowerShell x64 de Visual Studio, con Windows SDK, NuGet y permisos de administrador para el almacén temporal de certificados:
++
++```powershell
++.\build.ps1 -OutDir .\out -TestSignDrivers
++```
++
++`-TestSignWddm` sigue aceptado por los flujos anteriores y firma ahora los tres perfiles. Sin una de esas opciones se generan paquetes sin firma de prueba; el instalador los rechaza.
++
++La compilación usa el WDK fijado en `build.ps1`. Firma los binarios antes de generar cada catálogo de controlador, firma el catálogo y comprueba los miembros con SignTool. Cada directorio contiene el certificado público de esa compilación, un manifiesto SHA-256 y un segundo catálogo SHA-256 firmado que incluye el paquete completo y sus herramientas. No se exporta la clave privada. La salida de CI identifica la huella del certificado y los hashes de los catálogos.
++
++## Instalar un perfil
++
++Copiar **todo** el directorio elegido a Windows invitado. Se necesita Windows x64 con PowerShell 5.1 y módulos CIM/PnP; la imagen WinPE estándar puede no incluirlos. Abrir PowerShell como administrador en ese directorio:
++
++```powershell
++.\Install-PrimeGpu.ps1 -Profile Render
++```
++
++Para `Display` o `Transport`, cambiar el nombre del perfil y usar su directorio correspondiente. También se puede ejecutar el script desde las fuentes con `-PackageRoot .\out`, que selecciona el subdirectorio correcto. La huella publicada por CI puede fijarse mediante `-ExpectedCertificateThumbprint <huella-de-40-digitos>`.
++
++El instalador exige test-signing **activo en el arranque actual**. Si falta, se detiene antes de modificar certificados o controladores. La preparación de otro arranque se realiza por separado dentro del Windows instalado:
++
++```powershell
++bcdedit.exe /set "{current}" testsigning on
++```
++
++Reiniciar el invitado cuando corresponda y volver a ejecutar el instalador. El script no modifica BCD, no desactiva Code Integrity ni reinicia. Secure Boot debe permitir esa configuración de desarrollo. Los controladores continúan llevando firma digital.
++
++El script comprueba el ID PCI exacto, la firma criptográfica con el certificado de la compilación y todos los archivos antes de importar ese certificado público a Root/TrustedPublisher e invocar PnPUtil. Si otro perfil Prime ocupa el dispositivo, muestra el INF publicado y el comando preciso para retirarlo antes de cambiar de perfil. No intenta instalar los tres controladores a la vez.
++
++## Verificar el resultado
++
++```powershell
++.\Verify-PrimeGpu.ps1 -Profile Render
++```
++
++Se informa del código de problema PnP, servicio activo, INF y adaptador de vídeo. Se verifica el catálogo del paquete y los SHA-256 de los binarios instalados para no confundir un controlador anterior con esta compilación. Para Render se ejecutan `prime_wddm_probe.exe` y `prime_gpu_scene.exe --wddm`; `-Present` añade la prueba de presentación de una ventana. El ticket debe coincidir con `guest_gpu.scheduler_draw_ticket` en Android. Para Transport se ejecuta `--primevgc`.
++
++Para Display, la verificación solo afirma que el dispositivo está iniciado. Se debe comprobar la pantalla y el avance de los contadores scanout/present en Android. **La carga del miniport de pantalla no demuestra aceleración Direct3D del escritorio.** Un exit code3010 del instalador exige reinicio pendiente; no equivale a dispositivo funcionando. Un driver que solo quedó almacenado o mantiene problemas devuelve error.
++
++Referencias: [test-signing de Windows](https://learn.microsoft.com/windows-hardware/drivers/install/the-testsigning-boot-configuration-option), [PnPUtil](https://learn.microsoft.com/windows-hardware/drivers/devtest/pnputil-command-syntax), [KMDOD de Microsoft](https://github.com/microsoft/Windows-driver-samples/tree/main/video/KMDOD), [política Code Integrity activa](https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation).
+diff --git a/guest/windows/ReversePrimeDisplay.inf b/guest/windows/ReversePrimeDisplay.inf
+new file mode 100644
+index 0000000000000000000000000000000000000000..45f425b06d0537b2a68f25517d5d0612a0fcc2eb
+--- /dev/null
++++ b/guest/windows/ReversePrimeDisplay.inf
+@@ -0,0 +1,49 @@
++[Version]
++Signature = "$WINDOWS NT$"
++Class = Display
++ClassGuid = {4d36e968-e325-11ce-bfc1-08002be10318}
++Provider = %Provider%
++DriverVer = 12/08/2026,0.8.5.0
++CatalogFile = ReversePrimeDisplay.cat
++PnpLockdown = 1
++
++[DestinationDirs]
++Miniport = 12
++
++[SourceDisksNames]
++1 = %Media%,,,
++
++[SourceDisksFiles]
++ReversePrimeDisplay.sys = 1
++
++[Manufacturer]
++%Provider% = Models,NTamd64.10.0
++
++[Models.NTamd64.10.0]
++%Device% = Install,PCI\VEN_1B36&DEV_C083
++
++[Install.NT]
++CopyFiles = Miniport
++AddReg = AdapterSettings
++FeatureScore = F9
++
++[Miniport]
++ReversePrimeDisplay.sys
++
++[AdapterSettings]
++HKR,,VgaCompatible,0x00010001,0
++
++[Install.NT.Services]
++AddService = ReversePrimeDisplay,0x00000002,Service
++
++[Service]
++DisplayName = %Device%
++ServiceType = 1
++StartType = 3
++ErrorControl = 1
++ServiceBinary = %12%\ReversePrimeDisplay.sys
++
++[Strings]
++Provider = "REVERSE"
++Device = "REVERSE Prime C08 display-only bridge (development)"
++Media = "REVERSE Prime GPU Driver Development"
+diff --git a/guest/windows/ReversePrimeRender.inf b/guest/windows/ReversePrimeRender.inf
+index 6b54225787ce592ddaef379cd1942f5e815ce194..d328d66bf882007f4de6c4a0875e179be83e06f0 100644
+--- a/guest/windows/ReversePrimeRender.inf
++++ b/guest/windows/ReversePrimeRender.inf
+@@ -3,7 +3,7 @@ Signature = "$WINDOWS NT$"
+ Class = Display
+ ClassGuid = {4d36e968-e325-11ce-bfc1-08002be10318}
+ Provider = %Provider%
+-DriverVer = 11/15/2026,0.8.4.0
++DriverVer = 12/08/2026,0.8.6.0
+ CatalogFile = ReversePrimeRender.cat
+ PnpLockdown = 1
+ 
+diff --git a/guest/windows/Verify-PrimeGpu.ps1 b/guest/windows/Verify-PrimeGpu.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..84ba4ce43ae2e595eacb57e8fe2ecc464ad1ddb3
+--- /dev/null
++++ b/guest/windows/Verify-PrimeGpu.ps1
+@@ -0,0 +1,126 @@
++#requires -Version 5.1
++[CmdletBinding()]
++param(
++    [ValidateSet('Render', 'Display', 'Transport')]
++    [string]$Profile = 'Render',
++    [string]$PackageRoot = $PSScriptRoot,
++    [switch]$Present
++)
++
++$ErrorActionPreference = 'Stop'
++Set-StrictMode -Version Latest
++if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or
++    ![Environment]::Is64BitProcess) {
++    throw 'Run the x64 PowerShell in the Windows x64 guest.'
++}
++if ($Present -and $Profile -ne 'Render') {
++    throw '-Present is a Render-profile test. A display-only driver does not implement Direct3D rendering.'
++}
++$profiles = @{
++    Render = @{ Folder = 'wddm-package'; Service = 'ReversePrimeRender' }
++    Display = @{ Folder = 'display-package'; Service = 'ReversePrimeDisplay' }
++    Transport = @{ Folder = 'wdm-package'; Service = 'ReversePrimeGpu' }
++}
++$selected = $profiles[$Profile]
++$folder = [IO.Path]::GetFullPath($PackageRoot)
++if (!(Test-Path -LiteralPath (Join-Path $folder 'PrimeGpu-Package.json'))) {
++    $folder = Join-Path $folder $selected.Folder
++}
++$manifest = Get-Content -LiteralPath (Join-Path $folder 'PrimeGpu-Package.json') -Raw | ConvertFrom-Json
++if ($manifest.schema -ne 'reverse-prime-gpu-package-v1' -or $manifest.profile -ne $Profile -or
++    $manifest.hardware_id -ne 'PCI\VEN_1B36&DEV_C083' -or !$manifest.test_signed) {
++    throw 'The selected package manifest does not match the requested profile.'
++}
++$contents = Join-Path $folder 'PrimeGpu-Contents.cat'
++$catalogSignature = Get-AuthenticodeSignature -LiteralPath $contents
++if ($catalogSignature.Status -ne 'Valid' -or !$catalogSignature.SignerCertificate -or
++    $catalogSignature.SignerCertificate.Thumbprint -ne $manifest.certificate_thumbprint) {
++    throw 'The package-content signature is not trusted or does not match the package certificate. Run the installer for this exact build first.'
++}
++$catalogResult = Test-FileCatalog -Path $folder -CatalogFilePath $contents -Detailed -FilesToSkip 'PrimeGpu-Contents.cat'
++if ($catalogResult.Status -ne 'Valid' -or $catalogResult.HashAlgorithm -ne 'SHA256') {
++    throw 'The verification tools or driver package differ from their signed catalog.'
++}
++$devices = @(Get-CimInstance -ClassName Win32_PnPEntity |
++    Where-Object { $_.PNPDeviceID -match '^PCI\\VEN_1B36&DEV_C083(?:&|\\)' })
++if ($devices.Count -ne 1) {
++    throw "PRIME_GPU_DEVICE_COUNT expected=1 actual=$($devices.Count) pci=1b36:c083"
++}
++$device = $devices[0]
++$signedDrivers = @(Get-CimInstance -ClassName Win32_PnPSignedDriver |
++    Where-Object { $_.DeviceID -eq $device.PNPDeviceID })
++$controllers = @(Get-CimInstance -ClassName Win32_VideoController |
++    Where-Object { $_.PNPDeviceID -eq $device.PNPDeviceID } |
++    Select-Object Name, PNPDeviceID, DriverVersion, VideoModeDescription,
++        CurrentHorizontalResolution, CurrentVerticalResolution, Status)
++$driverInfo = @($signedDrivers | Select-Object InfName, DriverVersion, DriverProviderName, IsSigned)
++$installedFiles = @()
++foreach ($member in $manifest.files) {
++    if ($member.name -notmatch '^ReversePrime(?:Gpu|Render|Display)(?:Umd)?\.(?:sys|dll)$') { continue }
++    $installedPath = Join-Path "$env:WINDIR\System32" $member.name
++    if ($member.name.EndsWith('.sys')) { $installedPath = Join-Path "$env:WINDIR\System32\drivers" $member.name }
++    $actualHash = $null
++    if (Test-Path -LiteralPath $installedPath -PathType Leaf) {
++        $actualHash = (Get-FileHash -LiteralPath $installedPath -Algorithm SHA256).Hash
++    }
++    $installedFiles += [ordered]@{ name = $member.name; sha256 = $actualHash; matches_package = ($actualHash -eq $member.sha256) }
++}
++$report = [ordered]@{
++    schema = 'reverse-prime-gpu-verification-v1'
++    phase = 'device-inspection'
++    profile = $Profile
++    pci = '1b36:c083'
++    device_instance = $device.PNPDeviceID
++    device_name = $device.Name
++    pnp_status = $device.Status
++    problem_code = $device.ConfigManagerErrorCode
++    service = $device.Service
++    expected_service = $selected.Service
++    installed_drivers = $driverInfo
++    installed_files = $installedFiles
++    video_controllers = $controllers
++    direct3d_test = 'not_run'
++    transport_test = 'not_run'
++    display_presentation = 'not_measured'
++}
++# Publish readable device state before any failing assertion or rendering test.
++$report | ConvertTo-Json -Depth 5 | Write-Output
++if ($null -eq $device.ConfigManagerErrorCode -or $device.ConfigManagerErrorCode -ne 0) {
++    throw "PRIME_GPU_PNP_NOT_STARTED problem=$($device.ConfigManagerErrorCode). Inspect setupapi.dev.log and the matching Android guest_gpu/windows_pnp.gpu diagnostic."
++}
++if ($device.Service -ne $selected.Service) {
++    throw "PRIME_GPU_WRONG_DRIVER expected=$($selected.Service) actual=$($device.Service). Staging an INF is not proof that Windows selected it."
++}
++if (!$installedFiles.Count -or @($installedFiles | Where-Object { !$_.matches_package }).Count) {
++    throw 'PRIME_GPU_BUILD_MISMATCH: the installed driver bytes do not match this package. A previous build may still be selected.'
++}
++
++function Invoke-PrimeTest([string]$Name, [string[]]$Arguments, [string]$Marker) {
++    $exe = Join-Path $folder $Name
++    if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing diagnostic executable: $exe" }
++    $lines = @(& $exe @Arguments 2>&1)
++    $exitCode = $LASTEXITCODE
++    $lines | ForEach-Object { Write-Output "$_" }
++    if ($exitCode -ne 0 -or ($lines -join "`n") -notmatch [regex]::Escape($Marker)) {
++        throw "PRIME_GPU_TEST_FAILED executable=$Name exit=$exitCode expected_marker=$Marker"
++    }
++}
++
++if ($Profile -eq 'Render') {
++    Invoke-PrimeTest 'prime_wddm_probe.exe' @() 'PRIME_C08_WDDM_DISCOVERED'
++    Invoke-PrimeTest 'prime_gpu_scene.exe' @('--wddm') 'PRIME_C08_WDDM_SCENE_PASS'
++    $report.direct3d_test = 'passed'
++    if ($Present) {
++        Invoke-PrimeTest 'prime_gpu_scene.exe' @('--wddm-present') 'PRIME_C08_WDDM_PRESENT_PASS'
++        $report.display_presentation = 'window_test_passed'
++    }
++    Write-Output 'PRIME_GPU_RENDER_VERIFIED pnp=started scene=passed. Match the scene ticket to Android guest_gpu.scheduler_draw_ticket; measure host GPU time there.'
++} elseif ($Profile -eq 'Transport') {
++    Invoke-PrimeTest 'prime_gpu_scene.exe' @('--primevgc') 'PRIME_C08_WINDOWS_PRIMEVGC_PASS'
++    $report.transport_test = 'passed'
++    Write-Output 'PRIME_GPU_TRANSPORT_VERIFIED pnp=started transfer_and_draw=passed. This is the private PCI transport, not a WDDM desktop adapter.'
++} else {
++    Write-Output 'PRIME_GPU_DISPLAY_PNP_VERIFIED pnp=started. This confirms device activation only. Check the visible screen and increasing Android scanout/present counters. Direct3D acceleration is not claimed for the display-only profile.'
++}
++$report.phase = 'completed'
++$report | ConvertTo-Json -Depth 5 | Write-Output
+diff --git a/guest/windows/build.ps1 b/guest/windows/build.ps1
+index 4e5b42d80b26443bc4eb81111d335b79707cdfa1..c9c405f21368d1e188c479be4604f68b8a49359e 100644
+--- a/guest/windows/build.ps1
++++ b/guest/windows/build.ps1
+@@ -1,6 +1,7 @@
+ param(
+     [string]$OutDir = "$PSScriptRoot\out",
+-    [switch]$TestSignWddm
++    [switch]$TestSignWddm,
++    [switch]$TestSignDrivers
+ )
+ 
+ $ErrorActionPreference = "Stop"
+@@ -12,6 +13,15 @@ $scene = Join-Path $PSScriptRoot 'gpu_scene.cpp'
+ $transport = Join-Path $PSScriptRoot 'gpu_transport.c'
+ $include = Join-Path $PSScriptRoot '..\..\src'
+ $out = (New-Item -ItemType Directory -Path $OutDir -Force).FullName
++$testSign = $TestSignWddm -or $TestSignDrivers
++
++foreach ($name in @('Install-PrimeGpu.ps1', 'Verify-PrimeGpu.ps1')) {
++    $tokens = $null
++    $parseErrors = $null
++    [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $name),
++        [ref]$tokens, [ref]$parseErrors) | Out-Null
++    if ($parseErrors.Count) { throw "PowerShell syntax errors in ${name}: $($parseErrors -join '; ')" }
++}
+ 
+ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
+     & $Program @Arguments
+@@ -46,7 +56,11 @@ if (!$infTool) {
+ if (!$infTool) { throw 'Inf2Cat.exe is required to generate the package catalogs' }
+ 
+ function New-DriverPackage([string]$Name, [string[]]$Files, [string]$Catalog) {
+-    $folder = (New-Item -Path (Join-Path $out $Name) -ItemType Directory -Force).FullName
++    $path = Join-Path $out $Name
++    # This directory consists exclusively of generated build outputs. Stale
++    # signatures or helpers from another build must not enter a fresh catalog.
++    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
++    $folder = (New-Item -Path $path -ItemType Directory -Force).FullName
+     foreach ($file in $Files) { Copy-Item $file $folder -Force }
+     Invoke-Checked $infTool.FullName @("/driver:$folder", '/os:10_X64', '/uselocaltime')
+     if (!(Test-Path (Join-Path $folder $Catalog))) { throw "Missing catalog $Catalog" }
+@@ -66,7 +80,7 @@ Invoke-Checked $compiler (@('/nologo','/std:c++17','/EHsc','/W4','/O2','/MT',
+     $scene,'dxgi.lib','d3d11.lib','d3dcompiler.lib','gdi32.lib','user32.lib') + $graphicsInclude)
+ Invoke-Checked (Join-Path $out 'prime_gpu_scene.exe') @('--reference')
+ 
+-# The display package is separate from the working command transport.
++# The render miniport and UMD are separate from the private command transport.
+ $miniport = Join-Path $PSScriptRoot 'prime_render_kmd.c'
+ $miniportObj = Join-Path $out 'prime_render_kmd.obj'
+ $miniportSys = Join-Path $out 'ReversePrimeRender.sys'
+@@ -79,6 +93,18 @@ Invoke-Checked $linker @('/nologo','/driver','/subsystem:native','/machine:x64',
+     "/out:$miniportSys", "/libpath:$($lib.Directory.FullName)", $miniportObj,
+     'ntoskrnl.lib','hal.lib','displib.lib','BufferOverflowFastFailK.lib')
+ 
++$display = Join-Path $PSScriptRoot 'prime_display_kmd.c'
++$displayObj = Join-Path $out 'prime_display_kmd.obj'
++$displaySys = Join-Path $out 'ReversePrimeDisplay.sys'
++Invoke-Checked $compiler @('/nologo','/c','/TC','/std:c17','/W4','/O2','/GS','/kernel',
++    '/D_AMD64_', '/DAMD64', '/D_WIN64', '/DNTDDI_VERSION=0x0A000000', '/D_WIN32_WINNT=0x0A00',
++    '/DDXGKDDI_INTERFACE_VERSION=DXGKDDI_INTERFACE_VERSION_WDDM1_3',
++    "/I$($header.Directory.FullName)", "/I$shared", "/I$include", "/Fo$displayObj", $display)
++Invoke-Checked $linker @('/nologo','/driver','/subsystem:native','/machine:x64','/entry:GsDriverEntry',
++    '/nodefaultlib','/incremental:no','/dynamicbase','/nxcompat','/integritycheck',
++    "/out:$displaySys", "/libpath:$($lib.Directory.FullName)", $displayObj,
++    'ntoskrnl.lib','hal.lib','displib.lib','BufferOverflowFastFailK.lib')
++
+ $umd = Join-Path $PSScriptRoot 'prime_render_umd.cpp'
+ $umdDll = Join-Path $out 'ReversePrimeRenderUmd.dll'
+ Invoke-Checked $compiler (@('/nologo','/std:c++17','/EHsc','/W4','/O2','/MT','/LD',
+@@ -93,17 +119,33 @@ $probe = Join-Path $PSScriptRoot 'prime_wddm_probe.cpp'
+ Invoke-Checked $compiler (@('/nologo','/std:c++17','/EHsc','/W4','/O2','/MT',
+     "/Fo$(Join-Path $out 'prime_wddm_probe.obj')","/Fe$(Join-Path $out 'prime_wddm_probe.exe')",
+     $probe, 'dxgi.lib', 'gdi32.lib') + $graphicsInclude)
+-New-DriverPackage 'wdm-package' @($driver, (Join-Path $PSScriptRoot 'ReversePrimeGpu.inf')) 'ReversePrimeGpu.cat'
+-
+-$wddmInf = Join-Path $PSScriptRoot 'ReversePrimeRender.inf'
+-if (!$TestSignWddm) {
+-    New-DriverPackage 'wddm-package' @($miniportSys, $umdDll, $wddmInf) 'ReversePrimeRender.cat'
++$plans = @(
++    @{ Profile = 'Render'; Folder = 'wddm-package'; Catalog = 'ReversePrimeRender.cat';
++       Inf = 'ReversePrimeRender.inf'; Binaries = @($miniportSys, $umdDll) },
++    @{ Profile = 'Display'; Folder = 'display-package'; Catalog = 'ReversePrimeDisplay.cat';
++       Inf = 'ReversePrimeDisplay.inf'; Binaries = @($displaySys) },
++    @{ Profile = 'Transport'; Folder = 'wdm-package'; Catalog = 'ReversePrimeGpu.cat';
++       Inf = 'ReversePrimeGpu.inf'; Binaries = @($driver) }
++)
++$helpers = @('Install-PrimeGpu.ps1', 'Verify-PrimeGpu.ps1', 'README-GPU.md')
++function Copy-GuestTools([string]$Folder) {
++    foreach ($name in $helpers) { Copy-Item (Join-Path $PSScriptRoot $name) $Folder -Force }
++    foreach ($name in @('prime_gpu_scene.exe', 'prime_wddm_probe.exe')) {
++        Copy-Item (Join-Path $out $name) $Folder -Force
++    }
++}
++if (!$testSign) {
++    foreach ($plan in $plans) {
++        New-DriverPackage $plan.Folder ($plan.Binaries + @((Join-Path $PSScriptRoot $plan.Inf))) $plan.Catalog
++        Copy-GuestTools (Join-Path $out $plan.Folder)
++    }
++    Write-Output 'PRIME_GPU_UNSIGNED_BUILD: drivers compiled; use -TestSignDrivers to produce installable development packages.'
+     return
+ }
+ 
+ $sdkBin = Join-Path (Join-Path $env:WindowsSdkDir 'bin') $env:WindowsSDKVersion.TrimEnd('\')
+ $signTool = Join-Path $sdkBin 'x64\signtool.exe'
+-if (!(Test-Path $signTool)) { throw 'The Windows SDK x64 SignTool is required for the WDDM test package' }
++if (!(Test-Path $signTool)) { throw 'The Windows SDK x64 SignTool is required for development driver packages' }
+ $certificateParams = @{
+     Type = 'CodeSigningCert'
+     Subject = 'CN=REVERSE PrimeVGC Development Test'
+@@ -118,28 +160,73 @@ $cert = New-SelfSignedCertificate @certificateParams
+ $thumb = $cert.Thumbprint
+ $rootStore = 'Cert:\LocalMachine\Root'
+ $root = Join-Path $rootStore $thumb
++$rootAdded = $false
+ try {
+     $sign = @('sign', '/fd', 'SHA256', '/s', 'My', '/sha1', $thumb)
+-    Write-Output 'Signing the PrimeVGC binaries for development'
+-    Invoke-Checked $signTool ($sign + @($miniportSys, $umdDll))
++    Write-Output 'Signing the Prime GPU binaries for development'
++    Invoke-Checked $signTool ($sign + @($miniportSys, $umdDll, $displaySys, $driver,
++        (Join-Path $out 'prime_gpu_scene.exe'), (Join-Path $out 'prime_wddm_probe.exe')))
+     # Generate the catalog after embedding signatures so it describes the
+     # exact signed binaries that are actually shipped.
+-    New-DriverPackage 'wddm-package' @($miniportSys, $umdDll, $wddmInf) 'ReversePrimeRender.cat'
+-    $folder = Join-Path $out 'wddm-package'
+-    $catalog = Join-Path $folder 'ReversePrimeRender.cat'
+-    Invoke-Checked $signTool ($sign + @($catalog))
+-    $certPath = Join-Path $folder 'PrimeVGC-Development-Test.cer'
++    $certPath = Join-Path $out 'PrimeVGC-Development-Test.cer'
+     Export-Certificate -Cert $cert -FilePath $certPath | Out-Null
+     # The per-user root store can display a Windows trust dialog on a headless runner.
+-    Write-Output 'Verifying the signed PrimeVGC package'
+-    Import-Certificate -FilePath $certPath -CertStoreLocation $rootStore -Confirm:$false | Out-Null
+-    Invoke-Checked $signTool @('verify', '/pa', $miniportSys)
+-    Invoke-Checked $signTool @('verify', '/pa', $catalog)
+-    foreach ($name in @('ReversePrimeRender.sys', 'ReversePrimeRenderUmd.dll', 'ReversePrimeRender.inf')) {
+-        Invoke-Checked $signTool @('verify', '/pa', '/c', $catalog, (Join-Path $folder $name))
++    if (!(Test-Path $root)) {
++        Import-Certificate -FilePath $certPath -CertStoreLocation $rootStore -Confirm:$false | Out-Null
++        $rootAdded = $true
++    }
++    $sourceCommit = 'unavailable'
++    if (Get-Command git.exe -ErrorAction SilentlyContinue) {
++        $gitOutput = & git.exe -C $PSScriptRoot rev-parse HEAD
++        if ($LASTEXITCODE -eq 0) { $sourceCommit = ([string]$gitOutput).Trim() }
++    }
++    foreach ($plan in $plans) {
++        New-DriverPackage $plan.Folder ($plan.Binaries + @((Join-Path $PSScriptRoot $plan.Inf))) $plan.Catalog
++        $folder = Join-Path $out $plan.Folder
++        $catalog = Join-Path $folder $plan.Catalog
++        Invoke-Checked $signTool ($sign + @($catalog))
++        Copy-GuestTools $folder
++        Copy-Item $certPath $folder -Force
++        Write-Output "Verifying profile=$($plan.Profile) signed driver catalog members"
++        Invoke-Checked $signTool @('verify', '/pa', $catalog)
++        foreach ($binary in $plan.Binaries) {
++            $member = Join-Path $folder ([IO.Path]::GetFileName($binary))
++            Invoke-Checked $signTool @('verify', '/pa', $member)
++            Invoke-Checked $signTool @('verify', '/pa', '/c', $catalog, $member)
++        }
++        Invoke-Checked $signTool @('verify', '/pa', '/c', $catalog, (Join-Path $folder $plan.Inf))
++        $fileHashes = @(Get-ChildItem -LiteralPath $folder -File | Sort-Object Name | ForEach-Object {
++            [ordered]@{ name = $_.Name; sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
++        })
++        $manifest = [ordered]@{
++            schema = 'reverse-prime-gpu-package-v1'
++            profile = $plan.Profile
++            hardware_id = 'PCI\VEN_1B36&DEV_C083'
++            inf = $plan.Inf
++            driver_catalog = $plan.Catalog
++            test_signed = $true
++            source_commit = $sourceCommit
++            wdk_version = $version
++            certificate_thumbprint = $thumb
++            certificate_sha256 = (Get-FileHash -LiteralPath $certPath -Algorithm SHA256).Hash
++            files = $fileHashes
++        }
++        $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $folder 'PrimeGpu-Package.json') -Encoding UTF8
++        # This second catalog covers the complete distributable (including INF,
++        # scripts and metadata), and can be checked without installing the WDK.
++        $contents = Join-Path $folder 'PrimeGpu-Contents.cat'
++        New-FileCatalog -Path $folder -CatalogFilePath $contents -CatalogVersion 2.0 | Out-Null
++        Invoke-Checked $signTool ($sign + @($contents))
++        Invoke-Checked $signTool @('verify', '/pa', $contents)
++        $catalogResult = Test-FileCatalog -Path $folder -CatalogFilePath $contents -Detailed -FilesToSkip 'PrimeGpu-Contents.cat'
++        if ($catalogResult.Status -ne 'Valid' -or $catalogResult.HashAlgorithm -ne 'SHA256') {
++            throw "Complete package catalog validation failed: $($plan.Profile)"
++        }
++        Write-Output "PRIME_GPU_PACKAGE_SIGNATURE_PASS profile=$($plan.Profile) certificate=$thumb catalog_sha256=$((Get-FileHash -LiteralPath $catalog -Algorithm SHA256).Hash) contents_sha256=$((Get-FileHash -LiteralPath $contents -Algorithm SHA256).Hash)"
+     }
++    # Preserve the existing marker for callers which used -TestSignWddm.
+     Write-Output 'PRIME_C08_WDDM_TEST_SIGNATURE_PASS catalog=1 sys=1 umd=1'
+ } finally {
+-    if (Test-Path $root) { Remove-Item $root }
++    if ($rootAdded -and (Test-Path $root)) { Remove-Item $root }
+     Remove-Item "Cert:\CurrentUser\My\$thumb"
+ }
+diff --git a/guest/windows/prime_display_blit.h b/guest/windows/prime_display_blit.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..37311e7151c8e9c52c325e011aa6f03f1878253d
+--- /dev/null
++++ b/guest/windows/prime_display_blit.h
+@@ -0,0 +1,93 @@
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++/* Portable core shared by the display-only miniport and its host test.
++ * Pixels are top-down BGRX32. A shadow surface makes overlapping moves exact
++ * without reading the uncached PCI framebuffer. Each move is completed before
++ * the next, and all moves precede dirty rectangles (the WDDM contract).
++ */
++typedef struct PrimeDisplayRect { int32_t left, top, right, bottom; } PrimeDisplayRect;
++typedef struct PrimeDisplayMove { int32_t x, y; PrimeDisplayRect destination; } PrimeDisplayMove;
++typedef struct PrimeDisplaySurface {
++    uint8_t* pixels;
++    uint32_t width, height, pitch;
++    size_t bytes;
++} PrimeDisplaySurface;
++typedef void (*PrimeDisplayWriteRow)(void* context, uint32_t x, uint32_t y,
++                                     const uint8_t* pixels, uint32_t bytes);
++
++static inline int prime_display_surface_valid(const PrimeDisplaySurface* s) {
++    return s && s->pixels && s->width && s->height && s->width <= INT32_MAX &&
++        s->height <= INT32_MAX && s->width <= UINT32_MAX / 4 && s->pitch >= s->width * 4 &&
++        (uint64_t)s->pitch * s->height <= s->bytes;
++}
++static inline int prime_display_rect_valid(const PrimeDisplaySurface* s, const PrimeDisplayRect* r) {
++    return r && r->left >= 0 && r->top >= 0 && r->right >= r->left && r->bottom >= r->top &&
++        (uint32_t)r->right <= s->width && (uint32_t)r->bottom <= s->height;
++}
++static inline int prime_display_move_valid(const PrimeDisplaySurface* s, const PrimeDisplayMove* m) {
++    return m && prime_display_rect_valid(s, &m->destination) && m->x >= 0 && m->y >= 0 &&
++        (uint64_t)(uint32_t)m->x + (uint32_t)(m->destination.right - m->destination.left) <= s->width &&
++        (uint64_t)(uint32_t)m->y + (uint32_t)(m->destination.bottom - m->destination.top) <= s->height;
++}
++static inline void prime_display_flush_rect(const PrimeDisplaySurface* s, const PrimeDisplayRect* r,
++                                           PrimeDisplayWriteRow write_row, void* context) {
++    const uint32_t bytes = (uint32_t)(r->right - r->left) * 4;
++    if (!bytes) return;
++    for (int32_t y = r->top; y < r->bottom; ++y)
++        write_row(context, (uint32_t)r->left, (uint32_t)y,
++            s->pixels + (size_t)y * s->pitch + (size_t)r->left * 4, bytes);
++}
++static inline void prime_display_move(PrimeDisplaySurface* s, const PrimeDisplayMove* m) {
++    const PrimeDisplayRect* r = &m->destination;
++    const uint32_t rows = (uint32_t)(r->bottom - r->top), bytes = (uint32_t)(r->right - r->left) * 4;
++    if (!bytes || !rows) return;
++    /* Vertical ordering plus memmove for each row handles all overlap cases. */
++    const int bottom_up = r->top > m->y;
++    for (uint32_t row = 0; row < rows; ++row) {
++        const uint32_t y = bottom_up ? rows - row - 1 : row;
++        memmove(s->pixels + (size_t)(r->top + y) * s->pitch + (size_t)r->left * 4,
++                s->pixels + (size_t)(m->y + y) * s->pitch + (size_t)m->x * 4, bytes);
++    }
++}
++static inline void prime_display_copy(PrimeDisplaySurface* s, const uint8_t* source, uint32_t pitch,
++                                     const PrimeDisplayRect* r) {
++    const uint32_t bytes = (uint32_t)(r->right - r->left) * 4;
++    if (!bytes) return;
++    for (int32_t y = r->top; y < r->bottom; ++y)
++        memcpy(s->pixels + (size_t)y * s->pitch + (size_t)r->left * 4,
++               source + (size_t)y * pitch + (size_t)r->left * 4, bytes);
++}
++
++/* Validate every rectangle before mutating the shadow or touching MMIO.
++ * Source bytes describe the accessible complete source surface. This function
++ * never retains a source pointer and reports synchronous completion only.
++ */
++static inline int prime_display_present(PrimeDisplaySurface* s, const uint8_t* source,
++        uint32_t source_pitch, size_t source_bytes, const PrimeDisplayMove* moves, size_t move_count,
++        const PrimeDisplayRect* dirty, size_t dirty_count, int full_frame,
++        PrimeDisplayWriteRow write_row, void* context) {
++    if (!prime_display_surface_valid(s) || !write_row || (move_count && !moves) || (dirty_count && !dirty))
++        return 0;
++    if ((full_frame || dirty_count) && (!source || source_pitch < s->width * 4 ||
++        (uint64_t)source_pitch * s->height > source_bytes)) return 0;
++    for (size_t i = 0; i < move_count; ++i) if (!prime_display_move_valid(s, moves + i)) return 0;
++    for (size_t i = 0; i < dirty_count; ++i) if (!prime_display_rect_valid(s, dirty + i)) return 0;
++    if (full_frame) {
++        const PrimeDisplayRect all = {0, 0, (int32_t)s->width, (int32_t)s->height};
++        prime_display_copy(s, source, source_pitch, &all);
++        prime_display_flush_rect(s, &all, write_row, context);
++        return 1;
++    }
++    for (size_t i = 0; i < move_count; ++i) {
++        prime_display_move(s, moves + i);
++        prime_display_flush_rect(s, &moves[i].destination, write_row, context);
++    }
++    for (size_t i = 0; i < dirty_count; ++i) {
++        prime_display_copy(s, source, source_pitch, dirty + i);
++        prime_display_flush_rect(s, dirty + i, write_row, context);
++    }
++    return 1;
++}
+diff --git a/guest/windows/prime_display_kmd.c b/guest/windows/prime_display_kmd.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8c04487b3a811573e9accd8a9e32ff839601b58
+--- /dev/null
++++ b/guest/windows/prime_display_kmd.c
+@@ -0,0 +1,438 @@
++/* REVERSE Prime C08 display-only miniport. This package is an alternative to
++ * ReversePrimeRender and ReversePrimeGpu for the same PCI function. Windows
++ * renders through its software adapter; this miniport presents that surface
++ * through an independently owned C08 scanout and never claims 3D acceleration.
++ */
++#include <ntddk.h>
++#include <dispmprt.h>
++#include "gpu_pci_registers.h"
++#include "prime_display_blit.h"
++
++#define PRIME_DISPLAY_TAG 'dPwR'
++#define PRIME_DISPLAY_METADATA_LIMIT (1024u * 1024u)
++
++typedef struct PrimeDisplayAdapter {
++    DXGKRNL_INTERFACE dxgk;
++    KMUTEX lock;
++    PUCHAR bar, framebuffer;
++    DXGK_DISPLAY_INFORMATION display;
++    PrimeDisplaySurface shadow;
++    BOOLEAN owned, started, powered, monitor_powered, path_powered, visible, committed, full_frame, system_display;
++} PrimeDisplayAdapter;
++
++static VOID prime_display_lock(PrimeDisplayAdapter* gpu) {
++    KeWaitForSingleObject(&gpu->lock, Executive, KernelMode, FALSE, NULL);
++}
++static VOID prime_display_unlock(PrimeDisplayAdapter* gpu) { KeReleaseMutex(&gpu->lock, FALSE); }
++
++static VOID prime_display_write_row(void* context, uint32_t x, uint32_t y,
++                                    const uint8_t* pixels, uint32_t bytes) {
++    PrimeDisplayAdapter* gpu = context;
++    WRITE_REGISTER_BUFFER_ULONG((volatile ULONG*)(gpu->framebuffer + (SIZE_T)y * gpu->display.Pitch + (SIZE_T)x * 4),
++                                (PULONG)pixels, bytes / sizeof(ULONG));
++}
++static VOID prime_display_black(PrimeDisplayAdapter* gpu) {
++    if (!gpu->framebuffer || !gpu->shadow.pixels) return;
++    RtlZeroMemory(gpu->shadow.pixels, gpu->shadow.bytes);
++    const PrimeDisplayRect all = {0, 0, (int32_t)gpu->display.Width, (int32_t)gpu->display.Height};
++    prime_display_flush_rect(&gpu->shadow, &all, prime_display_write_row, gpu);
++    gpu->full_frame = TRUE;
++}
++/* The aperture stays mapped in full so a POST handoff can describe and clear
++ * the active GOP mode even when it changed while C08 owned its private display. */
++static NTSTATUS prime_display_read_mode(PrimeDisplayAdapter* gpu, PDXGK_DISPLAY_INFORMATION out,
++                                        BOOLEAN require_supported) {
++    const UINT width = rwgpu_read(gpu->bar, RWGPU_REG_MODE_WIDTH);
++    const UINT height = rwgpu_read(gpu->bar, RWGPU_REG_MODE_HEIGHT);
++    const UINT pitch = rwgpu_read(gpu->bar, RWGPU_REG_MODE_PITCH);
++    const UINT format = rwgpu_read(gpu->bar, RWGPU_REG_SCANOUT_FORMAT);
++    if (!width || !height || width > UINT32_MAX / 4 || pitch < width * 4 || (pitch & 3) ||
++        (UINT64)pitch * height > RWGPU_SCANOUT_BAR_BYTES || format != RWGPU_SCANOUT_BGRX8888 ||
++        (require_supported && (width > RWGPU_MAX_WIDTH || height > RWGPU_MAX_HEIGHT)))
++        return STATUS_DEVICE_CONFIGURATION_ERROR;
++    RtlZeroMemory(out, sizeof(*out));
++    out->Width = width; out->Height = height; out->Pitch = pitch;
++    out->ColorFormat = D3DDDIFMT_A8R8G8B8;
++    out->PhysicAddress = gpu->display.PhysicAddress;
++    out->TargetId = 0;
++    return STATUS_SUCCESS;
++}
++static VOID prime_display_black_mode(PrimeDisplayAdapter* gpu, const DXGK_DISPLAY_INFORMATION* mode) {
++    ULONG zero[64] = {0};
++    for (UINT y = 0; y < mode->Height; ++y) {
++        for (UINT x = 0; x < mode->Width;) {
++            const UINT remaining = mode->Width - x;
++            const UINT columns = remaining < (UINT)RTL_NUMBER_OF(zero) ? remaining : (UINT)RTL_NUMBER_OF(zero);
++            WRITE_REGISTER_BUFFER_ULONG((volatile ULONG*)(gpu->framebuffer + (SIZE_T)y * mode->Pitch + (SIZE_T)x * 4),
++                                        zero, columns);
++            x += columns;
++        }
++    }
++}
++static VOID prime_display_release(PrimeDisplayAdapter* gpu) {
++    gpu->started = gpu->committed = gpu->visible = gpu->system_display = FALSE;
++    if (gpu->framebuffer) {
++        gpu->dxgk.DxgkCbUnmapMemory(gpu->dxgk.DeviceHandle, gpu->framebuffer);
++        gpu->framebuffer = NULL;
++    }
++    if (gpu->owned && gpu->bar) {
++        (void)rwgpu_submit(gpu->bar, RWGPU_DISPLAY_RELEASE, 0, 0, 0);
++        gpu->owned = FALSE;
++    }
++    if (gpu->bar) {
++        gpu->dxgk.DxgkCbUnmapMemory(gpu->dxgk.DeviceHandle, gpu->bar);
++        gpu->bar = NULL;
++    }
++    if (gpu->shadow.pixels) ExFreePoolWithTag(gpu->shadow.pixels, PRIME_DISPLAY_TAG);
++    RtlZeroMemory(&gpu->shadow, sizeof(gpu->shadow));
++    gpu->powered = gpu->monitor_powered = gpu->path_powered = FALSE;
++}
++static NTSTATUS prime_display_add(PDEVICE_OBJECT physical, PVOID* context) {
++    UNREFERENCED_PARAMETER(physical);
++    if (!context) return STATUS_INVALID_PARAMETER;
++    PrimeDisplayAdapter* gpu = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*gpu), PRIME_DISPLAY_TAG);
++    if (!gpu) return STATUS_INSUFFICIENT_RESOURCES;
++    RtlZeroMemory(gpu, sizeof(*gpu));
++    KeInitializeMutex(&gpu->lock, 0);
++    *context = gpu;
++    return STATUS_SUCCESS;
++}
++static NTSTATUS prime_display_map(PrimeDisplayAdapter* gpu, PCM_RESOURCE_LIST resources) {
++    if (!resources || resources->Count != 1) return STATUS_DEVICE_CONFIGURATION_ERROR;
++    const CM_PARTIAL_RESOURCE_LIST* list = &resources->List[0].PartialResourceList;
++    const CM_PARTIAL_RESOURCE_DESCRIPTOR* control = NULL;
++    const CM_PARTIAL_RESOURCE_DESCRIPTOR* scanout = NULL;
++    for (ULONG i = 0; i < list->Count; ++i) {
++        const CM_PARTIAL_RESOURCE_DESCRIPTOR* r = list->PartialDescriptors + i;
++        if (r->Type != CmResourceTypeMemory) continue;
++        if (r->u.Memory.Length == RWGPU_BAR_BYTES) {
++            if (control) return STATUS_DEVICE_CONFIGURATION_ERROR;
++            control = r;
++        }
++        if (r->u.Memory.Length == RWGPU_SCANOUT_BAR_BYTES) {
++            if (scanout) return STATUS_DEVICE_CONFIGURATION_ERROR;
++            scanout = r;
++        }
++    }
++    if (!control || !scanout) return STATUS_DEVICE_CONFIGURATION_ERROR;
++    PVOID mapped = NULL;
++    NTSTATUS status = gpu->dxgk.DxgkCbMapMemory(gpu->dxgk.DeviceHandle, control->u.Memory.Start,
++        control->u.Memory.Length, FALSE, FALSE, MmNonCached, &mapped);
++    if (!NT_SUCCESS(status)) return status;
++    gpu->bar = mapped;
++    if (!gpu->bar || rwgpu_read(gpu->bar, RWGPU_REG_MAGIC) != RWGPU_MAGIC ||
++        rwgpu_read(gpu->bar, RWGPU_REG_ABI) != RWGPU_ABI ||
++        !(rwgpu_read(gpu->bar, RWGPU_REG_CAPS) & RWGPU_CAP_SCANOUT))
++        return STATUS_DEVICE_CONFIGURATION_ERROR;
++    /* Query the POST handoff when available, but do not draw through its
++     * address: C08 can be a non-POST adapter. DISPLAY_ACQUIRE allocates a
++     * separate scanout, so BasicDisplay's GOP memory remains independent. */
++    DXGK_DISPLAY_INFORMATION post = {0};
++    if (gpu->dxgk.DxgkCbAcquirePostDisplayOwnership)
++        (void)gpu->dxgk.DxgkCbAcquirePostDisplayOwnership(gpu->dxgk.DeviceHandle, &post);
++    status = rwgpu_submit(gpu->bar, RWGPU_DISPLAY_ACQUIRE, 0, 0, 0);
++    gpu->owned = rwgpu_read(gpu->bar, RWGPU_REG_DISPLAY_OWNED) == 1;
++    if (!NT_SUCCESS(status)) return status;
++    if (!gpu->owned) return STATUS_DEVICE_DATA_ERROR;
++    gpu->display.PhysicAddress = scanout->u.Memory.Start;
++    DXGK_DISPLAY_INFORMATION mode;
++    status = prime_display_read_mode(gpu, &mode, TRUE);
++    if (!NT_SUCCESS(status)) return status;
++    gpu->display = mode;
++    gpu->shadow.width = mode.Width;
++    gpu->shadow.height = mode.Height;
++    gpu->shadow.pitch = mode.Pitch;
++    gpu->shadow.bytes = (SIZE_T)mode.Pitch * mode.Height;
++    gpu->shadow.pixels = ExAllocatePoolWithTag(NonPagedPoolNx, gpu->shadow.bytes, PRIME_DISPLAY_TAG);
++    if (!gpu->shadow.pixels) return STATUS_INSUFFICIENT_RESOURCES;
++    RtlZeroMemory(gpu->shadow.pixels, gpu->shadow.bytes);
++    mapped = NULL;
++    status = gpu->dxgk.DxgkCbMapMemory(gpu->dxgk.DeviceHandle, scanout->u.Memory.Start,
++        RWGPU_SCANOUT_BAR_BYTES, FALSE, FALSE, MmNonCached, &mapped);
++    if (!NT_SUCCESS(status)) return status;
++    gpu->framebuffer = mapped;
++    return gpu->framebuffer ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
++}
++static NTSTATUS prime_display_start(PVOID context, PDXGK_START_INFO start, PDXGKRNL_INTERFACE dxgk,
++                                     PULONG sources, PULONG children) {
++    UNREFERENCED_PARAMETER(start);
++    if (!dxgk || !sources || !children) return STATUS_INVALID_PARAMETER;
++    *sources = *children = 0;
++    PrimeDisplayAdapter* gpu = context;
++    DXGK_DEVICE_INFO info = {0};
++    NTSTATUS status = dxgk->DxgkCbGetDeviceInformation(dxgk->DeviceHandle, &info);
++    if (!NT_SUCCESS(status)) return status;
++    prime_display_lock(gpu);
++    if (gpu->started) { prime_display_unlock(gpu); return STATUS_INVALID_DEVICE_STATE; }
++    gpu->dxgk = *dxgk;
++    status = prime_display_map(gpu, info.TranslatedResourceList);
++    if (NT_SUCCESS(status)) {
++        gpu->started = gpu->powered = gpu->monitor_powered = gpu->path_powered = gpu->visible = TRUE;
++        gpu->full_frame = TRUE;
++        *sources = *children = 1;
++    } else {
++        prime_display_release(gpu);
++    }
++    prime_display_unlock(gpu);
++    return status;
++}
++static NTSTATUS prime_display_stop(PVOID context) {
++    PrimeDisplayAdapter* gpu = context;
++    prime_display_lock(gpu);
++    prime_display_release(gpu);
++    prime_display_unlock(gpu);
++    return STATUS_SUCCESS;
++}
++static NTSTATUS prime_display_remove(PVOID context) {
++    prime_display_stop(context);
++    ExFreePoolWithTag(context, PRIME_DISPLAY_TAG);
++    return STATUS_SUCCESS;
++}
++static NTSTATUS prime_display_power(PVOID context, ULONG uid, DEVICE_POWER_STATE state, POWER_ACTION action) {
++    UNREFERENCED_PARAMETER(action);
++    if (uid != 0 && uid != DISPLAY_ADAPTER_HW_ID) return STATUS_INVALID_PARAMETER;
++    if (state < PowerDeviceD0 || state > PowerDeviceD3) return STATUS_INVALID_PARAMETER;
++    PrimeDisplayAdapter* gpu = context;
++    prime_display_lock(gpu);
++    NTSTATUS status = STATUS_SUCCESS;
++    if (uid == DISPLAY_ADAPTER_HW_ID && state == PowerDeviceD0) {
++        /* A VM/device reset can destroy host ownership while this structure
++         * remains resident. A Windows POST query alone cannot reacquire C08. */
++        gpu->powered = FALSE;
++        if (!gpu->started || !gpu->bar || !gpu->framebuffer) status = STATUS_DEVICE_NOT_READY;
++        else {
++            DXGK_DISPLAY_INFORMATION post = {0}, mode;
++            if (gpu->dxgk.DxgkCbAcquirePostDisplayOwnership)
++                (void)gpu->dxgk.DxgkCbAcquirePostDisplayOwnership(gpu->dxgk.DeviceHandle, &post);
++            status = rwgpu_submit(gpu->bar, RWGPU_DISPLAY_ACQUIRE, 0, 0, 0);
++            gpu->owned = rwgpu_read(gpu->bar, RWGPU_REG_DISPLAY_OWNED) == 1;
++            if (NT_SUCCESS(status) && !gpu->owned) status = STATUS_DEVICE_DATA_ERROR;
++            if (NT_SUCCESS(status)) status = prime_display_read_mode(gpu, &mode, TRUE);
++            if (NT_SUCCESS(status) && (mode.Width != gpu->display.Width || mode.Height != gpu->display.Height ||
++                                      mode.Pitch != gpu->display.Pitch || mode.ColorFormat != gpu->display.ColorFormat))
++                status = STATUS_DEVICE_CONFIGURATION_ERROR;
++            if (NT_SUCCESS(status)) {
++                gpu->powered = TRUE;
++                /* Acquisition may have initialized a new surface from GOP.
++                 * Do not expose those pixels when the active path is off. */
++                if (!gpu->monitor_powered || !gpu->path_powered || !gpu->visible || !gpu->committed)
++                    prime_display_black(gpu);
++            }
++            else if (gpu->owned) {
++                (void)rwgpu_submit(gpu->bar, RWGPU_DISPLAY_RELEASE, 0, 0, 0);
++                gpu->owned = FALSE;
++            }
++        }
++    } else if (uid == DISPLAY_ADAPTER_HW_ID) {
++        gpu->powered = FALSE;
++    } else {
++        gpu->monitor_powered = state == PowerDeviceD0;
++    }
++    if (state != PowerDeviceD0 && gpu->owned) prime_display_black(gpu);
++    gpu->full_frame = TRUE;
++    prime_display_unlock(gpu);
++    return status;
++}
++
++static NTSTATUS prime_display_children(PVOID context, PDXGK_CHILD_DESCRIPTOR children, ULONG bytes) {
++    UNREFERENCED_PARAMETER(context);
++    if (!children || bytes < 2 * sizeof(*children)) return STATUS_BUFFER_TOO_SMALL;
++    RtlZeroMemory(children, bytes);
++    children[0].ChildDeviceType = TypeVideoOutput;
++    children[0].ChildCapabilities.HpdAwareness = HpdAwarenessInterruptible;
++    children[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology = D3DKMDT_VOT_OTHER;
++    children[0].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness = D3DKMDT_MOA_NONE;
++    children[0].ChildUid = 0;
++    return STATUS_SUCCESS;
++}
++static NTSTATUS prime_display_child_status(PVOID context, PDXGK_CHILD_STATUS child, BOOLEAN nondestructive) {
++    UNREFERENCED_PARAMETER(nondestructive);
++    if (!child || child->ChildUid) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
++    if (child->Type != StatusConnection) return STATUS_NOT_SUPPORTED;
++    child->HotPlug.Connected = ((PrimeDisplayAdapter*)context)->started;
++    return STATUS_SUCCESS;
++}
++static NTSTATUS prime_display_descriptor(PVOID context, ULONG child, PDXGK_DEVICE_DESCRIPTOR descriptor) {
++    UNREFERENCED_PARAMETER(context); UNREFERENCED_PARAMETER(descriptor);
++    return child ? STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET : STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED;
++}
++static NTSTATUS prime_display_io(PVOID context, ULONG source, PVIDEO_REQUEST_PACKET packet) {
++    UNREFERENCED_PARAMETER(context); UNREFERENCED_PARAMETER(source); UNREFERENCED_PARAMETER(packet);
++    return STATUS_NOT_SUPPORTED;
++}
++static BOOLEAN prime_display_interrupt(PVOID context, ULONG message) {
++    UNREFERENCED_PARAMETER(context); UNREFERENCED_PARAMETER(message);
++    return FALSE; /* All display-only presents are synchronous; no fake IRQ. */
++}
++static VOID prime_display_dpc(PVOID context) { UNREFERENCED_PARAMETER(context); }
++static VOID prime_display_reset(PVOID context) {
++    PrimeDisplayAdapter* gpu = context;
++    gpu->system_display = FALSE;
++    gpu->full_frame = TRUE;
++}
++static VOID prime_display_unload(VOID) {}
++static NTSTATUS APIENTRY prime_display_query(HANDLE context, const DXGKARG_QUERYADAPTERINFO* args) {
++    UNREFERENCED_PARAMETER(context);
++    if (args->Type != DXGKQAITYPE_DRIVERCAPS) return STATUS_NOT_SUPPORTED;
++    if (!args->pOutputData || args->OutputDataSize < sizeof(DXGK_DRIVERCAPS)) return STATUS_BUFFER_TOO_SMALL;
++    DXGK_DRIVERCAPS* caps = args->pOutputData;
++    RtlZeroMemory(caps, sizeof(*caps));
++    caps->WDDMVersion = DXGKDDI_WDDMv1_3;
++    caps->HighestAcceptableAddress.QuadPart = MAXLONGLONG;
++    caps->SupportNonVGA = TRUE;
++    return STATUS_SUCCESS;
++}
++static NTSTATUS APIENTRY prime_display_pointer_position(HANDLE context, const DXGKARG_SETPOINTERPOSITION* args) {
++    UNREFERENCED_PARAMETER(context);
++    if (args->VidPnSourceId) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
++    return args->Flags.Visible ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
++}
++static NTSTATUS APIENTRY prime_display_pointer_shape(HANDLE context, const DXGKARG_SETPOINTERSHAPE* args) {
++    UNREFERENCED_PARAMETER(context); UNREFERENCED_PARAMETER(args);
++    return STATUS_NOT_SUPPORTED;
++}
++static NTSTATUS APIENTRY prime_display_visibility(HANDLE context, const DXGKARG_SETVIDPNSOURCEVISIBILITY* args) {
++    if (args->VidPnSourceId != 0 && args->VidPnSourceId != D3DDDI_ID_ALL)
++        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
++    PrimeDisplayAdapter* gpu = context;
++    prime_display_lock(gpu);
++    gpu->visible = args->Visible;
++    gpu->full_frame = TRUE;
++    if (!args->Visible) prime_display_black(gpu);
++    prime_display_unlock(gpu);
++    return STATUS_SUCCESS;
++}
++#include "prime_display_modes.h"
++
++static NTSTATUS APIENTRY prime_display_present_only(HANDLE context, const DXGKARG_PRESENT_DISPLAYONLY* args) {
++    if (!args || args->VidPnSourceId) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
++    if (args->BytesPerPixel != 4 || args->Pitch <= 0) return STATUS_NOT_SUPPORTED;
++    if ((args->NumMoves && !args->pMoves) || (args->NumDirtyRects && !args->pDirtyRect)) return STATUS_INVALID_PARAMETER;
++    const UINT64 metadata_bytes = (UINT64)args->NumMoves * sizeof(PrimeDisplayMove) +
++                                  (UINT64)args->NumDirtyRects * sizeof(PrimeDisplayRect);
++    if (metadata_bytes > PRIME_DISPLAY_METADATA_LIMIT) return STATUS_INSUFFICIENT_RESOURCES;
++    PVOID metadata = metadata_bytes ? ExAllocatePoolWithTag(NonPagedPoolNx, (SIZE_T)metadata_bytes, PRIME_DISPLAY_TAG) : NULL;
++    if (metadata_bytes && !metadata) return STATUS_INSUFFICIENT_RESOURCES;
++    PrimeDisplayMove* moves = metadata;
++    PrimeDisplayRect* dirty = metadata ? (PrimeDisplayRect*)((PUCHAR)metadata + args->NumMoves * sizeof(PrimeDisplayMove)) : NULL;
++    PrimeDisplayAdapter* gpu = context;
++    NTSTATUS status = STATUS_SUCCESS;
++    prime_display_lock(gpu);
++    if (!gpu->started || !gpu->framebuffer || !gpu->owned) status = STATUS_DEVICE_NOT_READY;
++    else if (!gpu->powered || !gpu->monitor_powered || !gpu->path_powered || !gpu->visible || !gpu->committed) {
++        gpu->full_frame = TRUE;
++    } else {
++        __try {
++            /* Copy metadata before the portable routine validates it; do not
++             * reinterpret distinct C structures or keep OS pointers alive. */
++            for (ULONG i = 0; i < args->NumMoves; ++i) {
++                D3DKMT_MOVE_RECT m;
++                RtlCopyMemory(&m, args->pMoves + i, sizeof(m));
++                moves[i].x = m.SourcePoint.x; moves[i].y = m.SourcePoint.y;
++                moves[i].destination = (PrimeDisplayRect){m.DestRect.left, m.DestRect.top, m.DestRect.right, m.DestRect.bottom};
++            }
++            for (ULONG i = 0; i < args->NumDirtyRects; ++i) {
++                RECT r;
++                RtlCopyMemory(&r, args->pDirtyRect + i, sizeof(r));
++                dirty[i] = (PrimeDisplayRect){r.left, r.top, r.right, r.bottom};
++            }
++            const SIZE_T source_bytes = (SIZE_T)(ULONG)args->Pitch * gpu->display.Height;
++            if (!prime_display_present(&gpu->shadow, args->pSource, (ULONG)args->Pitch, source_bytes,
++                    moves, args->NumMoves, dirty, args->NumDirtyRects, gpu->full_frame,
++                    prime_display_write_row, gpu)) status = STATUS_INVALID_PARAMETER;
++            else gpu->full_frame = FALSE;
++        } __except (EXCEPTION_EXECUTE_HANDLER) {
++            gpu->full_frame = TRUE;
++            status = (NTSTATUS)GetExceptionCode();
++        }
++    }
++    prime_display_unlock(gpu);
++    if (metadata) ExFreePoolWithTag(metadata, PRIME_DISPLAY_TAG);
++    return status;
++}
++static NTSTATUS prime_display_stop_and_release(PVOID context, D3DDDI_VIDEO_PRESENT_TARGET_ID target,
++                                               PDXGK_DISPLAY_INFORMATION info) {
++    if (target != 0 && target != D3DDDI_ID_UNINITIALIZED) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
++    if (!info) return STATUS_INVALID_PARAMETER;
++    PrimeDisplayAdapter* gpu = context;
++    prime_display_lock(gpu);
++    if (!gpu->started) { prime_display_unlock(gpu); return STATUS_DEVICE_NOT_READY; }
++    /* Switch the aperture while it is still mapped, then read and clear the
++     * mode that the next owner will actually receive. GOP may have changed
++     * while C08 scanned out its independent pixels. */
++    NTSTATUS status = rwgpu_submit(gpu->bar, RWGPU_DISPLAY_RELEASE, 0, 0, 0);
++    if (NT_SUCCESS(status) && rwgpu_read(gpu->bar, RWGPU_REG_DISPLAY_OWNED) != 0)
++        status = STATUS_DEVICE_DATA_ERROR;
++    if (!NT_SUCCESS(status)) { prime_display_unlock(gpu); return status; }
++    gpu->owned = FALSE;
++    DXGK_DISPLAY_INFORMATION active;
++    status = prime_display_read_mode(gpu, &active, FALSE);
++    if (NT_SUCCESS(status)) {
++        prime_display_black_mode(gpu, &active);
++        *info = active;
++    } else {
++        RtlZeroMemory(info, sizeof(*info));
++    }
++    prime_display_release(gpu);
++    prime_display_unlock(gpu);
++    return status;
++}
++
++static NTSTATUS APIENTRY prime_display_system_enable(PVOID context, D3DDDI_VIDEO_PRESENT_TARGET_ID target,
++        PDXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS flags, UINT* width, UINT* height, D3DDDIFORMAT* format) {
++    UNREFERENCED_PARAMETER(flags);
++    PrimeDisplayAdapter* gpu = context;
++    if ((target != 0 && target != D3DDDI_ID_UNINITIALIZED) || !width || !height || !format)
++        return STATUS_INVALID_PARAMETER;
++    if (!gpu->framebuffer || !gpu->owned) return STATUS_DEVICE_NOT_READY;
++    gpu->system_display = TRUE;
++    *width = gpu->display.Width; *height = gpu->display.Height; *format = gpu->display.ColorFormat;
++    return STATUS_SUCCESS;
++}
++static VOID APIENTRY prime_display_system_write(PVOID context, PVOID source, UINT width, UINT height,
++                                                UINT stride, UINT x, UINT y) {
++    PrimeDisplayAdapter* gpu = context;
++    if (!gpu->system_display || !gpu->framebuffer || !source || !width || !height ||
++        width > UINT32_MAX / 4 || stride < width * 4 || x >= gpu->display.Width || y >= gpu->display.Height) return;
++    const UINT columns = width < gpu->display.Width - x ? width : gpu->display.Width - x;
++    const UINT rows = height < gpu->display.Height - y ? height : gpu->display.Height - y;
++    /* Bugcheck/hibernation path: no locks, allocations, pageable code, or
++     * dependency on a worker that may have been stopped by the OS. */
++    for (UINT row = 0; row < rows; ++row)
++        prime_display_write_row(gpu, x, y + row, (const uint8_t*)source + (SIZE_T)row * stride, columns * 4);
++}
++
++DRIVER_INITIALIZE DriverEntry;
++NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry) {
++    KMDDOD_INITIALIZATION_DATA ddi = {0};
++    ddi.Version = DXGKDDI_INTERFACE_VERSION_WDDM1_3;
++    ddi.DxgkDdiAddDevice = prime_display_add;
++    ddi.DxgkDdiStartDevice = prime_display_start;
++    ddi.DxgkDdiStopDevice = prime_display_stop;
++    ddi.DxgkDdiRemoveDevice = prime_display_remove;
++    ddi.DxgkDdiDispatchIoRequest = prime_display_io;
++    ddi.DxgkDdiInterruptRoutine = prime_display_interrupt;
++    ddi.DxgkDdiDpcRoutine = prime_display_dpc;
++    ddi.DxgkDdiQueryChildRelations = prime_display_children;
++    ddi.DxgkDdiQueryChildStatus = prime_display_child_status;
++    ddi.DxgkDdiQueryDeviceDescriptor = prime_display_descriptor;
++    ddi.DxgkDdiSetPowerState = prime_display_power;
++    ddi.DxgkDdiResetDevice = prime_display_reset;
++    ddi.DxgkDdiUnload = prime_display_unload;
++    ddi.DxgkDdiQueryAdapterInfo = prime_display_query;
++    ddi.DxgkDdiSetPointerPosition = prime_display_pointer_position;
++    ddi.DxgkDdiSetPointerShape = prime_display_pointer_shape;
++    ddi.DxgkDdiIsSupportedVidPn = prime_display_supported;
++    ddi.DxgkDdiRecommendFunctionalVidPn = prime_display_recommend;
++    ddi.DxgkDdiEnumVidPnCofuncModality = prime_display_enum_modes;
++    ddi.DxgkDdiSetVidPnSourceVisibility = prime_display_visibility;
++    ddi.DxgkDdiCommitVidPn = prime_display_commit;
++    ddi.DxgkDdiUpdateActiveVidPnPresentPath = prime_display_update_path;
++    ddi.DxgkDdiRecommendMonitorModes = prime_display_monitor_modes;
++    ddi.DxgkDdiQueryVidPnHWCapability = prime_display_hw_capability;
++    ddi.DxgkDdiPresentDisplayOnly = prime_display_present_only;
++    ddi.DxgkDdiStopDeviceAndReleasePostDisplayOwnership = prime_display_stop_and_release;
++    ddi.DxgkDdiSystemDisplayEnable = prime_display_system_enable;
++    ddi.DxgkDdiSystemDisplayWrite = prime_display_system_write;
++    return DxgkInitializeDisplayOnlyDriver(driver, registry, &ddi);
++}
+diff --git a/guest/windows/prime_display_modes.h b/guest/windows/prime_display_modes.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c601596c6d0d68fe285bdb25256ff0cd19b7426
+--- /dev/null
++++ b/guest/windows/prime_display_modes.h
+@@ -0,0 +1,262 @@
++#pragma once
++/* Fixed native scanout mode. No rotation, scaling, clone, synthetic refresh
++ * frequency, or modes the C08 device cannot actually scan out are advertised.
++ * VidPN interfaces and their ownership rules follow Microsoft's WDK contract:
++ * https://learn.microsoft.com/windows-hardware/drivers/display/vidpn-objects-and-interfaces
++ */
++static NTSTATUS prime_display_path_valid(const D3DKMDT_VIDPN_PRESENT_PATH* path, BOOLEAN unpinned) {
++    if (path->VidPnSourceId) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
++    if (path->VidPnTargetId) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
++    if (path->GammaRamp.Type != D3DDDI_GAMMARAMP_DEFAULT) return STATUS_GRAPHICS_GAMMA_RAMP_NOT_SUPPORTED;
++    const D3DKMDT_VIDPN_PRESENT_PATH_SCALING scale = path->ContentTransformation.Scaling;
++    const D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rotation = path->ContentTransformation.Rotation;
++    if (scale != D3DKMDT_VPPS_IDENTITY && scale != D3DKMDT_VPPS_NOTSPECIFIED &&
++        scale != D3DKMDT_VPPS_UNINITIALIZED && !(unpinned && scale == D3DKMDT_VPPS_UNPINNED))
++        return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
++    if (rotation != D3DKMDT_VPPR_IDENTITY && rotation != D3DKMDT_VPPR_NOTSPECIFIED &&
++        rotation != D3DKMDT_VPPR_UNINITIALIZED && !(unpinned && rotation == D3DKMDT_VPPR_UNPINNED))
++        return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
++    if (path->VidPnTargetColorBasis != D3DKMDT_CB_SCRGB && path->VidPnTargetColorBasis != D3DKMDT_CB_UNINITIALIZED)
++        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
++    return STATUS_SUCCESS;
++}
++static BOOLEAN prime_display_source_valid(const PrimeDisplayAdapter* gpu, const D3DKMDT_VIDPN_SOURCE_MODE* mode) {
++    return mode && mode->Type == D3DKMDT_RMT_GRAPHICS &&
++        mode->Format.Graphics.PrimSurfSize.cx == gpu->display.Width &&
++        mode->Format.Graphics.PrimSurfSize.cy == gpu->display.Height &&
++        mode->Format.Graphics.VisibleRegionSize.cx == gpu->display.Width &&
++        mode->Format.Graphics.VisibleRegionSize.cy == gpu->display.Height &&
++        mode->Format.Graphics.Stride == gpu->display.Pitch &&
++        mode->Format.Graphics.PixelFormat == D3DDDIFMT_A8R8G8B8 &&
++        (mode->Format.Graphics.ColorBasis == D3DKMDT_CB_SCRGB || mode->Format.Graphics.ColorBasis == D3DKMDT_CB_UNINITIALIZED) &&
++        mode->Format.Graphics.PixelValueAccessMode == D3DKMDT_PVAM_DIRECT;
++}
++static BOOLEAN prime_display_target_valid(const PrimeDisplayAdapter* gpu, const D3DKMDT_VIDPN_TARGET_MODE* mode) {
++    return mode && mode->VideoSignalInfo.ActiveSize.cx == gpu->display.Width &&
++        mode->VideoSignalInfo.ActiveSize.cy == gpu->display.Height &&
++        mode->VideoSignalInfo.TotalSize.cx == gpu->display.Width &&
++        mode->VideoSignalInfo.TotalSize.cy == gpu->display.Height &&
++        mode->VideoSignalInfo.ScanLineOrdering == D3DDDI_VSSLO_PROGRESSIVE;
++}
++static VOID prime_display_signal(const PrimeDisplayAdapter* gpu, D3DKMDT_VIDEO_SIGNAL_INFO* signal) {
++    RtlZeroMemory(signal, sizeof(*signal));
++    signal->VideoStandard = D3DKMDT_VSS_OTHER;
++    signal->TotalSize.cx = gpu->display.Width;
++    signal->TotalSize.cy = gpu->display.Height;
++    signal->ActiveSize = signal->TotalSize;
++    signal->VSyncFreq.Numerator = signal->VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
++    signal->HSyncFreq.Numerator = signal->HSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
++    signal->PixelRate = D3DKMDT_FREQUENCY_NOTSPECIFIED;
++    signal->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
++}
++/* Assignment consumes a newly created set except on invalid-handle inputs.
++ * Those inputs are never manufactured here; releases on an assignment error
++ * would risk freeing an object already consumed by the VidPN manager. */
++static NTSTATUS prime_display_source_modes(PrimeDisplayAdapter* gpu, D3DKMDT_HVIDPN vidpn,
++        const DXGK_VIDPN_INTERFACE* v, BOOLEAN populate, BOOLEAN require_pinned) {
++    D3DKMDT_HVIDPNSOURCEMODESET set = 0;
++    const DXGK_VIDPNSOURCEMODESET_INTERFACE* s = NULL;
++    const D3DKMDT_VIDPN_SOURCE_MODE* pinned = NULL;
++    NTSTATUS status = v->pfnAcquireSourceModeSet(vidpn, 0, &set, &s);
++    if (!NT_SUCCESS(status)) return status;
++    status = s->pfnAcquirePinnedModeInfo(set, &pinned);
++    if (NT_SUCCESS(status) && pinned && !prime_display_source_valid(gpu, pinned))
++        status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
++    if (NT_SUCCESS(status) && !pinned && require_pinned) status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
++    const BOOLEAN add = NT_SUCCESS(status) && !pinned && populate;
++    if (pinned) {
++        const NTSTATUS release = s->pfnReleaseModeInfo(set, pinned);
++        if (NT_SUCCESS(status)) status = release;
++    }
++    const NTSTATUS release = v->pfnReleaseSourceModeSet(vidpn, set);
++    if (NT_SUCCESS(status)) status = release;
++    if (!NT_SUCCESS(status) || !add) return status;
++    status = v->pfnCreateNewSourceModeSet(vidpn, 0, &set, &s);
++    if (!NT_SUCCESS(status)) return status;
++    D3DKMDT_VIDPN_SOURCE_MODE* mode = NULL;
++    status = s->pfnCreateNewModeInfo(set, &mode);
++    if (NT_SUCCESS(status)) {
++        mode->Type = D3DKMDT_RMT_GRAPHICS;
++        RtlZeroMemory(&mode->Format, sizeof(mode->Format));
++        mode->Format.Graphics.PrimSurfSize.cx = gpu->display.Width;
++        mode->Format.Graphics.PrimSurfSize.cy = gpu->display.Height;
++        mode->Format.Graphics.VisibleRegionSize = mode->Format.Graphics.PrimSurfSize;
++        mode->Format.Graphics.Stride = gpu->display.Pitch;
++        mode->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
++        mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SCRGB;
++        mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
++        status = s->pfnAddMode(set, mode);
++        if (!NT_SUCCESS(status)) (void)s->pfnReleaseModeInfo(set, mode);
++    }
++    if (!NT_SUCCESS(status)) { (void)v->pfnReleaseSourceModeSet(vidpn, set); return status; }
++    return v->pfnAssignSourceModeSet(vidpn, 0, set);
++}
++static NTSTATUS prime_display_target_modes(PrimeDisplayAdapter* gpu, D3DKMDT_HVIDPN vidpn,
++        const DXGK_VIDPN_INTERFACE* v, BOOLEAN populate) {
++    D3DKMDT_HVIDPNTARGETMODESET set = 0;
++    const DXGK_VIDPNTARGETMODESET_INTERFACE* s = NULL;
++    const D3DKMDT_VIDPN_TARGET_MODE* pinned = NULL;
++    NTSTATUS status = v->pfnAcquireTargetModeSet(vidpn, 0, &set, &s);
++    if (!NT_SUCCESS(status)) return status;
++    status = s->pfnAcquirePinnedModeInfo(set, &pinned);
++    if (NT_SUCCESS(status) && pinned && !prime_display_target_valid(gpu, pinned))
++        status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE;
++    const BOOLEAN add = NT_SUCCESS(status) && !pinned && populate;
++    if (pinned) {
++        const NTSTATUS release = s->pfnReleaseModeInfo(set, pinned);
++        if (NT_SUCCESS(status)) status = release;
++    }
++    const NTSTATUS release = v->pfnReleaseTargetModeSet(vidpn, set);
++    if (NT_SUCCESS(status)) status = release;
++    if (!NT_SUCCESS(status) || !add) return status;
++    status = v->pfnCreateNewTargetModeSet(vidpn, 0, &set, &s);
++    if (!NT_SUCCESS(status)) return status;
++    D3DKMDT_VIDPN_TARGET_MODE* mode = NULL;
++    status = s->pfnCreateNewModeInfo(set, &mode);
++    if (NT_SUCCESS(status)) {
++        prime_display_signal(gpu, &mode->VideoSignalInfo);
++        mode->Preference = D3DKMDT_MP_PREFERRED;
++        status = s->pfnAddMode(set, mode);
++        if (!NT_SUCCESS(status)) (void)s->pfnReleaseModeInfo(set, mode);
++    }
++    if (!NT_SUCCESS(status)) { (void)v->pfnReleaseTargetModeSet(vidpn, set); return status; }
++    return v->pfnAssignTargetModeSet(vidpn, 0, set);
++}
++/* One path only, with IDs 0 -> 0. Copy it before releasing its descriptor. */
++static NTSTATUS prime_display_topology(PrimeDisplayAdapter* gpu, D3DKMDT_HVIDPN vidpn,
++        const DXGK_VIDPN_INTERFACE** v, D3DKMDT_HVIDPNTOPOLOGY* topology,
++        const DXGK_VIDPNTOPOLOGY_INTERFACE** t, D3DKMDT_VIDPN_PRESENT_PATH* path, SIZE_T* count,
++        BOOLEAN allow_unpinned) {
++    NTSTATUS status = gpu->dxgk.DxgkCbQueryVidPnInterface(vidpn, DXGK_VIDPN_INTERFACE_VERSION_V1, v);
++    if (!NT_SUCCESS(status)) return status;
++    status = (*v)->pfnGetTopology(vidpn, topology, t);
++    if (!NT_SUCCESS(status)) return status;
++    status = (*t)->pfnGetNumPaths(*topology, count);
++    if (!NT_SUCCESS(status) || !*count) return status;
++    if (*count != 1) return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
++    const D3DKMDT_VIDPN_PRESENT_PATH* acquired = NULL;
++    status = (*t)->pfnAcquireFirstPathInfo(*topology, &acquired);
++    if (!NT_SUCCESS(status)) return status;
++    if (!acquired) return STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY;
++    *path = *acquired;
++    status = prime_display_path_valid(path, allow_unpinned);
++    const NTSTATUS release = (*t)->pfnReleasePathInfo(*topology, acquired);
++    return NT_SUCCESS(status) ? release : status;
++}
++static BOOLEAN prime_display_modality_error(NTSTATUS status) {
++    return status == STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE ||
++        status == STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET ||
++        status == STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE ||
++        status == STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE ||
++        status == STATUS_GRAPHICS_GAMMA_RAMP_NOT_SUPPORTED ||
++        status == STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
++}
++static NTSTATUS APIENTRY prime_display_supported(HANDLE adapter, DXGKARG_ISSUPPORTEDVIDPN* args) {
++    PrimeDisplayAdapter* gpu = adapter;
++    args->IsVidPnSupported = FALSE;
++    if (!args->hDesiredVidPn) { args->IsVidPnSupported = TRUE; return STATUS_SUCCESS; }
++    const DXGK_VIDPN_INTERFACE* v = NULL;
++    const DXGK_VIDPNTOPOLOGY_INTERFACE* t = NULL;
++    D3DKMDT_HVIDPNTOPOLOGY topology = 0;
++    D3DKMDT_VIDPN_PRESENT_PATH path;
++    SIZE_T count = 0;
++    NTSTATUS status = prime_display_topology(gpu, args->hDesiredVidPn, &v, &topology, &t, &path, &count, TRUE);
++    if (NT_SUCCESS(status) && count) status = prime_display_source_modes(gpu, args->hDesiredVidPn, v, FALSE, FALSE);
++    if (NT_SUCCESS(status) && count) status = prime_display_target_modes(gpu, args->hDesiredVidPn, v, FALSE);
++    if (NT_SUCCESS(status)) args->IsVidPnSupported = TRUE;
++    return prime_display_modality_error(status) ? STATUS_SUCCESS : status;
++}
++static NTSTATUS APIENTRY prime_display_recommend(HANDLE adapter, const DXGKARG_RECOMMENDFUNCTIONALVIDPN* args) {
++    UNREFERENCED_PARAMETER(adapter); UNREFERENCED_PARAMETER(args);
++    return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
++}
++static NTSTATUS APIENTRY prime_display_enum_modes(HANDLE adapter, const DXGKARG_ENUMVIDPNCOFUNCMODALITY* args) {
++    PrimeDisplayAdapter* gpu = adapter;
++    const DXGK_VIDPN_INTERFACE* v = NULL;
++    const DXGK_VIDPNTOPOLOGY_INTERFACE* t = NULL;
++    D3DKMDT_HVIDPNTOPOLOGY topology = 0;
++    D3DKMDT_VIDPN_PRESENT_PATH path;
++    SIZE_T count = 0;
++    NTSTATUS status = prime_display_topology(gpu, args->hConstrainingVidPn, &v, &topology, &t, &path, &count, TRUE);
++    if (!NT_SUCCESS(status) || !count) return status;
++    const BOOLEAN source_pivot = args->EnumPivotType == D3DKMDT_EPT_VIDPNSOURCE && args->EnumPivot.VidPnSourceId == 0;
++    const BOOLEAN target_pivot = args->EnumPivotType == D3DKMDT_EPT_VIDPNTARGET && args->EnumPivot.VidPnTargetId == 0;
++    status = prime_display_source_modes(gpu, args->hConstrainingVidPn, v, !source_pivot, FALSE);
++    if (!NT_SUCCESS(status)) return status;
++    status = prime_display_target_modes(gpu, args->hConstrainingVidPn, v, !target_pivot);
++    if (!NT_SUCCESS(status)) return status;
++    BOOLEAN changed = FALSE;
++    const BOOLEAN pair = args->EnumPivot.VidPnSourceId == 0 && args->EnumPivot.VidPnTargetId == 0;
++    if (path.ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED && !(pair && args->EnumPivotType == D3DKMDT_EPT_SCALING)) {
++        RtlZeroMemory(&path.ContentTransformation.ScalingSupport, sizeof(path.ContentTransformation.ScalingSupport));
++        path.ContentTransformation.ScalingSupport.Identity = 1;
++        changed = TRUE;
++    }
++    if (path.ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED && !(pair && args->EnumPivotType == D3DKMDT_EPT_ROTATION)) {
++        RtlZeroMemory(&path.ContentTransformation.RotationSupport, sizeof(path.ContentTransformation.RotationSupport));
++        path.ContentTransformation.RotationSupport.Identity = 1;
++        path.ContentTransformation.RotationSupport.Offset0 = 1;
++        changed = TRUE;
++    }
++    return changed ? t->pfnUpdatePathSupportInfo(topology, &path) : STATUS_SUCCESS;
++}
++static NTSTATUS APIENTRY prime_display_commit(HANDLE adapter, const DXGKARG_COMMITVIDPN* args) {
++    PrimeDisplayAdapter* gpu = adapter;
++    if (args->AffectedVidPnSourceId != 0 && args->AffectedVidPnSourceId != D3DDDI_ID_ALL)
++        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
++    const DXGK_VIDPN_INTERFACE* v = NULL;
++    const DXGK_VIDPNTOPOLOGY_INTERFACE* t = NULL;
++    D3DKMDT_HVIDPNTOPOLOGY topology = 0;
++    D3DKMDT_VIDPN_PRESENT_PATH path;
++    SIZE_T count = 0;
++    NTSTATUS status = prime_display_topology(gpu, args->hFunctionalVidPn, &v, &topology, &t, &path, &count, FALSE);
++    if (!NT_SUCCESS(status)) return status;
++    if (count) status = prime_display_source_modes(gpu, args->hFunctionalVidPn, v, FALSE, TRUE);
++    if (NT_SUCCESS(status) && count) status = prime_display_target_modes(gpu, args->hFunctionalVidPn, v, FALSE);
++    if (!NT_SUCCESS(status)) return status;
++    prime_display_lock(gpu);
++    /* A powered-off path still accepts the new topology. Keep its state
++     * distinct from adapter/monitor D-states so Presents complete without
++     * illuminating it until a later commit powers this path back on. */
++    gpu->committed = count != 0;
++    gpu->path_powered = !args->Flags.PathPoweredOff;
++    gpu->full_frame = TRUE;
++    if ((!count || !gpu->path_powered) && gpu->owned) prime_display_black(gpu);
++    prime_display_unlock(gpu);
++    return STATUS_SUCCESS;
++}
++static NTSTATUS APIENTRY prime_display_update_path(HANDLE adapter, const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH* args) {
++    const NTSTATUS status = prime_display_path_valid(&args->VidPnPresentPathInfo, FALSE);
++    if (!NT_SUCCESS(status)) return status;
++    PrimeDisplayAdapter* gpu = adapter;
++    prime_display_lock(gpu);
++    gpu->full_frame = TRUE;
++    prime_display_unlock(gpu);
++    return STATUS_SUCCESS;
++}
++static NTSTATUS APIENTRY prime_display_monitor_modes(HANDLE adapter, const DXGKARG_RECOMMENDMONITORMODES* args) {
++    if (args->VideoPresentTargetId) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
++    PrimeDisplayAdapter* gpu = adapter;
++    const DXGK_MONITORSOURCEMODESET_INTERFACE* s = args->pMonitorSourceModeSetInterface;
++    D3DKMDT_MONITOR_SOURCE_MODE* mode = NULL;
++    NTSTATUS status = s->pfnCreateNewModeInfo(args->hMonitorSourceModeSet, &mode);
++    if (!NT_SUCCESS(status)) return status;
++    prime_display_signal(gpu, &mode->VideoSignalInfo);
++    mode->Origin = D3DKMDT_MCO_DRIVER;
++    mode->Preference = D3DKMDT_MP_PREFERRED;
++    mode->ColorBasis = D3DKMDT_CB_SRGB;
++    mode->ColorCoeffDynamicRanges.FirstChannel = 8;
++    mode->ColorCoeffDynamicRanges.SecondChannel = 8;
++    mode->ColorCoeffDynamicRanges.ThirdChannel = 8;
++    mode->ColorCoeffDynamicRanges.FourthChannel = 8;
++    status = s->pfnAddMode(args->hMonitorSourceModeSet, mode);
++    if (!NT_SUCCESS(status)) (void)s->pfnReleaseModeInfo(args->hMonitorSourceModeSet, mode);
++    return status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET ? STATUS_SUCCESS : status;
++}
++static NTSTATUS APIENTRY prime_display_hw_capability(HANDLE adapter, DXGKARG_QUERYVIDPNHWCAPABILITY* args) {
++    UNREFERENCED_PARAMETER(adapter);
++    if (args->SourceId) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
++    if (args->TargetId) return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
++    RtlZeroMemory(&args->VidPnHWCaps, sizeof(args->VidPnHWCaps));
++    return STATUS_SUCCESS;
++}
+diff --git a/guest/windows/prime_render_umd.cpp b/guest/windows/prime_render_umd.cpp
+index c537fc0a12b8d40596a3e1cb5e4dc05e5d149b37..3367c464d34987a81c2f863a216e888911826986 100644
+--- a/guest/windows/prime_render_umd.cpp
++++ b/guest/windows/prime_render_umd.cpp
+@@ -9,6 +9,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
+ #pragma warning(pop)
+ #include "../../src/c08_gpu_dma.h"
+ #include "../../src/c08_wddm_protocol.h"
++#include "prime_vertex_assembly.h"
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
+@@ -135,7 +136,11 @@ struct Resource {
+ };
+ 
+ struct View { Resource* resource; };
+-struct InputLayout { std::array<D3D10DDIARG_INPUT_ELEMENT_DESC, 2> items; };
++struct InputLayout {
++    std::array<D3D10DDIARG_INPUT_ELEMENT_DESC, 2> items;
++    bool valid = false;
++};
++struct VertexBinding { Resource* resource = nullptr; UINT stride = 0, offset = 0; };
+ 
+ struct Device {
+     D3D10DDI_HRTDEVICE runtime_device;
+@@ -149,13 +154,14 @@ struct Device {
+     UINT allocation_count = 0;
+     D3DDDI_PATCHLOCATIONLIST* patches = nullptr;
+     UINT patch_count = 0;
+-    Resource* vertex_buffer = nullptr;
++    std::array<VertexBinding, prime_ia::slot_count> vertices{};
++    Resource* index_buffer = nullptr;
++    UINT index_bytes = 0, index_offset = 0;
+     Resource* target = nullptr;
+     Resource* depth = nullptr;
+     const InputLayout* layout = nullptr;
+     const Shader* vertex = nullptr;
+     const Shader* pixel = nullptr;
+-    UINT stride = 0, offset = 0;
+     D3D10_DDI_PRIMITIVE_TOPOLOGY topology{};
+     D3D10_DDI_VIEWPORT viewport{};
+     bool viewport_set = false, raster = false, depth_test = true, blend = true;
+@@ -254,7 +260,8 @@ void APIENTRY create_resource(D3D10DDI_HDEVICE handle, const D3D11DDIARG_CREATER
+     out.bind = args->BindFlags;
+     out.buffer = args->ResourceDimension == D3D10DDIRESOURCE_BUFFER;
+     if (!out.width || (out.buffer && (out.width > RWGPU_MAX_VERTICES * sizeof(RwGpuVertex) ||
+-        out.bind != D3D10_DDI_BIND_VERTEX_BUFFER || out.usage != D3D10_DDI_USAGE_IMMUTABLE ||
++        (out.bind != D3D10_DDI_BIND_VERTEX_BUFFER && out.bind != D3D10_DDI_BIND_INDEX_BUFFER) ||
++        out.usage != D3D10_DDI_USAGE_IMMUTABLE || args->MapFlags ||
+         !args->pInitialDataUP || !args->pInitialDataUP[0].pSysMem))) {
+         dev.error(DXGI_ERROR_UNSUPPORTED);
+         return;
+@@ -301,7 +308,11 @@ void APIENTRY create_resource(D3D10DDI_HDEVICE handle, const D3D11DDIARG_CREATER
+ void APIENTRY destroy_resource(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE value) {
+     auto& dev = device(handle);
+     auto* current = resource(value);
+-    if (dev.vertex_buffer == current) dev.vertex_buffer = nullptr;
++    for (auto& binding : dev.vertices) if (binding.resource == current) binding = {};
++    if (dev.index_buffer == current) {
++        dev.index_buffer = nullptr;
++        dev.index_bytes = dev.index_offset = 0;
++    }
+     if (dev.target == current) dev.target = nullptr;
+     if (dev.depth == current) dev.depth = nullptr;
+     if (current->partner) current->partner->partner = nullptr;
+@@ -338,12 +349,24 @@ void APIENTRY create_layout(D3D10DDI_HDEVICE handle, const D3D10DDIARG_CREATEELE
+     }
+     std::copy_n(args->pVertexElements, layout->items.size(), layout->items.begin());
+     for (const auto& element : layout->items) {
+-        if (element.InputSlot || element.InputSlotClass != D3D10_DDI_INPUT_PER_VERTEX_DATA ||
+-            element.InstanceDataStepRate) {
++        if (element.InputSlot >= prime_ia::slot_count || element.InputRegister >= 32 ||
++            (element.Format != DXGI_FORMAT_R32G32B32A32_FLOAT && element.Format != DXGI_FORMAT_R8G8B8A8_UNORM) ||
++            (element.InputSlotClass != D3D10_DDI_INPUT_PER_VERTEX_DATA &&
++             element.InputSlotClass != D3D10_DDI_INPUT_PER_INSTANCE_DATA) ||
++            (element.InputSlotClass == D3D10_DDI_INPUT_PER_VERTEX_DATA && element.InstanceDataStepRate)) {
+             device(handle).error(DXGI_ERROR_UNSUPPORTED);
+             return;
+         }
+     }
++    const auto& a = layout->items[0];
++    const auto& b = layout->items[1];
++    if (a.InputRegister == b.InputRegister ||
++        (a.InputSlot == b.InputSlot && (a.InputSlotClass != b.InputSlotClass ||
++                                       a.InstanceDataStepRate != b.InstanceDataStepRate))) {
++        device(handle).error(E_INVALIDARG);
++        return;
++    }
++    layout->valid = true;
+ }
+ 
+ template<bool Vertex>
+@@ -369,15 +392,36 @@ void APIENTRY bind_topology(D3D10DDI_HDEVICE h, D3D10_DDI_PRIMITIVE_TOPOLOGY top
+ void APIENTRY bind_vertices(D3D10DDI_HDEVICE handle, UINT start, UINT count,
+                              const D3D10DDI_HRESOURCE* slots, const UINT* stride, const UINT* offset) {
+     auto& dev = device(handle);
++    if (start > dev.vertices.size() || count > dev.vertices.size() - start ||
++        (count && (!slots || !stride || !offset))) {
++        dev.error(E_INVALIDARG);
++        return;
++    }
++    // Validate the whole binding update before replacing any existing slots.
+     for (UINT i = 0; i < count; ++i) {
+-        if (start + i) {
+-            if (resource(slots[i])) dev.error(DXGI_ERROR_UNSUPPORTED);
+-            continue;
++        const auto* buffer = resource(slots[i]);
++        if (buffer && (!buffer->buffer || !buffer->initialized || buffer->mapped ||
++                       buffer->bind != D3D10_DDI_BIND_VERTEX_BUFFER || offset[i] > buffer->data.size())) {
++            dev.error(E_INVALIDARG);
++            return;
+         }
+-        dev.vertex_buffer = resource(slots[i]);
+-        dev.stride = dev.vertex_buffer ? stride[i] : 0;
+-        dev.offset = dev.vertex_buffer ? offset[i] : 0;
+     }
++    for (UINT i = 0; i < count; ++i)
++        dev.vertices[start + i] = {resource(slots[i]), stride[i], offset[i]};
++}
++
++void APIENTRY bind_indices(D3D10DDI_HDEVICE handle, D3D10DDI_HRESOURCE value, DXGI_FORMAT format, UINT offset) {
++    auto& dev = device(handle);
++    auto* buffer = resource(value);
++    const UINT bytes = format == DXGI_FORMAT_R16_UINT ? 2 : format == DXGI_FORMAT_R32_UINT ? 4 : 0;
++    if (buffer && (!bytes || !buffer->buffer || !buffer->initialized || buffer->mapped ||
++                   buffer->bind != D3D10_DDI_BIND_INDEX_BUFFER || offset % bytes || offset > buffer->data.size())) {
++        dev.error(E_INVALIDARG);
++        return;
++    }
++    dev.index_buffer = buffer;
++    dev.index_bytes = buffer ? bytes : 0;
++    dev.index_offset = buffer ? offset : 0;
+ }
+ 
+ void APIENTRY bind_targets(D3D10DDI_HDEVICE handle, const D3D10DDI_HRENDERTARGETVIEW* views,
+@@ -435,7 +479,10 @@ void APIENTRY clear_color(D3D10DDI_HDEVICE h, D3D10DDI_HRENDERTARGETVIEW v, FLOA
+     target->clear = rgba;
+     target->triangles.clear();
+     target->initialized = true;
+-    target->dirty = false;
++    // Clearing changes the GPU allocation too, even when no Draw follows it.
++    // Otherwise CopyResource after a completed older frame can read its stale
++    // allocation and silently replace the new clear color with old pixels.
++    target->dirty = true;
+     for (std::size_t i = 0; i < target->data.size(); i += 4)
+         std::memcpy(target->data.data() + i, &rgba, sizeof(rgba));
+ }
+@@ -455,13 +502,12 @@ void APIENTRY clear_depth(D3D10DDI_HDEVICE h, D3D10DDI_HDEPTHSTENCILVIEW v, UINT
+     depth->initialized = true;
+ }
+ 
+-void APIENTRY draw(D3D10DDI_HDEVICE handle, UINT count, UINT first) {
+-    if (!count) return;
++void assemble_draw(D3D10DDI_HDEVICE handle, const prime_ia::Draw& request, bool indexed) {
++    if (!request.count || !request.instances) return;
+     auto& dev = device(handle);
+     auto* rt = dev.target;
+-    auto* vb = dev.vertex_buffer;
+     const auto& viewport = dev.viewport;
+-    if (!rt || !rt->initialized || !vb || !vb->buffer || !vb->initialized ||
++    if (!rt || !rt->initialized ||
+         !dev.depth || !dev.depth->initialized || (dev.depth->partner && dev.depth->partner != rt) ||
+         (rt->triangles.empty() ? rt->partner != nullptr : rt->partner != dev.depth) ||
+         dev.depth->width != rt->width ||
+@@ -471,11 +517,14 @@ void APIENTRY draw(D3D10DDI_HDEVICE handle, UINT count, UINT first) {
+         viewport.Width != static_cast<float>(rt->width) || viewport.Height != static_cast<float>(rt->height) ||
+         dev.topology != D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+         !dev.vertex || !dev.pixel || !dev.vertex->valid || !dev.pixel->valid ||
+-        dev.vertex->output_color != dev.pixel->color || !dev.layout || !dev.stride ||
+-        count % 3 || count > RWGPU_MAX_VERTICES - rt->triangles.size()) {
++        dev.vertex->output_color != dev.pixel->color || !dev.layout || !dev.layout->valid) {
+         dev.error(DXGI_ERROR_UNSUPPORTED);
+         return;
+     }
++    if (indexed && (!dev.index_buffer || !dev.index_bytes)) {
++        dev.error(E_INVALIDARG);
++        return;
++    }
+     const auto& inputs = dev.layout->items;
+     const auto position = std::find_if(inputs.begin(), inputs.end(), [&](const auto& item) {
+         return item.InputRegister == dev.vertex->position && item.Format == DXGI_FORMAT_R32G32B32A32_FLOAT;
+@@ -483,32 +532,52 @@ void APIENTRY draw(D3D10DDI_HDEVICE handle, UINT count, UINT first) {
+     const auto color = std::find_if(inputs.begin(), inputs.end(), [&](const auto& item) {
+         return item.InputRegister == dev.vertex->color && item.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+     });
+-    const auto last = std::uint64_t(first) + count - 1;
+-    if (position == inputs.end() || color == inputs.end() || dev.offset > vb->data.size() ||
+-        last > (vb->data.size() - dev.offset) / dev.stride) {
++    if (position == inputs.end() || color == inputs.end()) {
+         dev.error(E_INVALIDARG);
+         return;
+     }
+-    const auto tail = vb->data.size() - dev.offset - last * dev.stride;
+-    if (std::uint64_t(position->AlignedByteOffset) + 16 > tail ||
+-        std::uint64_t(color->AlignedByteOffset) + 4 > tail) {
+-        dev.error(E_INVALIDARG);
+-        return;
++    std::array<prime_ia::Buffer, prime_ia::slot_count> buffers{};
++    for (std::size_t slot = 0; slot < buffers.size(); ++slot) {
++        const auto& binding = dev.vertices[slot];
++        if (const auto* buffer = binding.resource)
++            buffers[slot] = {buffer->data.data(), buffer->data.size(), binding.offset, binding.stride};
+     }
+-    const auto old_count = rt->triangles.size();
+-    try { rt->triangles.resize(old_count + count); }
+-    catch (const std::bad_alloc&) { dev.error(E_OUTOFMEMORY); return; }
+-    for (UINT index = 0; index < count; ++index) {
+-        const auto* data = vb->data.data() + dev.offset + (std::size_t(first) + index) * dev.stride;
+-        auto& vertex = rt->triangles[old_count + index];
+-        std::memcpy(&vertex.x, data + position->AlignedByteOffset, 16);
+-        std::memcpy(&vertex.rgba, data + color->AlignedByteOffset, 4);
++    const auto element = [](const D3D10DDIARG_INPUT_ELEMENT_DESC& input) {
++        return prime_ia::Element{input.InputSlot, input.AlignedByteOffset,
++            input.InputSlotClass == D3D10_DDI_INPUT_PER_INSTANCE_DATA, input.InstanceDataStepRate};
++    };
++    prime_ia::Buffer indices{};
++    if (indexed) indices = {dev.index_buffer->data.data(), dev.index_buffer->data.size(), dev.index_offset, 0};
++    prime_ia::Result result;
++    try {
++        result = prime_ia::append(rt->triangles, buffers, element(*position), element(*color), indices, request);
++    } catch (const std::bad_alloc&) { dev.error(E_OUTOFMEMORY); return; }
++    if (result != prime_ia::Result::complete) {
++        dev.error(result == prime_ia::Result::invalid_range ? E_INVALIDARG : DXGI_ERROR_UNSUPPORTED);
++        return;
+     }
+     rt->partner = dev.depth;
+     dev.depth->partner = rt;
+     rt->dirty = true;
+ }
+ 
++void APIENTRY draw(D3D10DDI_HDEVICE handle, UINT count, UINT first) {
++    assemble_draw(handle, {count, 1, first, 0, 0, 0}, false);
++}
++
++void APIENTRY draw_indexed(D3D10DDI_HDEVICE handle, UINT count, UINT first, INT base_vertex) {
++    assemble_draw(handle, {count, 1, first, base_vertex, 0, device(handle).index_bytes}, true);
++}
++
++void APIENTRY draw_instanced(D3D10DDI_HDEVICE handle, UINT count, UINT instances, UINT first, UINT first_instance) {
++    assemble_draw(handle, {count, instances, first, 0, first_instance, 0}, false);
++}
++
++void APIENTRY draw_indexed_instanced(D3D10DDI_HDEVICE handle, UINT count, UINT instances,
++                                     UINT first, INT base_vertex, UINT first_instance) {
++    assemble_draw(handle, {count, instances, first, base_vertex, first_instance, device(handle).index_bytes}, true);
++}
++
+ void APIENTRY copy_resource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE out, D3D10DDI_HRESOURCE in) {
+     auto* src = resource(in);
+     auto* dst = resource(out);
+@@ -570,10 +639,6 @@ void APIENTRY null_shader(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER s) {
+     if (s.pDrvPrivate) device(h).error(DXGI_ERROR_UNSUPPORTED);
+ }
+ 
+-void APIENTRY null_index(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE r, DXGI_FORMAT, UINT) {
+-    if (r.pDrvPrivate) device(h).error(DXGI_ERROR_UNSUPPORTED);
+-}
+-
+ void APIENTRY format(D3D10DDI_HDEVICE, DXGI_FORMAT f, UINT* result) {
+     *result = 0;
+     switch (f) {
+@@ -651,7 +716,7 @@ D3DWDDM1_3DDI_DEVICEFUNCS render_functions() {
+     cb.pfnIaSetTopology = bind_topology;
+     cb.pfnIaSetInputLayout = bind_layout;
+     cb.pfnIaSetVertexBuffers = bind_vertices;
+-    cb.pfnIaSetIndexBuffer = null_index;
++    cb.pfnIaSetIndexBuffer = bind_indices;
+     cb.pfnVsSetShader = bind_vs;
+     cb.pfnPsSetShader = bind_ps;
+     cb.pfnGsSetShader = cb.pfnHsSetShader = cb.pfnDsSetShader = cb.pfnCsSetShader = null_shader;
+@@ -670,9 +735,9 @@ D3DWDDM1_3DDI_DEVICEFUNCS render_functions() {
+     cb.pfnClearRenderTargetView = clear_color;
+     cb.pfnClearDepthStencilView = clear_depth;
+     cb.pfnDraw = draw;
+-    cb.pfnDrawIndexed = unsupported;
+-    cb.pfnDrawInstanced = unsupported;
+-    cb.pfnDrawIndexedInstanced = unsupported;
++    cb.pfnDrawIndexed = draw_indexed;
++    cb.pfnDrawInstanced = draw_instanced;
++    cb.pfnDrawIndexedInstanced = draw_indexed_instanced;
+     cb.pfnResourceCopy = copy_resource;
+     cb.pfnResourceMap = cb.pfnStagingResourceMap = map_resource;
+     cb.pfnResourceUnmap = cb.pfnStagingResourceUnmap = unmap_resource;
+diff --git a/guest/windows/prime_render_umd_test.cpp b/guest/windows/prime_render_umd_test.cpp
+index e6bd63e70f099ed7282dfdeb5d0da30fc2acfd26..c9925fa8dc89d84d84c0841d53d2c47165df1852 100644
+--- a/guest/windows/prime_render_umd_test.cpp
++++ b/guest/windows/prime_render_umd_test.cpp
+@@ -17,6 +17,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
+ #include <cstring>
+ #include <iterator>
+ #include <stdexcept>
++#include <utility>
+ #include <vector>
+ 
+ namespace {
+@@ -36,6 +37,7 @@ struct Runtime {
+     HRESULT error = S_OK;
+     unsigned draws = 0, contexts = 0, reads = 0, current = 0;
+     bool complete = true, allocated = false, locked = false;
++    std::vector<RwGpuVertex> expected{std::begin(geometry), std::end(geometry)};
+     std::array<Buffer, 2> buffers{};
+     std::array<std::uint32_t, width * height> pixels{};
+ };
+@@ -101,7 +103,7 @@ HRESULT APIENTRY deallocate(HANDLE device, const D3DDDICB_DEALLOCATE* request) {
+ HRESULT APIENTRY schedule(HANDLE device, D3DDDICB_RENDER* request) {
+     auto& rt = *static_cast<Runtime*>(device);
+     if (!rt.allocated || request->hContext != &rt.contexts || request->CommandOffset ||
+-        request->CommandLength != sizeof(RwGpuWddmRender) + sizeof(geometry) ||
++        request->CommandLength != sizeof(RwGpuWddmRender) + rt.expected.size() * sizeof(RwGpuVertex) ||
+         request->NumAllocations != 1 || request->NumPatchLocations != 1)
+         return E_INVALIDARG;
+     auto& current = rt.buffers[rt.current];
+@@ -111,10 +113,11 @@ HRESULT APIENTRY schedule(HANDLE device, D3DDDICB_RENDER* request) {
+     if (frame.header.magic != RWGPU_WDDM_MAGIC || frame.header.version != RWGPU_WDDM_ABI ||
+         frame.header.command != RWGPU_WDDM_RENDER || frame.header.bytes != request->CommandLength ||
+         frame.width != width || frame.height != height || frame.clear_rgba != clear ||
+-        frame.vertices != std::size(geometry) || current.allocation.hAllocation != allocation_handle ||
++        frame.vertices != rt.expected.size() || current.allocation.hAllocation != allocation_handle ||
+         !current.allocation.WriteOperation || current.patch.AllocationIndex || current.patch.AllocationOffset ||
+         current.patch.PatchOffset != offsetof(RwGpuDmaDraw, destination) ||
+-        std::memcmp(data + sizeof(frame), geometry, sizeof(geometry))) return E_INVALIDARG;
++        (!rt.expected.empty() && std::memcmp(data + sizeof(frame), rt.expected.data(),
++                                           rt.expected.size() * sizeof(RwGpuVertex)))) return E_INVALIDARG;
+     ++rt.draws;
+     rt.current ^= 1;
+     auto& next = rt.buffers[rt.current];
+@@ -134,7 +137,7 @@ HRESULT APIENTRY lock_target(HANDLE device, D3DDDICB_LOCK* args) {
+     if (!rt.complete) return DXGI_ERROR_DEVICE_REMOVED;
+     rt.locked = true;
+     ++rt.reads;
+-    rt.pixels.fill(bgra);
++    rt.pixels.fill(rt.expected.empty() ? 0x7f0a141e : bgra);
+     args->pData = rt.pixels.data();
+     return S_OK;
+ }
+@@ -345,11 +348,132 @@ void exercise(PFND3D10DDI_OPENADAPTER open) {
+     check(runtime.error, "reuse completed render");
+     require(runtime.draws == 1 && runtime.reads == 1, "completed color target was sent or locked again");
+ 
++    const auto make_buffer = [&](const void* data, UINT byte_count, UINT bind) {
++        D3D10DDI_MIPINFO dimensions{byte_count, 1, 1, byte_count, 1, 1};
++        const D3D10_DDIARG_SUBRESOURCE_UP contents{data, byte_count, byte_count};
++        D3D11DDIARG_CREATERESOURCE definition{};
++        definition.pMipInfoList = &dimensions;
++        definition.pInitialDataUP = &contents;
++        definition.ResourceDimension = D3D10DDIRESOURCE_BUFFER;
++        definition.Usage = D3D10_DDI_USAGE_IMMUTABLE;
++        definition.BindFlags = bind;
++        definition.SampleDesc.Count = definition.MipLevels = definition.ArraySize = 1;
++        Storage<D3D10DDI_HRESOURCE> created(f.pfnCalcPrivateResourceSize(d, &definition));
++        f.pfnCreateResource(d, &definition, created.value, {});
++        check(runtime.error, "additional IA buffer");
++        return created;
++    };
++    const std::array<std::uint16_t, 7> index16_data{{99, 8, 9, 10, 11, 12, 13}};
++    const std::array<std::uint32_t, 7> index32_data{{99, 2, 0, 1, 5, 3, 4}};
++    const std::array<std::uint16_t, 3> bad_index_data{{0, 1, 6}};
++    const std::array<std::uint32_t, 4> instance_data{{0, 0x10203040, 0x50607080, 0x90a0b0c0}};
++    auto index16 = make_buffer(index16_data.data(), sizeof(index16_data), D3D10_DDI_BIND_INDEX_BUFFER);
++    auto index32 = make_buffer(index32_data.data(), sizeof(index32_data), D3D10_DDI_BIND_INDEX_BUFFER);
++    auto bad_index = make_buffer(bad_index_data.data(), sizeof(bad_index_data), D3D10_DDI_BIND_INDEX_BUFFER);
++    auto instance = make_buffer(instance_data.data(), sizeof(instance_data), D3D10_DDI_BIND_VERTEX_BUFFER);
++    const auto begin_frame = [&] {
++        f.pfnClearRenderTargetView(d, color_view.value, background);
++        f.pfnClearDepthStencilView(d, depth_view.value, D3D10_DDI_CLEAR_DEPTH, 1.f, 0);
++        check(runtime.error, "clear new frame");
++    };
++    const auto expect_frame = [&](std::vector<RwGpuVertex> expected, const char* operation) {
++        runtime.expected = std::move(expected);
++        check(runtime.error, operation);
++        const auto before = runtime.draws;
++        require(f.pfnFlush(d, 0) && runtime.draws == before + 1, operation);
++        check(runtime.error, operation);
++    };
++    begin_frame();
++    f.pfnIaSetIndexBuffer(d, index16.value, DXGI_FORMAT_R16_UINT, 2);
++    f.pfnDrawIndexed(d, 6, 0, -8);
++    expect_frame({std::begin(geometry), std::end(geometry)}, "R16 indexed negative base");
++
++    begin_frame();
++    f.pfnIaSetIndexBuffer(d, index32.value, DXGI_FORMAT_R32_UINT, 0);
++    f.pfnDrawIndexed(d, 6, 1, 0);
++    expect_frame({geometry[2], geometry[0], geometry[1], geometry[5], geometry[3], geometry[4]},
++                 "R32 indexed first index");
++
++    begin_frame();
++    f.pfnDrawInstanced(d, 3, 2, 3, 0);
++    expect_frame({geometry[3], geometry[4], geometry[5], geometry[3], geometry[4], geometry[5]},
++                 "nonindexed instanced callback");
++
++    begin_frame();
++    f.pfnDrawIndexedInstanced(d, 3, 2, 1, 0, 0);
++    expect_frame({geometry[2], geometry[0], geometry[1], geometry[2], geometry[0], geometry[1]},
++                 "indexed instanced callback");
++
++    // A malformed final index must not alter the previously batched Draw.
++    begin_frame();
++    f.pfnDraw(d, 3, 0);
++    f.pfnIaSetIndexBuffer(d, bad_index.value, DXGI_FORMAT_R16_UINT, 0);
++    f.pfnDrawIndexed(d, 3, 0, 0);
++    require(runtime.error == E_INVALIDARG, "out-of-range final index was accepted");
++    runtime.error = S_OK;
++    expect_frame({geometry[0], geometry[1], geometry[2]}, "indexed rejection must preserve batch");
++
++    // Failed index bindings retain the last valid binding; zero-count draws
++    // are harmless even when their other values are outside the usual range.
++    begin_frame();
++    f.pfnIaSetIndexBuffer(d, index16.value, DXGI_FORMAT_R16_UINT, 2);
++    f.pfnIaSetIndexBuffer(d, index32.value, DXGI_FORMAT_R32_UINT, 1);
++    require(runtime.error == E_INVALIDARG, "misaligned index binding was accepted");
++    runtime.error = S_OK;
++    f.pfnDrawIndexedInstanced(d, 0, UINT32_MAX, UINT32_MAX, INT32_MIN, UINT32_MAX);
++    f.pfnDrawInstanced(d, UINT32_MAX, 0, UINT32_MAX, UINT32_MAX);
++    f.pfnDrawIndexed(d, 6, 0, -8);
++    expect_frame({std::begin(geometry), std::end(geometry)}, "atomic index binding and zero count");
++
++    D3D10DDIARG_INPUT_ELEMENT_DESC instance_input[2]{input[0], input[1]};
++    instance_input[1].InputSlot = 7;
++    instance_input[1].AlignedByteOffset = 0;
++    instance_input[1].InputSlotClass = D3D10_DDI_INPUT_PER_INSTANCE_DATA;
++    instance_input[1].InstanceDataStepRate = 2;
++    const D3D10DDIARG_CREATEELEMENTLAYOUT instance_elements{instance_input, 2};
++    Storage<D3D10DDI_HELEMENTLAYOUT> instance_layout(f.pfnCalcPrivateElementLayoutSize(d, &instance_elements));
++    f.pfnCreateElementLayout(d, &instance_elements, instance_layout.value, {});
++    f.pfnIaSetInputLayout(d, instance_layout.value);
++    const UINT instance_stride = sizeof(std::uint32_t);
++    f.pfnIaSetVertexBuffers(d, 7, 1, &instance.value, &instance_stride, &offset);
++    begin_frame();
++    f.pfnDrawInstanced(d, 3, 3, 0, 1);
++    std::vector<RwGpuVertex> expected_instances;
++    for (auto instance_color : {instance_data[1], instance_data[1], instance_data[2]}) {
++        for (UINT i = 0; i < 3; ++i) {
++            auto v = geometry[i];
++            v.rgba = instance_color;
++            expected_instances.push_back(v);
++        }
++    }
++    expect_frame(expected_instances, "separate stream with instance step rate two");
++    f.pfnIaSetInputLayout(d, layout.value);
++
++    // Clearing an already-submitted resource must issue a zero-vertex render
++    // before readback; otherwise its old GPU allocation wins over the clear.
++    begin_frame();
++    expect_frame({}, "clear without draw must update the GPU allocation");
++    const auto clear_submissions = runtime.draws;
++    f.pfnResourceCopy(d, output.value, color.value);
++    check(runtime.error, "readback after clear");
++    require(runtime.draws == clear_submissions, "clear submitted twice");
++    f.pfnStagingResourceMap(d, output.value, 0, D3D10_DDI_MAP_READ, 0, &mapped);
++    check(runtime.error, "map clear-only readback");
++    std::memcpy(&value, mapped.pData, sizeof(value));
++    require(value == clear, "clear-only readback returned stale image bytes");
++    f.pfnStagingResourceUnmap(d, output.value, 0);
++
++    runtime.expected.assign(std::begin(geometry), std::end(geometry));
++    const auto draws_before_failure = runtime.draws;
++    const auto reads_before_failure = runtime.reads;
+     runtime.complete = false;
+     render();
+     f.pfnResourceCopy(d, output.value, color.value);
+-    require(runtime.error == DXGI_ERROR_DEVICE_REMOVED && runtime.draws == 2 && runtime.reads == 1,
++    require(runtime.error == DXGI_ERROR_DEVICE_REMOVED && runtime.draws == draws_before_failure + 1 &&
++            runtime.reads == reads_before_failure,
+             "a draw without a lockable completed result was accepted");
++    f.pfnDestroyElementLayout(d, instance_layout.value);
++    for (auto r : {index16.value, index32.value, bad_index.value, instance.value}) f.pfnDestroyResource(d, r);
+     f.pfnDestroyRasterizerState(d, state.value);
+     f.pfnDestroyElementLayout(d, layout.value);
+     f.pfnDestroyDepthStencilView(d, depth_view.value);
+@@ -374,7 +498,7 @@ int main(int argc, char** argv) {
+         std::memcpy(&open, &proc, sizeof(open));
+         exercise(open);
+         FreeLibrary(umd);
+-        std::puts("PRIME_C08_UMD_CALLBACKS_PASS shaders=FXC submissions=2 mode=callback-test");
++        std::puts("PRIME_C08_UMD_CALLBACKS_PASS shaders=FXC indexed=16,32 instanced=1 clear_only=1 mode=callback-test");
+         return 0;
+     } catch (const std::exception& error) {
+         std::fprintf(stderr, "%s\n", error.what());
+diff --git a/guest/windows/prime_vertex_assembly.h b/guest/windows/prime_vertex_assembly.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..827a560e5b79fb30f50efe9dfd5c390ac00fb0bd
+--- /dev/null
++++ b/guest/windows/prime_vertex_assembly.h
+@@ -0,0 +1,110 @@
++#pragma once
++
++#include "../../src/c08_gpu_protocol.h"
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++// The current C08 renderer consumes ordered position/color triangles. This
++// assembler lowers the supported IA subset to that format without changing
++// the guest/host command ABI. It deliberately rejects out-of-range fetches;
++// that strict development profile is not full Direct3D IA conformance.
++namespace prime_ia {
++
++constexpr std::size_t slot_count = 32;
++
++struct Buffer {
++    const std::uint8_t* data = nullptr;
++    std::size_t bytes = 0;
++    std::uint32_t offset = 0, stride = 0;
++};
++
++struct Element {
++    std::uint32_t slot = 0, offset = 0;
++    bool per_instance = false;
++    std::uint32_t step_rate = 0;
++};
++
++struct Draw {
++    std::uint32_t count = 0, instances = 1, first = 0;
++    std::int32_t base_vertex = 0;
++    std::uint32_t first_instance = 0;
++    // Zero selects non-indexed drawing. Other supported values are 2 and 4.
++    std::uint32_t index_bytes = 0;
++};
++
++enum class Result { complete, invalid_range, unsupported, too_large };
++
++inline const std::uint8_t* fetch(const Buffer& buffer, const Element& element,
++                                std::uint64_t vertex, std::uint32_t instance,
++                                std::uint32_t first_instance, std::size_t width) noexcept {
++    // D3D11.3 functional specification 8.4.1/8.6.1: StartInstanceLocation
++    // selects the initial record; the step counter starts anew for this draw.
++    // Step rate zero keeps that record for every instance. A zero stride
++    // likewise reuses one element, including for ordinary vertex data.
++    const std::uint64_t record = element.per_instance
++        ? std::uint64_t(first_instance) + (element.step_rate ? instance / element.step_rate : 0)
++        : vertex;
++    if (record > UINT32_MAX || !buffer.data || buffer.offset > buffer.bytes) return nullptr;
++    auto remaining = buffer.bytes - buffer.offset;
++    if (element.offset > remaining || width > remaining - element.offset) return nullptr;
++    remaining -= element.offset + width;
++    // Divide before multiplying so even UINT32_MAX offsets/strides cannot
++    // overflow into an in-bounds pointer on a malformed draw.
++    if (buffer.stride && record > remaining / buffer.stride) return nullptr;
++    return buffer.data + buffer.offset + element.offset + static_cast<std::size_t>(record) * buffer.stride;
++}
++
++inline Result append(std::vector<RwGpuVertex>& output, const std::array<Buffer, slot_count>& buffers,
++                     const Element& position, const Element& color, const Buffer& indices,
++                     const Draw& draw) {
++    if (!draw.count || !draw.instances) return Result::complete;
++    if (draw.count % 3 || position.slot >= buffers.size() || color.slot >= buffers.size() ||
++        (!position.per_instance && position.step_rate) || (!color.per_instance && color.step_rate) ||
++        (position.slot == color.slot && (position.per_instance != color.per_instance ||
++                                         position.step_rate != color.step_rate)))
++        return Result::unsupported;
++    const std::uint64_t total = std::uint64_t(draw.count) * draw.instances;
++    if (output.size() > RWGPU_MAX_VERTICES || total > RWGPU_MAX_VERTICES - output.size())
++        return Result::too_large;
++    if (std::uint64_t(draw.first) + draw.count - 1 > UINT32_MAX) return Result::invalid_range;
++    if (draw.index_bytes) {
++        if (draw.index_bytes != 2 && draw.index_bytes != 4) return Result::unsupported;
++        if (!indices.data || indices.offset % draw.index_bytes || indices.offset > indices.bytes)
++            return Result::invalid_range;
++        const auto available = (indices.bytes - indices.offset) / draw.index_bytes;
++        if (draw.first > available || draw.count > available - draw.first) return Result::invalid_range;
++    }
++
++    // Stage the complete draw. An invalid last index/instance cannot append a
++    // prefix, pair a depth resource or mark the caller's render target dirty.
++    // vector insertion also retains its strong guarantee for these POD records.
++    std::vector<RwGpuVertex> staged;
++    staged.reserve(static_cast<std::size_t>(total));
++    for (std::uint32_t instance = 0; instance < draw.instances; ++instance) {
++        for (std::uint32_t item = 0; item < draw.count; ++item) {
++            std::int64_t vertex = std::uint64_t(draw.first) + item;
++            if (draw.index_bytes) {
++                const auto* index = indices.data + indices.offset +
++                    (std::size_t(draw.first) + item) * draw.index_bytes;
++                std::uint32_t value = std::uint32_t(index[0]) | (std::uint32_t(index[1]) << 8);
++                if (draw.index_bytes == 4)
++                    value |= (std::uint32_t(index[2]) << 16) | (std::uint32_t(index[3]) << 24);
++                vertex = std::int64_t(value) + draw.base_vertex;
++                if (vertex < 0 || vertex > UINT32_MAX) return Result::invalid_range;
++            }
++            const auto* xyz = fetch(buffers[position.slot], position, vertex, instance, draw.first_instance, 16);
++            const auto* rgba = fetch(buffers[color.slot], color, vertex, instance, draw.first_instance, 4);
++            if (!xyz || !rgba) return Result::invalid_range;
++            RwGpuVertex assembled{};
++            std::memcpy(&assembled.x, xyz, 16);
++            std::memcpy(&assembled.rgba, rgba, 4);
++            staged.push_back(assembled);
++        }
++    }
++    output.insert(output.end(), staged.begin(), staged.end());
++    return Result::complete;
++}
++
++} // namespace prime_ia
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index 353d97253862ff9198d2d87c5a2886726345f784..1bdb8b20d22b5bce1195036c43d7ff819aae59cb 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -891,8 +891,24 @@ class AndroidBootSession final {
+     if (!data_synced) throw std::runtime_error("No se pudo sincronizar el QSSD de datos.");
+   }
+ 
+-  cosmic_pc::PcVideoInfo video_info() const noexcept { return pc_.video_info(); }
+-  bool video_pending() const noexcept { return pc_.cpu.memory.write_watch()->pending(); }
++  cosmic_pc::PcVideoInfo video_info() const noexcept {
++    auto info = pc_.video_info();
++    if (const auto* gpu = board_->attached_gpu()) if (const auto* display = gpu->active_scanout()) {
++      info.graphics = true;
++      info.width = display->width();
++      info.height = display->height();
++      info.pitch = display->pitch();
++      info.byte_size = display->bytes();
++      info.physical_address = gpu->config_word(RWGPU_PCI_SCANOUT_BAR);
++    }
++    return info;
++  }
++  bool video_pending() const noexcept {
++    const auto* gpu = board_->attached_gpu();
++    const auto* display = gpu ? gpu->active_scanout() : nullptr;
++    if (!display && !pc_.video_info().graphics) return pc_.cpu.memory.write_watch()->pending();
++    return vbe_.pending(display);
++  }
+ 
+   std::size_t copy_text(std::uint8_t* target, std::size_t capacity) {
+     if (!target || capacity < presented_text_.size())
+@@ -923,7 +939,7 @@ class AndroidBootSession final {
+   }
+ 
+   VideoUpdate capture_video(std::uint8_t* text, std::size_t capacity) {
+-    const auto info = pc_.video_info();
++    const auto info = video_info();
+     if (!info.graphics)
+       return {info.width, info.height, copy_text(text, capacity), nullptr};
+     text_visible_ = false;
+@@ -938,7 +954,8 @@ class AndroidBootSession final {
+         height = kMaxVideoHeight;
+       }
+     }
+-    const auto& packet = vbe_.capture(width, height);
++    auto* gpu = board_->attached_gpu();
++    const auto& packet = vbe_.capture(width, height, gpu ? gpu->active_scanout() : nullptr);
+     if(!packet.empty())note_output_update(reinterpret_cast<const std::uint8_t*>(packet.data()),packet.size()*sizeof(packet.front()));
+     return {width, height, 0, packet.empty() ? nullptr : &packet};
+   }
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index dfac08bbdad64a33cf5a3b0e83f4760d6830d5f7..aafbb37d485d56782869732494ff17839f871928 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -4086,6 +4086,7 @@ class PcMotherboardC06 {
+   }
+   AtaC07* attached_ata(){return ata_.get();}
+   const GuestGpuC08* attached_gpu() const noexcept {return gpu_.get();}
++  GuestGpuC08* attached_gpu() noexcept {return gpu_.get();}
+   void set_gpu_cache_enabled(bool enabled) noexcept {
+     if (gpu_) gpu_->set_vram_cache_enabled(enabled);
+   }
+diff --git a/src/c08_gpu_protocol.h b/src/c08_gpu_protocol.h
+index f37ef442862f62bc1feefbb7596400cd7069ca80..b6b1f4ee3217859827de56ef0c203c5a74cbbe08 100644
+--- a/src/c08_gpu_protocol.h
++++ b/src/c08_gpu_protocol.h
+@@ -57,7 +57,9 @@ enum RwGpuRegister {
+   RWGPU_REG_FENCE_FAULT = 0x78, RWGPU_REG_SCHEDULED_DRAW_TICKET = 0x7c,
+   RWGPU_REG_PREEMPT_LAST = 0x80, RWGPU_REG_ENGINE_RESET = 0x84,
+   RWGPU_REG_QUANTUM_MAX = 0x88, RWGPU_REG_QUANTUM_BASE_LO = 0x8c,
+-  RWGPU_REG_QUANTUM_BASE_HI = 0x90, RWGPU_REG_QUANTUM_MAX_GATES = 0x94
++  RWGPU_REG_QUANTUM_BASE_HI = 0x90, RWGPU_REG_QUANTUM_MAX_GATES = 0x94,
++  RWGPU_REG_MODE_PITCH = 0x98, RWGPU_REG_SCANOUT_FORMAT = 0x9c,
++  RWGPU_REG_DISPLAY_OWNED = 0xa0
+ };
+ // UPLOAD, DOWNLOAD and COPY use OFFSET as source and AUX as destination.
+ // RAM addresses are physical and require PCI bus mastering. VRAM addresses
+@@ -88,7 +90,14 @@ enum RwGpuCommand {
+   RWGPU_QUANTUM_BLOCK = 24,
+   // Staged RwGpuEffectField followed by anchors. OFFSET is flags, AUX is zero.
+   // RESULT_LO reports submitted splats and RESULT_HI reports merged anchors.
+-  RWGPU_DRAW_EFFECTS = 25
++  RWGPU_DRAW_EFFECTS = 25,
++  // Fixed-mode independent scanout. ACQUIRE snapshots GOP pixels into C08;
++  // RELEASE returns the host monitor to GOP. OFFSET/AUX/LENGTH must be zero.
++  RWGPU_DISPLAY_ACQUIRE = 26, RWGPU_DISPLAY_RELEASE = 27,
++  // Copy tightly packed BGRA/BGRX from logical VRAM to the owned display.
++  // OFFSET is VRAM, LENGTH is width*height*4, WIDTH/HEIGHT match the mode;
++  // AUX must be zero. Completion means the pixels are ready for host capture.
++  RWGPU_PRESENT_VRAM = 28
+ };
+ enum RwGpuStatus { RWGPU_IDLE = 0, RWGPU_OK = 1, RWGPU_BAD_COMMAND = 2,
+                   RWGPU_INVALID = 3, RWGPU_UNAVAILABLE = 4, RWGPU_FAILED = 5,
+@@ -98,8 +107,10 @@ enum RwGpuCaps {
+   RWGPU_CAP_SUM_INDICES = 8, RWGPU_CAP_DRAW_VRAM = 16, RWGPU_CAP_COLOR_DMA = 32,
+   RWGPU_CAP_DRAW_RAM = 64, RWGPU_CAP_COLOR_ALPHA = 128, RWGPU_CAP_DRAW_READBACK = 256,
+   RWGPU_CAP_WDDM_SCHEDULER = 512, RWGPU_CAP_QUANTUM_VRAM = 1024, RWGPU_CAP_QUANTUM_STATE = 2048,
+-  RWGPU_CAP_ETHER_MASK = 4096, RWGPU_CAP_QUANTUM_BLOCK = 8192, RWGPU_CAP_EFFECTS = 16384
++  RWGPU_CAP_ETHER_MASK = 4096, RWGPU_CAP_QUANTUM_BLOCK = 8192, RWGPU_CAP_EFFECTS = 16384,
++  RWGPU_CAP_SCANOUT = 32768
+ };
++enum RwGpuScanoutFormat { RWGPU_SCANOUT_BGRX8888 = 1 };
+ enum RwGpuIrq { RWGPU_IRQ_COMPLETE = 1, RWGPU_IRQ_PREEMPT = 2, RWGPU_IRQ_FAULT = 4 };
+ #define RWGPU_PCI_MSI_CAP 0x50u
+ // DRAW uses OFFSET as flags. DRAW_VRAM and DRAW_RAM use OFFSET as the source
+diff --git a/src/c08_guest_gpu.hpp b/src/c08_guest_gpu.hpp
+index 8134c3ec4a4564426eb0d697320552c3dd8c47bd..3d3e1012ddc6c3eef910b5defdd7b509b6495998 100644
+--- a/src/c08_guest_gpu.hpp
++++ b/src/c08_guest_gpu.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "c08_gpu_dma.h"
++#include "c08_scanout.hpp"
+ #include "ether_quantum_block.hpp"
+ #include "graphics_memory.hpp"
+ #include "quantum_vram_backing.hpp"
+@@ -50,6 +51,7 @@ class GuestGpuC08 {
+       : pc_(machine), memory_(vram, workers), quantum_state_(vram, std::move(workers)), msi_(std::move(msi)), clock_(std::move(clock)) {}
+ 
+   void reset(std::uint64_t board_tick = 0) noexcept {
++    release_display();
+     power_on_tick_ = board_tick;
+     memory_.power_on();
+     quantum_cached_size_ = 0;
+@@ -151,6 +153,7 @@ class GuestGpuC08 {
+       if (offset == RWGPU_PCI_CONTROL_BAR)
+         return program_bar(bar_, probe_bar_, RWGPU_BAR_BYTES, value);
+     }
++    if ((old_decode & 2U) && !(pci_command_ & 2U)) release_display();
+     return ((old_decode ^ pci_command_) & 6U) != 0;
+   }
+   bool claims(std::uint64_t address, std::size_t bytes = 1) const noexcept {
+@@ -272,6 +275,13 @@ class GuestGpuC08 {
+     const auto cycles = clock_ ? clock_() : 0;
+     out << ",\"gpu_mmio_writes\":" << mmio_writes_
+         << ",\"gpu_framebuffer_mmio_writes\":" << framebuffer_mmio_writes_
++        << ",\"display\":{\"owned\":" << (scanout_.owned() ? "true" : "false")
++        << ",\"width\":" << scanout_.width() << ",\"height\":" << scanout_.height()
++        << ",\"pitch\":" << scanout_.pitch() << ",\"resident_bytes\":" << scanout_.bytes()
++        << ",\"acquires\":" << display_acquires_ << ",\"releases\":" << display_releases_
++        << ",\"bar_write_bytes\":" << display_write_bytes_
++        << ",\"vram_presentations\":" << display_presentations_
++        << ",\"vram_present_bytes\":" << display_present_bytes_ << '}'
+         << ",\"logical_vram_bytes\":" << GpuVram::kBytes
+         << ",\"virtual_clock_hz\":" << RW_PRIME_COMPONENT_HZ
+         << ",\"power_on_tick\":" << power_on_tick_
+@@ -360,6 +370,9 @@ class GuestGpuC08 {
+     out << '}';
+   }
+ 
++  const C08Scanout* active_scanout() const noexcept { return scanout_.owned() ? &scanout_ : nullptr; }
++  C08Scanout* active_scanout() noexcept { return scanout_.owned() ? &scanout_ : nullptr; }
++
+  private:
+   static bool program_bar(std::uint32_t& address, bool& probing, std::uint32_t size,
+                           std::uint32_t value) noexcept {
+@@ -394,7 +407,9 @@ class GuestGpuC08 {
+     const auto visible = std::min<std::uint64_t>(screen.byte_size, RWGPU_SCANOUT_BAR_BYTES);
+     std::array<std::uint8_t, sizeof(Value)> bytes;
+     bytes.fill(0xff);
+-    if (screen.graphics && offset < visible) {
++    if (scanout_.owned()) {
++      scanout_.read(offset, bytes.data(), bytes.size());
++    } else if (screen.graphics && offset < visible) {
+       pc_.cpu.memory.read_block(screen.physical_address + offset, bytes.data(),
+                                 std::min<std::uint64_t>(bytes.size(), visible - offset));
+     }
+@@ -409,16 +424,25 @@ class GuestGpuC08 {
+     const auto screen = pc_.video_info();
+     const auto offset = address - scanout_bar_;
+     const auto visible = std::min<std::uint64_t>(screen.byte_size, RWGPU_SCANOUT_BAR_BYTES);
+-    if (!screen.graphics || offset >= visible) return;
+     std::array<std::uint8_t, sizeof(Value)> bytes;
+     for (unsigned i = 0; i < bytes.size(); ++i) bytes[i] = std::uint8_t(value >> (8U * i));
+-    pc_.cpu.memory.write_block(screen.physical_address + offset, bytes.data(),
+-                               std::min<std::uint64_t>(bytes.size(), visible - offset));
++    if (scanout_.owned()) {
++      const auto written = scanout_.write(offset, bytes.data(), bytes.size());
++      if (!written) return;
++      display_write_bytes_ += written;
++    } else {
++      if (!screen.graphics || offset >= visible) return;
++      pc_.cpu.memory.write_block(screen.physical_address + offset, bytes.data(),
++                                 std::min<std::uint64_t>(bytes.size(), visible - offset));
++    }
+     ++framebuffer_mmio_writes_;
+   }
+   struct Partial { unsigned reg = UINT32_MAX, value = 0, written = 0; };
+   cosmic_pc::PcMachine& pc_;
+   GpuVram memory_;
++  C08Scanout scanout_;
++  std::uint64_t display_acquires_ = 0, display_releases_ = 0, display_write_bytes_ = 0;
++  std::uint64_t display_presentations_ = 0, display_present_bytes_ = 0;
+   QuantumVramBacking quantum_state_;
+   std::uint64_t state_saves_ = 0, state_restores_ = 0, state_payload_ = 0;
+   Msi msi_;
+@@ -437,7 +461,7 @@ class GuestGpuC08 {
+   xgpu::GuestTriangleWork planner_;
+   using RenderPlan = std::shared_ptr<const xgpu::GuestTrianglePlan>;
+   qssd::GraphicsWorkMemory<RenderPlan> work_;
+-  std::array<std::uint64_t, RWGPU_DRAW_EFFECTS + 1> commands_{};
++  std::array<std::uint64_t, RWGPU_PRESENT_VRAM + 1> commands_{};
+   // Session work counters span guest resets, just like draws_ and the PCI command counts.
+   std::uint64_t backend_frames_ = 0, replayed_frames_ = 0, readback_bytes_ = 0, avoided_readback_bytes_ = 0;
+   std::uint64_t uploaded_vertex_bytes_ = 0, avoided_vertex_bytes_ = 0, mask_triangles_ = 0, mask_rejected_ = 0;
+@@ -503,7 +527,7 @@ class GuestGpuC08 {
+       case RWGPU_REG_LOGICAL_HI: return static_cast<std::uint32_t>(GpuVram::kBytes >> 32);
+       case RWGPU_REG_CAPS:
+         return RWGPU_CAP_VRAM | RWGPU_CAP_DIRECT_VRAM | RWGPU_CAP_SUM_INDICES | RWGPU_CAP_QUANTUM_VRAM |
+-               RWGPU_CAP_QUANTUM_STATE | RWGPU_CAP_QUANTUM_BLOCK
++               RWGPU_CAP_QUANTUM_STATE | RWGPU_CAP_QUANTUM_BLOCK | RWGPU_CAP_SCANOUT
+ #ifdef REVERSE_WINDOWS_GLES_GUEST
+             | RWGPU_CAP_ETHER_MASK | RWGPU_CAP_TRIANGLES | RWGPU_CAP_DRAW_VRAM | RWGPU_CAP_COLOR_DMA |
+               RWGPU_CAP_DRAW_RAM | RWGPU_CAP_COLOR_ALPHA | RWGPU_CAP_DRAW_READBACK | RWGPU_CAP_EFFECTS |
+@@ -513,8 +537,11 @@ class GuestGpuC08 {
+       case RWGPU_REG_STATUS: return status_;
+       case RWGPU_REG_COMPLETED: return completed_;
+       case RWGPU_REG_FORMAT: return sizeof(RwGpuVertex);
+-      case RWGPU_REG_MODE_WIDTH: return pc_.video_info().graphics ? pc_.video_info().width : 0;
+-      case RWGPU_REG_MODE_HEIGHT: return pc_.video_info().graphics ? pc_.video_info().height : 0;
++      case RWGPU_REG_MODE_WIDTH: return scanout_.owned() ? scanout_.width() : pc_.video_info().graphics ? pc_.video_info().width : 0;
++      case RWGPU_REG_MODE_HEIGHT: return scanout_.owned() ? scanout_.height() : pc_.video_info().graphics ? pc_.video_info().height : 0;
++      case RWGPU_REG_MODE_PITCH: return scanout_.owned() ? scanout_.pitch() : pc_.video_info().graphics ? pc_.video_info().pitch : 0;
++      case RWGPU_REG_SCANOUT_FORMAT: return RWGPU_SCANOUT_BGRX8888;
++      case RWGPU_REG_DISPLAY_OWNED: return scanout_.owned();
+       case RWGPU_REG_VRAM_BATCH_BYTES: return RWGPU_VRAM_BATCH_BYTES;
+       case RWGPU_REG_QUANTUM_MAX: return RWGPU_QUANTUM_TRANSFER_BYTES;
+       case RWGPU_REG_QUANTUM_BASE_LO: return std::uint32_t(quantum_base);
+@@ -549,6 +576,16 @@ class GuestGpuC08 {
+       const auto auxiliary = wide(direct_params_[0], direct_params_[1]);
+       const auto count = wide(params_[2], direct_params_[2]);
+       switch (op) {
++        case RWGPU_DISPLAY_ACQUIRE:
++          status_ = offset || auxiliary || count ? unsigned(RWGPU_INVALID) : acquire_display();
++          break;
++        case RWGPU_DISPLAY_RELEASE:
++          if (offset || auxiliary || count) status_ = RWGPU_INVALID;
++          else { release_display(); status_ = RWGPU_OK; }
++          break;
++        case RWGPU_PRESENT_VRAM:
++          status_ = auxiliary ? unsigned(RWGPU_INVALID) : present_vram(offset, count, params_[3], params_[4]);
++          break;
+         case RWGPU_WRITE: case RWGPU_READ: status_ = staged_transfer(op, offset, params_[2]); break;
+         case RWGPU_DRAW: status_ = draw(op, offset, params_[2], 0); break;
+         case RWGPU_DRAW_VRAM: case RWGPU_DRAW_RAM: case RWGPU_DRAW_ETHER_MASK:
+@@ -628,6 +665,41 @@ class GuestGpuC08 {
+     fence_last_ = fence_preempt_ = preempt_last_ = fence_fault_ = irq_status_ = scheduled_draw_ticket_ = 0;
+   }
+ 
++  unsigned acquire_display() {
++    if (scanout_.owned()) return RWGPU_OK;
++    const auto mode = pc_.video_info();
++    if (!mode.graphics || !C08Scanout::valid_mode(mode.width, mode.height, mode.pitch) ||
++        mode.byte_size != std::uint64_t(mode.pitch) * mode.height) return RWGPU_UNAVAILABLE;
++    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(mode.byte_size));
++    pc_.cpu.memory.read_block(mode.physical_address, pixels.data(), pixels.size());
++    scanout_.acquire(mode.width, mode.height, mode.pitch, std::move(pixels));
++    ++display_acquires_;
++    return RWGPU_OK;
++  }
++
++  void release_display() noexcept {
++    if (scanout_.owned()) ++display_releases_;
++    scanout_.release();
++  }
++
++  unsigned present_vram(std::uint64_t offset, std::uint64_t bytes, unsigned width, unsigned height) {
++    if (!scanout_.owned()) return RWGPU_UNAVAILABLE;
++    if (width != scanout_.width() || height != scanout_.height() ||
++        bytes != std::uint64_t(width) * height * 4 || !GpuVram::valid_range(offset, bytes))
++      return RWGPU_INVALID;
++    // Read and validate the complete source before changing any display byte.
++    transfer_.resize(static_cast<std::size_t>(bytes));
++    const auto result = memory_.read(offset, transfer_.data(), transfer_.size());
++    if (result != GpuVram::Result::Complete) return result_status(result);
++    for (unsigned y = 0; y < height; ++y)
++      scanout_.write(std::uint64_t(y) * scanout_.pitch(), transfer_.data() + std::size_t(y) * width * 4,
++                     std::size_t(width) * 4);
++    ++display_presentations_;
++    display_present_bytes_ += bytes;
++    result_ = bytes;
++    return RWGPU_OK;
++  }
++
+   void send_msi() noexcept {
+     if (msi_enabled_ && msi_ && msi_(msi_address_, msi_data_)) ++msi_messages_;
+   }
+diff --git a/src/c08_scanout.hpp b/src/c08_scanout.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3b4698156753bcd048a3c905707c5645826e74e
+--- /dev/null
++++ b/src/c08_scanout.hpp
+@@ -0,0 +1,105 @@
++#pragma once
++
++#include "c08_gpu_protocol.h"
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <stdexcept>
++#include <utility>
++#include <vector>
++
++namespace reverse_windows {
++
++// A display owned by C08 has its own pixels. BasicDisplay may continue to
++// write the firmware framebuffer; those stores must never overwrite C08.
++// The VM owner thread serializes MMIO, acquisition and capture, as for VBE.
++class C08Scanout {
++ public:
++  struct Bounds { std::uint16_t begin = RWGPU_PAGE_BYTES, end = 0; };
++
++  static bool valid_mode(unsigned width, unsigned height, unsigned pitch) noexcept {
++    return width && height && width <= RWGPU_MAX_WIDTH && height <= RWGPU_MAX_HEIGHT &&
++        pitch >= std::uint64_t(width) * 4 && !(pitch & 3U) &&
++        std::uint64_t(pitch) * height <= RWGPU_SCANOUT_BAR_BYTES;
++  }
++
++  void acquire(unsigned width, unsigned height, unsigned pitch, std::vector<std::uint8_t> pixels) {
++    if (!valid_mode(width, height, pitch) || pixels.size() != std::uint64_t(pitch) * height)
++      throw std::invalid_argument("Invalid C08 scanout mode");
++    // Allocate every fallible piece before publishing new display ownership.
++    std::vector<Bounds> bounds((pixels.size() + RWGPU_PAGE_BYTES - 1) / RWGPU_PAGE_BYTES);
++    std::vector<std::uint32_t> pages;
++    pages.reserve(bounds.size());
++    pixels_ = std::move(pixels);
++    bounds_ = std::move(bounds);
++    pages_ = std::move(pages);
++    width_ = width;
++    height_ = height;
++    pitch_ = pitch;
++    full_ = owned_ = true;
++    ++generation_;
++  }
++
++  void release() noexcept {
++    if (!owned_) return;
++    owned_ = false;
++    full_ = false;
++    width_ = height_ = pitch_ = 0;
++    std::vector<std::uint8_t>().swap(pixels_);
++    std::vector<Bounds>().swap(bounds_);
++    std::vector<std::uint32_t>().swap(pages_);
++    ++generation_;
++  }
++
++  bool owned() const noexcept { return owned_; }
++  unsigned width() const noexcept { return width_; }
++  unsigned height() const noexcept { return height_; }
++  unsigned pitch() const noexcept { return pitch_; }
++  std::size_t bytes() const noexcept { return pixels_.size(); }
++  std::uint64_t generation() const noexcept { return generation_; }
++  bool pending() const noexcept { return owned_ && (full_ || !pages_.empty()); }
++  bool full() const noexcept { return full_; }
++  const std::vector<std::uint32_t>& pages() const noexcept { return pages_; }
++  Bounds bounds(std::uint32_t page) const { return bounds_.at(page); }
++
++  void acknowledge() noexcept {
++    for (const auto page : pages_) bounds_[page] = {};
++    pages_.clear();
++    full_ = false;
++  }
++
++  std::size_t read(std::uint64_t offset, std::uint8_t* out, std::size_t size) const noexcept {
++    if (!owned_ || offset >= pixels_.size()) return 0;
++    const auto bytes = std::min<std::size_t>(size, pixels_.size() - std::size_t(offset));
++    if (bytes) std::memcpy(out, pixels_.data() + offset, bytes);
++    return bytes;
++  }
++
++  std::size_t write(std::uint64_t offset, const std::uint8_t* data, std::size_t size) noexcept {
++    if (!owned_ || offset >= pixels_.size()) return 0;
++    const auto bytes = std::min<std::size_t>(size, pixels_.size() - std::size_t(offset));
++    if (!bytes) return 0;
++    std::memcpy(pixels_.data() + offset, data, bytes);
++    if (!full_) {
++      const auto end = std::size_t(offset) + bytes;
++      for (auto page = std::size_t(offset) / RWGPU_PAGE_BYTES; page <= (end - 1) / RWGPU_PAGE_BYTES; ++page) {
++        auto& bound = bounds_[page];
++        if (!bound.end) pages_.push_back(static_cast<std::uint32_t>(page));
++        const auto start = page * RWGPU_PAGE_BYTES;
++        bound.begin = static_cast<std::uint16_t>(std::min<std::size_t>(bound.begin, std::max<std::size_t>(offset, start) - start));
++        bound.end = static_cast<std::uint16_t>(std::max<std::size_t>(bound.end, std::min<std::size_t>(end - start, RWGPU_PAGE_BYTES)));
++      }
++    }
++    return bytes;
++  }
++
++ private:
++  unsigned width_ = 0, height_ = 0, pitch_ = 0;
++  bool owned_ = false, full_ = false;
++  std::uint64_t generation_ = 0;
++  std::vector<std::uint8_t> pixels_;
++  std::vector<Bounds> bounds_;
++  std::vector<std::uint32_t> pages_;
++};
++
++} // namespace reverse_windows
+diff --git a/src/guest_vbe_fabric.hpp b/src/guest_vbe_fabric.hpp
+index 65337144e25ef625277a6e415bcb9fd0efa58820..9ca63011f71897cbe4ed5f9af33a32e05ae9ea19 100644
+--- a/src/guest_vbe_fabric.hpp
++++ b/src/guest_vbe_fabric.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "pc_machine.hpp"
++#include "c08_scanout.hpp"
+ #include "qssd/graphics_work_state.hpp"
+ #include "trabajo_fisico.hpp"
+ #include <algorithm>
+@@ -21,14 +22,34 @@ class GuestVbeFabric {
+   // The packet is [rectangle count, { x, y, width, height, packed ARGB... } ...].
+   // It remains valid until capture() is called again. A no-change capture
+   // returns an empty packet and does not publish a new graphics revision.
+-  const std::vector<std::uint32_t>& capture(unsigned width, unsigned height) {
+-    const auto info = machine_.video_info();
++  bool pending(const C08Scanout* scanout = nullptr) const noexcept {
++    const auto* source = scanout && scanout->owned() ? scanout : nullptr;
++    return !initialized_ || source != captured_scanout_ ||
++        (source ? source->generation() != captured_generation_ || source->pending()
++                : machine_.cpu.memory.write_watch()->pending());
++  }
++
++  const std::vector<std::uint32_t>& capture(unsigned width, unsigned height, C08Scanout* scanout = nullptr) {
++    scanout_ = scanout && scanout->owned() ? scanout : nullptr;
++    auto info = machine_.video_info();
++    if (scanout_) {
++      info.graphics = true;
++      info.width = scanout_->width();
++      info.height = scanout_->height();
++      info.pitch = scanout_->pitch();
++      info.physical_address = 0; // Reads use C08's owned pixel storage.
++      info.byte_size = scanout_->bytes();
++    }
+     if (!info.graphics || !width || !height || width > info.width || height > info.height)
+       throw std::invalid_argument("Tamaño de presentación VBE inválido.");
+     packet_.clear();
+     const auto& writes = *machine_.cpu.memory.write_watch();
+-    const bool full = !initialized_ || writes.full() || width != width_ || height != height_;
+-    if (!full && !writes.pending()) return packet_;
++    const bool changed_source = scanout_ != captured_scanout_ ||
++        (scanout_ && scanout_->generation() != captured_generation_);
++    const bool source_full = scanout_ ? scanout_->full() : writes.full();
++    const bool source_pending = scanout_ ? scanout_->pending() : writes.pending();
++    const bool full = !initialized_ || changed_source || source_full || width != width_ || height != height_;
++    if (!full && !source_pending) return packet_;
+ 
+     try {
+       width_ = width;
+@@ -53,12 +74,13 @@ class GuestVbeFabric {
+       if (full) pixels_.resize(std::size_t(width) * height);
+       ++stats_.captures;
+       const auto page_count = (info.byte_size + kPageBytes - 1) / kPageBytes;
+-      const auto dirty = full ? page_count : writes.pages().size();
++      const auto dirty = full ? page_count : scanout_ ? scanout_->pages().size() : writes.pages().size();
+       stats_.dirty_pages += dirty;
+       if (full) {
+         scan(info, 0, info.byte_size, true);
+       } else {
+-        scan_pages(info, writes);
++        if (scanout_) scan_pages(info, *scanout_);
++        else scan_pages(info, writes);
+       }
+ 
+       auto plan = gpu_.plan(width, rows_);
+@@ -70,7 +92,10 @@ class GuestVbeFabric {
+       }
+       if (!plan.rectangles.empty()) publish(std::move(plan));
+       initialized_ = true;
+-      machine_.cpu.memory.acknowledge_write_watch();
++      captured_scanout_ = scanout_;
++      captured_generation_ = scanout_ ? scanout_->generation() : 0;
++      if (scanout_) scanout_->acknowledge();
++      else machine_.cpu.memory.acknowledge_write_watch();
+       return packet_;
+     } catch (...) {
+       initialized_ = false;
+@@ -81,8 +106,9 @@ class GuestVbeFabric {
+   void require_full() noexcept { initialized_ = false; }
+ 
+   void write_json(std::ostream& out, bool uefi = false) const {
+-    out << "{\"source\":\"real-guest-VBE\",\"owner\":\"GPU-VIRTUAL-plus-qSSD-StateBus\""
+-        << ",\"framebuffer_protocol\":\"" << (uefi ? "uefi-gop" : "bios-vbe") << '"'
++    out << "{\"source\":\"" << (captured_scanout_ ? "real-guest-C08" : "real-guest-VBE")
++        << "\",\"owner\":\"GPU-VIRTUAL-plus-qSSD-StateBus\""
++        << ",\"framebuffer_protocol\":\"" << (captured_scanout_ ? "c08-scanout" : uefi ? "uefi-gop" : "bios-vbe") << '"'
+         << ",\"captures\":" << stats_.captures << ",\"frames\":" << stats_.frames
+         << ",\"scanout_cache_bytes\":" << pixels_.size() * sizeof(pixels_[0])
+         << ",\"dirty_pages\":" << stats_.dirty_pages << ",\"read_bytes\":" << stats_.read_bytes
+@@ -104,6 +130,9 @@ class GuestVbeFabric {
+   };
+   static constexpr auto kPageBytes = cosmic_pc::MemoryFabric::kPageSize;
+   cosmic_pc::PcMachine& machine_;
++  C08Scanout* scanout_ = nullptr;
++  const C08Scanout* captured_scanout_ = nullptr;
++  std::uint64_t captured_generation_ = 0;
+   xgpu::FramebufferWorkAuthority gpu_;
+   qssd::GraphicsWorkMemory<xgpu::FramebufferWorkPlan> work_{4};
+   Stats stats_;
+@@ -162,7 +191,8 @@ class GuestVbeFabric {
+     return static_cast<unsigned>((std::uint64_t(value) * to + from - 1) / from);
+   }
+ 
+-  void scan_pages(const cosmic_pc::PcVideoInfo& info, const cosmic_pc::MemoryFabric::WriteWatch& writes) {
++  template<class WriteWatch>
++  void scan_pages(const cosmic_pc::PcVideoInfo& info, const WriteWatch& writes) {
+     sorted_pages_ = writes.pages();
+     if (!std::is_sorted(sorted_pages_.begin(), sorted_pages_.end()))
+       std::sort(sorted_pages_.begin(), sorted_pages_.end());
+@@ -199,8 +229,13 @@ class GuestVbeFabric {
+       const auto source_x = sample_columns_[first_x];
+       const auto read_bytes = std::size_t(sample_columns_[last_x - 1] - source_x + 1) * 4;
+       source_.resize(read_bytes);
+-      machine_.cpu.memory.read_block(info.physical_address + offset + source_x * 4,
+-                                     source_.data(), read_bytes);
++      if (scanout_) {
++        if (scanout_->read(offset + source_x * 4, source_.data(), read_bytes) != read_bytes)
++          throw std::runtime_error("C08 scanout read outside display");
++      } else {
++        machine_.cpu.memory.read_block(info.physical_address + offset + source_x * 4,
++                                       source_.data(), read_bytes);
++      }
+       stats_.read_bytes += read_bytes;
+       stats_.examined_pixels += last_x - first_x;
+       auto* output = pixels_.data() + std::size_t(y) * width_;
+diff --git a/src/windows_pnp_probe.hpp b/src/windows_pnp_probe.hpp
+index 5623ebb98a9c2c15067e43b504da9e1dd814aae5..89308758e413f445dc5a3c8efd81fdb1c720b468 100644
+--- a/src/windows_pnp_probe.hpp
++++ b/src/windows_pnp_probe.hpp
+@@ -19,7 +19,7 @@ struct WindowsPnpProbe {
+   std::optional<unsigned> boot_drivers_initialized;
+   std::optional<unsigned> io_init_fail_code;
+   std::optional<bool> root_present;
+-  std::optional<WindowsPnpDevice> nvme, xhci;
++  std::optional<WindowsPnpDevice> nvme, xhci, gpu;
+   unsigned nodes_read = 0;
+   std::uint64_t captured_monotonic_ns = 0, session_steps = 0;
+ };
+@@ -103,8 +103,9 @@ inline WindowsPnpProbe capture_windows_pnp_probe(const cosmic_pc::Cpu& cpu,
+     for (auto& ch : *id) if (ch >= 'a' && ch <= 'z') ch -= 'a'-'A';
+     const bool nvme = *id == "PCI\\VEN_5257&DEV_0001&" || *id == "PCI\\VEN_5257&DEV_0001\\";
+     const bool xhci = *id == "PCI\\VEN_5257&DEV_0002&" || *id == "PCI\\VEN_5257&DEV_0002\\";
+-    if (nvme || xhci) {
+-      auto& device = nvme ? out.nvme : out.xhci;
++    const bool gpu = *id == "PCI\\VEN_1B36&DEV_C083&" || *id == "PCI\\VEN_1B36&DEV_C083\\";
++    if (nvme || xhci || gpu) {
++      auto& device = nvme ? out.nvme : (xhci ? out.xhci : out.gpu);
+       device = WindowsPnpDevice{unsigned(le(node.data()+0x12c,4)),
+                                 unsigned(le(node.data()+0x194,4)),
+                                 unsigned(le(node.data()+0x198,4)),
+@@ -133,7 +134,7 @@ inline void write_windows_pnp_json(std::ostream& out,const WindowsPnpProbe& p) {
+     if (value->service) bugcheck_detail::quoted(out,*value->service); else out << "null";
+     out << '}';
+   };
+-  device("nvme",p.nvme); device("xhci",p.xhci); out << '}';
++  device("nvme",p.nvme); device("xhci",p.xhci); device("gpu",p.gpu); out << '}';
+   out.flags(flags);
+ }
+ 
+diff --git a/tests/prime_display_blit_test.cpp b/tests/prime_display_blit_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6031f279eed3582f17e066d2fe78d6993fb4436
+--- /dev/null
++++ b/tests/prime_display_blit_test.cpp
+@@ -0,0 +1,128 @@
++#include "../guest/windows/prime_display_blit.h"
++#include <algorithm>
++#include <array>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <limits>
++#include <random>
++#include <vector>
++
++namespace {
++void require(bool ok, const char* expression) {
++    if (!ok) { std::cerr << "CHECK failed: " << expression << "\n"; std::abort(); }
++}
++#define CHECK(expression) require(!!(expression), #expression)
++constexpr unsigned width = 13, height = 11, pitch = width * 4 + 12;
++constexpr unsigned source_pitch = width * 4 + 20;
++struct Screen {
++    std::vector<uint8_t> bytes = std::vector<uint8_t>(pitch * height, 0xab);
++    uint64_t writes = 0, write_bytes = 0;
++};
++void output(void* p, uint32_t x, uint32_t y, const uint8_t* data, uint32_t bytes) {
++    auto& screen = *static_cast<Screen*>(p);
++    CHECK(x <= width && y < height && bytes <= (width - x) * 4);
++    std::memcpy(screen.bytes.data() + y * pitch + x * 4, data, bytes);
++    ++screen.writes;
++    screen.write_bytes += bytes;
++}
++void reference_move(std::vector<uint8_t>& pixels, const PrimeDisplayMove& move) {
++    const auto before = pixels;
++    for (int y = move.destination.top; y < move.destination.bottom; ++y)
++        for (int x = move.destination.left; x < move.destination.right; ++x)
++            for (int b = 0; b < 4; ++b)
++                pixels[y * pitch + x * 4 + b] = before[(move.y + y - move.destination.top) * pitch +
++                    (move.x + x - move.destination.left) * 4 + b];
++}
++void reference_dirty(std::vector<uint8_t>& pixels, const std::vector<uint8_t>& source,
++                     const PrimeDisplayRect& rect) {
++    for (int y = rect.top; y < rect.bottom; ++y)
++        for (int x = rect.left; x < rect.right; ++x)
++            for (int b = 0; b < 4; ++b)
++                pixels[y * pitch + x * 4 + b] = source[y * source_pitch + x * 4 + b];
++}
++void check(const std::vector<uint8_t>& shadow, const Screen& screen, const std::vector<uint8_t>& expected) {
++    CHECK(shadow == expected);
++    CHECK(screen.bytes == expected); // Includes canary padding at every row.
++}
++}
++int main() {
++    std::mt19937 rng(0xC083u);
++    std::vector<uint8_t> shadow(pitch * height, 0xab), expected = shadow;
++    std::vector<uint8_t> source(source_pitch * height);
++    for (auto& b : source) b = static_cast<uint8_t>(rng());
++    PrimeDisplaySurface surface{shadow.data(), width, height, pitch, shadow.size()};
++    Screen screen;
++    const PrimeDisplayRect all{0, 0, width, height};
++    CHECK(prime_display_present(&surface, source.data(), source_pitch, source.size(),
++        nullptr, 0, nullptr, 0, 1, output, &screen));
++    reference_dirty(expected, source, all);
++    check(shadow, screen, expected);
++    CHECK(screen.write_bytes == width * height * 4);
++
++    // Horizontal, vertical and diagonal overlap in both directions; unlike
++    // the implementation, the oracle snapshots the entire source per move.
++    const std::array<PrimeDisplayMove, 8> overlap{{
++        {0, 0, {1, 0, 13, 11}}, {1, 0, {0, 0, 12, 11}},
++        {0, 0, {0, 1, 13, 11}}, {0, 1, {0, 0, 13, 10}},
++        {0, 0, {1, 1, 13, 11}}, {1, 1, {0, 0, 12, 10}},
++        {1, 0, {0, 1, 12, 11}}, {0, 1, {1, 0, 13, 10}}
++    }};
++    for (const auto& move : overlap) {
++        CHECK(prime_display_present(&surface, nullptr, 0, 0, &move, 1, nullptr, 0, 0, output, &screen));
++        reference_move(expected, move);
++        check(shadow, screen, expected);
++    }
++    // Sequential moves can depend on preceding moves; dirty pixels win last.
++    for (unsigned iteration = 0; iteration != 1200; ++iteration) {
++        for (auto& b : source) b = static_cast<uint8_t>(rng());
++        std::vector<PrimeDisplayMove> moves(1 + rng() % 8);
++        std::vector<PrimeDisplayRect> dirty(1 + rng() % 8);
++        for (auto& m : moves) {
++            const int w = 1 + rng() % width, h = 1 + rng() % height;
++            m.x = rng() % (width - w + 1); m.y = rng() % (height - h + 1);
++            const int x = rng() % (width - w + 1), y = rng() % (height - h + 1);
++            m.destination = {x, y, x + w, y + h};
++            reference_move(expected, m);
++        }
++        for (auto& r : dirty) {
++            const int x = rng() % width, y = rng() % height;
++            r = {x, y, x + 1 + static_cast<int>(rng() % (width - x)),
++                         y + 1 + static_cast<int>(rng() % (height - y))};
++            reference_dirty(expected, source, r);
++        }
++        CHECK(prime_display_present(&surface, source.data(), source_pitch, source.size(),
++            moves.data(), moves.size(), dirty.data(), dirty.size(), 0, output, &screen));
++        check(shadow, screen, expected);
++    }
++    // Entire call must reject before applying the first valid move or dirty.
++    const auto before = shadow;
++    const auto writes_before = screen.writes;
++    const std::array<PrimeDisplayRect, 6> bad{{{-1,0,1,1},{0,-1,1,1},{2,0,1,1},
++        {0,2,1,1},{0,0,width+1,1},{0,0,1,height+1}}};
++    for (const auto& r : bad) {
++        const PrimeDisplayRect rects[] = {{0,0,2,2}, r};
++        CHECK(!prime_display_present(&surface, source.data(), source_pitch, source.size(),
++            overlap.data(), 1, rects, 2, 0, output, &screen));
++        CHECK(shadow == before && screen.writes == writes_before);
++    }
++    PrimeDisplayMove invalid[] = {{0,0,{0,0,2,2}}, {INT32_MAX,0,{0,0,2,2}}};
++    CHECK(!prime_display_present(&surface, source.data(), source_pitch, source.size(), invalid, 2,
++        &all, 1, 0, output, &screen));
++    CHECK(shadow == before && screen.writes == writes_before);
++    CHECK(!prime_display_present(&surface, source.data(), source_pitch, source.size()-1,
++        nullptr, 0, &all, 1, 0, output, &screen));
++    CHECK(!prime_display_present(&surface, source.data(), width * 4 - 1, source.size(),
++        nullptr, 0, &all, 1, 0, output, &screen));
++    CHECK(!prime_display_present(&surface, nullptr, source_pitch, source.size(),
++        nullptr, 0, nullptr, 0, 1, output, &screen));
++    PrimeDisplaySurface huge{shadow.data(), UINT32_MAX, height, pitch, shadow.size()};
++    CHECK(!prime_display_surface_valid(&huge));
++    huge = surface; huge.bytes = shadow.size() - 1;
++    CHECK(!prime_display_surface_valid(&huge));
++    const PrimeDisplayRect empty{0,0,0,0};
++    CHECK(prime_display_present(&surface, source.data(), source_pitch, source.size(),
++        nullptr, 0, &empty, 1, 0, output, &screen));
++    CHECK(shadow == before && screen.writes == writes_before);
++    std::cout << "PRIME_DISPLAY_BLIT_PASS full_frame=1 overlap_directions=8 random_frames=1200 bounds_atomic=1 padding=1\n";
++}
+diff --git a/tests/prime_gpu_display_test.cpp b/tests/prime_gpu_display_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1ea9a4ac572151bca7e3fa4919ae7728d597561
+--- /dev/null
++++ b/tests/prime_gpu_display_test.cpp
+@@ -0,0 +1,158 @@
++#include "c06_motherboard.hpp"
++#include "guest_vbe_fabric.hpp"
++#include <chrono>
++#include <filesystem>
++#include <iostream>
++#include <random>
++#include <sstream>
++#include <stdexcept>
++#include <vector>
++
++namespace {
++using cosmic_pc::PcMachine;
++using reverse_windows::GuestVbeFabric;
++using reverse_windows::PcMotherboardC06;
++constexpr unsigned width = 640, height = 480, bytes = width * height * 4;
++void check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
++
++void apply(const std::vector<std::uint32_t>& packet, std::vector<std::uint32_t>& output) {
++  if (packet.empty()) return;
++  std::size_t at = 1;
++  for (unsigned n = 0; n < packet[0]; ++n) {
++    check(at + 4 <= packet.size(), "truncated packet header");
++    const auto x = packet[at++], y = packet[at++], w = packet[at++], h = packet[at++];
++    check(w && h && x < width && y < height && w <= width - x && h <= height - y,
++          "packet outside display");
++    check(std::size_t(w) * h <= packet.size() - at, "truncated packet pixels");
++    for (unsigned row = 0; row < h; ++row) {
++      std::copy_n(packet.data() + at, w, output.data() + (y + row) * width + x);
++      at += w;
++    }
++  }
++  check(at == packet.size(), "trailing packet data");
++}
++
++void verify(const std::filesystem::path& path) {
++  PcMachine pc(PcMachine::high_ram_address_space(64ULL << 30, true), 64U << 20);
++  pc.boot_graphics_demo(width, height);
++  pc.enable_boot_acceleration();
++  PcMotherboardC06 board(pc, nullptr, {}, 0, path);
++  for (unsigned i = 0; i < 32 && !pc.cpu.halted && !pc.cpu.fault; ++i) pc.run(50000);
++  check(!pc.cpu.fault && pc.cpu.halted && pc.video_info().width == width, "x86 VBE fixture failed");
++  auto* gpu = board.attached_gpu();
++  check(gpu, "C08 absent");
++  auto& cpu = pc.cpu;
++  const auto config = [&](unsigned value) {
++    check(cpu.out_hook(0xcf8, 4, 0x80000000U | (3U << 11) | 4), "PCI select");
++    check(cpu.out_hook(0xcfc, 4, value), "PCI command");
++  };
++  config(6);
++  const auto reg = [&](unsigned offset) { return cpu.read32(RWGPU_BAR_DEFAULT + offset); };
++  const auto put = [&](unsigned offset, unsigned value) { cpu.write32(RWGPU_BAR_DEFAULT + offset, value); };
++  const auto command = [&](unsigned op, std::uint64_t source = 0, std::uint64_t destination = 0,
++                           std::uint64_t count = 0) {
++    put(RWGPU_REG_OFFSET_LO, std::uint32_t(source));
++    put(RWGPU_REG_OFFSET_HI, std::uint32_t(source >> 32));
++    put(RWGPU_REG_AUX_LO, std::uint32_t(destination));
++    put(RWGPU_REG_AUX_HI, std::uint32_t(destination >> 32));
++    put(RWGPU_REG_LENGTH, std::uint32_t(count));
++    put(RWGPU_REG_LENGTH_HI, std::uint32_t(count >> 32));
++    auto ticket = reg(RWGPU_REG_COMPLETED) + 1;
++    if (!ticket) ticket = 1;
++    put(RWGPU_REG_TICKET, ticket);
++    put(RWGPU_REG_DOORBELL, op);
++    check(reg(RWGPU_REG_COMPLETED) == ticket, "command did not complete");
++    return reg(RWGPU_REG_STATUS);
++  };
++  check((reg(RWGPU_REG_CAPS) & RWGPU_CAP_SCANOUT) && reg(RWGPU_REG_MODE_PITCH) == width * 4 &&
++        reg(RWGPU_REG_SCANOUT_FORMAT) == RWGPU_SCANOUT_BGRX8888, "scanout capability/mode");
++  put(RWGPU_REG_WIDTH, width); put(RWGPU_REG_HEIGHT, height);
++  check(command(RWGPU_PRESENT_VRAM, 0, 0, bytes) == RWGPU_UNAVAILABLE, "present without owner");
++  check(command(RWGPU_DISPLAY_ACQUIRE, 1) == RWGPU_INVALID && !gpu->active_scanout(), "invalid acquire changes owner");
++  GuestVbeFabric fabric(pc);
++  std::vector<std::uint32_t> output(width * height), boot(width * height);
++  apply(fabric.capture(width, height), boot);
++  check(command(RWGPU_DISPLAY_ACQUIRE) == RWGPU_OK && gpu->active_scanout(), "acquire failed");
++  apply(fabric.capture(width, height, gpu->active_scanout()), output);
++  check(output == boot, "acquisition did not preserve the current GOP picture");
++  check(command(RWGPU_DISPLAY_ACQUIRE) == RWGPU_OK && !fabric.pending(gpu->active_scanout()), "idempotent acquire");
++
++  const auto boot_pixel = cpu.read32(pc.video_info().physical_address);
++  cpu.write32(RWGPU_SCANOUT_BAR_DEFAULT, 0x00123456);
++  check(cpu.read32(pc.video_info().physical_address) == boot_pixel, "C08 overwrote GOP");
++  check(cpu.read32(RWGPU_SCANOUT_BAR_DEFAULT) == 0x00123456, "C08 BAR readback");
++  apply(fabric.capture(width, height, gpu->active_scanout()), output);
++  check(output[0] == 0xff123456, "MMIO pixel did not reach capture");
++  cpu.write32(pc.video_info().physical_address, 0x00654321);
++  check(cpu.read32(RWGPU_SCANOUT_BAR_DEFAULT) == 0x00123456 && !fabric.pending(gpu->active_scanout()),
++        "BasicDisplay stores contaminated or dirtied the C08 display");
++
++  // Every byte lane, page crossing and arbitrary alpha must match a full-frame oracle.
++  std::vector<std::uint8_t> oracle(bytes);
++  check(gpu->active_scanout()->read(0, oracle.data(), oracle.size()) == bytes, "snapshot C08");
++  std::mt19937 random(0xc083);
++  for (unsigned iteration = 0; iteration < 500; ++iteration) {
++    const auto offset = random() % bytes;
++    const auto value = std::uint8_t(random());
++    cpu.write8(RWGPU_SCANOUT_BAR_DEFAULT + offset, value);
++    oracle[offset] = value;
++    if (iteration % 25 == 0) apply(fabric.capture(width, height, gpu->active_scanout()), output);
++  }
++  apply(fabric.capture(width, height, gpu->active_scanout()), output);
++  for (unsigned i = 0; i < output.size(); ++i) {
++    const auto* p = oracle.data() + 4 * i;
++    check(output[i] == (0xff000000U | (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[1]) << 8) | p[0]),
++          "dirty capture differs from full-frame oracle");
++  }
++  cpu.write32(RWGPU_SCANOUT_BAR_DEFAULT + bytes, 0);
++  check(!fabric.pending(gpu->active_scanout()) && cpu.read32(RWGPU_SCANOUT_BAR_DEFAULT + bytes) == UINT32_MAX,
++        "invisible BAR tail changed the display");
++
++  // A resource can move from guest RAM through sparse VRAM to the visible C08 output.
++  constexpr std::uint64_t vram = UINT64_C(0x1900000000), source = 0x200000;
++  for (unsigned i = 0; i < bytes; ++i) oracle[i] = std::uint8_t((i * 13) ^ (i >> 11));
++  cpu.memory.write_block(source, oracle.data(), oracle.size());
++  check(command(RWGPU_UPLOAD, source, vram, bytes) == RWGPU_OK, "upload failed");
++  check(command(RWGPU_PRESENT_VRAM, vram, 1, bytes) == RWGPU_INVALID, "present reserved field accepted");
++  check(command(RWGPU_PRESENT_VRAM, RWGPU_LOGICAL_BYTES - bytes + 1, 0, bytes) == RWGPU_INVALID,
++        "out-of-range VRAM present accepted");
++  check(!fabric.pending(gpu->active_scanout()), "invalid present modified image");
++  put(RWGPU_REG_WIDTH, width + 1);
++  check(command(RWGPU_PRESENT_VRAM, vram, 0, bytes) == RWGPU_INVALID, "mismatching display mode accepted");
++  put(RWGPU_REG_WIDTH, width);
++  check(command(RWGPU_PRESENT_VRAM, vram, 0, bytes) == RWGPU_OK && reg(RWGPU_REG_RESULT_LO) == bytes,
++        "VRAM presentation failed");
++  apply(fabric.capture(width, height, gpu->active_scanout()), output);
++  for (unsigned i = 0; i < output.size(); ++i) {
++    const auto* p = oracle.data() + 4 * i;
++    check(output[i] == (0xff000000U | (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[1]) << 8) | p[0]),
++          "VRAM presentation pixel mismatch");
++  }
++  check(command(RWGPU_DISPLAY_RELEASE, 0, 0, 1) == RWGPU_INVALID && gpu->active_scanout(), "invalid release");
++  check(command(RWGPU_DISPLAY_RELEASE) == RWGPU_OK && !gpu->active_scanout() && fabric.pending(), "release failed");
++  apply(fabric.capture(width, height), output);
++  check(output[0] == 0xff654321, "release did not restore the current firmware framebuffer");
++  check(command(RWGPU_DISPLAY_ACQUIRE) == RWGPU_OK, "reacquire failed");
++  apply(fabric.capture(width, height, gpu->active_scanout()), output);
++  config(0);
++  check(!gpu->active_scanout() && fabric.pending(), "PCI memory disable retained display ownership");
++  apply(fabric.capture(width, height), output);
++  std::ostringstream stats; gpu->write_json(stats);
++  check(stats.str().find("\"vram_presentations\":1") != std::string::npos, "presentation evidence missing");
++  std::cout << "PRIME_GPU_DISPLAY_PASS acquire=2 release=2 independent_gop=1 dirty_oracle=1 vram_present=1\n";
++}
++}
++
++int main() {
++  const auto path = std::filesystem::temp_directory_path() /
++      ("prime-display-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".rqvd");
++  try {
++    verify(path);
++    std::filesystem::remove(path);
++    return 0;
++  } catch (const std::exception& error) {
++    std::filesystem::remove(path);
++    std::cerr << "PRIME_GPU_DISPLAY_FAIL " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/tests/prime_vertex_assembly_test.cpp b/tests/prime_vertex_assembly_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d8701bcce6c902c425d5e817657c57879f78354
+--- /dev/null
++++ b/tests/prime_vertex_assembly_test.cpp
+@@ -0,0 +1,148 @@
++#include "../guest/windows/prime_vertex_assembly.h"
++#include <algorithm>
++#include <cstdio>
++#include <stdexcept>
++
++namespace {
++using prime_ia::Buffer;
++using prime_ia::Draw;
++using prime_ia::Element;
++using prime_ia::Result;
++
++const std::array<RwGpuVertex, 6> geometry{{
++    {-1.f, -1.f, .5f, 1.f, 0x800000ff}, {1.f, -1.f, .5f, 1.f, 0x8000ff00},
++    {0.f, 1.f, .5f, 1.f, 0x80ff0000}, {-.5f, -.5f, .25f, 1.f, 0x400000ff},
++    {.5f, -.5f, .25f, 1.f, 0x4000ff00}, {0.f, .5f, .25f, 1.f, 0x40ff0000}}};
++
++void require(bool condition, const char* message) {
++    if (!condition) throw std::runtime_error(message);
++}
++
++template<class Container>
++Buffer bytes(const Container& values, std::uint32_t offset = 0, std::uint32_t stride = 0) {
++    return {reinterpret_cast<const std::uint8_t*>(values.data()), values.size() * sizeof(values[0]), offset, stride};
++}
++
++bool same(const std::vector<RwGpuVertex>& a, const std::vector<RwGpuVertex>& b) {
++    return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0);
++}
++
++void exercise() {
++    std::array<Buffer, prime_ia::slot_count> buffers{};
++    buffers[0] = bytes(geometry, 0, sizeof(RwGpuVertex));
++    const Element position{0, 0, false, 0}, color{0, 16, false, 0};
++    std::vector<RwGpuVertex> output;
++    const std::vector<RwGpuVertex> full(geometry.begin(), geometry.end());
++    const auto append = [&](const Draw& draw, const Buffer& indices = {}) {
++        return prime_ia::append(output, buffers, position, color, indices, draw);
++    };
++    require(append({3, 1, 0}) == Result::complete && append({3, 1, 3}) == Result::complete && same(output, full),
++            "non-indexed draws must preserve order across batching");
++
++    output.clear();
++    const std::array<std::uint16_t, 8> r16{{55, 66, 2, 0, 1, 5, 3, 4}};
++    require(append({6, 1, 1, 0, 0, 2}, bytes(r16, 2)) == Result::complete &&
++            same(output, {geometry[2], geometry[0], geometry[1], geometry[5], geometry[3], geometry[4]}),
++            "R16 index offset and first-index must both apply");
++
++    output.clear();
++    const std::array<std::uint32_t, 4> r32{{0, 4, 5, 6}};
++    require(append({3, 1, 0, -4, 0, 4}, bytes(r32, 4)) == Result::complete &&
++            same(output, {geometry[0], geometry[1], geometry[2]}), "signed negative base vertex");
++    output.clear();
++    require(append({3, 2, 3}) == Result::complete &&
++            same(output, {geometry[3], geometry[4], geometry[5], geometry[3], geometry[4], geometry[5]}),
++            "instanced vertices must restart for each instance");
++    output.clear();
++    require(append({3, 2, 1, -1, 0, 2}, bytes(std::array<std::uint16_t, 4>{{99, 3, 1, 2}})) == Result::complete &&
++            same(output, {geometry[2], geometry[0], geometry[1], geometry[2], geometry[0], geometry[1]}),
++            "indexed instances must restart index traversal");
++
++    // Position and color can come from independent slots and strides. The
++    // expected sequence intentionally distinguishes start + floor(i/rate)
++    // from floor((start + i)/rate), a common base-instance implementation bug.
++    const std::array<std::uint32_t, 5> colors{{0, 0x11223344, 0xaabbccdd, 0x98765432, 0xffffffff}};
++    buffers[7] = bytes(colors, 0, 4);
++    const Element instanced_color{7, 0, true, 2};
++    output.clear();
++    require(prime_ia::append(output, buffers, position, instanced_color, {}, {3, 3, 0, 0, 1}) == Result::complete,
++            "split per-instance color stream");
++    std::vector<RwGpuVertex> instanced;
++    for (auto rgba : {colors[1], colors[1], colors[2]}) {
++        for (std::size_t i = 0; i < 3; ++i) {
++            auto v = geometry[i];
++            v.rgba = rgba;
++            instanced.push_back(v);
++        }
++    }
++    require(same(output, instanced), "instance step two with nonzero first instance");
++    output.clear();
++    require(prime_ia::append(output, buffers, position, Element{7, 0, true, 0}, {}, {3, 2, 0, 0, 2}) == Result::complete,
++            "zero step rate must be supported");
++    require(output.size() == 6 && std::all_of(output.begin(), output.end(), [&](auto v) { return v.rgba == colors[2]; }),
++            "zero instance step must hold StartInstanceLocation");
++
++    const std::array<float, 4> constant_position{{.25f, -.5f, .75f, 1.f}};
++    buffers[3] = bytes(constant_position);
++    output.clear();
++    require(prime_ia::append(output, buffers, Element{3, 0, false, 0}, color, {}, {3, 1, 3}) == Result::complete &&
++            std::all_of(output.begin(), output.end(), [](auto v) { return v.x == .25f && v.y == -.5f && v.z == .75f && v.w == 1.f; }),
++            "zero vertex stride reuses constant position");
++
++    output = full;
++    const auto reject = [&](Result expected, const Draw& draw, const Buffer& indices = {}) {
++        require(append(draw, indices) == expected, "unexpected rejection code");
++        require(same(output, full), "rejected draw appended a partial prefix");
++    };
++    const std::array<std::uint16_t, 3> bad_index{{0, 1, 6}};
++    reject(Result::invalid_range, {3, 1, 0, 0, 0, 2}, bytes(bad_index));
++    reject(Result::invalid_range, {3, 1, 0, -1, 0, 2}, bytes(bad_index));
++    reject(Result::invalid_range, {3, 1, 0, 0, 0, 2}, bytes(bad_index, 1));
++    reject(Result::invalid_range, {3, 1, 1, 0, 0, 2}, bytes(bad_index));
++    reject(Result::invalid_range, {3, 1, UINT32_MAX, 0, 0, 2}, bytes(bad_index));
++    reject(Result::invalid_range, {3, 1, UINT32_MAX});
++    const std::array<std::uint32_t, 3> overflowing_indices{{0, 1, UINT32_MAX}};
++    reject(Result::invalid_range, {3, 1, 0, 1, 0, 4}, bytes(overflowing_indices));
++    reject(Result::too_large, {3, UINT32_MAX});
++    reject(Result::unsupported, {4, 1});
++    reject(Result::unsupported, {3, 1, 0, 0, 0, 1});
++    require(append({0, UINT32_MAX, UINT32_MAX}) == Result::complete && same(output, full), "zero vertices no-op");
++    require(append({UINT32_MAX, 0, UINT32_MAX}) == Result::complete && same(output, full), "zero instances no-op");
++    require(prime_ia::append(output, buffers, position, Element{7, 0, true, 1}, {}, {3, 3, 0, 0, 3}) == Result::invalid_range &&
++            same(output, full), "invalid final instance must not append earlier instances");
++
++    // A mathematically overflowing instance record is rejected even if a
++    // constant stride would otherwise keep its byte fetch inside the buffer.
++    buffers[7].stride = 0;
++    require(prime_ia::append(output, buffers, position, Element{7, 0, true, 1}, {}, {3, 2, 0, 0, UINT32_MAX}) ==
++            Result::invalid_range && same(output, full), "instance overflow");
++    buffers[0].stride = UINT32_MAX;
++    reject(Result::invalid_range, {3, 1, 1});
++    buffers[0] = bytes(geometry, UINT32_MAX, sizeof(RwGpuVertex));
++    reject(Result::invalid_range, {3, 1});
++    buffers[0] = bytes(geometry, 0, sizeof(RwGpuVertex));
++    require(prime_ia::append(output, buffers, Element{0, UINT32_MAX, false, 0}, color, {}, {3, 1}) ==
++            Result::invalid_range && same(output, full), "attribute offset overflow");
++    require(prime_ia::append(output, buffers, position, Element{0, 16, true, 1}, {}, {3, 1}) ==
++            Result::unsupported && same(output, full), "inconsistent slot classifications");
++    require(prime_ia::append(output, buffers, Element{32, 0, false, 0}, color, {}, {3, 1}) ==
++            Result::unsupported && same(output, full), "slot bounds");
++
++    output.clear();
++    require(append({3, RWGPU_MAX_VERTICES / 3}) == Result::complete && output.size() == RWGPU_MAX_VERTICES,
++            "exact C08 output bound");
++    const auto filled = output;
++    require(append({3, 1}) == Result::too_large && same(output, filled), "existing batch participates in output bound");
++}
++}
++
++int main() {
++    try {
++        exercise();
++        std::puts("PRIME_VERTEX_ASSEMBLY_PASS indexed=16,32 instances=step0,1,2 atomic_rejection=1");
++        return 0;
++    } catch (const std::exception& error) {
++        std::fprintf(stderr, "%s\n", error.what());
++        return 1;
++    }
++}
+diff --git a/tests/windows_boot_wait_probe_test.cpp b/tests/windows_boot_wait_probe_test.cpp
+index 215069a809c6dc7442af0e3ba3054f47de0960df..efbd6749ef7c98b56f0d26183f65027bc321c141 100644
+--- a/tests/windows_boot_wait_probe_test.cpp
++++ b/tests/windows_boot_wait_probe_test.cpp
+@@ -199,7 +199,7 @@ void guards_and_partial_results() {
+ constexpr std::uint32_t pnp_root_rva=0xc44c38, boot_drivers_rva=0xc44c59,
+     io_init_fail_rva=0xc46fa8;
+ constexpr std::uint64_t tree_root=0xffff800001100000ULL, bus=tree_root+0x1000,
+-    nvme_node=bus+0x1000, xhci_node=nvme_node+0x1000;
++    nvme_node=bus+0x1000, xhci_node=nvme_node+0x1000, gpu_node=xhci_node+0x1000;
+ 
+ void guest_string(Fixture& f,std::uint64_t descriptor,std::uint64_t buffer,
+                   std::u16string_view text) {
+@@ -234,16 +234,19 @@ void pnp_state_and_guards() {
+   auto p=probe();
+   require(std::string(p.status)=="root_not_created"&&p.root_present==false&&
+           p.boot_drivers_initialized==0&&!p.io_init_fail_code&&p.nodes_read==0&&
+-          !p.nvme&&!p.xhci,"A verified zero root is distinct from unavailable data");
++          !p.nvme&&!p.xhci&&!p.gpu,"A verified zero root is distinct from unavailable data");
+ 
+   pnp_node(f,tree_root,uR"(HTREE\ROOT\0)",u"");
+   pnp_node(f,bus,uR"(ACPI\PNP0A08\0)",u"pci");
+   pnp_node(f,nvme_node,uR"(PCI\VEN_5257&DEV_0001&SUBSYS_00015257\1)",u"stornvme");
+   pnp_node(f,xhci_node,uR"(PCI\VEN_5257&DEV_0002&SUBSYS_00025257\2)",u"USBXHCI",
+            0x302,0x0a,0xc0000001U);
++  pnp_node(f,gpu_node,uR"(PCI\VEN_1B36&DEV_C083&SUBSYS_00001B36\3)",u"ReversePrimeRender",
++           0x302,0x1c,0xc0000490U);
+   f.scalar(tree_root+8,bus,8);f.scalar(bus+0x10,tree_root,8);
+   f.scalar(bus+8,nvme_node,8);f.scalar(nvme_node+0x10,bus,8);
+   f.scalar(nvme_node,xhci_node,8);f.scalar(xhci_node+0x10,bus,8);
++  f.scalar(xhci_node,gpu_node,8);f.scalar(gpu_node+0x10,bus,8);
+   f.scalar(f.base+boot_drivers_rva,1,1);
+   f.scalar(f.base+io_init_fail_rva,0,4);
+   f.scalar(f.base+pnp_root_rva,tree_root,8);
+@@ -253,16 +256,20 @@ void pnp_state_and_guards() {
+   const auto rip=f.cpu.eip,retired=f.cpu.instructions,walks=f.cpu.page_walks;
+   p=probe();
+   require(std::string(p.status)=="complete"&&p.root_present==true&&
+-          p.boot_drivers_initialized==1&&p.io_init_fail_code==0&&p.nodes_read==4&&p.nvme&&p.xhci,
+-          "Follow both child and sibling pointers to find both PCI devices");
++          p.boot_drivers_initialized==1&&p.io_init_fail_code==0&&p.nodes_read==5&&p.nvme&&p.xhci&&p.gpu,
++          "Follow both child and sibling pointers to find all three PCI devices");
+   require(p.nvme->state==0x308&&p.nvme->problem==0&&p.nvme->problem_status==0&&
+           p.nvme->service=="stornvme","Exact NVMe driver name and started state");
+   require(p.xhci->state==0x302&&p.xhci->problem==0x0a&&p.xhci->problem_status==0xc0000001U&&
+           p.xhci->service=="USBXHCI","Preserve the xHCI PnP problem and NTSTATUS separately");
++  require(p.gpu->state==0x302&&p.gpu->problem==0x1c&&p.gpu->problem_status==0xc0000490U&&
++          p.gpu->service=="ReversePrimeRender","Capture the exact C08 GPU service, problem and NTSTATUS");
+   std::ostringstream json;
+   json<<std::hex;
+   write_windows_pnp_json(json,p);
+   require(json.str().find("\"problem_status\":3221225473")!=std::string::npos&&
++          json.str().find("\"gpu\":{\"state\":770,\"problem\":28,\"problem_status\":3221226640,"
++                          "\"service\":\"ReversePrimeRender\"}")!=std::string::npos&&
+           (json.flags()&std::ios::basefield)==std::ios::hex,
+           "PnP JSON emits decimal NTSTATUS independently of caller stream formatting");
+   require(f.contents()==before&&!f.cpu.memory.write_watch()->pending()&&f.cpu.regs==regs&&
+@@ -270,7 +277,7 @@ void pnp_state_and_guards() {
+           "Walking the guest PnP tree preserves registers, RAM, PTE A/D bits and MMU counters");
+   auto invalid=f.identity;invalid.identity_verified=false;
+   p=capture_windows_pnp_probe(f.cpu,invalid,true);
+-  require(!p.root_present&&!p.boot_drivers_initialized&&!p.nvme&&!p.xhci&&!p.nodes_read,
++  require(!p.root_present&&!p.boot_drivers_initialized&&!p.nvme&&!p.xhci&&!p.gpu&&!p.nodes_read,
+           "An unverified kernel must not expose PDB-relative PnP values");
+   f.cpu.cr3+=0x1000;p=probe();f.cpu.cr3-=0x1000;
+   require(std::string(p.status)=="paging_changed"&&!p.root_present&&!p.io_init_fail_code&&
+@@ -281,17 +288,63 @@ void pnp_state_and_guards() {
+   f.scalar(f.base+pnp_root_rva,nvme_node,8);
+   f.scalar(nvme_node,0,8);f.scalar(nvme_node+0x28,3,2);
+   p=probe();
+-  require(std::string(p.status)=="instance_unreadable"&&!p.nvme&&!p.xhci,"A malformed UTF-16 length cannot identify either controller");
++  require(std::string(p.status)=="instance_unreadable"&&!p.nvme&&!p.xhci&&!p.gpu,"A malformed UTF-16 length cannot identify any controller");
+   pnp_node(f,nvme_node,uR"(PCI\VEN_5257&DEV_00010\1)",u"stornvme");
+   f.scalar(nvme_node+8,nvme_node,8);
+   p=probe();
+-  require(std::string(p.status)=="invalid_tree"&&!p.nvme&&!p.xhci&&p.nodes_read<=2,"Bound a corrupt cycle and reject a near-match PCI ID");
++  require(std::string(p.status)=="invalid_tree"&&!p.nvme&&!p.xhci&&!p.gpu&&p.nodes_read<=2,"Bound a corrupt cycle and reject a near-match PCI ID");
++}
++
++void pnp_gpu_identity_boundaries() {
++  Fixture f;
++  f.scalar(f.base+boot_drivers_rva,1,1);
++  f.scalar(f.base+io_init_fail_rva,0,4);
++  f.scalar(f.base+pnp_root_rva,gpu_node,8);
++  auto probe=[&]{return capture_windows_pnp_probe(f.cpu,f.identity,true);};
++
++  // A four-digit device ID must end in '&' (more hardware IDs) or '\\'
++  // (instance path). Truncation must never admit a longer device/vendor ID.
++  for(const auto path : {uR"(PCI\VEN_1B36&DEV_C0830\3)",
++                        uR"(PCI\VEN_1B360&DEV_C083\3)",
++                        uR"(PCI\VEN_1B36&DEV_C084\3)",
++                        uR"(PCI\VEN_1B37&DEV_C083\3)",
++                        uR"(PCI\VEN_1B36&DEV_C083)",
++                        uR"(PCI\VEN_1B36&DEV_C083?3)"}) {
++    pnp_node(f,gpu_node,path,u"ReversePrimeRender");
++    const auto p=probe();
++    require(std::string(p.status)=="complete"&&p.nodes_read==1&&!p.gpu&&!p.nvme&&!p.xhci,
++            "A near-match PCI vendor/device prefix cannot identify the C08 GPU");
++    std::ostringstream json;write_windows_pnp_json(json,p);
++    require(json.str().find("\"gpu\":null")!=std::string::npos,
++            "A complete tree without C08 reports GPU absence instead of a started zero state");
++  }
++
++  pnp_node(f,gpu_node,uR"(pci\ven_1b36&dev_c083\3)",u"ReversePrimeRender");
++  auto p=probe();
++  require(std::string(p.status)=="complete"&&p.gpu&&p.gpu->state==0x308&&
++          p.gpu->problem==0&&p.gpu->problem_status==0&&p.gpu->service=="ReversePrimeRender",
++          "Case-insensitive PCI identity and an instance delimiter capture a started GPU");
++
++  pnp_node(f,gpu_node,uR"(PCI\VEN_1B36&DEV_C083&REV_01\3)",u"",0x302,0x1c);
++  p=probe();
++  require(p.gpu&&p.gpu->problem==0x1c&&p.gpu->service=="",
++          "A present GPU without a service remains distinct from an absent device");
++  std::ostringstream json;write_windows_pnp_json(json,p);
++  require(json.str().find("\"service\":\"\"")!=std::string::npos,
++          "A successfully read empty service name is represented as an empty string");
++  // An inaccessible service descriptor does not discard the readable device.
++  f.scalar(gpu_node+0x38,3,2);p=probe();
++  require(p.gpu&&p.gpu->problem==0x1c&&!p.gpu->service,
++          "Unreadable GPU service preserves its PnP state and problem code");
++  f.scalar(gpu_node+0x28,3,2);p=probe();
++  require(std::string(p.status)=="instance_unreadable"&&!p.gpu,
++          "An unreadable GPU instance ID is not reported as a matched device");
+ }
+ 
+ }  // namespace
+ 
+ int main() try {
+-  bounded_readonly_probe();guards_and_partial_results();pnp_state_and_guards();
++  bounded_readonly_probe();guards_and_partial_results();pnp_state_and_guards();pnp_gpu_identity_boundaries();
+   std::cout<<"windows boot wait probe: "<<checks<<" checks passed\n";
+   return 0;
+ } catch(const std::exception& error) {

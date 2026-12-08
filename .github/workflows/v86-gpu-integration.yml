@@ -1,0 +1,318 @@
+name: REVERSE Windows v86 GPU integration
+
+on:
+  push:
+    branches: [feat/gpu-windows-v86-20261208]
+    paths:
+      - 'integration/**'
+      - 'v82-reloj-source.parts/**'
+      - '.github/workflows/v86-gpu-integration.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prime-v86-gpu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows x64 drivers and signatures
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Preserve exact source bytes on Windows
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: NuGet/setup-nuget@v2
+      - name: Restore verified v82 sources and the v86 integration
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $logs = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/gpu-v86-windows-logs" -Force
+          python integration/restore-gpu-v86.py --source-root "$env:RUNNER_TEMP/reverse-v86" 2>&1 |
+            Tee-Object -FilePath "$logs/restore.log"
+          if ($LASTEXITCODE -ne 0) { throw 'Source restoration failed' }
+          Copy-Item integration/gpu-v86-manifest.json "$logs/integration-manifest.json"
+      - name: Compile, test and sign all three alternative driver packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $logs = "$env:RUNNER_TEMP/gpu-v86-windows-logs"
+          $prime = "$env:RUNNER_TEMP/reverse-v86/Fuentes/Prime"
+          $out = (New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/gpu-v86-windows" -Force).FullName
+          Start-Transcript -Path "$logs/build-and-sign.log"
+          try {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if (!$vs) { throw 'Visual Studio x64 toolchain unavailable' }
+            & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+            # All generated binaries, catalogs, NuGet packages and compiler outputs stay outside the source tree.
+            Set-Location $out
+            & "$prime/guest/windows/build.ps1" -OutDir $out -TestSignDrivers
+            if ($LASTEXITCODE -ne 0) { throw "Windows build exited with $LASTEXITCODE" }
+            if (git -C $prime status --porcelain --untracked-files=normal) { throw 'Windows build changed its source checkout' }
+            foreach ($pair in @(@('Render','wddm-package'), @('Display','display-package'), @('Transport','wdm-package'))) {
+              $manifest = Get-Content "$out/$($pair[1])/PrimeGpu-Package.json" -Raw | ConvertFrom-Json
+              if ($manifest.profile -ne $pair[0] -or !$manifest.test_signed) { throw 'Incorrect package manifest' }
+              Copy-Item "$out/$($pair[1])/PrimeGpu-Package.json" "$logs/$($pair[0])-package.json"
+            }
+          } finally {
+            Stop-Transcript
+          }
+      - name: Reject unrelated host adapters in the WDDM probes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = "$env:RUNNER_TEMP/gpu-v86-windows"
+          $logs = "$env:RUNNER_TEMP/gpu-v86-windows-logs"
+          $scene = Start-Process -FilePath "$out/prime_gpu_scene.exe" -ArgumentList '--wddm' `
+            -RedirectStandardOutput "$logs/host-scene-stdout.log" -RedirectStandardError "$logs/host-scene-stderr.log" `
+            -NoNewWindow -Wait -PassThru
+          $text = Get-Content "$logs/host-scene-stderr.log" -Raw
+          if ($scene.ExitCode -ne 3 -or $text -notmatch 'PRIME_C08_WDDM_ADAPTER_ABSENT') {
+            throw 'The WDDM scene must reject unrelated adapters on the GitHub runner'
+          }
+          $probe = Start-Process -FilePath "$out/prime_wddm_probe.exe" `
+            -RedirectStandardOutput "$logs/host-probe-stdout.log" -RedirectStandardError "$logs/host-probe-stderr.log" `
+            -NoNewWindow -Wait -PassThru
+          $text = Get-Content "$logs/host-probe-stderr.log" -Raw
+          if ($probe.ExitCode -ne 3 -or $text -notmatch 'PRIME_C08_WDDM_BRIDGE_ADAPTER_ABSENT') {
+            throw 'The miniport probe must reject unrelated adapters on the GitHub runner'
+          }
+      - name: Archive complete signed packages without changing their cataloged contents
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = "$env:RUNNER_TEMP/gpu-v86-windows"
+          $delivery = (New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/gpu-v86-driver-zips" -Force).FullName
+          foreach ($pair in @(@('Render','wddm-package'), @('Display','display-package'), @('Transport','wdm-package'))) {
+            Compress-Archive -LiteralPath "$out/$($pair[1])" -DestinationPath "$delivery/Prime-GPU-v86-$($pair[0])-x64-test-signed.zip"
+          }
+          Get-ChildItem -LiteralPath $delivery -Filter '*.zip' | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content "$delivery/SHA256SUMS.txt" -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Prime-GPU-v86-Windows-drivers
+          path: ${{ runner.temp }}/gpu-v86-driver-zips/
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Prime-GPU-v86-Windows-logs
+          path: ${{ runner.temp }}/gpu-v86-windows-logs/
+          if-no-files-found: warn
+          retention-days: 30
+
+  native:
+    name: Native GPU and boot-display regressions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      EGL_PLATFORM: surfaceless
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native build and Mesa dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config zlib1g-dev libegl-dev libgles-dev libgl1-mesa-dri
+      - name: Restore verified sources
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gpu-v86-native-logs"
+          python integration/restore-gpu-v86.py --source-root "$RUNNER_TEMP/reverse-v86" 2>&1 | tee "$RUNNER_TEMP/gpu-v86-native-logs/restore.log"
+          cp integration/gpu-v86-manifest.json "$RUNNER_TEMP/gpu-v86-native-logs/integration-manifest.json"
+      - name: Build and run the six targeted regression tests
+        run: |
+          set -euo pipefail
+          prime="$RUNNER_TEMP/reverse-v86/Fuentes/Prime"
+          build="$RUNNER_TEMP/gpu-v86-native"
+          logs="$RUNNER_TEMP/gpu-v86-native-logs"
+          cmake -S "$prime" -B "$build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG' \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON -DREVERSE_WINDOWS_GLES_GUEST=ON \
+            -DREVERSE_WINDOWS_RAM_BUS_BITS=256 -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=ON \
+            -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 \
+            -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 2>&1 | tee "$logs/configure.log"
+          python - "$build/CMakeCache.txt" <<'PY'
+          import pathlib, sys
+          lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+          values = {line.split(':', 1)[0]: line.split('=', 1)[1] for line in lines
+                    if line and not line.startswith(('#', '//')) and ':' in line and '=' in line}
+          for key in ['REVERSE_EGL_INCLUDE', 'REVERSE_GLES_INCLUDE', 'REVERSE_EGL_LIBRARY', 'REVERSE_GLES_LIBRARY']:
+              assert values.get(key) and not values[key].endswith('-NOTFOUND'), (key, values.get(key))
+          PY
+          cmake --build "$build" --parallel 2 --target \
+            reverse_windows_prime_vertex_assembly_test reverse_windows_prime_display_blit_test \
+            reverse_windows_prime_gpu_display_test reverse_windows_boot_wait_probe_test \
+            reverse_windows_prime_gpu_guest_test reverse_windows_prime_vbe_guest_test 2>&1 | tee "$logs/build.log"
+          pattern='^reverse_windows_(prime_vertex_assembly|prime_display_blit|prime_gpu_display|boot_wait_probe|prime_gpu_guest|prime_vbe_guest)$'
+          ctest --test-dir "$build" -N -R "$pattern" --show-only=json-v1 > "$logs/test-selection.json"
+          python - "$logs/test-selection.json" <<'PY'
+          import json, pathlib, sys
+          tests = json.loads(pathlib.Path(sys.argv[1]).read_text())['tests']
+          assert len(tests) == 6, [test['name'] for test in tests]
+          PY
+          ctest --test-dir "$build" --output-on-failure --output-junit "$logs/tests.xml" -R "$pattern" 2>&1 | tee "$logs/ctest.log"
+          test -z "$(git -C "$prime" status --porcelain --untracked-files=normal)"
+          cp "$build/CMakeCache.txt" "$build/compile_commands.json" "$logs/"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Prime-GPU-v86-native-evidence
+          path: |
+            ${{ runner.temp }}/gpu-v86-native-logs/
+            ${{ runner.temp }}/gpu-v86-native/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  android:
+    name: Signed Android ARM64 APK after driver and native gates
+    needs: [windows, native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      QRAM_RAM_BUS_BITS: '256'
+      QRAM_EXPERIMENTAL_RAM_READ_SPANS: 'ON'
+      QRAM_BUILD_JOBS: '4'
+      PRIME_BUILD_JOBS: '4'
+      QRAM_WORK_CLOCK_STEPS_PER_SECOND: '32000000'
+      QRAM_CI_MULSUB32_HOOK: 'ON'
+      QRAM_JIT_CACHE_BUDGET_MIB: '512'
+      QRAM_APK_PACKAGE_SUFFIX: '.qramlab.gpu86'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl build-essential autoconf automake libtool pkg-config perl unzip zip util-linux
+      - uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1'
+      - name: Restore verified sources and check the v86 identity
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gpu-v86-android-logs"
+          python integration/restore-gpu-v86.py --source-root "$RUNNER_TEMP/reverse-v86" 2>&1 | tee "$RUNNER_TEMP/gpu-v86-android-logs/restore.log"
+          python - "$RUNNER_TEMP/reverse-v86/Fuentes/Prime/config/integration-manifest.json" <<'PY'
+          import json, pathlib, sys
+          release = json.loads(pathlib.Path(sys.argv[1]).read_text())['qram_release']
+          assert release['version_code'] == 86, release
+          assert release['version_name'] == '1.0.0-beta.1-gpu.1', release
+          assert release['package_suffix'] == '.qramlab.gpu86', release
+          PY
+      - name: Build the APK with an ephemeral signing key
+        run: |
+          set -euo pipefail
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+          export QRAM_CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          export QRAM_BUILD_DIR="$RUNNER_TEMP/gpu-v86-android"
+          export QRAM_APK_OUTPUT="$QRAM_BUILD_DIR/REVERSE-Windows-v86-GPU-arm64-v8a.apk"
+          prime="$RUNNER_TEMP/reverse-v86/Fuentes/Prime"
+          mkdir -p "$QRAM_BUILD_DIR" "$RUNNER_TEMP/gpu-v86-signing"
+          chmod 700 "$RUNNER_TEMP/gpu-v86-signing"
+          export QRAM_KEYSTORE="$RUNNER_TEMP/gpu-v86-signing/development.p12"
+          export QRAM_KEY_ALIAS=prime-gpu-v86
+          QRAM_SIGNING_PASSWORD=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
+          printf '::add-mask::%s\n' "$QRAM_SIGNING_PASSWORD"
+          export QRAM_SIGNING_PASSWORD
+          trap 'rm -f -- "$QRAM_KEYSTORE"' EXIT
+          keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$QRAM_KEYSTORE" -alias "$QRAM_KEY_ALIAS" \
+            -dname 'CN=REVERSE Windows GPU v86 Development' -keyalg RSA -keysize 3072 -validity 3650 \
+            -storepass:env QRAM_SIGNING_PASSWORD -keypass:env QRAM_SIGNING_PASSWORD
+          bash "$prime/scripts/construir-apk.sh" "$prime" 2>&1 | tee "$RUNNER_TEMP/gpu-v86-android-logs/build.log"
+          unset QRAM_SIGNING_PASSWORD
+      - name: Verify APK, ARM64 payload, source identity and retained configuration
+        run: |
+          set -euo pipefail
+          prime="$RUNNER_TEMP/reverse-v86/Fuentes/Prime"
+          build="$RUNNER_TEMP/gpu-v86-android"
+          apk="$build/REVERSE-Windows-v86-GPU-arm64-v8a.apk"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          delivery="$RUNNER_TEMP/gpu-v86-delivery"
+          mkdir -p "$delivery/evidence/native"
+          test -s "$apk"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" | tee "$delivery/evidence/apk-signature.txt"
+          "$tools/zipalign" -c -P 16 4 "$apk" > "$delivery/evidence/apk-alignment.txt"
+          "$tools/aapt" dump badging "$apk" | tee "$delivery/evidence/apk-badging.txt"
+          grep -Fq "package: name='com.reversewindows.android.eter.qramlab.gpu86' versionCode='86' versionName='1.0.0-beta.1-gpu.1'" "$delivery/evidence/apk-badging.txt"
+          grep -Fxq "native-code: 'arm64-v8a'" "$delivery/evidence/apk-badging.txt"
+          if grep -Fxq 'application-debuggable' "$delivery/evidence/apk-badging.txt"; then exit 1; fi
+          python - "$apk" "$prime" "$build/evidence" <<'PY'
+          import json, pathlib, subprocess, sys, zipfile
+          apk, prime, evidence = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+          with zipfile.ZipFile(apk) as archive:
+              lock = archive.read('assets/dependencies.lock.json')
+              assert lock == (prime / 'config/dependencies.lock.json').read_bytes()
+              manifest = json.loads(archive.read('assets/integration-manifest.json'))
+              assert manifest['version_code'] == 86
+              assert manifest['application_id'] == 'com.reversewindows.android.eter.qramlab.gpu86'
+              assert manifest['ram_bus_bits'] == 256 and manifest['default_ram_rule_mode'] == 'seeded'
+              commit = subprocess.check_output(['git', '-C', str(prime), 'rev-parse', 'HEAD'], text=True).strip()
+              assert archive.read('assets/build-source.txt').decode().strip() == commit
+              native = archive.read('lib/arm64-v8a/libreverse_windows_android.so')
+              for marker in [b'vram_presentations', b'c08-scanout', b'windows_pnp', b'gpu_mmio_writes']:
+                  assert marker in native, marker
+          builds = [entry for entry in evidence.iterdir() if entry.is_dir()]
+          assert len(builds) == 1, builds
+          cache = (builds[0] / 'CMakeCache.txt').read_text()
+          for expected in ['REVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND:STRING=32000000',
+                           'REVERSE_WINDOWS_CI_MULSUB32_HOOK:BOOL=ON',
+                           'REVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB:STRING=512']:
+              assert expected in cache, expected
+          PY
+          test -z "$(git -C "$prime" status --porcelain --untracked-files=normal)"
+          cp "$apk" "$delivery/"
+          cp -a "$build/evidence/." "$delivery/evidence/native/"
+          cp integration/gpu-v86-manifest.json "$delivery/evidence/integration-manifest.json"
+          cp "$RUNNER_TEMP/gpu-v86-android-logs/"*.log "$delivery/evidence/"
+          cd "$delivery"
+          sha256sum ./*.apk > SHA256SUMS.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: Prime-GPU-v86-Windows-drivers
+          path: ${{ runner.temp }}/gpu-v86-delivery/windows-drivers
+      - name: Verify the transferred Windows driver ZIPs
+        working-directory: ${{ runner.temp }}/gpu-v86-delivery/windows-drivers
+        run: sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: REVERSE-Windows-v86-GPU-ARM64-with-drivers
+          path: ${{ runner.temp }}/gpu-v86-delivery/
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Prime-GPU-v86-Android-logs
+          path: |
+            ${{ runner.temp }}/gpu-v86-android-logs/
+            ${{ runner.temp }}/gpu-v86-android/evidence/
+          if-no-files-found: warn
+          retention-days: 30
