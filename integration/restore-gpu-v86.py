@@ -28,8 +28,10 @@ def git(repo, *args, data=None, env=None):
     return subprocess.run(
         ["git", "-c", "core.autocrlf=false", "-c", "core.filemode=false",
          "-c", "commit.gpgsign=false", "-C", str(repo), *args],
-        input=data, encoding="utf-8", stdout=subprocess.PIPE,
-        check=True, env=env).stdout.strip()
+        # Keep commit-message bytes identical on Windows and POSIX. Text-mode
+        # stdin would translate LF into CRLF on Windows and change the commit.
+        input=None if data is None else data.encode("utf-8"), stdout=subprocess.PIPE,
+        check=True, env=env).stdout.decode("utf-8").strip()
 
 
 def main():
