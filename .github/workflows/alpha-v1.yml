@@ -1,0 +1,229 @@
+name: Windows Reverse alpha v1 ARM64 APK
+# Reconstruye los cinco repositorios exactos desde alpha-v1-source.parts
+# (hito de Setup + ráfagas de ceros + v87 + v88 + correcciones + registro de
+# excepciones de usuario), compila la APK con scripts/construir-apk.sh y
+# ejecuta la batería de pruebas en un anfitrión ARM64 real.
+on:
+  push:
+    branches: [ci/alpha-v1]
+    paths: ['alpha-v1-source.parts/**', '.github/workflows/alpha-v1.yml']
+permissions:
+  contents: write
+env:
+  SOURCE_ZIP_SHA256: '1e4880403f37cf24352e2fac128961b7a9550f53363889354c4f27de24b5464c'
+  SOURCE_PARTS: '25'
+  PRIME_SHA: '341ac505303a518b942a970b491c528b61f1b79d'
+  MUNDO_X_SHA: '9d0d0a8d8f04f0712925354a1df436a2a2965ab4'
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      APK: Windows-Reverse-alpha-v1-arm64-v8a.apk
+      APK_BRANCH: apk/alpha-v1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git python3 curl build-essential autoconf automake libtool pkg-config perl unzip zip util-linux
+      - name: Set up Android SDK and pinned native toolchain
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1'
+      - name: Verify Android toolchain
+        run: |
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -x "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+          test -x "$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+      - name: Verify and restore exact sources
+        shell: bash
+        run: |
+          test "$(find alpha-v1-source.parts -maxdepth 1 -name '*.bin' -type f | wc -l)" -eq "$SOURCE_PARTS"
+          LC_ALL=C cat alpha-v1-source.parts/*.bin > "$RUNNER_TEMP/alpha-v1-source.zip"
+          echo "$SOURCE_ZIP_SHA256  alpha-v1-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          root="$RUNNER_TEMP/alpha-v1"
+          mkdir -p "$root"
+          unzip -q "$RUNNER_TEMP/alpha-v1-source.zip" -d "$root"
+          cd "$root"
+          for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
+            git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
+            git -C "$repo" rev-parse HEAD
+            test -z "$(git -C "$repo" status --porcelain --untracked-files=normal)"
+          done
+          test "$(git -C Fuentes/Prime rev-parse HEAD)" = "$PRIME_SHA"
+          test "$(git -C Fuentes/Prime/deps/mundo-X rev-parse HEAD)" = "$MUNDO_X_SHA"
+          test "$(git -C Fuentes/Prime/deps/GPU-VIRTUAL rev-parse HEAD)" = d97b64a838113480898bde75b423c0e7ff3916c4
+          test "$(git -C Fuentes/Prime/deps/Virtual-qSSD- rev-parse HEAD)" = de67569bf1cbb37bff3eb283a417c09f61e1a854
+          test "$(git -C Fuentes/Prime/deps/REVERSE-PC rev-parse HEAD)" = d1f510eaa8d1122f5374c9a7cbbce2e62d5dbcb7
+          python3 Fuentes/Prime/scripts/verify_deps.py
+      - name: Build and verify signed APK
+        shell: bash
+        run: |
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+          export QRAM_CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          export QRAM_RAM_BUS_BITS=256 QRAM_EXPERIMENTAL_RAM_READ_SPANS=ON QRAM_EXPERIMENTAL_VRAM_BUS512=OFF QRAM_BUILD_JOBS=4
+          export QRAM_WORK_CLOCK_STEPS_PER_SECOND=32000000 QRAM_CI_MULSUB32_HOOK=ON QRAM_JIT_CACHE_BUDGET_MIB=512
+          export QRAM_ZERO_FILL_BURST_PAGES=64 QRAM_WORK_CLOCK_TURN_STEPS=512
+          export QRAM_BUILD_DIR="$RUNNER_TEMP/salida-android"
+          export QRAM_APK_OUTPUT="$QRAM_BUILD_DIR/$APK"
+          mkdir -p "$QRAM_BUILD_DIR" "$RUNNER_TEMP/firma"
+          # Clave desechable del runner. El paquete es propio de esta alpha y se
+          # instala junto a las APK anteriores sin tocarlas.
+          export QRAM_KEYSTORE="$RUNNER_TEMP/firma/alpha.p12" QRAM_KEY_ALIAS=alpha
+          QRAM_SIGNING_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+          export QRAM_SIGNING_PASSWORD
+          keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$QRAM_KEYSTORE" -alias "$QRAM_KEY_ALIAS" \
+            -dname 'CN=Windows Reverse alpha v1' -keyalg RSA -keysize 3072 \
+            -validity 3650 -storepass:env QRAM_SIGNING_PASSWORD -keypass:env QRAM_SIGNING_PASSWORD
+          prime="$RUNNER_TEMP/alpha-v1/Fuentes/Prime"
+          bash "$prime/scripts/construir-apk.sh" "$prime"
+          apk="$QRAM_APK_OUTPUT"
+          test -s "$apk"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/apksigner" verify --verbose --print-certs "$apk"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='com.reversewindows.android.eter.alpha1' versionCode='89' versionName='1.0.0-alpha.1'" "$RUNNER_TEMP/badging.txt"
+          grep -F "application-label:'Windows Reverse alpha v1'" "$RUNNER_TEMP/badging.txt"
+          unzip -l "$apk" | grep -F 'lib/arm64-v8a/libreverse_windows_android.so'
+          unzip -l "$apk" | grep -F 'res/mipmap-xxxhdpi'
+          evidence=$(find "$QRAM_BUILD_DIR/evidence" -mindepth 1 -maxdepth 1 -type d | head -1)
+          grep -F 'REVERSE_WINDOWS_RAM_BUS_BITS:STRING=256' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS:BOOL=ON' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512:BOOL=OFF' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND:STRING=32000000' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_CI_MULSUB32_HOOK:BOOL=ON' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB:STRING=512' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_ZERO_FILL_BURST_PAGES:STRING=64' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS:STRING=512' "$evidence/CMakeCache.txt"
+          delivery="$RUNNER_TEMP/entrega"
+          mkdir -p "$delivery/evidence"
+          cp "$apk" "$RUNNER_TEMP/badging.txt" "$delivery/"
+          cp -r "$evidence"/. "$delivery/evidence/"
+          cd "$delivery"
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-Reverse-alpha-v1-arm64
+          path: ${{ runner.temp }}/entrega/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish the APK on its own branch
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/rama"
+          cd "$RUNNER_TEMP/entrega"
+          cp *.apk SHA256SUMS.txt badging.txt "$RUNNER_TEMP/rama/"
+          cd "$RUNNER_TEMP/rama"
+          printf '%s\n' "Windows Reverse alpha v1. Prime $PRIME_SHA, Mundo X $MUNDO_X_SHA." \
+            "Compilada por la corrida $GITHUB_RUN_ID de ci/alpha-v1 (commit $GITHUB_SHA)." \
+            'No validada con un arranque de Windows.' > LEEME.md
+          git init -q -b "$APK_BRANCH"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -q -m "Windows Reverse alpha v1 (corrida $GITHUB_RUN_ID)"
+          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$APK_BRANCH"
+  arm64-tests:
+    # Las mismas fuentes compiladas y ejecutadas en ARM64, con los bloques
+    # traducidos realmente en uso. Linux, no Android.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          test "$(uname -m)" = aarch64
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config zlib1g-dev python3 unzip
+      - name: Restore exact sources
+        shell: bash
+        run: |
+          LC_ALL=C cat alpha-v1-source.parts/*.bin > "$RUNNER_TEMP/alpha-v1-source.zip"
+          echo "$SOURCE_ZIP_SHA256  alpha-v1-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          root="$RUNNER_TEMP/alpha-v1"
+          mkdir -p "$root"
+          unzip -q "$RUNNER_TEMP/alpha-v1-source.zip" -d "$root"
+          cd "$root"
+          for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
+            git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
+          done
+          test "$(git -C Fuentes/Prime rev-parse HEAD)" = "$PRIME_SHA"
+          test "$(git -C Fuentes/Prime/deps/mundo-X rev-parse HEAD)" = "$MUNDO_X_SHA"
+      - name: Build every test on ARM64
+        shell: bash
+        run: |
+          prime="$RUNNER_TEMP/alpha-v1/Fuentes/Prime"
+          build="$RUNNER_TEMP/arm64-build"
+          logs="$RUNNER_TEMP/arm64-logs"
+          mkdir -p "$logs"
+          lscpu > "$logs/host.txt"; g++ --version >> "$logs/host.txt"
+          cmake -S "$prime" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            -DREVERSE_WINDOWS_GLES_GUEST=OFF -DREVERSE_WINDOWS_RAM_BUS_BITS=256 \
+            -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=ON -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON \
+            -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 \
+            -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512 \
+            2>&1 | tee "$logs/configure.log"
+          # A target that does not build leaves its test not run; the gate below
+          # decides whether that matters.
+          cmake --build "$build" --parallel 4 -- -k 0 > "$logs/build.log" 2>&1 || true
+          grep -E 'FAILED|error:' "$logs/build.log" | head -60 | sed 's/^/::warning::/' || true
+          tail -3 "$logs/build.log"
+      - name: Run the whole suite and require the gated tests
+        shell: bash
+        run: |
+          build="$RUNNER_TEMP/arm64-build"
+          logs="$RUNNER_TEMP/arm64-logs"
+          ctest --test-dir "$build" --timeout 900 -j 4 --output-junit "$logs/tests.xml" > "$logs/ctest.log" 2>&1 || true
+          tail -40 "$logs/ctest.log"
+          python3 - "$logs/tests.xml" "$GITHUB_WORKSPACE/alpha-v1-source.parts/arm64-gate.txt" <<'PY'
+          import re, sys, xml.etree.ElementTree as ET
+          cases = {c.get('name'): c for c in ET.parse(sys.argv[1]).getroot().findall('.//testcase')}
+          gate = [line.strip() for line in open(sys.argv[2]) if line.strip() and not line.startswith('#')]
+          def state(case):
+              if case.find('failure') is not None or case.find('error') is not None or case.get('status') == 'fail':
+                  return 'fail'
+              if case.find('skipped') is not None or case.get('status') in ('notrun', 'disabled'):
+                  return 'skip'
+              return 'pass'
+          states = {name: state(case) for name, case in cases.items()}
+          total = len(states)
+          print('ARM64_SUITE', {s: sum(1 for v in states.values() if v == s) for s in ('pass', 'fail', 'skip')}, 'of', total)
+          for name, value in sorted(states.items()):
+              if value != 'pass':
+                  print(f'::warning::{name}: {value}')
+          missing = [name for name in gate if name not in states]
+          broken = [name for name in gate if states.get(name) != 'pass']
+          print('ARM64_GATE', len(gate) - len(broken), 'of', len(gate))
+          if missing or broken:
+              raise SystemExit(f'gated tests not passing: {broken}; missing: {missing}')
+          PY
+      - name: Show the output of every test that did not pass
+        if: always()
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/arm64-build/Testing/Temporary/LastTest.log"
+          test -f "$log" && cp "$log" "$RUNNER_TEMP/arm64-logs/" || true
+          grep -E 'Test +#[0-9]+:.*(Failed|Not Run|Timeout|\*\*\*)' "$RUNNER_TEMP/arm64-logs/ctest.log" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Windows-Reverse-alpha-v1-arm64-tests
+          path: ${{ runner.temp }}/arm64-logs/
+          if-no-files-found: warn
+          retention-days: 30
