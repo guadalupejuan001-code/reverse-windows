@@ -2039,10 +2039,10 @@ index a8d07f6567db3b27e40106ba9f20329bbc603b5e..0a9481bf533c6c9c1159606a03f11b66
                  "the governed cache grew as much as the free one: " + std::to_string(governed.peak_metadata_bytes) +
 diff --git a/tests/mulx_adx_cache_test.cpp b/tests/mulx_adx_cache_test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..1ba0ddaa017a203c9307c874c551d5b56735e5cb
+index 0000000000000000000000000000000000000000..94350cc75256fea8bbeb04ebb32e441282a798a9
 --- /dev/null
 +++ b/tests/mulx_adx_cache_test.cpp
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,372 @@
 +// Exact structural-code reuse for the existing MULX/ADCX/ADOX batch.
 +// --benchmark measures the same dispatcher with positive reuse OFF and ON.
 +// Guest operands remain live in both modes; neither run changes retirement.
@@ -2093,14 +2093,17 @@ index 0000000000000000000000000000000000000000..1ba0ddaa017a203c9307c874c551d5b5
 +    auto& c = machine.cpu;
 +    c.use_windows_x64_profile();
 +    c.enable_page_translation_cache();
-+    c.memory.enable_code_page_versions(true);
 +    machine.enable_boot_acceleration();
 +    // These tests isolate the exact batch from the independent ARM64 block JIT.
++    // On a single-vCPU ARM64 host disabling the JIT also disables its shared
++    // code-page tracking, so enable the batch's tracking after that operation.
 +    c.enable_ether_arm64_blocks(false);
++    c.memory.enable_code_page_versions(true);
 +    for (unsigned site = 0; site < sites; ++site) {
 +        const auto bytes = row(site & 7);
 +        c.memory.write_block(kCode + site * kStride, bytes.data(), bytes.size());
 +    }
++    require(c.memory.watch_code_page(kCode) != 0, "fixture did not enable code-page versions");
 +}
 +
 +void enter(Cpu& c, unsigned site = 0, unsigned flags = 0, std::uint64_t seed = 1) {
@@ -2182,8 +2185,12 @@ index 0000000000000000000000000000000000000000..1ba0ddaa017a203c9307c874c551d5b5
 +            same(uncached.cpu, scalar.cpu);
 +        }
 +    }
-+    require(cached.cpu.mulx_adx_code_checks() == 16 && cached.cpu.mulx_adx_code_cache_hits() == 112,
-+            "sixteen sites did not retain exact structural decoding");
++    const auto structural_checks = cached.cpu.mulx_adx_code_checks();
++    const auto structural_hits = cached.cpu.mulx_adx_code_cache_hits();
++    const auto decoding_error = "sixteen sites did not retain exact structural decoding: checks=" +
++        std::to_string(structural_checks) + " expected=16 hits=" + std::to_string(structural_hits) +
++        " expected=112 code_version=" + std::to_string(cached.cpu.memory.code_page_version(kCode));
++    require(structural_checks == 16 && structural_hits == 112, decoding_error.c_str());
 +    require(uncached.cpu.mulx_adx_code_checks() == 128 && !uncached.cpu.mulx_adx_code_cache_hits(),
 +            "uncached control skipped structural checks");
 +}
