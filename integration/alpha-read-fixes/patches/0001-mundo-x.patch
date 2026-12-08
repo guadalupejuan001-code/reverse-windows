@@ -432,10 +432,10 @@ index 0000000000000000000000000000000000000000..11b4ca8b9fba2e5504b7505463d6d0c3
 +}
 diff --git a/pc-android/native/tests/x86_ether_compact_reads_test.cpp b/pc-android/native/tests/x86_ether_compact_reads_test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..e47a4ba816ea7a683ecbe10c6850598683cc0a98
+index 0000000000000000000000000000000000000000..120a48c81c3da4cfabc299df0553ed945d5eac3d
 --- /dev/null
 +++ b/pc-android/native/tests/x86_ether_compact_reads_test.cpp
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,402 @@
 +// The same source builds against unmodified alpha or the candidate selected
 +// with -I. No new read-probe API is used by this guest-level harness.
 +#include "pc_machine.hpp"
@@ -449,6 +449,7 @@ index 0000000000000000000000000000000000000000..e47a4ba816ea7a683ecbe10c68505986
 +#include <iostream>
 +#include <memory>
 +#include <random>
++#include <sstream>
 +#include <stdexcept>
 +#include <string>
 +#include <vector>
@@ -574,6 +575,7 @@ index 0000000000000000000000000000000000000000..e47a4ba816ea7a683ecbe10c68505986
 +};
 +struct Measurement {
 +  std::uint64_t elapsed, retired, native_steps, hits, misses, callbacks, state_digest, data_digest;
++  unsigned run_grants, max_run_grant;
 +};
 +Measurement run(Fixture& fixture, unsigned offset, unsigned rounds, bool require_native) {
 +  auto& cpu = fixture.machine.cpu;
@@ -590,17 +592,60 @@ index 0000000000000000000000000000000000000000..e47a4ba816ea7a683ecbe10c68505986
 +  const auto allocation_before = cpu.memory.metrics();
 +  const auto instructions_before = cpu.instructions;
 +  const auto before = cpu.ether_arm64_stats();
++  const auto expected_retired = std::uint64_t(per_round) * rounds + 1;
++  // Untimed PcMachine::run caps each call at kDefaultRunSteps. Keep each
++  // nonfinal grant at a whole loop boundary so every requested data load
++  // can still run through the JIT; reserve one step for the final HLT.
++  constexpr auto rounds_per_grant = (PcMachine::kDefaultRunSteps - 1) / per_round;
++  static_assert(rounds_per_grant != 0, "PcMachine grant must fit a whole guest loop");
++  unsigned remaining = rounds, run_grants = 0, max_run_grant = 0;
 +  const auto start = std::chrono::steady_clock::now();
-+  fixture.machine.run(per_round * rounds + 1);
++  while (remaining) {
++    const auto batch = std::min(remaining, rounds_per_grant);
++    const auto next_remaining = remaining - batch;
++    const auto grant = per_round * batch + (next_remaining == 0);
++    const auto grant_before = cpu.instructions;
++    fixture.machine.run(grant);
++    ++run_grants;
++    max_run_grant = std::max(max_run_grant, grant);
++    ++checks;
++    if (cpu.instructions - grant_before != grant || cpu.fault ||
++        (next_remaining && (cpu.halted || cpu.eip != code || cpu.regs[Cpu::ECX] != next_remaining))) {
++      std::ostringstream why;
++      why << "guest run grant diverged fixture=" << fixture.kind << " grant=" << run_grants
++          << " expected_grant_retired=" << grant << " observed_grant_retired=" << cpu.instructions - grant_before
++          << " expected_total_retired=" << expected_retired
++          << " observed_total_retired=" << cpu.instructions - instructions_before
++          << " expected_ecx=" << next_remaining << " observed_ecx=" << cpu.regs[Cpu::ECX]
++          << " rip=0x" << std::hex << cpu.eip << " flags=0x" << cpu.eflags << std::dec
++          << " halted=" << cpu.halted << " fault=" << bool(cpu.fault);
++      if (cpu.fault) why << " fault_detail=" << cpu.fault->describe();
++      throw std::runtime_error(why.str());
++    }
++    remaining = next_remaining;
++  }
 +  const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
 +      std::chrono::steady_clock::now() - start).count();
 +  const auto after = cpu.ether_arm64_stats();
 +  const auto data_after = memory_state(cpu.memory);
 +  const auto allocation_after = cpu.memory.metrics();
-+  require(cpu.halted && !cpu.fault && cpu.regs == expected && cpu.eip == code + plain_loop.size() &&
-+      cpu.eflags == (2 | Cpu::IF | Cpu::DF | Cpu::ZF | Cpu::PF) &&
-+      cpu.instructions - instructions_before == per_round * rounds + 1,
-+      "guest architectural state or exact retirement diverged");
++  constexpr auto expected_flags = 2 | Cpu::IF | Cpu::DF | Cpu::ZF | Cpu::PF;
++  ++checks;
++  if (!(cpu.halted && !cpu.fault && cpu.regs == expected && cpu.eip == code + plain_loop.size() &&
++      cpu.eflags == expected_flags && cpu.instructions - instructions_before == expected_retired)) {
++    std::ostringstream why;
++    why << "guest architectural state or exact retirement diverged fixture=" << fixture.kind
++        << " expected_retired=" << expected_retired << " observed_retired=" << cpu.instructions - instructions_before
++        << " expected_halted=1 observed_halted=" << cpu.halted << " expected_fault=0 observed_fault=" << bool(cpu.fault)
++        << " expected_rip=0x" << std::hex << code + plain_loop.size() << " observed_rip=0x" << cpu.eip
++        << " expected_flags=0x" << expected_flags << " observed_flags=0x" << cpu.eflags;
++    for (unsigned reg = 0; reg < expected.size(); ++reg)
++      if (cpu.regs[reg] != expected[reg])
++        why << " reg[" << std::dec << reg << "] expected=0x" << std::hex << expected[reg]
++            << " observed=0x" << cpu.regs[reg];
++    if (cpu.fault) why << " fault_detail=" << cpu.fault->describe();
++    throw std::runtime_error(why.str());
++  }
 +  require(data_before == data_after && allocation_before.allocated_pages == allocation_after.allocated_pages &&
 +      allocation_before.allocated_bytes == allocation_after.allocated_bytes &&
 +      allocation_before.backing_reads == allocation_after.backing_reads &&
@@ -610,10 +655,20 @@ index 0000000000000000000000000000000000000000..e47a4ba816ea7a683ecbe10c68505986
 +  Measurement m{std::uint64_t(elapsed), cpu.instructions - instructions_before,
 +      after.steps - before.steps, after.resident_read_hits - before.resident_read_hits,
 +      after.resident_read_misses - before.resident_read_misses,
-+      after.ram_read_callbacks - before.ram_read_callbacks, architectural_state(cpu), data_after};
-+  if (require_native) require(m.native_steps == per_round * rounds &&
-+      m.hits + m.callbacks == std::uint64_t(loads_per_round) * rounds,
-+      "benchmark did not execute every requested load through the native JIT");
++      after.ram_read_callbacks - before.ram_read_callbacks, architectural_state(cpu), data_after,
++      run_grants, max_run_grant};
++  if (require_native) {
++    ++checks;
++    if (m.native_steps != std::uint64_t(per_round) * rounds ||
++        m.hits + m.callbacks != std::uint64_t(loads_per_round) * rounds) {
++      std::ostringstream why;
++      why << "benchmark did not execute every requested load through the native JIT fixture=" << fixture.kind
++          << " expected_native_steps=" << std::uint64_t(per_round) * rounds << " observed_native_steps=" << m.native_steps
++          << " expected_loads=" << std::uint64_t(loads_per_round) * rounds
++          << " observed_hits=" << m.hits << " observed_callbacks=" << m.callbacks << " observed_misses=" << m.misses;
++      throw std::runtime_error(why.str());
++    }
++  }
 +  return m;
 +}
 +unsigned warm(Fixture& fixture, unsigned offset = 13) {
@@ -645,6 +700,11 @@ index 0000000000000000000000000000000000000000..e47a4ba816ea7a683ecbe10c68505986
 +      require(n.state_digest == s.state_digest && n.data_digest == s.data_digest && n.retired == s.retired,
 +              "native and interpreter architectural states differ");
 +    }
++    // Exercise more than one default run grant in the normal CTest gate.
++    // Short guard cases cannot catch a benchmark that silently hits that cap.
++    const auto n = run(native, 13, 10000, true), s = run(scalar, 13, 10000, false);
++    require(n.run_grants > 1 && n.state_digest == s.state_digest && n.data_digest == s.data_digest &&
++        n.retired == s.retired, "multi-grant native and interpreter states differ");
 +  }
 +  Fixture compact("seeded_patched");
 +  auto& cpu = compact.machine.cpu;
@@ -750,6 +810,7 @@ index 0000000000000000000000000000000000000000..e47a4ba816ea7a683ecbe10c68505986
 +        << ",\"total_loads\":" << std::uint64_t(loads_per_round) * option.iterations
 +        << ",\"requested_load_bytes\":" << std::uint64_t(15) * option.iterations
 +        << ",\"retired\":" << m.retired << ",\"native_steps\":" << m.native_steps
++        << ",\"run_grants\":" << m.run_grants << ",\"max_run_grant\":" << m.max_run_grant
 +        << ",\"hits\":" << m.hits << ",\"misses\":" << m.misses
 +        << ",\"callbacks\":" << m.callbacks << ",\"elapsed_ns\":" << m.elapsed
 +        << ",\"state_digest\":\"" << std::hex << m.state_digest
@@ -769,7 +830,7 @@ index 0000000000000000000000000000000000000000..e47a4ba816ea7a683ecbe10c68505986
 +    else {
 +      native_guards();
 +      std::cout << "ETHER_COMPACT_JIT_PASS checks=" << checks
-+                << " interpreter_equal=1 exact_grants=1 resident_only=1 remap=1 accessed=1 permissions=1 mmio=1\n";
++                << " interpreter_equal=1 exact_grants=1 multi_grant=1 resident_only=1 remap=1 accessed=1 permissions=1 mmio=1\n";
 +    }
 +    return 0;
 +  } catch (const std::exception& error) {
