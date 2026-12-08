@@ -1,0 +1,116 @@
+name: Alpha v1 compact reads and bounded 512-bit transport
+
+on:
+  push:
+    branches: [fix/alpha-v1-reads-20261208]
+    paths:
+      - 'integration/alpha-read-fixes/**'
+      - '.github/workflows/alpha-v1-read-fixes.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  arm64-contracts:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native build tools
+        run: |
+          test "$(uname -m)" = aarch64
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config zlib1g-dev python3 unzip
+      - name: Restore alpha v1 and apply verified patches
+        run: |
+          mkdir -p "$RUNNER_TEMP/evidence"
+          python3 integration/alpha-read-fixes/restore_alpha.py \
+            --parts alpha-v1-source.parts --output "$RUNNER_TEMP/alpha" \
+            | tee "$RUNNER_TEMP/evidence/restore.log"
+          python3 integration/alpha-read-fixes/apply_patches.py \
+            --prime "$RUNNER_TEMP/alpha/Fuentes/Prime" --output "$RUNNER_TEMP/refined" \
+            | tee "$RUNNER_TEMP/evidence/apply.log"
+          cp "$RUNNER_TEMP/refined/receipt.json" "$RUNNER_TEMP/evidence/"
+          cp integration/alpha-read-fixes/manifest.json "$RUNNER_TEMP/evidence/patch-manifest.json"
+      - name: Configure both inventories with the same alpha profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          opts=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+            -DREVERSE_WINDOWS_GLES_GUEST=OFF -DREVERSE_WINDOWS_RAM_BUS_BITS=256
+            -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=ON -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON
+            -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512
+            -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512)
+          cmake -S "$RUNNER_TEMP/alpha/Fuentes/Prime" -B "$RUNNER_TEMP/base-inventory" "${opts[@]}" \
+            > "$RUNNER_TEMP/evidence/base-configure.log" 2>&1
+          cmake -S "$RUNNER_TEMP/refined/Prime" -B "$RUNNER_TEMP/arm64-build" "${opts[@]}" \
+            > "$RUNNER_TEMP/evidence/configure.log" 2>&1
+          ctest --test-dir "$RUNNER_TEMP/base-inventory" --show-only=json-v1 > "$RUNNER_TEMP/evidence/baseline-tests.json"
+          ctest --test-dir "$RUNNER_TEMP/arm64-build" --show-only=json-v1 > "$RUNNER_TEMP/evidence/candidate-tests.json"
+          cp "$RUNNER_TEMP/arm64-build/CMakeCache.txt" "$RUNNER_TEMP/evidence/"
+          lscpu > "$RUNNER_TEMP/evidence/host.txt"
+          g++ --version > "$RUNNER_TEMP/evidence/compiler.txt"
+      - name: Build every target
+        run: |
+          cmake --build "$RUNNER_TEMP/arm64-build" --parallel 4 \
+            > "$RUNNER_TEMP/evidence/build.log" 2>&1
+      - name: Run all registered tests and require every result
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0
+          ctest --test-dir "$RUNNER_TEMP/arm64-build" --timeout 900 -j 4 \
+            --output-junit "$RUNNER_TEMP/evidence/tests.xml" \
+            > "$RUNNER_TEMP/evidence/ctest.log" 2>&1 || rc=$?
+          tail -45 "$RUNNER_TEMP/evidence/ctest.log"
+          python3 "$RUNNER_TEMP/refined/Prime/scripts/verify_arm64_suite.py" \
+            --baseline-list "$RUNNER_TEMP/evidence/baseline-tests.json" \
+            --candidate-list "$RUNNER_TEMP/evidence/candidate-tests.json" \
+            --junit "$RUNNER_TEMP/evidence/tests.xml" --ctest-exit-code "$rc" --require-aarch64 \
+            | tee "$RUNNER_TEMP/evidence/gate.json"
+      - name: Show useful failure details
+        if: failure()
+        run: |
+          for file in base-configure.log configure.log build.log ctest.log; do
+            test ! -f "$RUNNER_TEMP/evidence/$file" || tail -100 "$RUNNER_TEMP/evidence/$file"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: alpha-read-fixes-arm64-contracts
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: error
+          retention-days: 30
+
+  arm64-measurements:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native compiler
+        run: |
+          test "$(uname -m)" = aarch64
+          sudo apt-get update
+          sudo apt-get install -y build-essential python3 git zlib1g-dev
+      - name: Restore exact comparison trees
+        run: |
+          python3 integration/alpha-read-fixes/restore_alpha.py \
+            --parts alpha-v1-source.parts --output "$RUNNER_TEMP/alpha"
+          python3 integration/alpha-read-fixes/apply_patches.py \
+            --prime "$RUNNER_TEMP/alpha/Fuentes/Prime" --output "$RUNNER_TEMP/refined"
+      - name: Compare one variable at a time on native ARM64
+        run: |
+          python3 "$RUNNER_TEMP/refined/Prime/scripts/bench_alpha_read_fixes.py" \
+            --baseline "$RUNNER_TEMP/alpha/Fuentes/Prime" --candidate "$RUNNER_TEMP/refined/Prime" \
+            --output "$RUNNER_TEMP/measurements" --repetitions 6 --require-aarch64
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: alpha-read-fixes-arm64-measurements
+          path: ${{ runner.temp }}/measurements/
+          if-no-files-found: error
+          retention-days: 30
