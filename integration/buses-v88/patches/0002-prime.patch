@@ -2014,6 +2014,37 @@ index 0000000000000000000000000000000000000000..980e9ee3d7fd23f8c3c1b59b61577e3c
 +}
 +int main(){try{exercise(4);exercise(16);std::cout<<"PCIE_ENDPOINT_PASS checks="<<checks<<'\n';return 0;}
 +catch(const std::exception& e){std::cerr<<"PCIE_ENDPOINT_FAIL "<<e.what()<<'\n';return 1;}}
+diff --git a/tests/prime_gpu_guest_test.cpp b/tests/prime_gpu_guest_test.cpp
+index 8e6d85c194c4eaaee4003a68aacf7293357a1aa4..1e90bfd912dc7a00bcac7b73368604dd58d781bc 100644
+--- a/tests/prime_gpu_guest_test.cpp
++++ b/tests/prime_gpu_guest_test.cpp
+@@ -440,6 +440,7 @@ void verify_scheduled_dma(PcMachine& pc, PcMotherboardC06& board,
+                           const RwGpuVertex* vertices, unsigned count,
+                           const std::array<std::uint8_t, 4096>& reference) {
+   constexpr auto receipt = msi_receipt;
++  constexpr auto pcie_capability = reverse_windows::PcieEndpoint::capability_offset;
+   constexpr std::uint32_t read_first = 0x510000;
+   constexpr std::uint64_t command_ram = 0x1'0050'0000ULL;
+   constexpr std::uint64_t read_second = command_ram + 0x30000;
+@@ -487,6 +488,7 @@ void verify_scheduled_dma(PcMachine& pc, PcMotherboardC06& board,
+   driver.cfg_read(4, receipt + 24);
+   driver.cfg_read(0x34, receipt + 28);
+   driver.cfg_read(RWGPU_PCI_MSI_CAP, receipt + 32);
++  driver.cfg_read(pcie_capability, receipt + 52);
+   enable_gpu_msi(driver);
+   const auto submit = [&](unsigned ticket, unsigned offset, unsigned fence, unsigned bytes) {
+     driver.direct_command(RWGPU_SUBMIT_DMA, ticket, command_ram + offset, fence, bytes);
+@@ -511,7 +513,9 @@ void verify_scheduled_dma(PcMachine& pc, PcMotherboardC06& board,
+           cpu.read32(receipt + 8) == 105 && cpu.read32(receipt + 12) == 205 &&
+           cpu.read32(receipt + 16) == 104 && cpu.read32(receipt + 20) == 6 &&
+           (cpu.read32(receipt + 24) & 0x00100000U) && cpu.read32(receipt + 28) == RWGPU_PCI_MSI_CAP &&
+-          cpu.read32(receipt + 32) == 5 && cpu.read32(receipt + 36) == RWGPU_OK &&
++          cpu.read32(receipt + 32) == (0x05U | (pcie_capability << 8)) &&
++          cpu.read32(receipt + 52) == 0x00020010U && // Linked PCIe v2 endpoint; MSI remains disabled here.
++          cpu.read32(receipt + 36) == RWGPU_OK &&
+           cpu.read32(receipt + 40) == 0x5aa51effU && cpu.read32(receipt + 44) == RWGPU_INVALID &&
+           cpu.read32(receipt + 48) == 31 && board.interrupt_state().in_service == 0 &&
+           pixels == reference && !pc.cpu.memory.write_watch()->pending(),
 diff --git a/tests/qrambus_two_cpu_test.cpp b/tests/qrambus_two_cpu_test.cpp
 index 459c26330fdc46033d8c94dcafce66c399b3996a..35cbe7bbe4e993a6a08c9ad83e1be810510d94c5 100644
 --- a/tests/qrambus_two_cpu_test.cpp
