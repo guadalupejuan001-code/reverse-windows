@@ -1,0 +1,3211 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 109a1121a6d5cd9c3bb1773df1e2905b9a358d68..161e471a862f44673d839955c9d031d944b1b1d5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -108,6 +108,19 @@ if(BUILD_TESTING)
+   add_test(NAME reverse_windows_prime_gpu_display COMMAND reverse_windows_prime_gpu_display_test)
+   set_tests_properties(reverse_windows_prime_gpu_display PROPERTIES TIMEOUT 60
+     ENVIRONMENT "EGL_PLATFORM=surfaceless;LIBGL_ALWAYS_SOFTWARE=1")
++  # Runtime refinement contracts. Metadata runs on Linux x86_64/AArch64; guest
++  # execution and ABI safety must also run on an actual AArch64 host in CI.
++  foreach(runtime_test IN ITEMS ether_jit_cache_lazy ether_jit_cache_lazy_guest
++                                mulx_adx_cache qram_qssd_seed_dma)
++    add_executable(reverse_windows_${runtime_test}_test tests/${runtime_test}_test.cpp)
++    target_link_libraries(reverse_windows_${runtime_test}_test PRIVATE reverse_windows_component_headers)
++    add_test(NAME reverse_windows_${runtime_test} COMMAND reverse_windows_${runtime_test}_test)
++    set_tests_properties(reverse_windows_${runtime_test} PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
++  endforeach()
++  foreach(runtime_bench IN ITEMS ether_jit_cache_layout qram_qssd_seed_dma)
++    add_executable(reverse_windows_${runtime_bench}_bench tests/${runtime_bench}_bench.cpp)
++    target_link_libraries(reverse_windows_${runtime_bench}_bench PRIVATE reverse_windows_component_headers)
++  endforeach()
+   add_executable(reverse_windows_iso_reference_cache_test tests/iso_reference_cache_test.cpp)
+   target_link_libraries(reverse_windows_iso_reference_cache_test PRIVATE reverse_windows_component_headers)
+   add_test(NAME reverse_windows_iso_reference_cache COMMAND reverse_windows_iso_reference_cache_test)
+@@ -308,7 +321,8 @@ if(BUILD_TESTING)
+   foreach(cpu_test IN ITEMS x86_long_mode x86_long_null_ss x86_far_transfer64 x86_system64
+                             x86_legacy_pae x86_rdtscp x86_popcnt_movbe x86_sse42 x86_pclmul x86_aes
+                             x86_ether_rep_batch x86_ether_shift_loop x86_ether_counter_loop x86_pe_checksum_loop
+-                            x86_byte_range_scan
++                            x86_byte_range_scan x86_mulx_adx_chain x86_ether_cache_abi
++                            x86_ether_jit_safety x86_ether_seeded_reads
+                             x86_ram_backing pc_video
+                             pc_bios_keyboard boot_hotspots sparse_ram sparse_ram_pressure
+                             ether_state_ram ether_state_ram_ranges pc_memory pc_memory_fabric)
+@@ -317,6 +331,7 @@ if(BUILD_TESTING)
+     target_link_libraries(reverse_windows_${cpu_test}_test PRIVATE reverse_windows_component_headers)
+     add_test(NAME reverse_windows_${cpu_test} COMMAND reverse_windows_${cpu_test}_test)
+   endforeach()
++  set_tests_properties(reverse_windows_x86_ether_cache_abi PROPERTIES SKIP_RETURN_CODE 77)
+   add_executable(reverse_windows_x86_ether_next_guest_test
+     "${REVERSE_MUNDO_X_ROOT}/pc-android/native/tests/x86_ether_next_guest_test.cpp"
+     "${REVERSE_MUNDO_X_ROOT}/native/src/ether_transform.cpp"
+@@ -493,6 +508,10 @@ if(BUILD_TESTING)
+   add_executable(reverse_windows_ci_mulsub32_smp_test tests/ci_mulsub32_smp_test.cpp)
+   target_link_libraries(reverse_windows_ci_mulsub32_smp_test PRIVATE reverse_windows_component_headers)
+   add_test(NAME reverse_windows_ci_mulsub32_smp COMMAND reverse_windows_ci_mulsub32_smp_test)
++  add_executable(reverse_windows_ci_mulsub32_handoff_test tests/ci_mulsub32_smp_test.cpp)
++  target_link_libraries(reverse_windows_ci_mulsub32_handoff_test PRIVATE reverse_windows_component_headers)
++  target_compile_definitions(reverse_windows_ci_mulsub32_handoff_test PRIVATE MUNDO_X_ETHER_CHAIN_CI_HANDOFF=1)
++  add_test(NAME reverse_windows_ci_mulsub32_handoff COMMAND reverse_windows_ci_mulsub32_handoff_test)
+   add_executable(reverse_windows_work_clock_test tests/work_clock_test.cpp)
+   target_link_libraries(reverse_windows_work_clock_test PRIVATE reverse_windows_component_headers)
+   add_test(NAME reverse_windows_work_clock_contract COMMAND reverse_windows_work_clock_test --contract)
+diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
+index dbd1d11fd16d70241cf172a69dbd0f105ae1c90c..b5f740be4014d6c6bd927420e8047a62a056ddb0 100644
+--- a/config/dependencies.lock.json
++++ b/config/dependencies.lock.json
+@@ -1,15 +1,15 @@
+ {
+   "schema": "reverse-windows-dependency-lock-v1",
+-  "recorded_at": "2026-12-01",
++  "recorded_at": "2026-12-08",
+   "policy": "exact-commit-only-no-silent-fallback-no-automatic-merge",
+   "components": [
+     {
+       "key": "mundo_x",
+       "repository": "guadalupejuan001-code/mundo-X",
+-      "commit": "5510a3f3a9bb4487cee7a42dfb34b9894bf7b339",
++      "commit": "1969c8bf6f216ca862e3224721bc9856e63b4159",
+       "checkout": "deps/mundo-X",
+       "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
+-      "status": "candidate-esp1218-joint-qssd",
++      "status": "candidate-runtime-v87",
+       "required_paths": [
+         "pc-android/native/pc_machine.hpp",
+         "pc-android/native/x86_aes.inc",
+@@ -117,7 +117,10 @@
+         "pc-android/native/tests/x86_sse_legacy_forms_test.cpp",
+         "pc-android/native/tests/x86_x87_arithmetic_oracle_test.cpp",
+         "pc-android/native/tests/x86_x87_state_test.cpp",
+-        "pc-android/native/tests/sparse_ram_pressure_test.cpp"
++        "pc-android/native/tests/sparse_ram_pressure_test.cpp",
++        "native/include/mundo_x/ether_seed_page.hpp",
++        "pc-android/native/x86_mulx_adx_chain.inc",
++        "pc-android/native/tests/x86_ether_cache_abi_test.cpp"
+       ]
+     },
+     {
+diff --git a/config/integration-manifest.json b/config/integration-manifest.json
+index 4fab3695ce815109f8276f2fa527beba45d5550f..fcca82f35ea001923aa5c5c607245dfab3a06def 100644
+--- a/config/integration-manifest.json
++++ b/config/integration-manifest.json
+@@ -6,10 +6,10 @@
+   "version_code": 5,
+   "application_id": "com.reversewindows.android.eter",
+   "qram_release": {
+-    "version_name": "1.0.0-beta.1-gpu.1",
+-    "version_code": 86,
+-    "package_suffix": ".qramlab.gpu86",
+-    "label": "Windows Reverse Beta 1 · GPU",
++    "version_name": "1.0.0-beta.1-runtime.1",
++    "version_code": 87,
++    "package_suffix": ".qramlab.runtime87",
++    "label": "Windows Reverse Beta 1 · Mundo X",
+     "base_revision": "0.8.0-esp.12.16-platform",
+     "capabilities": [
+       "acpi-pci-ecam",
+@@ -72,7 +72,11 @@
+       "c08-independent-display-ownership",
+       "c08-vram-presentation",
+       "windows-gpu-pnp-diagnostics",
+-      "wddm-indexed-instanced-profile"
++      "wddm-indexed-instanced-profile",
++      "ether-jit-lazy-decoded-payloads",
++      "mulx-adx-versioned-code-reuse",
++      "qram-qssd-verified-origin-recipes",
++      "runtime-cache-and-dma-evidence"
+     ],
+     "gpu_base_prime": "7550097f353071e452109113d15f8f1e4dd8f13c",
+     "gpu_validation": {
+diff --git a/docs/QRAM_QSSD_SEED_DMA.md b/docs/QRAM_QSSD_SEED_DMA.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f1ec4d43e7fc843ca42a0dc095886101dc48318
+--- /dev/null
++++ b/docs/QRAM_QSSD_SEED_DMA.md
+@@ -0,0 +1,179 @@
++# QRAM → QSSD: conservar la receta de origen en DMA
++
++## Contrato implementado
++
++La autoridad de RAM sigue siendo `MemoryFabric` con `EtherStateRam` de MundoX.
++El disco sigue siendo `QssdDisk`, con su journal, digest, commits, checkpoint y
++`fsync` existentes. Este cambio permite conservar la semilla y la coordenada de
++una página de origen en vez de intentar descubrir una receta usando la semilla
++y la dirección del disco de destino.
++
++`mundo_x::EtherSeedPageV1` describe exactamente una página de 4096 bytes mediante
++semilla, coordenada inicial de palabra y hasta 128 correcciones XOR de 64 bits.
++La proyección `ether_seed_word_v1` tiene una definición canónica compartida por
++QRAM y el codec QSSD. Sus constantes y aritmética son parte del contrato de la
++versión 1; una fórmula futura debe usar otra versión.
++
++El descriptor es un valor que posee sus metadatos. No contiene punteros a páginas,
++referencias a vectores mutables ni una autorización para usar RAM vieja como si
++fuera actual. La adquisición requiere el mismo propietario serializado de la VM
++y los mismos lectores detenidos que el acceso DMA existente. No introduce una
++generación en cada escritura de CPU ni nuevas reglas para leer RAM en paralelo.
++
++El controlador captura primero los bytes mediante su lectura DMA normal. Después
++adquiere los descriptores elegibles, y entrega ambos al disco. QSSD valida el
++descriptor, reconstruye sus 4096 bytes y compara todos los bytes con el operando
++DMA capturado. Sólo una coincidencia completa permite escribir la receta. Una
++versión desconocida, correcciones malformadas, un descriptor obsoleto o un fallo
++del proveedor mantienen la ruta de bytes y dejan un contador observable.
++
++Antes de consultar a RAM, un filtro lee únicamente los primeros 16 bytes de cada
++página ya capturada. Si son cero, omite el hint. Es una heurística de selección:
++no supone que el resto sea cero y no cambia el operando. Puede omitir una receta
++válida cuyo prefijo haya sido puesto a cero; el encoder normal sigue examinando
++la página completa y conserva exactamente su cola.
++
++Los bytes DMA siguen siendo la autoridad. Se conservan las materializaciones y
++copias actuales: esta entrega no es zero-copy.
++
++Hints consecutivos pueden compartir un único registro de rango si tienen la
++misma versión, semilla, coordenada y correcciones, y si cada página capturada
++coincide byte por byte con la proyección validada. Cada página cuenta como
++aceptada y verificada. Ante un descriptor diferente o bytes diferentes, el grupo
++termina y la página pendiente se evalúa por separado. No se ignoran hints
++malformados ni obsoletos por estar entre páginas repetidas.
++
++Para un hint sin continuación idéntica, un candidato Raw ya presente en el índice
++de deduplicación hace preferir el encoder anterior. El hit de hash sólo selecciona
++esa ruta: el `memcmp` completo existente sigue siendo necesario antes de escribir
++un `Reference`. Así una copia de una sola página no reemplaza innecesariamente
++una referencia de 56 bytes por un registro Seeded de 74 bytes.
++
++## Alcance
++
++La integración activa está en los controladores AHCI y NVMe de lectura/escritura
++conectados por `PcMotherboardC06`. El backend debe anunciar soporte de hints;
++`QssdDisk` lo hace cuando su escritura Seeded está habilitada. Los demás
++`BlockDisk` conservan el comportamiento normal mediante los métodos virtuales
++por defecto.
++
++Se consideran comandos cuyo destino y longitud completos están alineados a
++4096 bytes. Dentro de cada segmento DMA se ofrecen únicamente páginas de origen
++completas, alineadas y coincidentes con una página completa del destino. Una
++página fragmentada entre varios PRDT o segmentos no se recompone para inferir
++procedencia. El comando AHCI sigue partiéndose en transacciones de hasta 4 MiB;
++los offsets de hints se ajustan a esas mismas transacciones. NVMe conserva su
++límite de transferencia y su commit por comando.
++
++La extracción rechaza antes de copiar metadatos:
++
++- Páginas fuera del perfil Seeded, cero/uniformes o direcciones parciales.
++- Más de 128 correcciones, almacenamiento denso, conectores, spill y referencias
++  a medios.
++- Ventanas de dispositivo y páginas que intersecten bindings cuánticos.
++
++La exclusión de bindings no lee ni mide el estado cuántico. El bus RAM de 256
++bits, la capacidad lógica de 64 GiB y el perfil sin spill conservan sus reglas.
++Este cambio no agrega una autoridad alternativa ni modifica C08/VRAM.
++
++## Persistencia
++
++El journal ya admitía un registro `Seeded` que almacena semilla y coordenada.
++Se reutiliza ese formato sin migración de disco: la coordenada almacenada puede
++ser la de la RAM original, aunque la semilla y la dirección del disco sean
++diferentes. El lector no necesita conservar la RAM ni conocer su semilla actual.
++
++El digest se sigue calculando sobre los bytes completos que se escriben. El
++registro usa el mismo footer, la misma transacción `Commit`, el mismo `fsync` y
++la misma publicación de la vista qSSD. Una escritura parcial posterior decodifica
++la página anterior y modifica sólo los bytes solicitados. Reopen, checkpoint y
++compactación siguen usando el codec existente.
++
++Una receta de coordenada sin correcciones ocupa 18 bytes de payload. Su registro
++completo ocupa 74 bytes, antes del registro `Commit` compartido de 56 bytes por
++transacción. No se deben confundir esos 18 bytes con el tamaño total de archivo,
++el volumen de DMA, memoria residente ni trabajo de verificación.
++
++## Telemetría
++
++`QssdAhci::Evidence::seed_hints` y `QssdNvme::Evidence::seed_hints` registran los
++intentos durante el DMA, incluidos comandos que puedan fallar más tarde.
++
++| Campo | Significado |
++| --- | --- |
++| `considered_pages` | Páginas alineadas consideradas antes del filtro de prefijo |
++| `acquired_pages` | Descriptores obtenidos y copiados al operando |
++| `unavailable_pages` | Proveedor respondió que la página no era elegible |
++| `provider_failures` | Excepción en la adquisición opcional; se conservaron bytes |
++| `zero_prefix_skips` | Prefijos de 16 bytes cero omitidos sin consultar a RAM |
++
++`QssdDisk::seed_hint_stats()` cuenta sólo transacciones que terminaron su commit.
++No está persistido como parte del disco: describe la sesión del proceso actual.
++
++| Campo | Significado |
++| --- | --- |
++| `offered_pages` | Hints recibidos por las escrituras confirmadas |
++| `accepted_pages` | Hints completos cuya proyección coincidió con todos los bytes |
++| `invalid_pages` | Formato, correcciones, alineación u orden del lote inválidos |
++| `mismatch_pages` | Descriptor válido que no representaba los bytes capturados |
++| `verified_bytes` | Bytes reconstruidos y comparados, incluso los que no coincidieron |
++| `recipe_bytes` | Payload de recetas aceptadas escrito al journal |
++| `record_bytes` | Payload y envoltura reales de registros aceptados, sin el Commit compartido |
++| `skipped_dedup_hints` | Hints válidos sin continuación idéntica que dejaron el candidato hash a la ruta anterior |
++
++En un grupo de páginas idénticas `accepted_pages` cuenta todas las páginas,
++mientras `recipe_bytes` y `record_bytes` cuentan la única receta y el único
++registro almacenados. `verified_bytes` cuenta el operando completo comparado;
++la proyección reconstruida puede reutilizarse para comparar páginas idénticas.
++
++Para medir el ahorro total se deben comparar `stats().physical_bytes` e
++`io_stats().write_bytes` en ejecuciones equivalentes. El número de páginas
++elegibles durante un arranque de Windows todavía necesita una captura real;
++estos contadores permiten comprobarlo sin inferirlo de un benchmark sintético.
++
++## Verificación y benchmark
++
++Los targets CMake son `reverse_windows_qram_qssd_seed_dma_test` y
++`reverse_windows_qram_qssd_seed_dma_bench`. El test usa la autoridad QRAM real,
++registros de controlador, colas NVMe/PRDT AHCI y el backend QSSD real.
++
++Cubre datos cero, coordenadas, correcciones dispersas y datos densos; semilla y
++coordenada de origen distintas del disco; RAM por encima de 4 GiB; DMA fragmentado;
++escritura parcial posterior; descriptor obsoleto y siete clases de descriptor
++malformado; fallo opcional del proveedor; exclusión de bindings y ventanas;
++reopen sin sidecar y con checkpoint; y un comando AHCI que cruza el límite de
++transacción de 4 MiB. Compara los bytes resultantes con la ruta anterior y exige
++el mismo número de commits y llamadas `fsync`.
++
++Incluye una página generada con sus primeros 16 bytes puestos a cero y cola no
++cero, rangos interrumpidos por hints inválidos u obsoletos, copias de una página
++con Raw preexistente, páginas generadas repetidas y modificaciones parciales de
++un miembro del rango. Las pruebas comparan también el agregado XOR del disco.
++
++El benchmark recibe `[repeticiones] [comandos] [paginas_por_comando]`, por defecto
++`5 8 64`. Alterna el orden de ambas rutas. La región medida incluye la preparación
++de cada comando, sus accesos al controlador, lectura DMA, adquisición/verificación
++del descriptor, codificación, escritura del journal y `fsync`. La creación del
++volumen y la preparación del corpus quedan fuera. Cada trial verifica todos los
++bytes, tanto en caliente como después de cerrar y reabrir.
++
++Emite JSONL por controlador y tipo de datos, con medianas de tiempo, bytes
++efectivamente escritos, DMA, sync y contadores. Usa el directorio temporal de
++`std::filesystem`, por lo que `TMPDIR` permite elegir el filesystem de prueba:
++
++```sh
++TMPDIR=/ruta/en/disco ./reverse_windows_qram_qssd_seed_dma_bench 5 8 64
++```
++
++Los corpus `repeated` y `repeated_existing` copian la coordenada de una página a
++varias páginas RAM mediante `try_copy_compact_page`; ambos preservan la receta
++real de RAM. El segundo crea además un Raw deduplicable antes de medir. Ejecutar
++con una página por comando permite comparar el caso de `Reference` individual.
++
++Hay un coste adicional de filtrar cada página candidata y consultar elegibilidad
++para las que conservan un prefijo no cero. En páginas cero o densas la ruta no
++reduce el journal.
++Un tmpfs permite observar el coste de CPU pero no representa latencia de flash;
++una prueba en filesystem con `fsync` sigue sin representar por sí sola el
++almacenamiento del teléfono ni el tiempo de arranque de Windows. El resultado
++debe publicarse por corpus y plataforma, con las regresiones que aparezcan.
+diff --git a/docs/runtime-v87-refinement.md b/docs/runtime-v87-refinement.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..861568d94d64a9a27f0b5e638863eb468154e2a9
+--- /dev/null
++++ b/docs/runtime-v87-refinement.md
+@@ -0,0 +1,137 @@
++# Runtime v87: Mundo X, Éter y continuidad QRAM–QSSD
++
++Esta revisión continúa la integración GPU v86 (`05710a756dce05b142445405b3cfbebf6df5068f`)
++y el runtime Mundo X de la captura de Windows Setup
++(`5510a3f3a9bb4487cee7a42dfb34b9894bf7b339`). Su objetivo es reducir trabajo
++repetido en rutas que ya ejecuta la máquina y conservar la representación de
++origen al transportar páginas de RAM al disco.
++
++## Autoridades y límites
++
++| Componente | Dueño de la implementación | Función en esta entrega |
++|---|---|---|
++| CPU x86 y Éter ARM64 | Mundo X, `pc-android/native` | Decodificación, caché, ejecución y retiro exacto |
++| InfiniteCore y registro conjunto | Mundo X, `native/include/mundo_x` | Operadores específicos de estado, CI y correcciones de 1024 bits |
++| QRAM Seeded | `EtherStateRam` y `MemoryFabric` canónicos | Reglas de coordenadas, excepciones y exportación de una descripción de página |
++| QSSD | Adaptador Prime y StateBus fijado | Journal, digest, commit durable y selección de representación |
++| AHCI y NVMe | Adaptadores Prime | DMA del operando y transferencia opcional de su descripción |
++| C08 y pantalla | Integración v86 | Scanout y perfiles GPU existentes |
++
++El registro conjunto ocupa 128 bytes para 1024 bits de base. Las operaciones
++concretas que ya implementa se conservan; su tamaño no es una tasa de ejecución
++ni demuestra acelerar cualquier programa. La VRAM cuántica C08 y la RAM Seeded
++comparten infraestructura canónica, pero mantienen contratos de acceso distintos.
++
++## 1. Metadatos JIT proporcionales a lo decodificado
++
++La caché anterior materializaba ocho `Block` de dieciséis instrucciones por
++conjunto, incluso al consultar código no traducible. Cada conjunto ocupaba
++15.440 bytes en el ABI Linux de 64 bits medido. El consumo de la captura se
++reproduce exactamente mediante `16 * 65624 + 93443 * 15440 = 1443809904` bytes.
++
++El descriptor de entrada conserva su dirección, identidad, validación, bytes,
++enlaces y handle de código. El payload decodificado se adquiere sólo cuando el
++bloque es traducible. Las invalidaciones positivas reutilizan ese payload;
++un nuevo resultado negativo lo libera. Mover un probe a una entrada admitida
++transfiere la propiedad del payload y mantiene la contabilidad de su caché.
++
++Se conservan cuatro vías, admisión por reutilización, validación de mappings,
++permisos y versiones, y las transiciones de protección RW/RX de la arena. El
++gobernador de 512 MiB sigue siendo un muestreo periódico en una frontera segura,
++no un límite de asignación estricto. Ahora cuenta los payloads dinámicos además
++de los descriptores. La memoria del allocator y la arena ejecutable se informan
++por separado de esta contabilidad estructural.
++
++Las pruebas cubren entradas vacías, negativos de 32/64 bits, fallos de asignación,
++reutilización, admisión/movimiento, invalidación positiva/negativa, limpieza y
++ejecución guest. El caso extremo con todas las entradas y todos los probes
++positivos también se mide: el diseño no garantiza ahorro en cualquier población.
++
++## 2. Reutilización validada de MULX/ADCX/ADOX
++
++La ruta reconocida de CI vuelve a usar el análisis de hasta dieciséis sitios.
++Cada intento sigue resolviendo la dirección ejecutable con los permisos actuales.
++La dirección física y una versión observada no nula permiten reutilizar la
++rotación de acumuladores y la última instrucción. Un cambio de código fuerza
++otra comparación de los 120 bytes de la secuencia.
++
++Los operandos RAM se leen de nuevo. Se mantienen flags, estados de fallo, pasos,
++ciclos y el presupuesto del despacho. La caché no guarda resultados aritméticos.
++`mulx_adx_code_cache_hits` cuenta análisis reutilizados; una validación posterior
++de datos todavía puede rechazar la ejecución, por lo que un hit no equivale a
++una cadena retirada. `mulx_adx_chain_batches` conserva ese significado.
++
++Las pruebas comparan el resultado con pasos escalares y con la ruta de batch sin
++reutilización, incluyendo cambios de CR3 y mappings, NX, permisos de lectura,
++MMIO, fronteras de página, automodificación, versiones desactivadas y reset.
++
++## 3. Conservar una regla de origen durante DMA
++
++`EtherSeedPageV1` es un valor propio: versión, semilla, coordenada inicial y hasta
++128 correcciones XOR ordenadas. No contiene punteros a memoria mutable. Sólo
++se ofrece para una página completa y alineada del campo Seeded, sin bindings
++cuánticos, páginas densas, proveedores de medios, conectores ni spill.
++
++AHCI/NVMe obtienen este valor después de capturar el operando DMA, bajo el mismo
++contrato de propiedad de la máquina. QSSD reconstruye **los 4096 bytes completos**
++y los compara con ese operando antes de admitir la receta. Un descriptor inválido
++o antiguo vuelve a la codificación normal y queda contado. El prefiltro de ceros
++selecciona si merece la pena pedir un hint; nunca describe el resto de la página
++ni reemplaza la validación de los datos.
++
++La receta usa el formato Seeded v1 que el journal ya almacenaba. El primer montaje
++mantiene el buffer DMA y el digest persistente, así como el commit y `fsync`.
++Las recetas idénticas de hints contiguos forman un rango únicamente después de
++comparar cada página. Un candidato Raw deduplicable conserva el camino anterior
++para un hint aislado; el hash nunca sustituye a la comparación de contenido.
++Conservar el origen permite una representación compacta cuando el contenido
++proviene de otra semilla o coordenada. Las páginas arbitrarias siguen requiriendo
++otra representación; este cambio no implica comprimir cualquier dato.
++
++La proyección de coordenadas v1 vive ahora en Mundo X y se consume desde QRAM y
++el codec. Sus constantes y aritmética forman un contrato persistente: cualquier
++cambio futuro requiere otra versión, sin reinterpretar journals existentes.
++
++## Evidencia visible en las capturas
++
++- JIT: `cache_header_bytes`, `decoded_block_payload_bytes`,
++  `decoded_block_payloads`, además del total, arena, compilaciones y trims.
++- Criptografía: checks completos e hits de estructura en CPU de arranque y APs.
++- DMA: páginas consideradas, adquiridas, omitidas por prefiltro, no disponibles
++  y fallos del proveedor.
++- QSSD: hints ofrecidos/aceptados/rechazados, bytes verificados, bytes de receta
++  y bytes reales de registros Seeded sin el Commit compartido. Estos contadores
++  de disco sólo se publican tras una escritura comprometida. `skipped_dedup_hints`
++  identifica pistas que conservaron la búsqueda de una referencia anterior.
++
++Los bytes lógicos, los bytes de journal y el tiempo de host siguen siendo medidas
++distintas. La comparación del teléfono debe usar un tramo de trabajo guest
++equivalente y progreso observable de Windows, junto con PSS, temperatura,
++compilaciones, trims, aciertos y actividad del disco.
++
++## Reproducción y criterios de aceptación
++
++La rama de integración incluye `integration/restore-runtime-v87.py`. Reconstruye
++la fuente v86 desde el archivo preservado, obtiene el commit canónico exacto de
++Mundo X, aplica el parche de Prime y verifica SHA256, árboles y commits. No se
++compilan los archivos antiguos de la raíz del repositorio portador del archivo.
++
++`scripts/bench_runtime_v87.py` requiere AArch64 nativo y árboles limpios. Compila
++el mismo harness de anillos contra ambos runtimes y alterna ejecuciones de 4096,
++8192, 16384 y 32768 bloques. Publica muestras, compilador, arquitectura, hashes,
++tiempo frío/caliente, memoria y comprobaciones exactas de registros/flags/pasos.
++La distribución de positivos y negativos tiene su propio benchmark de metadata.
++
++MULX y DMA comparan controles OFF/ON, con operandos y durabilidad idénticos. DMA
++reabre el journal y verifica cada byte fuera del cronómetro. El filesystem del
++runner se registra; sus latencias no representan automáticamente la flash del
++teléfono. Un experimento separado compila la devolución de un backedge de CI al
++dispatcher (`MUNDO_X_ETHER_CHAIN_CI_HANDOFF=1`). La ruta predeterminada conserva
++el chaining anterior hasta disponer de evidencia nativa suficiente.
++
++La compilación Android mantiene QRAM Seeded de 64 GiB lógicos, bus de 256 bits,
++spill desactivado, topología de 16 vCPU y reloj de trabajo de 32 millones de pasos
++por segundo. La APK v87 usa un paquete separado: no migra los datos privados ni
++el estado RAM de otras versiones. Los controladores Windows v86 siguen siendo
++los paquetes probados para este protocolo; su carga real y la aceleración 3D
++completa del escritorio requieren validación/desarrollo guest adicional.
+diff --git a/scripts/bench_runtime_v87.py b/scripts/bench_runtime_v87.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..76e2e662f9c7b80abef31d0ef5e26b4d2ee3d3a2
+--- /dev/null
++++ b/scripts/bench_runtime_v87.py
+@@ -0,0 +1,192 @@
++#!/usr/bin/env python3
++"""Compare the v87 runtime on one native AArch64 runner, with exact-state checks.
++
++Cache rings use one identical harness against the two Mundo X trees. MULX/ADX
++and QRAM DMA use explicit optimization-off/on controls in the candidate binary.
++These microbenchmarks do not measure Windows Setup or an Android device.
++"""
++import argparse
++import hashlib
++import json
++import os
++from pathlib import Path
++import platform
++import statistics
++import subprocess
++import time
++
++
++def digest(path):
++    return hashlib.sha256(path.read_bytes()).hexdigest()
++
++
++def git(repo, *args):
++    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--candidate", type=Path, default=Path(__file__).resolve().parents[1])
++    parser.add_argument("--baseline-mundo-x", type=Path, required=True)
++    parser.add_argument("--candidate-build", type=Path, required=True)
++    parser.add_argument("--output", type=Path, required=True)
++    parser.add_argument("--cxx", default="g++")
++    parser.add_argument("--repetitions", type=int, default=5)
++    args = parser.parse_args()
++    if platform.machine().lower() not in ("aarch64", "arm64"):
++        parser.error("This benchmark requires native AArch64 execution; x86/QEMU is not a substitute")
++    if not 3 <= args.repetitions <= 9:
++        parser.error("Use 3..9 alternating repetitions")
++    prime = args.candidate.resolve()
++    trees = {"baseline": args.baseline_mundo_x.resolve(), "candidate": prime / "deps/mundo-X"}
++    output = args.output.resolve()
++    output.mkdir(parents=True, exist_ok=True)
++    commands = []
++
++    def run(name, command):
++        start = time.monotonic_ns()
++        logfile = output / (name + ".log")
++        with logfile.open("w", encoding="utf-8") as stream:
++            process = subprocess.run([str(value) for value in command], stdout=stream,
++                                     stderr=subprocess.STDOUT, cwd=output)
++        commands.append({"name": name, "argv": [str(value) for value in command],
++                         "exit_code": process.returncode,
++                         "elapsed_ns": time.monotonic_ns() - start, "log": logfile.name})
++        (output / "commands.json").write_text(json.dumps(commands, indent=2) + "\n")
++        if process.returncode:
++            print(logfile.read_text()[-9000:], flush=True)
++            raise RuntimeError(f"{name} failed: {process.returncode}")
++        print(name + " PASS", flush=True)
++        return logfile
++
++    manifest = {
++        "schema": "reverse-runtime-v87-benchmark-v1",
++        "execution": "native AArch64 on hosted Linux runner",
++        "scope": "synthetic exact-state microbenchmarks, not Windows or Android elapsed time",
++        "platform": platform.platform(), "machine": platform.machine(),
++        "cpu_count": os.cpu_count(), "page_bytes": os.sysconf("SC_PAGE_SIZE"),
++        "compiler": subprocess.check_output([args.cxx, "--version"], text=True).splitlines()[0],
++        "prime_commit": git(prime, "rev-parse", "HEAD"),
++        "repetitions": args.repetitions, "trees": {},
++    }
++    if git(prime, "status", "--porcelain", "--untracked-files=normal"):
++        raise RuntimeError("Candidate Prime tree must be clean")
++    for name, tree in trees.items():
++        manifest["trees"][name] = {"commit": git(tree, "rev-parse", "HEAD"),
++                                    "tree": git(tree, "rev-parse", "HEAD^{tree}")}
++        if git(tree, "status", "--porcelain", "--untracked-files=normal"):
++            raise RuntimeError(f"{name} Mundo X tree must be clean")
++    if manifest["trees"]["baseline"]["tree"] != "8bce78934169851761fc45fa4d491e7fa4d6e043":
++        raise RuntimeError("Benchmark baseline differs from the captured v82/v86 runtime")
++    ring_source = trees["baseline"] / "pc-android/native/tests/x86_ether_cache_bench.cpp"
++    layout_source = prime / "tests/ether_jit_cache_layout_bench.cpp"
++    manifest["identical_harness_sha256"] = {
++        "ring": digest(ring_source), "layout": digest(layout_source),
++        "layout_adapter": digest(prime / "tests/ether_jit_cache_metadata_host.hpp")}
++    binaries = {}
++    for name, tree in trees.items():
++        target = output / name
++        target.mkdir(exist_ok=True)
++        flags = ["-std=c++17", "-O2", "-DNDEBUG", "-frounding-math", "-pthread",
++                 "-DMUNDO_X_PC_STATE_RAM=1", "-DMUNDO_X_PC_ETHER_NEXT=1",
++                 "-DMUNDO_X_RAM_BUS_BITS=256", "-DMUNDO_X_EXPERIMENTAL_RAM_READ_SPANS=1",
++                 "-DMUNDO_X_CI_MULSUB32_HOOK=1", "-I" + str(tree / "pc-android/native"),
++                 "-I" + str(tree / "native/include")]
++        objects = []
++        for module in ("ether_transform", "ether_neon"):
++            obj = target / (module + ".o")
++            run(name + "-compile-" + module,
++                [args.cxx, *flags, "-c", tree / "native/src" / (module + ".cpp"), "-o", obj])
++            objects.append(obj)
++        ring = target / "cache-ring"
++        layout = target / "cache-layout"
++        run(name + "-compile-ring", [args.cxx, *flags, ring_source, *objects, "-lz", "-o", ring])
++        run(name + "-compile-layout", [args.cxx, *flags, layout_source, "-o", layout])
++        binaries[name] = {"ring": ring, "layout": layout}
++    manifest["flags"] = flags
++    (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
++
++    layout_results = []
++    for workload in ("negative", "sparse", "dense", "mixed", "positive-probes"):
++        for repetition in range(3):
++            order = ("baseline", "candidate") if repetition % 2 == 0 else ("candidate", "baseline")
++            for name in order:
++                log = run(f"layout-{workload}-{repetition}-{name}", [binaries[name]["layout"], workload])
++                rows = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
++                if len(rows) != 1 or rows[0].get("status") != "PASS":
++                    raise RuntimeError("Metadata benchmark did not produce verified evidence")
++                row = rows[0]
++                row.update(variant=name, repetition=repetition)
++                layout_results.append(row)
++    with (output / "cache-layout.jsonl").open("w") as stream:
++        for row in layout_results:
++            stream.write(json.dumps(row) + "\n")
++
++    results = []
++    for blocks in (4096, 8192, 16384, 32768):
++        for repetition in range(args.repetitions):
++            order = ("baseline", "candidate") if repetition % 2 == 0 else ("candidate", "baseline")
++            for name in order:
++                log = run(f"ring-{blocks}-{repetition}-{name}",
++                          [binaries[name]["ring"], str(blocks), "12"])
++                rows = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
++                if len(rows) != 1:
++                    raise RuntimeError("Ring benchmark must emit exactly one JSON result")
++                row = rows[0]
++                if (row.get("status") != "PASS" or row.get("execution") != "aarch64-native-JIT"
++                        or not all(row.get(key) for key in ("exact_registers", "exact_steps", "exact_flags"))):
++                    raise RuntimeError("Ring lost native execution or exact-state evidence")
++                row.update(variant=name, repetition=repetition)
++                row["cold_ns"] = row["per_round"][0]["elapsed_ns"]
++                row["hot_ns"] = sum(value["elapsed_ns"] for value in row["per_round"][1:])
++                results.append(row)
++    with (output / "cache-rings.jsonl").open("w") as stream:
++        for row in results:
++            stream.write(json.dumps(row) + "\n")
++    summary = []
++    for blocks in (4096, 8192, 16384, 32768):
++        grouped = {name: [row for row in results if row["variant"] == name and row["blocks"] == blocks]
++                   for name in trees}
++        record = {"blocks": blocks}
++        for field in ("elapsed_ns", "cold_ns", "hot_ns", "cache_metadata_bytes", "translated_blocks"):
++            medians = {name: statistics.median(row[field] for row in grouped[name]) for name in trees}
++            record[field] = {**medians, "baseline_div_candidate": medians["baseline"] / medians["candidate"]
++                             if medians["candidate"] else None}
++        summary.append(record)
++    (output / "cache-rings-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
++    run("mulx-adx", [args.candidate_build.resolve() / "reverse_windows_mulx_adx_cache_test",
++                     "--benchmark", "50000"])
++    run("qram-qssd-dma", [args.candidate_build.resolve() / "reverse_windows_qram_qssd_seed_dma_bench"])
++    handoff_results = []
++    handoff_binaries = {"off": "reverse_windows_ci_mulsub32_smp_test",
++                       "on": "reverse_windows_ci_mulsub32_handoff_test"}
++    for repetition in range(5):
++        order = ("off", "on") if repetition % 2 == 0 else ("on", "off")
++        for name in order:
++            log = run(f"ci-handoff-{repetition}-{name}",
++                      [args.candidate_build.resolve() / handoff_binaries[name], "--benchmark", "1"])
++            sample_count = 0
++            for line in log.read_text().splitlines():
++                if line.startswith("{"):
++                    row = json.loads(line)
++                    if not row.get("native_arm64") or not row.get("hook_compiled"):
++                        raise RuntimeError("CI handoff benchmark lost its native/hook configuration")
++                    row.update(variant=name, paired_repetition=repetition)
++                    handoff_results.append(row)
++                    sample_count += 1
++            if sample_count != 4:
++                raise RuntimeError("CI handoff benchmark did not report every scheduler scenario")
++    for threaded in (0, 1):
++        for sleeping in (0, 1):
++            states = {(row["guest_steps"], row["state_digest"]) for row in handoff_results
++                      if row["threaded"] == threaded and row["sleeping"] == sleeping}
++            if len(states) != 1:
++                raise RuntimeError("CI handoff variants changed verified guest work/state")
++    with (output / "ci-handoff.jsonl").open("w") as stream:
++        for row in handoff_results:
++            stream.write(json.dumps(row) + "\n")
++    print("PRIME_RUNTIME_BENCHMARK_PASS " + json.dumps(summary), flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index 1bdb8b20d22b5bce1195036c43d7ff819aae59cb..5bcde7bc11a2e91978da4ac39c2f8643ff812226 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -1233,6 +1233,8 @@ class AndroidBootSession final {
+           << ",\"pattern\":" << stats.pattern_blocks << ",\"reference\":" << stats.deduplicated_blocks
+           << ",\"raw\":" << stats.raw_blocks << "},\"seeded_storage\":";
+       write_qssd_seeded_storage(out, disk_->write_seed(), stats.seeds);
++      out << ",\"seed_hints\":";
++      write_qssd_seed_hints(out, disk_->seed_hint_stats());
+       out << '}';
+     } else {
+       out << "null";
+@@ -1257,7 +1259,9 @@ class AndroidBootSession final {
+             << ",\"read_sectors\":" << state.read_sectors[i] << ",\"write_sectors\":" << state.written_sectors[i]
+             << ",\"flushes\":" << state.flushes[i] << '}';
+       }
+-      out << "]}";
++      out << "],\"seed_dma\":";
++      write_seed_dma(out,state.seed_hints);
++      out << '}';
+     }
+     if (const auto* nvme = board_->attached_qssd_nvme()) {
+       const auto state = nvme->evidence();
+@@ -1278,6 +1282,8 @@ class AndroidBootSession final {
+           << ",\"last_fault\":" << cosmic_pc::PcMachine::quote(state.last_fault) << ',';
+       write_nvme_windows_polling(out,state);
+       write_nvme_io(out,*nvme,state);
++      out << ",\"seed_dma\":";
++      write_seed_dma(out,state.seed_hints);
+       out << '}';
+     }
+     if (data_disk_) {
+@@ -1294,6 +1300,8 @@ class AndroidBootSession final {
+       write_qssd_parallel_io(out,data_disk_->parallel_io_stats());
+       out << ",\"seeded_storage\":";
+       write_qssd_seeded_storage(out, data_disk_->write_seed(), stats.seeds);
++      out << ",\"seed_hints\":";
++      write_qssd_seed_hints(out, data_disk_->seed_hint_stats());
+       out << '}';
+     }
+     out << ",\"storage_io\":";
+@@ -1579,6 +1587,8 @@ class AndroidBootSession final {
+         << ",\"boot_wide_multiply_loop_steps\":" << boot_work.wide_multiply_loop_steps
+         << ",\"boot_mulx_adx_chain_batches\":" << mulx_batches
+         << ",\"boot_mulx_adx_chain_steps\":" << mulx_steps
++        << ",\"boot_mulx_adx_code_checks\":" << pc_.cpu.mulx_adx_code_checks()
++        << ",\"boot_mulx_adx_code_cache_hits\":" << pc_.cpu.mulx_adx_code_cache_hits()
+         << ",\"boot_rotate_xor_loop_batches\":" << boot_work.rotate_xor_loop_batches
+         << ",\"boot_rotate_xor_loop_steps\":" << boot_work.rotate_xor_loop_steps
+         << ",\"boot_affine_ram_rotate_batches\":" << boot_work.affine_ram_rotate_batches
+@@ -1596,7 +1606,9 @@ class AndroidBootSession final {
+         << ",\"secondary_zero_loop_steps\":" << board_->secondary_zero_steps()
+         << ",\"secondary_wide_multiply_loop_steps\":" << board_->secondary_multiply_steps()
+         << ",\"secondary_mulx_adx_chain_batches\":" << secondary_crypto.mulx_adx_batches
+-        << ",\"secondary_mulx_adx_chain_steps\":" << secondary_mulx_steps;
++        << ",\"secondary_mulx_adx_chain_steps\":" << secondary_mulx_steps
++        << ",\"secondary_mulx_adx_code_checks\":" << secondary_crypto.mulx_adx_code_checks
++        << ",\"secondary_mulx_adx_code_cache_hits\":" << secondary_crypto.mulx_adx_code_cache_hits;
+     // CI.dll RawDivMod limb loop. A foreign loop (same shape, other bytes) is
+     // not an attempt; misses are attempts that kept the scalar path.
+     {
+diff --git a/src/block_disk.hpp b/src/block_disk.hpp
+index e0561c662c97a9b3749aa3c72a45230ba18dc858..867a5fc92f44b0a3e328662cdc751048d874b8cd 100644
+--- a/src/block_disk.hpp
++++ b/src/block_disk.hpp
+@@ -1,11 +1,19 @@
+ #pragma once
++#include "mundo_x/ether_seed_page.hpp"
+ #include <cstddef>
+ #include <cstdint>
++#include <vector>
+ 
+ namespace reverse_windows {
+ // Windows sees sector-accurate bytes, independent of the host storage backend.
+ class BlockDisk {
+  public:
++  struct SeedHint {
++    // Offset in the captured write operand, not in guest RAM or the disk.
++    std::size_t offset = 0;
++    mundo_x::EtherSeedPageV1 page;
++  };
++  using SeedHints = std::vector<SeedHint>;
+   virtual ~BlockDisk() = default;
+   virtual std::uint64_t bytes() const noexcept = 0;
+   virtual std::uint64_t sectors() const noexcept = 0;
+@@ -20,6 +28,14 @@ class BlockDisk {
+     return size && !(offset % sector) && !(size % sector) && size / sector <= UINT16_MAX &&
+            write(offset / sector,static_cast<std::uint16_t>(size / sector),source);
+   }
++  virtual bool accepts_seed_hints() const noexcept { return false; }
++  // Source bytes remain authoritative. A derived backend can use a hint only
++  // after checking its complete projection against that captured operand.
++  virtual bool write_bytes_hinted(std::uint64_t offset, std::size_t size,
++                                 const std::uint8_t* source, const SeedHints& hints) {
++    (void)hints;
++    return write_bytes(offset, size, source);
++  }
+   // Complete a guest FLUSH CACHE with the host backend's real sync barrier.
+   virtual bool flush() = 0;
+ };
+diff --git a/src/boot_profile.hpp b/src/boot_profile.hpp
+index 4af39f65e39eecae6f739535b66308f678426b66..1e9596dbf8a4a7b1bbf02823d408f570c808d7cf 100644
+--- a/src/boot_profile.hpp
++++ b/src/boot_profile.hpp
+@@ -54,6 +54,9 @@ inline void write_ether_arm64(std::ostream& out, const cosmic_pc::Cpu& cpu) {
+       << ",\"variable_rotate_guest_steps\":" << stats.variable_rotate_steps
+       << ",\"x86_virtual_space\":{\"logical_bytes\":" << space.logical_bytes
+       << ",\"cache_metadata_bytes\":" << space.cache_metadata_bytes
++      << ",\"cache_header_bytes\":" << space.cache_header_bytes
++      << ",\"decoded_block_payload_bytes\":" << space.decoded_block_payload_bytes
++      << ",\"decoded_block_payloads\":" << space.decoded_block_payloads
+       << ",\"allocated_sets\":" << space.allocated_sets
+       << ",\"cache_metadata_mappings\":" << space.cache_metadata_mappings
+       << ",\"jit_arena_bytes_used\":" << space.jit_arena_bytes_used
+@@ -95,6 +98,7 @@ inline void write_ether_jit_totals(std::ostream& out, const PcMotherboardC06& bo
+   }};
+   std::array<std::uint64_t,fields.size()> totals{};
+   std::uint64_t metadata_bytes = 0;
++  std::uint64_t header_bytes = 0, payload_bytes = 0, payloads = 0;
+   std::uint64_t arena_bytes_used = 0, arena_capacity = 0, arena_flushes = 0;
+   unsigned metadata_mappings = 0, allocated_sets = 0;
+   unsigned processors = 0;
+@@ -113,6 +117,9 @@ inline void write_ether_jit_totals(std::ostream& out, const PcMotherboardC06& bo
+     first_processor = false;
+     processor_trims += cpu.ether_arm64_cache_trims();
+     metadata_bytes += cache.cache_metadata_bytes;
++    header_bytes += cache.cache_header_bytes;
++    payload_bytes += cache.decoded_block_payload_bytes;
++    payloads += cache.decoded_block_payloads;
+     metadata_mappings += cache.cache_metadata_mappings;
+     allocated_sets += cache.allocated_sets;
+     arena_bytes_used += cache.jit_arena_bytes_used;
+@@ -123,6 +130,9 @@ inline void write_ether_jit_totals(std::ostream& out, const PcMotherboardC06& bo
+       << ",\"cache_scope\":\"configured_logical_processors\""
+       << ",\"logical_processors_counted\":" << processors
+       << ",\"cache_metadata_bytes\":" << metadata_bytes
++      << ",\"cache_header_bytes\":" << header_bytes
++      << ",\"decoded_block_payload_bytes\":" << payload_bytes
++      << ",\"decoded_block_payloads\":" << payloads
+       << ",\"cache_metadata_mappings\":" << metadata_mappings
+       << ",\"jit_arena_bytes_used\":" << arena_bytes_used
+       << ",\"jit_arena_capacity_bytes\":" << arena_capacity
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index aafbb37d485d56782869732494ff17839f871928..0b1e1fd6d8a279cd9bc6294a59194ebe792b6ea8 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -57,9 +57,9 @@ class PcMotherboardC06 {
+   static_assert(cosmic_pc::ether_arm64::kExecutionTargetHz == RW_PRIME_COMPONENT_HZ);
+   static_assert(qssd::device_clock_hz == RW_PRIME_COMPONENT_HZ);
+   enum class ClockStart { Immediate, Guest32Or64 };
+-  // Each processor owns a translated-block cache whose metadata reaches
+-  // 126 MiB once all of its 8192 sets have been looked up, whether or not the
+-  // processor is doing work. With sixteen processors that is 2 GiB.
++  // Each processor owns its translated-block cache. Count both materialized
++  // descriptors and lazily allocated decoded payloads; executable arena
++  // capacity is reported separately. The governor samples at safe boundaries.
+   static constexpr unsigned kJitCacheProcessors = cosmic_pc::CpuTopology::kMaxLogical;
+   struct JitCacheSample {
+     std::uint64_t bytes = 0;         // Metadata this processor's cache holds now.
+@@ -201,6 +201,7 @@ class PcMotherboardC06 {
+     cosmic_pc::Cpu::Sha256LoopStats sha256{};
+     std::array<cosmic_pc::Cpu::Sha256RejectSample,cosmic_pc::CpuTopology::kMaxLogical> first_sha256_reject{};
+     std::uint64_t pe_checksum_steps = 0, mulx_adx_batches = 0;
++    std::uint64_t mulx_adx_code_checks = 0, mulx_adx_code_cache_hits = 0;
+     cosmic_pc::Cpu::CiMulSub32Stats ci_mulsub32{};
+     void add(const cosmic_pc::Cpu& cpu) noexcept {
+       const auto& current = cpu.sha256_loop_stats();
+@@ -220,6 +221,8 @@ class PcMotherboardC06 {
+       sha256.host_ns += current.host_ns;
+       pe_checksum_steps += cpu.pe_checksum_stats().steps;
+       mulx_adx_batches += cpu.mulx_adx_chain_batches();
++      mulx_adx_code_checks += cpu.mulx_adx_code_checks();
++      mulx_adx_code_cache_hits += cpu.mulx_adx_code_cache_hits();
+       ci_mulsub32 += cpu.ci_mulsub32_stats();
+     }
+   };
+@@ -3144,14 +3147,18 @@ class PcMotherboardC06 {
+         return true;
+       };
+       const auto interrupt = [this](auto address,auto data){return signal_pci_msi(address,data);};
++      const auto seed_page = [this](std::uint64_t address) -> std::optional<mundo_x::EtherSeedPageV1> {
++        if (!installer_dma_ram(address,mundo_x::EtherSeedPageV1::page_bytes)) return std::nullopt;
++        return pc_.cpu.memory.seed_page_snapshot(address);
++      };
+       if (installer && usb3)
+         installer_usb3_=std::make_unique<QssdUsb3Installer>(*installer,read,write,dma_range,interrupt,
+                                                           std::move(installer_reference));
+       if (qssd_nvme_)
+         installer_nvme_=std::make_unique<QssdNvme>(*disk,read,write,interrupt,QssdNvme::DmaReference{},
+-                                                   QssdNvme::Access::ReadWrite,data_disk);
++                                                   QssdNvme::Access::ReadWrite,data_disk,seed_page);
+       else if (qssd_ahci)
+-        qssd_ahci_ = std::make_unique<QssdAhci>(*disk, read, write, interrupt, data_disk);
++        qssd_ahci_ = std::make_unique<QssdAhci>(*disk, read, write, interrupt, data_disk,seed_page);
+       else if (installer && !usb3)
+         installer_nvme_=std::make_unique<QssdNvme>(*installer,read,write,interrupt,
+                                                    std::move(installer_reference));
+diff --git a/src/qssd_ahci.hpp b/src/qssd_ahci.hpp
+index cfb601631bf635330dd0e658a4c513b5e89a90d4..7c28a316bf78d2c6b9bc49a1e86d7171de3ac61f 100644
+--- a/src/qssd_ahci.hpp
++++ b/src/qssd_ahci.hpp
+@@ -3,6 +3,7 @@
+ #include "pci_memory_bar.hpp"
+ #include "ata_identify.hpp"
+ #include "block_disk.hpp"
++#include "seeded_dma.hpp"
+ #include "prime_boot_trace.hpp"
+ 
+ #include <algorithm>
+@@ -31,10 +32,13 @@ public:
+         std::array<std::uint64_t,2> read_sectors{}, written_sectors{}, flushes{};
+         std::uint32_t pci_command = 0, abar = 0, ghc = 0, port_map = 0, interrupt_status = 0;
+         std::array<std::uint32_t,2> port_command{}, port_status{}, task_file{}, command_issue{};
++        SeedDmaStats seed_hints;
+     };
+ 
+-    QssdAhci(BlockDisk& disk,ReadRam read,WriteRam write,Interrupt irq = {},BlockDisk* secondary = nullptr)
+-        : disks_{&disk,secondary},read_ram_(std::move(read)),write_ram_(std::move(write)),interrupt_(std::move(irq)) {
++    QssdAhci(BlockDisk& disk,ReadRam read,WriteRam write,Interrupt irq = {},BlockDisk* secondary = nullptr,
++             ReadSeedPage seed_page = {})
++        : disks_{&disk,secondary},read_ram_(std::move(read)),write_ram_(std::move(write)),interrupt_(std::move(irq)),
++          seed_page_(std::move(seed_page)) {
+         const auto valid = [](const BlockDisk& drive) {
+             return drive.sectors() && drive.bytes() % sector_bytes == 0 &&
+                    drive.bytes() / sector_bytes == drive.sectors() && drive.sectors() < (1ULL << 48);
+@@ -177,6 +181,7 @@ private:
+     ReadRam read_ram_;
+     WriteRam write_ram_;
+     Interrupt interrupt_;
++    ReadSeedPage seed_page_;
+     PrimeStorageTrace storage_trace_;
+     std::array<Port,2> ports_{};
+     PciMemoryBar<bar_bytes> bar_{initial_bar};
+@@ -440,13 +445,17 @@ private:
+         return bytes == 0;
+     }
+ 
+-    bool move_payload(std::uint64_t table,unsigned entries,std::uint8_t* data,std::size_t size,bool write,Completion& result) {
++    bool move_payload(std::uint64_t table,unsigned entries,std::uint8_t* data,std::size_t size,bool write,Completion& result,
++                      BlockDisk::SeedHints* hints = nullptr,std::uint64_t disk_offset = 0) {
+         std::vector<Descriptor> descriptors;
+         if (!decode_descriptors(table,entries,size,descriptors)) return false;
+         for (const auto& part : descriptors) {
+             const bool ok = write ? read_ram_(part.address,data + result.bytes,part.length) :
+                                     write_ram_(part.address,data + result.bytes,part.length);
+             if (!ok) return false;
++            if (write && hints)
++                collect_seed_hints(seed_page_,evidence_.seed_hints,part.address,data+result.bytes,part.length,
++                                   disk_offset+result.bytes,result.bytes,*hints);
+             result.bytes += static_cast<std::uint32_t>(part.length);
+             if (part.notify) result.events |= descriptor_done;
+         }
+@@ -542,12 +551,25 @@ private:
+         std::vector<std::uint8_t> data(static_cast<std::size_t>(sectors) * sector_bytes);
+         const auto offset = lba * sector_bytes;
+         if (write) {
+-            if (!move_payload(table,entries,data.data(),data.size(),true,r)) { r.error = abort_command; return r; }
++            BlockDisk::SeedHints hints;
++            constexpr auto seed_bytes = mundo_x::EtherSeedPageV1::page_bytes;
++            auto* collect = disk.accepts_seed_hints() && seed_page_ && !(offset % seed_bytes) &&
++                            !(data.size() % seed_bytes) ? &hints : nullptr;
++            if (!move_payload(table,entries,data.data(),data.size(),true,r,collect,offset)) { r.error = abort_command; return r; }
+             // A large ATA command can span several durable QSSD transactions.
+             constexpr std::size_t chunk_limit = 4U << 20;
++            std::size_t hint_at = 0;
+             for (std::size_t at = 0; at < data.size();) {
+                 const auto bytes = std::min(chunk_limit,data.size() - at);
+-                if (!disk.write_bytes(offset + at,bytes,data.data() + at)) { r.error = abort_command; return r; }
++                BlockDisk::SeedHints chunk_hints;
++                while (hint_at < hints.size() && hints[hint_at].offset < at + bytes) {
++                    auto hint = std::move(hints[hint_at++]);
++                    hint.offset -= at;
++                    chunk_hints.push_back(std::move(hint));
++                }
++                const bool committed = chunk_hints.empty() ? disk.write_bytes(offset+at,bytes,data.data()+at)
++                    : disk.write_bytes_hinted(offset+at,bytes,data.data()+at,chunk_hints);
++                if (!committed) { r.error = abort_command; return r; }
+                 evidence_.written_sectors[index] += bytes / sector_bytes;
+                 at += bytes;
+             }
+diff --git a/src/qssd_disk.hpp b/src/qssd_disk.hpp
+index 9f6f1908f4127a9fde2f3dfdc4e6210c61874d9e..7592b48ad0fd9222721861e3c7162fec7b3f8fca 100644
+--- a/src/qssd_disk.hpp
++++ b/src/qssd_disk.hpp
+@@ -78,6 +78,14 @@ class QssdDisk final : public BlockDisk {
+     std::uint64_t read_runs=0,write_transactions=0,read_bytes=0,write_bytes=0;
+     unsigned peak_workers=0;
+   };
++  // These counters describe successfully committed writes. record_bytes is
++  // the actual Seeded record length (header+recipe+footer), excluding the
++  // transaction's shared Commit record; it is not a logical byte equivalent.
++  struct SeedHintStats {
++    std::uint64_t offered_pages=0,accepted_pages=0,invalid_pages=0,mismatch_pages=0;
++    std::uint64_t verified_bytes=0,recipe_bytes=0,record_bytes=0;
++    std::uint64_t skipped_dedup_hints=0;
++  };
+   struct XorSummary {
+     std::uint64_t revision=0,word=0,nonzero_blocks=0;
+     unsigned parity=0;
+@@ -161,6 +169,20 @@ class QssdDisk final : public BlockDisk {
+   };
+   mutable ParallelCounters parallel_reads_,parallel_writes_;
+   mutable std::atomic<unsigned> bulk_peak_workers_{0};
++  struct SeedHintCounters {
++    std::atomic<std::uint64_t> offered{0},accepted{0},invalid{0},mismatch{0};
++    std::atomic<std::uint64_t> verified{0},recipe{0},record{0},skipped_dedup{0};
++    void add(const SeedHintStats& value) noexcept {
++      offered.fetch_add(value.offered_pages,std::memory_order_relaxed);
++      accepted.fetch_add(value.accepted_pages,std::memory_order_relaxed);
++      invalid.fetch_add(value.invalid_pages,std::memory_order_relaxed);
++      mismatch.fetch_add(value.mismatch_pages,std::memory_order_relaxed);
++      verified.fetch_add(value.verified_bytes,std::memory_order_relaxed);
++      recipe.fetch_add(value.recipe_bytes,std::memory_order_relaxed);
++      record.fetch_add(value.record_bytes,std::memory_order_relaxed);
++      skipped_dedup.fetch_add(value.skipped_dedup_hints,std::memory_order_relaxed);
++    }
++  } seed_hints_;
+ 
+ 
+   static std::uint32_t u32(const std::uint8_t* p) {
+@@ -1195,6 +1217,13 @@ class QssdDisk final : public BlockDisk {
+             parallel_writes_.bytes.load(std::memory_order_relaxed),
+             bulk_peak_workers_.load(std::memory_order_relaxed)};
+   }
++  SeedHintStats seed_hint_stats() const noexcept {
++    constexpr auto order=std::memory_order_relaxed;
++    return {seed_hints_.offered.load(order),seed_hints_.accepted.load(order),
++            seed_hints_.invalid.load(order),seed_hints_.mismatch.load(order),
++            seed_hints_.verified.load(order),seed_hints_.recipe.load(order),seed_hints_.record.load(order),
++            seed_hints_.skipped_dedup.load(order)};
++  }
+ 
+   bool read_bytes(std::uint64_t offset,std::uint8_t* target,std::size_t size) override {
+     if((!target&&size)||offset>capacity_||size>capacity_-offset)return false;
+@@ -1249,7 +1278,18 @@ class QssdDisk final : public BlockDisk {
+     return write_bytes(lba*kSectorSize,std::size_t(count)*kSectorSize,source);
+   }
+ 
++  bool accepts_seed_hints() const noexcept override { return write_seed_.has_value(); }
+   bool write_bytes(std::uint64_t first,std::size_t total,const std::uint8_t* source) override {
++    return write_bytes_impl(first,total,source,nullptr);
++  }
++  bool write_bytes_hinted(std::uint64_t first,std::size_t total,const std::uint8_t* source,
++                          const SeedHints& hints) override {
++    return write_bytes_impl(first,total,source,&hints);
++  }
++
++ private:
++  bool write_bytes_impl(std::uint64_t first,std::size_t total,const std::uint8_t* source,
++                        const SeedHints* hints) {
+     if(access_==Access::ReadOnly||first>capacity_||total>capacity_-first||
+        total>kMaxBulkTransactionBytes-first%kBlockSize||(!source&&total))return false;
+     if(!total)return true;
+@@ -1265,6 +1305,19 @@ class QssdDisk final : public BlockDisk {
+       std::unordered_multimap<std::uint64_t,std::size_t> staged_hashes;
+       std::vector<std::size_t> cache_positions;
+       const auto block_count=(first%kBlockSize+total+kBlockSize-1)/kBlockSize;
++      SeedHintStats hint_stats;
++      bool valid_hints=hints&&write_seed_&&hints->size()<=block_count;
++      if(hints) {
++        hint_stats.offered_pages=hints->size();
++        std::size_t previous_end=0;
++        if(valid_hints)for(const auto& hint:*hints) {
++          if(hint.offset<previous_end||hint.offset>total||kBlockSize>total-hint.offset||
++              (first+hint.offset)%kBlockSize) {valid_hints=false;break;}
++          previous_end=hint.offset+kBlockSize;
++        }
++        if(!valid_hints)hint_stats.invalid_pages=hints->size();
++      }
++      std::size_t next_hint=0;
+       new_raw.reserve(block_count);
+       staged_hashes.reserve(block_count);
+       cache_positions.reserve(block_count);
+@@ -1324,16 +1377,63 @@ class QssdDisk final : public BlockDisk {
+           data=partial.data();
+           hash=digest(data,kBlockSize);
+         }
++        if(valid_hints&&next_hint<hints->size()&&(*hints)[next_hint].offset==done) {
++          const auto& hint=(*hints)[next_hint++];
++          const bool adjacent_same=next_hint<hints->size()&&
++              (*hints)[next_hint].offset==done+kBlockSize&&
++              qssd_seed::same_snapshot(hint.page,(*hints)[next_hint].page);
++          if(!hint.page.valid())++hint_stats.invalid_pages;
++          // A non-range hint cannot beat an existing 56-byte Reference record.
++          // A hash hit is only a reason to keep the ordinary path: that path
++          // still performs its full memcmp and safely handles hash collisions.
++          else if(!adjacent_same&&dedup_.find(hash)!=dedup_.end())++hint_stats.skipped_dedup_hints;
++          else {
++            auto recipe=qssd_seed::from_snapshot(hint.page);
++            BlockData projected;
++            if(recipe.empty()||!qssd_seed::decode(recipe,projected.data()))++hint_stats.invalid_pages;
++            else {
++              hint_stats.verified_bytes+=kBlockSize;
++              if(std::memcmp(projected.data(),data,kBlockSize)!=0)++hint_stats.mismatch_pages;
++              else {
++                std::size_t blocks=1;
++                // Only individually proved identical descriptors and complete
++                // operands share a record. A stale or malformed next hint is
++                // left for the ordinary next iteration and its own counters.
++                while(next_hint<hints->size()&&(*hints)[next_hint].offset==done+blocks*kBlockSize&&
++                      qssd_seed::same_snapshot(hint.page,(*hints)[next_hint].page)&&
++                      std::memcmp(projected.data(),source+(*hints)[next_hint].offset,kBlockSize)==0) {
++                  ++blocks;
++                  ++next_hint;
++                  hint_stats.verified_bytes+=kBlockSize;
++                }
++                const auto offset=original_end+journal.size();
++                const auto before=journal.size();
++                encode_record(journal,Seeded,block,hash,blocks,recipe.data(),recipe.size());
++                replacements.insert(replacements.end(),blocks,
++                    Ref{offset,inspected?inspected->word_xor:xor_words(data),Seeded});
++                next.seeds.add(blocks,recipe.size());
++                hint_stats.accepted_pages+=blocks;
++                hint_stats.recipe_bytes+=recipe.size();
++                hint_stats.record_bytes+=journal.size()-before;
++                if(blocks>1)digested_lane=kDigestLanes;
++                done+=n+(blocks-1)*kBlockSize;
++                continue;
++              }
++            }
++          }
++        }
+         const auto period=inspected?inspected->period:rule_period(data);
+         if(write_seed_) {
+           std::size_t blocks=1;
+           std::vector<std::uint8_t> recipe;
++          const auto available=valid_hints&&next_hint<hints->size()
++              ? std::min(total-done,(*hints)[next_hint].offset-done) : total-done;
+           if(period) {
+-            if(n==kBlockSize)blocks=repeated_blocks(data,total-done);
++            if(n==kBlockSize)blocks=repeated_blocks(data,available);
+             if(blocks>1)recipe=qssd_seed::periodic(data,period);
+           } else {
+             recipe=qssd_seed::encode(data,*write_seed_,block);
+-            if(!recipe.empty()&&n==kBlockSize)blocks=repeated_blocks(data,total-done);
++            if(!recipe.empty()&&n==kBlockSize)blocks=repeated_blocks(data,available);
+           }
+           if(!recipe.empty()) {
+             const auto offset=original_end+journal.size();
+@@ -1413,6 +1513,7 @@ class QssdDisk final : public BlockDisk {
+       if(sync_volume()!=0)throw std::system_error(errno,std::generic_category(),"QSSD transaction fsync");
+       states_.publish(std::move(next),"guest-sector-commit",old);
+       committed_end_=end;
++      seed_hints_.add(hint_stats);
+       record_parallel(parallel_writes_,std::max(hash_lanes,footer_lanes),total);
+       // Dedup index is a disposable optimization; its allocation must never
+       // turn a committed guest write into an acknowledged failure or rollback.
+diff --git a/src/qssd_nvme_installer.hpp b/src/qssd_nvme_installer.hpp
+index 1cbe32f8013bf0c0f22bd976c8c2050e35633888..57fddc33a6af3c0dab8cf097248a12f36e5cad26 100644
+--- a/src/qssd_nvme_installer.hpp
++++ b/src/qssd_nvme_installer.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include "pci_memory_bar.hpp"
+ #include "block_disk.hpp"
++#include "seeded_dma.hpp"
+ #include "prime_boot_trace.hpp"
+ #include "qssd_nvme_msix.hpp"
+ #include "qssd_storage_security.hpp"
+@@ -48,6 +49,7 @@ public:
+         std::uint64_t asq = 0, acq = 0;
+         const char* last_fault = "";
+         bool ready = false, async_request_pending = false;
++        SeedDmaStats seed_hints;
+     };
+     enum class Access { ReadOnly, ReadWrite };
+ 
+@@ -70,9 +72,9 @@ public:
+     }
+ 
+     QssdNvme(BlockDisk& disk,ReadRam read,WriteRam write,Interrupt irq = {},DmaReference reference = {},
+-             Access access = Access::ReadOnly,BlockDisk* secondary = nullptr)
++             Access access = Access::ReadOnly,BlockDisk* secondary = nullptr,ReadSeedPage seed_page = {})
+         : disks_{&disk,secondary}, access_(access), read_ram_(std::move(read)), write_ram_(std::move(write)),
+-          interrupt_(std::move(irq)), reference_(std::move(reference)), buffer_(max_transfer) {
++          interrupt_(std::move(irq)), reference_(std::move(reference)), seed_page_(std::move(seed_page)), buffer_(max_transfer) {
+         const auto valid = [](const BlockDisk& ns) {
+             return ns.sectors() && !(ns.bytes() % 512) && ns.bytes() / 512 == ns.sectors();
+         };
+@@ -293,6 +295,7 @@ private:
+     WriteRam write_ram_;
+     Interrupt interrupt_;
+     DmaReference reference_;
++    ReadSeedPage seed_page_;
+     PrimeStorageTrace storage_trace_;
+     std::vector<std::uint8_t> buffer_;
+     std::array<SubmissionQueue,max_io_queues + 1> submissions_{};
+@@ -803,9 +806,17 @@ private:
+         const auto length = count * 512;
+         const auto prp1 = get(cmd + 24,8), prp2 = get(cmd + 32,8);
+         if (cmd[0] == 1) {
++            BlockDisk::SeedHints hints;
++            const bool collect = disk.accepts_seed_hints() && seed_page_ && !(lba % (page/512)) && !(length % page);
+             if (!visit_prps(prp1,prp2,length,true,[&](auto address,auto size,auto offset) {
+-                return read_ram_(address,buffer_.data() + offset,size);
+-            }) || !disk.write_bytes(lba * 512,length,buffer_.data())) return 4;
++                if (!read_ram_(address,buffer_.data() + offset,size)) return false;
++                if (collect) collect_seed_hints(seed_page_,evidence_.seed_hints,address,buffer_.data()+offset,size,
++                                               lba*512+offset,offset,hints);
++                return true;
++            })) return 4;
++            const bool committed = hints.empty() ? disk.write_bytes(lba*512,length,buffer_.data())
++                : disk.write_bytes_hinted(lba*512,length,buffer_.data(),hints);
++            if (!committed) return 4;
+             evidence_.written_sectors[index] += count;
+             return 0;
+         }
+diff --git a/src/qssd_seed_rule.hpp b/src/qssd_seed_rule.hpp
+index 0bec49bbfed7002058894542d6ca11b33c402d15..46c5e1822a1aa2121fbc5b9f5e27d03eb97b0850 100644
+--- a/src/qssd_seed_rule.hpp
++++ b/src/qssd_seed_rule.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <mundo_x/infinite_joint_register.hpp>
++#include <mundo_x/ether_seed_page.hpp>
+ 
+ #include <algorithm>
+ #include <array>
+@@ -21,16 +22,14 @@ namespace detail {
+ 
+ // Journal codec v1. Keep this projection stable when the QRAM implementation
+ // evolves. As in the QRAM coordinate field, a seed and word index are enough
+-// to reconstruct the underlying value. The index here belongs to the disk.
++// to reconstruct the underlying value. The stored index may name the original
++// RAM coordinate; it need not equal the destination logical disk coordinate.
+ enum Basis : std::uint8_t { Periodic = 1, Coordinate = 2 };
+ using JointRegister = mundo_x::joint_detail::JointRegister;
+ constexpr std::size_t words = block_bytes / sizeof(std::uint64_t);
+ 
+ inline std::uint64_t coordinate_word(std::uint64_t seed, std::uint64_t index) noexcept {
+-    auto value = seed + (index + 1) * 0x9e3779b97f4a7c15ULL;
+-    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+-    value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+-    return value ^ (value >> 31);
++    return mundo_x::ether_seed_word_v1(seed, index);
+ }
+ 
+ inline std::uint64_t load_word(const std::uint8_t* data) noexcept {
+@@ -115,6 +114,46 @@ inline std::vector<std::uint8_t> periodic(const std::uint8_t* data, std::size_t
+     return recipe;
+ }
+ 
++// Preserve the original coordinate in the existing journal v1 encoding.
++// No source bytes are trusted here: QssdDisk verifies the whole decoded page
++// against its DMA operand before committing a recipe returned by this helper.
++inline std::vector<std::uint8_t> from_snapshot(const mundo_x::EtherSeedPageV1& page) {
++    using namespace detail;
++    if (!page.valid()) return {};
++    std::vector<std::uint8_t> recipe(18);
++    recipe[0] = Coordinate;
++    store_word(recipe.data() + 2, page.seed);
++    store_word(recipe.data() + 10, page.first_word);
++    for (std::size_t first = 0; first < page.corrections.size();) {
++        auto end = first + 1;
++        while (end < page.corrections.size() &&
++               page.corrections[end].word == page.corrections[end - 1].word + 1) ++end;
++        const auto at = recipe.size();
++        const auto count = end - first;
++        if (4 + count * 8 > max_payload - at) return {};
++        recipe.resize(at + 4 + count * 8);
++        store_short(recipe.data() + at, page.corrections[first].word);
++        store_short(recipe.data() + at + 2, count);
++        for (auto i = first; i < end; ++i)
++            store_word(recipe.data() + at + 4 + (i - first) * 8, page.corrections[i].xor_word);
++        first = end;
++    }
++    return recipe;
++}
++
++// Equality of owned metadata, not equality of the captured operand. A caller
++// must validate the first descriptor and compare every covered page's bytes.
++inline bool same_snapshot(const mundo_x::EtherSeedPageV1& a,
++                          const mundo_x::EtherSeedPageV1& b) noexcept {
++    if (a.format != b.format || a.seed != b.seed || a.first_word != b.first_word ||
++        a.corrections.size() != b.corrections.size() ||
++        a.corrections.size() > mundo_x::EtherSeedPageV1::max_corrections) return false;
++    for (std::size_t i = 0; i < a.corrections.size(); ++i)
++        if (a.corrections[i].word != b.corrections[i].word ||
++            a.corrections[i].xor_word != b.corrections[i].xor_word) return false;
++    return true;
++}
++
+ inline std::vector<std::uint8_t> encode(const std::uint8_t* data, std::uint64_t seed,
+                                         std::uint64_t block) {
+     using namespace detail;
+diff --git a/src/seeded_dma.hpp b/src/seeded_dma.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a15453246a4e07d4ab093b5d50ab30fe38d80713
+--- /dev/null
++++ b/src/seeded_dma.hpp
+@@ -0,0 +1,50 @@
++#pragma once
++
++#include "block_disk.hpp"
++#include <cstring>
++#include <exception>
++#include <functional>
++#include <optional>
++#include <utility>
++
++namespace reverse_windows {
++
++using ReadSeedPage = std::function<std::optional<mundo_x::EtherSeedPageV1>(std::uint64_t)>;
++struct SeedDmaStats {
++  std::uint64_t considered_pages = 0, acquired_pages = 0, unavailable_pages = 0, provider_failures = 0;
++  std::uint64_t zero_prefix_skips = 0;
++};
++
++// Called after a DMA span has been captured. The VM owner serializes the read
++// and this acquisition. Each value owns its metadata; later stores cannot
++// invalidate pointers because none escape. QSSD still verifies all bytes.
++inline void collect_seed_hints(const ReadSeedPage& read, SeedDmaStats& stats,
++    std::uint64_t ram, const std::uint8_t* captured, std::size_t bytes, std::uint64_t disk,
++    std::size_t operand_offset, BlockDisk::SeedHints& hints) {
++  constexpr auto page = mundo_x::EtherSeedPageV1::page_bytes;
++  if (!read || !bytes) return;
++  const auto skip = (page - ram % page) % page;
++  if (skip > bytes || (disk + skip) % page) return;
++  for (auto at = std::size_t(skip); bytes - at >= page; at += page) {
++    ++stats.considered_pages;
++    // A cheap eligibility heuristic on bytes already captured by DMA, never a
++    // zero-page assertion. A generated page can have this prefix too: skipping
++    // its hint leaves the full normal encoder responsible for every byte.
++    std::uint64_t first, second;
++    std::memcpy(&first, captured + at, sizeof(first));
++    std::memcpy(&second, captured + at + sizeof(first), sizeof(second));
++    if (!(first | second)) { ++stats.zero_prefix_skips; continue; }
++    try {
++      auto snapshot = read(ram + at);
++      if (!snapshot) { ++stats.unavailable_pages; continue; }
++      hints.push_back({operand_offset + at, std::move(*snapshot)});
++      ++stats.acquired_pages;
++    } catch (const std::exception&) {
++      // An optional optimization cannot fail a completed ordinary DMA read.
++      // Count the fallback; never acknowledge a recipe we could not acquire.
++      ++stats.provider_failures;
++    }
++  }
++}
++
++} // namespace reverse_windows
+diff --git a/src/storage_profile.hpp b/src/storage_profile.hpp
+index 7abc9f2020bfdef23a2990f22f96d953b87134ae..ee2a25ee68b86bc468ebb91b1a2c24efdad8a59e 100644
+--- a/src/storage_profile.hpp
++++ b/src/storage_profile.hpp
+@@ -3,9 +3,30 @@
+ #include "bios_hard_disk.hpp"
+ #include "c07_ata.hpp"
+ #include "qssd_disk.hpp"
++#include "seeded_dma.hpp"
+ #include <ostream>
+ 
+ namespace reverse_windows {
++inline void write_qssd_seed_hints(std::ostream& out,QssdDisk::SeedHintStats stats) {
++  out << "{\"scope\":\"successfully_committed_writes\""
++      << ",\"offered_pages\":" << stats.offered_pages
++      << ",\"accepted_pages\":" << stats.accepted_pages
++      << ",\"invalid_pages\":" << stats.invalid_pages
++      << ",\"mismatch_pages\":" << stats.mismatch_pages
++      << ",\"skipped_dedup_hints\":" << stats.skipped_dedup_hints
++      << ",\"verified_bytes\":" << stats.verified_bytes
++      << ",\"recipe_bytes\":" << stats.recipe_bytes
++      << ",\"record_bytes_excluding_commit\":" << stats.record_bytes << '}';
++}
++
++inline void write_seed_dma(std::ostream& out,const SeedDmaStats& stats) {
++  out << "{\"considered_pages\":" << stats.considered_pages
++      << ",\"zero_prefix_skips\":" << stats.zero_prefix_skips
++      << ",\"acquired_pages\":" << stats.acquired_pages
++      << ",\"unavailable_pages\":" << stats.unavailable_pages
++      << ",\"provider_failures\":" << stats.provider_failures << '}';
++}
++
+ inline void write_qssd_seeded_storage(std::ostream& out,std::optional<std::uint64_t> seed,
+                                       QssdDisk::SeedStats stats) {
+   out << "{\"write_enabled\":" << (seed?"true":"false") << ",\"seed_hex\":";
+@@ -55,6 +76,8 @@ inline void write_storage_profile(std::ostream& out, const cosmic_pc::PcMachine&
+       << ",\"bit_parity\":" << aggregate.parity
+       << ",\"nonzero_blocks\":" << aggregate.nonzero_blocks << "},\"qssd_parallel_io\":";
+   write_qssd_parallel_io(out,disk?disk->parallel_io_stats():QssdDisk::ParallelIoStats{});
++  out << ",\"qssd_seed_hints\":";
++  write_qssd_seed_hints(out,disk?disk->seed_hint_stats():QssdDisk::SeedHintStats{});
+   out << '}';
+ }
+ }  // namespace reverse_windows
+diff --git a/tests/ci_mulsub32_smp_test.cpp b/tests/ci_mulsub32_smp_test.cpp
+index 0798968cded932f3e96950b9653d8022ea2a83dc..b3db08ab9971e338e0663602cb485c791fb590fd 100644
+--- a/tests/ci_mulsub32_smp_test.cpp
++++ b/tests/ci_mulsub32_smp_test.cpp
+@@ -3,6 +3,8 @@
+ // shared divisor; the result must equal the scalar definition in every build.
+ // With REVERSE_WINDOWS_CI_MULSUB32_HOOK=ON both dispatchers must use the joint
+ // row; with OFF neither may count a single attempt.
++// --benchmark [repetitions] emits JSONL from this same guest and oracle. Build
++// it twice with MUNDO_X_ETHER_CHAIN_CI_HANDOFF unset/1 for the native ARM64 A/B.
+ #include "c06_motherboard.hpp"
+ 
+ #include <array>
+@@ -88,9 +90,23 @@ std::uint32_t divisor_limb(unsigned i) {
+     return i % 11 == 3 ? 0xffffffffU : i % 13 == 5 ? 0 : 0x85ebca6bU * (i + 7) + 0xc2b2ae35U;
+ }
+ 
+-struct Totals { std::uint64_t steps = 0, boot_hits = 0, secondary_hits = 0; };
++// The host timer covers only the dispatch loop. Guest construction, the scalar
++// oracle, final-state hashing and console output are outside the measured span.
++struct Totals {
++    std::uint64_t steps = 0, boot_hits = 0, secondary_hits = 0, host_ns = 0;
++    std::uint64_t joint_limbs = 0, joint_steps = 0, joint_host_ns = 0, translated_steps = 0;
++    std::uint64_t sleeping_rows = 0, sleeping_steps = 0, threaded_dispatches = 0, threaded_steps = 0;
++    std::uint64_t state_digest = 14695981039346656037ULL;
++};
+ 
+-Totals run(bool threaded, bool sleeping_peers = false) {
++void digest_word(std::uint64_t& digest, std::uint64_t value) noexcept {
++    for (unsigned byte = 0; byte < 8; ++byte) {
++        digest ^= std::uint8_t(value >> (8 * byte));
++        digest *= 1099511628211ULL;
++    }
++}
++
++Totals run(bool threaded, bool sleeping_peers = false, bool verbose = true) {
+     PcMachine pc(4U << 20);
+     pc.boot_long_mode_demo();
+     pc.run(4000);
+@@ -124,15 +140,19 @@ Totals run(bool threaded, bool sleeping_peers = false) {
+     }
+     using Clock = PcMachine::RunClock;
+     const auto before = board.total_processor_steps();
+-    const auto start = Clock::now();
+     const auto working = [&] {
+         return sleeping_peers ? cpu.read32(kDoneFlag) == 0 : !cpu.halted || board.secondary_can_run();
+     };
++    const auto start = Clock::now();
+     while (!cpu.fault && !board.faulted_cpu() && working()) {
+         const auto now = Clock::now();
+         require(now - start < std::chrono::seconds(60), "guest timed out");
+         board.run(UINT32_MAX, now + std::chrono::milliseconds(8));
+     }
++    const auto finish = Clock::now();
++    Totals totals;
++    totals.host_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(finish - start).count();
++    totals.steps = board.total_processor_steps() - before;
+     require(!cpu.fault && !board.faulted_cpu() && board.processors_started() == kWorkers, "CPU state");
+ 
+     using mundo_x::crypto_detail::mulsub32_step;
+@@ -150,14 +170,34 @@ Totals run(bool threaded, bool sleeping_peers = false) {
+             }
+             sums[0] += carry; sums[1] += borrow; sums[2] += last.low; sums[3] += last.difference;
+         }
+-        for (unsigned i = 0; i < kLimbs; ++i)
+-            require(cpu.read32(kNumber + kNumberStride * id + 4 * i) == a[i],
++        for (unsigned i = 0; i < kLimbs; ++i) {
++            const auto observed = cpu.read32(kNumber + kNumberStride * id + 4 * i);
++            require(observed == a[i],
+                     "vCPU " + std::to_string(id) + " limb " + std::to_string(i) + " differs from the scalar definition");
+-        for (unsigned i = 0; i < 4; ++i)
+-            require(cpu.read64(kResults + 32 * id + 8 * i) == sums[i],
++            digest_word(totals.state_digest, observed);
++        }
++        for (unsigned i = 0; i < 4; ++i) {
++            const auto observed = cpu.read64(kResults + 32 * id + 8 * i);
++            require(observed == sums[i],
+                     "vCPU " + std::to_string(id) + " chain total " + std::to_string(i) + " differs");
++            digest_word(totals.state_digest, observed);
++        }
++    }
++    for (unsigned i = 0; i < kLimbs; ++i) {
++        const auto observed = cpu.read32(kDivisor + 4 * i);
++        require(observed == divisor_limb(i), "the divisor changed");
++        digest_word(totals.state_digest, observed);
+     }
+-    for (unsigned i = 0; i < kLimbs; ++i) require(cpu.read32(kDivisor + 4 * i) == divisor_limb(i), "the divisor changed");
++    board.inspect_started_processors_with_id([&](const Cpu& processor, unsigned id) {
++        digest_word(totals.state_digest, id);
++        for (const auto reg : processor.regs) digest_word(totals.state_digest, reg);
++        digest_word(totals.state_digest, processor.eip);
++        digest_word(totals.state_digest, processor.eflags);
++        digest_word(totals.state_digest, processor.halted);
++        return false;
++    });
++    board.inspect_configured_processors(
++        [&](const Cpu& processor) { totals.translated_steps += processor.ether_arm64_stats().steps; });
+ 
+     const auto& boot = cpu.ci_mulsub32_stats();
+     const auto secondary = board.secondary_crypto_work().ci_mulsub32;
+@@ -186,18 +226,17 @@ Totals run(bool threaded, bool sleeping_peers = false) {
+         // ARM64 run sent 4,750 of 19,200 limbs through the joint row. The
+         // result is checked above either way. Without translated blocks the
+         // joint row must take every row.
+-        std::uint64_t translated = 0;
+-        board.inspect_configured_processors(
+-            [&](const Cpu& processor) { translated += processor.ether_arm64_stats().steps; });
+         require(board.sleeping_peer_ci_rows() == secondary.hits && secondary.hits > 0 &&
+-                (translated || (secondary.hits >= kRows && secondary.limbs >= std::uint64_t(kRows) * (kLimbs - 2))),
++                (totals.translated_steps || (secondary.hits >= kRows && secondary.limbs >= std::uint64_t(kRows) * (kLimbs - 2))),
+                 "the joint row did not run while its peers slept: " + describe(secondary) +
+                 " limbs=" + std::to_string(secondary.limbs));
+-        std::cout << "CI_MULSUB32_SLEEPING_PEERS_COVERAGE translated_steps=" << translated << " joint_limbs="
+-                  << secondary.limbs << " of " << kRows * kLimbs << '\n';
+-        std::cout << "CI_MULSUB32_SLEEPING_PEERS threaded=" << threaded << " rows=" << board.sleeping_peer_ci_rows()
+-                  << " steps=" << board.sleeping_peer_ci_steps() << " limbs=" << secondary.limbs
+-                  << " secondary: " << describe(secondary) << '\n';
++        if (verbose) {
++            std::cout << "CI_MULSUB32_SLEEPING_PEERS_COVERAGE translated_steps=" << totals.translated_steps << " joint_limbs="
++                      << secondary.limbs << " of " << kRows * kLimbs << '\n';
++            std::cout << "CI_MULSUB32_SLEEPING_PEERS threaded=" << threaded << " rows=" << board.sleeping_peer_ci_rows()
++                      << " steps=" << board.sleeping_peer_ci_steps() << " limbs=" << secondary.limbs
++                      << " secondary: " << describe(secondary) << '\n';
++        }
+     } else if (Cpu::kCiMulSub32HookCompiled) {
+         require(boot.hits > 0, "the boot CPU must use the joint row: " + describe(boot));
+         // A secondary's grant is the scheduler's decision. With 32-step turns
+@@ -211,24 +250,95 @@ Totals run(bool threaded, bool sleeping_peers = false) {
+     } else {
+         require(boot.attempts == 0 && secondary.attempts == 0, "a default build must not dispatch the CI loop");
+     }
+-    const Totals totals{board.total_processor_steps() - before, boot.hits, secondary.hits};
+-    std::cout << "CI_MULSUB32_SMP_PASS threaded=" << threaded << " hook_compiled=" << Cpu::kCiMulSub32HookCompiled
+-              << " vcpus=" << kWorkers << " guest_steps=" << totals.steps
+-              << " boot_hits=" << boot.hits << " boot_misses=" << boot.misses()
+-              << " secondary_hits=" << secondary.hits << " secondary_misses=" << secondary.misses()
+-              << " secondary_limbs=" << secondary.limbs << " secondary: " << describe(secondary) << '\n';
++    totals.boot_hits = boot.hits;
++    totals.secondary_hits = secondary.hits;
++    totals.joint_limbs = boot.limbs + secondary.limbs;
++    totals.joint_steps = boot.steps + secondary.steps;
++    totals.joint_host_ns = boot.joint.host_ns + secondary.joint.host_ns;
++    totals.sleeping_rows = board.sleeping_peer_ci_rows();
++    totals.sleeping_steps = board.sleeping_peer_ci_steps();
++    totals.threaded_dispatches = board.threaded_smp_stats().dispatches;
++    totals.threaded_steps = board.threaded_smp_stats().guest_steps;
++    if (verbose)
++        std::cout << "CI_MULSUB32_SMP_PASS threaded=" << threaded << " hook_compiled=" << Cpu::kCiMulSub32HookCompiled
++                  << " vcpus=" << kWorkers << " guest_steps=" << totals.steps
++                  << " boot_hits=" << boot.hits << " boot_misses=" << boot.misses()
++                  << " secondary_hits=" << secondary.hits << " secondary_misses=" << secondary.misses()
++                  << " secondary_limbs=" << secondary.limbs << " secondary: " << describe(secondary) << '\n';
+     return totals;
+ }
++
++void require_same_guest_work(const Totals& a, const Totals& b, const char* problem) {
++    require(a.steps == b.steps && a.state_digest == b.state_digest, problem);
++}
++
++void benchmark(unsigned repetitions) {
++#if defined(__aarch64__)
++    constexpr auto arch = "aarch64";
++#elif defined(__x86_64__)
++    constexpr auto arch = "x86_64";
++#else
++    constexpr auto arch = "other";
++#endif
++#if defined(MUNDO_X_ETHER_CHAIN_CI_HANDOFF) && MUNDO_X_ETHER_CHAIN_CI_HANDOFF
++    constexpr bool handoff = true;
++#else
++    constexpr bool handoff = false;
++#endif
++    std::array<Totals, 4> first{};
++    for (unsigned repetition = 0; repetition < repetitions; ++repetition) {
++        std::array<Totals, 4> samples{};
++        // Reverse the case order on alternate repetitions; every sample starts
++        // with a fresh guest and includes its own native translation costs.
++        for (unsigned position = 0; position < samples.size(); ++position) {
++            const auto index = repetition & 1U ? unsigned(samples.size()) - 1 - position : position;
++            const bool threaded = index & 1U, sleeping = index & 2U;
++            auto& result = samples[index];
++            result = run(threaded, sleeping, false);
++            if (!repetition) first[index] = result;
++            else require_same_guest_work(result, first[index], "benchmark repetitions changed guest work");
++            std::cout << std::boolalpha
++                      << "{\"schema\":\"prime-ci-smp-handoff-benchmark-v1\",\"host_arch\":\"" << arch
++                      << "\",\"native_arm64\":" << Cpu::ether_arm64_host()
++                      << ",\"handoff_compiled\":" << handoff << ",\"hook_compiled\":" << Cpu::kCiMulSub32HookCompiled
++                      << ",\"repetition\":" << repetition << ",\"threaded\":" << threaded
++                      << ",\"sleeping\":" << sleeping << ",\"vcpus\":" << kWorkers
++                      << ",\"rows_per_worker\":" << kRows << ",\"limbs_per_row\":" << kLimbs
++                      << ",\"host_ns\":" << result.host_ns << ",\"guest_steps\":" << result.steps
++                      << ",\"joint_limbs\":" << result.joint_limbs << ",\"joint_steps\":" << result.joint_steps
++                      << ",\"joint_host_ns\":" << result.joint_host_ns
++                      << ",\"translated_steps\":" << result.translated_steps
++                      << ",\"boot_hits\":" << result.boot_hits << ",\"secondary_hits\":" << result.secondary_hits
++                      << ",\"sleeping_rows\":" << result.sleeping_rows << ",\"sleeping_steps\":" << result.sleeping_steps
++                      << ",\"threaded_dispatches\":" << result.threaded_dispatches
++                      << ",\"threaded_steps\":" << result.threaded_steps
++                      << ",\"state_digest\":" << result.state_digest << "}\n";
++        }
++        require_same_guest_work(samples[0], samples[1], "benchmark: serial and threaded guest work differ");
++        require_same_guest_work(samples[2], samples[3], "benchmark: sleeping serial and threaded guest work differ");
++    }
++}
+ }  // namespace
+ 
+-int main() {
++int main(int argc, char** argv) {
+     try {
++        if (argc > 1) {
++            if (std::string(argv[1]) != "--benchmark" || argc > 3)
++                throw std::invalid_argument("Usage: ci_mulsub32_smp_test [--benchmark [repetitions]]");
++            std::size_t consumed = 0;
++            const std::string count = argc == 3 ? argv[2] : "5";
++            const auto repetitions = std::stoul(count, &consumed);
++            if (consumed != count.size() || !repetitions || repetitions > 25)
++                throw std::invalid_argument("benchmark repetitions must be in 1..25");
++            benchmark(static_cast<unsigned>(repetitions));
++            return 0;
++        }
+         const auto serial = run(false);
+         const auto threaded = run(true);
+-        require(serial.steps == threaded.steps, "serial and threaded schedules must retire the same guest work");
++        require_same_guest_work(serial, threaded, "serial and threaded schedules must retire the same guest work");
+         const auto sleeping = run(false, true);
+         const auto sleeping_threaded = run(true, true);
+-        require(sleeping.steps == sleeping_threaded.steps, "sleeping peers: serial and threaded work differ");
++        require_same_guest_work(sleeping, sleeping_threaded, "sleeping peers: serial and threaded work differ");
+         return 0;
+     } catch (const std::exception& error) {
+         std::cerr << "ci_mulsub32_smp_test: " << error.what() << '\n';
+diff --git a/tests/ether_jit_cache_layout_bench.cpp b/tests/ether_jit_cache_layout_bench.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..25ae8d57afeee3d957ab6405919d06f7416eea56
+--- /dev/null
++++ b/tests/ether_jit_cache_layout_bench.cpp
+@@ -0,0 +1,128 @@
++#include "ether_jit_cache_metadata_host.hpp"
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <fstream>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++// Compile this identical harness against each Mundo X include directory.
++// Each process runs one workload so allocator retention cannot contaminate
++// RSS comparisons. Code is emitted to exercise admission, never executed.
++namespace {
++using namespace cosmic_pc::ether_arm64;
++using Clock = std::chrono::steady_clock;
++void require(bool condition, const char* message) {
++    if (!condition) throw std::runtime_error(message);
++}
++std::uint64_t elapsed(Clock::time_point start) {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
++}
++std::uint64_t resident_bytes() {
++    std::ifstream input("/proc/self/statm");
++    std::uint64_t pages = 0, resident = 0;
++    input >> pages >> resident;
++    return resident * static_cast<std::uint64_t>(getpagesize());
++}
++void run(const std::string& workload) {
++    unsigned positives = 0, negatives = 0;
++    if (workload == "negative") negatives = 4;
++    else if (workload == "sparse") positives = 1;
++    else if (workload == "dense") positives = 4;
++    else if (workload == "mixed") { positives = 1; negatives = 4; }
++    else if (workload == "positive-probes") positives = 8;
++    else throw std::runtime_error("workload must be negative, sparse, dense, mixed or positive-probes");
++
++    constexpr unsigned keys_per_set = 8;
++    std::vector<std::array<std::uint64_t, keys_per_set>> keys(Cache::kSets);
++    std::vector<unsigned> counts(Cache::kSets);
++    std::size_t remaining = Cache::kSets * keys_per_set;
++    for (std::uint64_t rip = 0x100000; remaining; ++rip) {
++        require(rip < 0x200000, "could not generate cache collisions");
++        const auto index = translation_cache_set_index(rip, Cache::kLogicalBytes);
++        auto& count = counts[index];
++        if (count < keys_per_set) { keys[index][count++] = rip; --remaining; }
++    }
++    std::array<std::uint8_t, Block::kMaxBytes> positive_bytes{}, negative_bytes{};
++    const std::array<std::uint8_t, 5> moves{{0x8b, 0xc1, 0x8b, 0xd0, 0xf4}};
++    std::copy(moves.begin(), moves.end(), positive_bytes.begin());
++    negative_bytes[0] = 0x0f; negative_bytes[1] = 0xa2; // CPUID is a scalar boundary.
++    const auto positive = decode_jit(positive_bytes.data(), positive_bytes.size(), 0x100000, true, true);
++    const auto negative = decode_jit(negative_bytes.data(), negative_bytes.size(), 0x100000, true, true);
++    require(positive.can_translate() && !negative.can_translate(), "decoder fixture changed");
++
++    const auto rss_before = resident_bytes();
++    Cache cache(Cache::kLogicalBytes);
++    const auto rss_reserved = resident_bytes();
++    unsigned admitted = 0;
++    const auto fill_start = Clock::now();
++    for (unsigned set = 0; set < Cache::kSets; ++set) {
++        for (unsigned way = 0; way < positives + negatives; ++way) {
++            auto lookup = cache.lookup(keys[set][way]);
++            require(bool(lookup), "lookup failed");
++            auto& entry = lookup->entry;
++            const bool supported = way < positives;
++            const auto& block = supported ? positive : negative;
++            jit_cache_test::remember(cache, entry, block);
++            entry.checked_bytes = supported ? block.size : Block::kMaxBytes;
++            entry.code_version = 1;
++            if (!supported) continue;
++            require(entry.code.build(cache.code_arena(), positive), "code publication failed");
++            if (auto* slot = cache.admission_slot(*lookup)) {
++                cache.admit(entry, *slot);
++                ++admitted;
++            }
++        }
++    }
++    const auto fill_ns = elapsed(fill_start);
++    require(cache.allocated_sets() == Cache::kSets, "not all cache sets were covered");
++    require(admitted == Cache::kSets * std::min(positives, unsigned(Cache::kWays)),
++            "admission policy changed");
++    require(!cache.code_arena().flushes(), "fixture exhausted the code arena");
++    const auto metadata = jit_cache_test::metadata_bytes(cache);
++    const auto headers = jit_cache_test::header_bytes(cache);
++    const auto payloads = jit_cache_test::payload_count(cache);
++    const auto payload_bytes = jit_cache_test::payload_bytes(cache);
++    const auto rss_filled = resident_bytes();
++    const auto arena_used = cache.code_arena().bytes_used();
++    std::uint64_t checksum = 0;
++    const auto warm_start = Clock::now();
++    constexpr unsigned rounds = 8;
++    for (unsigned round = 0; round < rounds; ++round)
++        for (unsigned set = 0; set < Cache::kSets; ++set)
++            for (unsigned way = 0; way < positives + negatives; ++way) {
++                const auto found = cache.lookup(keys[set][way]);
++                require(found && found->entry.rip == keys[set][way], "lookup identity changed");
++                require(bool(found->entry.code) == (way < positives), "probe or compiled code was lost");
++                checksum += found->entry.checked_bytes;
++            }
++    const auto warm_ns = elapsed(warm_start);
++    require(metadata == jit_cache_test::metadata_bytes(cache), "warm lookups changed metadata");
++    const auto clear_start = Clock::now();
++    cache.clear();
++    const auto clear_ns = elapsed(clear_start);
++    require(!cache.allocated_sets() && !cache.code_arena().bytes_used() &&
++            !jit_cache_test::payload_count(cache), "clear retained a live payload");
++    std::cout << "{\"status\":\"PASS\",\"host\":\"" << jit_cache_test::host
++              << "\",\"execution\":\"metadata-and-emission-no-native-execution\",\"workload\":\"" << workload
++              << "\",\"lazy_payloads\":" << (jit_cache_test::Lazy<Cache>::value ? "true" : "false")
++              << ",\"sets\":" << Cache::kSets << ",\"positive_keys\":" << Cache::kSets * positives
++              << ",\"negative_keys\":" << Cache::kSets * negatives << ",\"admitted\":" << admitted
++              << ",\"entry_bytes\":" << sizeof(Cache::Entry) << ",\"set_bytes\":" << sizeof(Cache::Set)
++              << ",\"cache_metadata_bytes\":" << metadata << ",\"cache_header_bytes\":" << headers
++              << ",\"decoded_payload_count\":" << payloads << ",\"decoded_payload_bytes\":" << payload_bytes
++              << ",\"jit_arena_used\":" << arena_used << ",\"jit_arena_reserved\":" << cache.code_arena().capacity()
++              << ",\"rss_before\":" << rss_before << ",\"rss_reserved\":" << rss_reserved
++              << ",\"rss_filled\":" << rss_filled << ",\"rss_after_clear\":" << resident_bytes()
++              << ",\"fill_ns\":" << fill_ns << ",\"warm_lookup_ns\":" << warm_ns
++              << ",\"warm_lookups\":" << std::uint64_t(rounds) * Cache::kSets * (positives + negatives)
++              << ",\"clear_ns\":" << clear_ns << ",\"checksum\":" << checksum
++              << ",\"metadata_excludes_allocator_overhead\":true}\n";
++}
++} // namespace
++int main(int argc, char** argv) {
++    try { run(argc > 1 ? argv[1] : "negative"); }
++    catch (const std::exception& error) { std::cerr << "JIT_CACHE_LAYOUT_FAIL " << error.what() << '\n'; return 1; }
++}
+diff --git a/tests/ether_jit_cache_lazy_guest_test.cpp b/tests/ether_jit_cache_lazy_guest_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ef37bfc8ecb60ee6766787d44a04051690a12d3
+--- /dev/null
++++ b/tests/ether_jit_cache_lazy_guest_test.cpp
+@@ -0,0 +1,136 @@
++#include <pc_machine.hpp>
++#include <array>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace {
++#if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++using cosmic_pc::Cpu;
++using cosmic_pc::PcMachine;
++using cosmic_pc::StepResult;
++constexpr std::uint64_t code = 0x40000;
++constexpr unsigned blocks = 8192, stride = 16;
++void require(bool value, const char* message) {
++    if (!value) throw std::runtime_error(message);
++}
++void emit(Cpu& cpu, std::uint64_t address, std::initializer_list<std::uint8_t> bytes) {
++    cpu.memory.write_block(address, bytes.begin(), bytes.size());
++}
++void boot(PcMachine& machine, bool native, bool long_mode) {
++    if (long_mode) {
++        machine.boot_long_mode_demo();
++        machine.run(4000);
++        require(machine.cpu.is_long_mode() && machine.cpu.halted && !machine.cpu.fault,
++                "long-mode fixture failed");
++        machine.cpu.halted = false;
++    } else {
++        machine.boot_demo();
++        auto& cpu = machine.cpu;
++        cpu.reset(0, 0x1000);
++        cpu.a20_enabled = true;
++        cpu.gdtr = {0x37, 0x3000};
++        cpu.write64(0x3020, 0x00cf9a000000ffffULL);
++        cpu.write64(0x3028, 0x00cf92010000ffffULL);
++        cpu.write64(0x3030, 0x00cf92020000ffffULL);
++        emit(cpu, 0x1000, {0xb8,0x11,0,0x0f,0x22,0xc0,0x66,0xea,0,0x20,0,0,0x20,0});
++        emit(cpu, 0x2000, {0x66,0xb8,0x28,0,0x8e,0xd8,0x66,0xb8,0x30,0,0x8e,0xd0,0x90});
++        for (unsigned i = 0; i < 8; ++i)
++            require(cpu.step() == StepResult::Executed, "protected-mode fixture failed");
++        require(std::string(cpu.mode_name()) == "protected32", "incorrect protected-mode descriptor");
++    }
++    auto& cpu = machine.cpu;
++    cpu.eip = code;
++    cpu.regs[Cpu::ESP] = 0x19000;
++    cpu.eflags = 2;
++    cpu.enable_page_translation_cache();
++    cpu.enable_ether_arm64_blocks(native);
++}
++void same(const Cpu& native, const Cpu& scalar) {
++    require(native.regs == scalar.regs && native.eflags == scalar.eflags &&
++            native.eip == scalar.eip && native.instructions == scalar.instructions &&
++            !native.fault && !scalar.fault && !native.halted && !scalar.halted,
++            "cache transition changed guest registers, flags or retirement");
++}
++void run(bool long_mode) {
++    PcMachine native(4U << 20), scalar(4U << 20);
++    boot(native, true, long_mode);
++    boot(scalar, false, long_mode);
++    auto& cpu = native.cpu;
++    auto& reference = scalar.cpu;
++    std::vector<std::uint8_t> bytes(blocks * stride, 0x90);
++    for (unsigned i = 0; i < blocks; ++i) {
++        bytes[i * stride] = 0x0f;
++        bytes[i * stride + 1] = 0xa2; // CPUID: known scalar boundary.
++    }
++    cpu.memory.write_block(code, bytes.data(), bytes.size());
++    reference.memory.write_block(code, bytes.data(), bytes.size());
++    for (unsigned round = 0; round < 2; ++round) {
++        const auto before = cpu.ether_arm64_stats();
++        for (unsigned i = 0; i < blocks; ++i) {
++            cpu.eip = reference.eip = code + i * stride;
++            cpu.regs[Cpu::EAX] = reference.regs[Cpu::EAX] = 0;
++            const auto steps = cpu.instructions;
++            require(cpu.try_ether_arm64_block(2) == 0 && cpu.instructions == steps,
++                    "negative lookup retired guest work");
++            require(cpu.step() == StepResult::Executed && reference.step() == StepResult::Executed,
++                    "CPUID scalar fallback failed");
++            same(cpu, reference);
++        }
++        const auto cache = cpu.ether_arm64_virtual_stats();
++        require(cache.allocated_sets == 8192 && cache.decoded_block_payloads == 0 &&
++                cache.decoded_block_payload_bytes == 0 && cache.cache_metadata_bytes < (16U << 20),
++                "negative-only guest materialized decoded payloads");
++        if (round)
++            require(cpu.ether_arm64_stats().unsupported_block_fallbacks == before.unsupported_block_fallbacks &&
++                    cpu.ether_arm64_stats().translated == before.translated,
++                    "unchanged negative guest code was decoded or compiled again");
++    }
++    const auto execute_positive = [&](std::initializer_list<std::uint8_t> instructions) {
++        emit(cpu, code, instructions);
++        emit(reference, code, instructions);
++        cpu.eip = reference.eip = code;
++        cpu.regs[Cpu::ECX] = reference.regs[Cpu::ECX] = 0x12345678;
++        require(cpu.try_ether_arm64_block(2) == 2, "negative-to-positive guest code did not become native");
++        require(reference.step() == StepResult::Executed && reference.step() == StepResult::Executed,
++                "positive scalar reference failed");
++        same(cpu, reference);
++        require(cpu.ether_arm64_virtual_stats().decoded_block_payloads == 1,
++                "positive guest block has no payload or leaked the previous one");
++    };
++    execute_positive({0x8b,0xc1,0x8b,0xd0,0xf4});
++    emit(cpu, code, {0x0f,0xa2,0xf4});
++    emit(reference, code, {0x0f,0xa2,0xf4});
++    cpu.eip = reference.eip = code;
++    cpu.regs[Cpu::EAX] = reference.regs[Cpu::EAX] = 0;
++    require(!cpu.try_ether_arm64_block(2) && cpu.ether_arm64_virtual_stats().decoded_block_payloads == 0,
++            "positive-to-negative self modification retained its payload or executed stale code");
++    require(cpu.step() == StepResult::Executed && reference.step() == StepResult::Executed,
++            "modified CPUID fallback failed");
++    same(cpu, reference);
++    execute_positive({0x31,0xc0,0x8b,0xd1,0xf4});
++    const auto before_clear = cpu.ether_arm64_virtual_stats();
++    const auto released = cpu.trim_ether_arm64_cache();
++    const auto after_clear = cpu.ether_arm64_virtual_stats();
++    require(released == before_clear.cache_metadata_bytes - after_clear.cache_metadata_bytes &&
++            !after_clear.allocated_sets && !after_clear.decoded_block_payloads,
++            "trim released-byte accounting omitted decoded payloads");
++    same(cpu, reference);
++    execute_positive({0x8b,0xc1,0x8b,0xd0,0xf4});
++    std::cout << "JIT_CACHE_LAZY_GUEST_PASS mode=" << (long_mode ? "long64" : "protected32")
++              << " negative_blocks=8192 negative_replay=8192 selfmod_positive_negative=1"
++                 " exact_registers=1 exact_flags=1 exact_retirement=1 trim_payload_accounting=1\n";
++}
++#endif
++} // namespace
++int main() {
++#if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++    try { run(true); run(false); }
++    catch (const std::exception& error) { std::cerr << "JIT_CACHE_LAZY_GUEST_FAIL " << error.what() << '\n'; return 1; }
++#else
++    std::cout << "JIT_CACHE_LAZY_GUEST_SKIP requires_aarch64=1\n";
++    return 77;
++#endif
++}
+diff --git a/tests/ether_jit_cache_lazy_test.cpp b/tests/ether_jit_cache_lazy_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f25b9f9be1bb29ab2839e2704eec80f727f486da
+--- /dev/null
++++ b/tests/ether_jit_cache_lazy_test.cpp
+@@ -0,0 +1,108 @@
++#include "ether_jit_cache_metadata_host.hpp"
++#include <array>
++#include <cstdlib>
++#include <iostream>
++#include <stdexcept>
++
++namespace { bool fail_next_allocation = false; }
++void* operator new(std::size_t bytes) {
++    if (std::exchange(fail_next_allocation, false)) throw std::bad_alloc();
++    if (auto* allocation = std::malloc(bytes ? bytes : 1)) return allocation;
++    throw std::bad_alloc();
++}
++void operator delete(void* allocation) noexcept { std::free(allocation); }
++void operator delete(void* allocation, std::size_t) noexcept { std::free(allocation); }
++
++namespace {
++using namespace cosmic_pc::ether_arm64;
++void require(bool condition, const char* message) {
++    if (!condition) throw std::runtime_error(message);
++}
++void contracts() {
++    static_assert(Cache::kWays == 4);
++    Cache cache(Cache::kLogicalBytes);
++    Frame frame;
++    std::array<std::uint64_t, 16> registers{};
++    frame.guest_regs = registers.data();
++    Cache::Entry empty;
++    require(empty.run_state_vector(frame, 32) == 0, "empty entry attempted a state-vector projection");
++    std::array<std::uint8_t, Block::kMaxBytes> input{};
++    input[0] = 0x8b; input[1] = 0xc1; input[2] = 0x8b; input[3] = 0xd0; input[4] = 0xf4;
++    const auto positive = decode_jit(input.data(), input.size(), 0xa940, true, true);
++    input[0] = 0x0f; input[1] = 0xa2;
++    const auto negative64 = decode_jit(input.data(), input.size(), 0xa940, true, true);
++    const auto negative32 = decode_jit(input.data(), input.size(), 0xa940, false, true);
++    require(positive.can_translate() && !negative64.can_translate() && !negative32.can_translate(),
++            "decoder fixture changed");
++    auto found = cache.lookup(0xa940);
++    require(found && found->pending && cache.allocated_sets() == 1 && cache.decoded_payloads() == 0,
++            "a lookup eagerly materialized a decoded block");
++    auto& entry = found->entry;
++    auto* const stable_entry = &entry;
++    const auto headers = cache.header_bytes();
++    for (const auto& block : {negative64, negative32, negative64}) {
++        entry.invalidate(0xa940);
++        cache.remember_decoded(entry, block);
++        entry.checked_bytes = Block::kMaxBytes;
++        require(!entry.has_block() && !entry.code && entry.long_mode == block.long_mode &&
++                cache.metadata_bytes() == headers && !cache.decoded_payloads(),
++                "negative result owns a payload or lost its mode");
++        require(entry.run_state_vector(frame, 32) == 0, "negative entry attempted a state-vector projection");
++    }
++    entry.invalidate(0xa940);
++    fail_next_allocation = true;
++    bool rejected = false;
++    try { cache.remember_decoded(entry, positive); }
++    catch (const std::bad_alloc&) { rejected = true; }
++    fail_next_allocation = false;
++    require(rejected && !entry.checked_bytes && !entry.has_block() && !entry.code &&
++            cache.decoded_payloads() == 0 && cache.metadata_bytes() == headers,
++            "failed allocation published validation or leaked its payload");
++    cache.remember_decoded(entry, positive);
++    require(entry.has_block() && cache.decoded_payloads() == 1 &&
++            cache.metadata_bytes() == headers + sizeof(Cache::DecodedBlock), "positive payload accounting");
++    const auto* const reusable = &entry.block();
++    entry.invalidate(0xa940);
++    fail_next_allocation = true;
++    cache.remember_decoded(entry, positive);
++    require(fail_next_allocation, "positive revalidation allocated another payload");
++    fail_next_allocation = false;
++    require(&entry == stable_entry && &entry.block() == reusable && cache.decoded_payloads() == 1,
++            "entry or decoded storage moved during revalidation");
++
++    constexpr std::array<std::uint32_t, 3> return_one{{0xd50324df, 0x52800020, 0xd65f03c0}};
++    require(entry.code.build(cache.code_arena(), return_one.data(), return_one.size(), true),
++            "code publication failed");
++    auto* slot = cache.admission_slot(*found);
++    require(slot && slot != stable_entry, "first admission failed");
++    cache.admit(entry, *slot);
++    require(cache.find_compiled(0xa940) == slot && slot->has_block() &&
++            &slot->block() == reusable && !entry.has_block() && !entry.occupied && cache.decoded_payloads() == 1,
++            "admission copied, leaked or lost its owned payload");
++    slot->invalidate(0xa940);
++    cache.remember_decoded(*slot, negative32);
++    require(!slot->code && !slot->has_block() && !slot->long_mode && cache.decoded_payloads() == 0,
++            "positive-to-negative invalidation retained executable or decoded state");
++    cache.remember_decoded(*slot, positive);
++    require(cache.decoded_payloads() == 1, "negative-to-positive revalidation failed");
++    cache.clear();
++    require(cache.allocated_sets() == 0 && cache.decoded_payloads() == 0 &&
++            cache.metadata_bytes() == sizeof(Cache), "clear leaked payload accounting");
++    for (unsigned i = 0; i < Cache::kSets; ++i) {
++        const auto lookup = cache.lookup(0x100000 + i);
++        require(bool(lookup), "negative population failed");
++        cache.remember_decoded(lookup->entry, negative64);
++    }
++    require(cache.allocated_sets() == Cache::kSets && !cache.decoded_payloads() &&
++            cache.metadata_bytes() < 16U * 1024 * 1024, "negative-only metadata exceeded its compact bound");
++    cache.clear();
++    require(!cache.decoded_payloads(), "negative reset changed payload counter");
++    std::cout << "JIT_CACHE_LAZY_PASS host=" << jit_cache_test::host
++              << " metadata_only=1 negative_modes=2 allocation_rollback=1 positive_reuse=1 stable_entries=1"
++                 " move_admission=1 positive_to_negative=1 full_negative_sets=8192\n";
++}
++} // namespace
++int main() {
++    try { contracts(); }
++    catch (const std::exception& error) { std::cerr << "JIT_CACHE_LAZY_FAIL " << error.what() << '\n'; return 1; }
++}
+diff --git a/tests/ether_jit_cache_metadata_host.hpp b/tests/ether_jit_cache_metadata_host.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..93d65d33baea558b80a614a07220ee354714e816
+--- /dev/null
++++ b/tests/ether_jit_cache_metadata_host.hpp
+@@ -0,0 +1,53 @@
++#pragma once
++// The allocator and decoder contain no host ARM instructions. Expose those
++// declarations on Linux x86_64 for metadata tests only; never execute generated
++// NativeCode on that host. Native execution is covered on actual AArch64.
++#include <sys/mman.h>
++#include <unistd.h>
++#include <cstring>
++#include <exception>
++#include <memory>
++#include <new>
++#include <optional>
++#include <type_traits>
++#include <utility>
++#if !defined(__aarch64__)
++#define MUNDO_X_ETHER_ARM64_BLOCKS 1
++#endif
++#include "x86_ether_arm64.hpp"
++
++namespace jit_cache_test {
++#if defined(__aarch64__)
++inline constexpr const char* host = "aarch64";
++#else
++inline constexpr const char* host = "x86_64";
++#endif
++template<class Cache, class = void> struct Lazy : std::false_type {};
++template<class Cache> struct Lazy<Cache, std::void_t<decltype(std::declval<const Cache&>().metadata_bytes())>>
++    : std::true_type {};
++
++template<class Cache> std::size_t metadata_bytes(const Cache& cache) {
++    if constexpr (Lazy<Cache>::value) return cache.metadata_bytes();
++    else return sizeof(Cache) + cache.allocated_sets() * sizeof(typename Cache::Set);
++}
++template<class Cache> std::size_t header_bytes(const Cache& cache) {
++    if constexpr (Lazy<Cache>::value) return cache.header_bytes();
++    else return metadata_bytes(cache);
++}
++template<class Cache> std::size_t payload_bytes(const Cache& cache) {
++    if constexpr (Lazy<Cache>::value) return cache.decoded_payload_bytes();
++    else return 0;
++}
++template<class Cache> std::size_t payload_count(const Cache& cache) {
++    if constexpr (Lazy<Cache>::value) return cache.decoded_payloads();
++    else return 0;
++}
++template<class Cache> void remember(Cache& cache, typename Cache::Entry& entry,
++                                    const cosmic_pc::ether_arm64::Block& block) {
++    if constexpr (Lazy<Cache>::value) cache.remember_decoded(entry, block);
++    else {
++        entry.block = block;
++        entry.state_vector = cosmic_pc::ether_arm64::RegisterStateVector::build(block);
++    }
++}
++} // namespace jit_cache_test
+diff --git a/tests/jit_cache_governor_test.cpp b/tests/jit_cache_governor_test.cpp
+index a8d07f6567db3b27e40106ba9f20329bbc603b5e..0a9481bf533c6c9c1159606a03f11b66f9b81f07 100644
+--- a/tests/jit_cache_governor_test.cpp
++++ b/tests/jit_cache_governor_test.cpp
+@@ -123,15 +123,16 @@ Outcome run(std::uint64_t budget, std::uint64_t check_steps) {
+ 
+ void trim() {
+     const auto free_run = run(0, 0);
+-    // One slice of 1024 steps walks 256 new blocks, about 4 MiB of sets: every
+-    // check finds the cache over a 2 MiB budget and drops it.
+-    const auto governed = run(2 * kMiB, 1'000);
++    // Use real positive blocks to exceed a small budget even when decoded
++    // payloads are lazy. Do not require the obsolete eager-Block footprint.
++    constexpr auto budget = 2 * kMiB;
++    const auto governed = run(budget, 1'000);
+     require(free_run.instructions == governed.instructions && free_run.instructions == 60ULL * (4000 * 4 + 2) + 1,
+             "the governed run retired different instructions: " + std::to_string(governed.instructions));
+     require(free_run.regs == governed.regs && free_run.regs[3] == 0, "the governed run ended in a different state");
+     require(free_run.trims == 0 && free_run.processor_trims == 0, "a run without budget trimmed");
+     if (free_run.translated) {
+-        require(free_run.peak_metadata_bytes > 16 * kMiB, "the program no longer fills the cache");
++        require(free_run.peak_metadata_bytes > 2 * budget, "the program no longer creates cache pressure");
+         require(governed.trims > 4 && governed.processor_trims == governed.trims, "the governor never dropped the cache");
+         require(governed.peak_metadata_bytes < free_run.peak_metadata_bytes / 2,
+                 "the governed cache grew as much as the free one: " + std::to_string(governed.peak_metadata_bytes) +
+diff --git a/tests/mulx_adx_cache_test.cpp b/tests/mulx_adx_cache_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ba0ddaa017a203c9307c874c551d5b56735e5cb
+--- /dev/null
++++ b/tests/mulx_adx_cache_test.cpp
+@@ -0,0 +1,365 @@
++// Exact structural-code reuse for the existing MULX/ADCX/ADOX batch.
++// --benchmark measures the same dispatcher with positive reuse OFF and ON.
++// Guest operands remain live in both modes; neither run changes retirement.
++#include "pc_machine.hpp"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <iomanip>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++using cosmic_pc::Cpu;
++using cosmic_pc::PcMachine;
++using cosmic_pc::StepResult;
++
++namespace {
++constexpr unsigned kCode = 0x20000, kData = 0x40000, kOtherCode = 0x50000, kOtherData = 0x60000;
++constexpr unsigned kStride = 256;
++constexpr std::array<unsigned, 8> kAcc{Cpu::ESI, Cpu::EBP, Cpu::R10, Cpu::R11,
++                                      Cpu::R12, Cpu::R13, Cpu::R14, Cpu::R15};
++unsigned checks = 0;
++void require(bool yes, const char* why) {
++    ++checks;
++    if (!yes) throw std::runtime_error(why);
++}
++
++std::vector<std::uint8_t> row(unsigned rotation) {
++    std::vector<std::uint8_t> out{0xc4, 0xe2, 0xfb, 0xf6, 0x19};
++    for (unsigned i = 0; i < 7; ++i) {
++        if (i) out.insert(out.end(), {0xc4, 0xe2, 0xfb, 0xf6, 0x59, std::uint8_t(8 * i)});
++        for (unsigned high = 0; high != 2; ++high) {
++            const unsigned dst = kAcc[(rotation + i + high) & 7];
++            out.insert(out.end(), {std::uint8_t(high ? 0xf3 : 0x66),
++                std::uint8_t(0x48 | ((dst >> 3) << 2)), 0x0f, 0x38, 0xf6,
++                std::uint8_t(0xc0 | ((dst & 7) << 3) | (high ? 3 : 0))});
++        }
++    }
++    return out;
++}
++
++void initialize(PcMachine& machine, unsigned sites = 1) {
++    machine.boot_long_mode_demo();
++    machine.run(4000);
++    auto& c = machine.cpu;
++    c.use_windows_x64_profile();
++    c.enable_page_translation_cache();
++    c.memory.enable_code_page_versions(true);
++    machine.enable_boot_acceleration();
++    // These tests isolate the exact batch from the independent ARM64 block JIT.
++    c.enable_ether_arm64_blocks(false);
++    for (unsigned site = 0; site < sites; ++site) {
++        const auto bytes = row(site & 7);
++        c.memory.write_block(kCode + site * kStride, bytes.data(), bytes.size());
++    }
++}
++
++void enter(Cpu& c, unsigned site = 0, unsigned flags = 0, std::uint64_t seed = 1) {
++    for (unsigned i = 0; i < c.regs.size(); ++i)
++        c.regs[i] = (0x9e3779b97f4a7c15ULL * (i + 1)) ^ (seed * 0x85ebca6bULL);
++    c.regs[Cpu::ECX] = kData;
++    for (unsigned i = 0; i < 7; ++i)
++        c.write64(kData + 8 * i, (0xfedcba9876543210ULL * (i + 1)) ^ (seed * (i + 3)));
++    c.eflags = 2 | Cpu::PF | Cpu::ZF | Cpu::DF | flags;
++    c.eip = kCode + site * kStride;
++    c.halted = false;
++    require(!c.fault && c.step() == StepResult::Executed && c.mulx_adx_chain_candidate(), "MULX head");
++}
++
++void scalar_tail(Cpu& c) {
++    for (unsigned i = 0; i < Cpu::kMulxAdxChainSteps; ++i)
++        require(c.step() == StepResult::Executed, "scalar tail");
++}
++
++void same(const Cpu& a, const Cpu& b) {
++    require(a.regs == b.regs && a.eflags == b.eflags && a.eip == b.eip &&
++            a.instructions == b.instructions && a.clock_cycles() == b.clock_cycles() &&
++            a.last_decoded_bytes() == b.last_decoded_bytes() && a.halted == b.halted &&
++            a.fault.has_value() == b.fault.has_value(), "architectural state differs from scalar");
++    if (a.fault) {
++        require(a.fault->code == b.fault->code && a.fault->eip == b.fault->eip &&
++                a.fault->linear_address == b.fault->linear_address &&
++                a.fault->error_code == b.fault->error_code && a.fault->bytes == b.fault->bytes &&
++                a.cr2 == b.cr2, "guest fault differs from scalar");
++    }
++    std::array<std::uint8_t, 64> left{}, right{};
++    a.memory.read_block(kData, left.data(), left.size());
++    b.memory.read_block(kData, right.data(), right.size());
++    require(left == right, "RAM changed during a read-only chain");
++}
++
++void refused(Cpu& c, unsigned budget = 20) {
++    const auto regs = c.regs;
++    const auto ip = c.eip, steps = c.instructions, ticks = c.clock_cycles();
++    const auto flags = c.eflags;
++    const auto last = c.last_decoded_bytes();
++    require(c.try_mulx_adx_chain(budget) == 0 && regs == c.regs && ip == c.eip &&
++            steps == c.instructions && ticks == c.clock_cycles() && flags == c.eflags &&
++            last == c.last_decoded_bytes() && !c.fault, "rejection committed guest state");
++}
++
++void warm(PcMachine& machine) {
++    enter(machine.cpu);
++    require(machine.cpu.try_mulx_adx_chain(20) == 20, "positive warm-up");
++}
++
++// Identity 4-KiB mappings, with independently selectable physical code/data.
++void page_tables(Cpu& c, unsigned root, std::uint64_t code = kCode | 0x23,
++                 std::uint64_t data = kData | 0x23) {
++    c.write64(root, (root + 0x1000) | 0x23);
++    c.write64(root + 0x1000, (root + 0x2000) | 0x23);
++    c.write64(root + 0x2000, (root + 0x3000) | 0x23);
++    for (unsigned i = 0; i < 512; ++i) c.write64(root + 0x3000 + i * 8, i * 4096ULL | 0x23);
++    c.write64(root + 0x3000 + (kCode / 4096) * 8, code);
++    c.write64(root + 0x3000 + (kData / 4096) * 8, data);
++    c.cr3 = root;
++    c.memory.invalidate_page_tables();
++}
++
++void differential_and_multisite() {
++    PcMachine cached, scalar, uncached;
++    for (auto* m : {&cached, &scalar, &uncached}) initialize(*m, 16);
++    uncached.cpu.enable_mulx_adx_code_cache(false);
++    for (unsigned turn = 0; turn < 8; ++turn) {
++        for (unsigned site = 0; site < 16; ++site) {
++            const auto flags = ((turn & 1) ? Cpu::CF : 0) | ((turn & 2) ? Cpu::OF : 0);
++            for (auto* m : {&cached, &scalar, &uncached}) enter(m->cpu, site, flags, 31 * turn + site + 1);
++            // Future input is changed after the first MULX; a code hit cannot reuse data.
++            for (auto* m : {&cached, &scalar, &uncached}) m->cpu.write64(kData + 24, 0x8000000000000001ULL + turn);
++            require(cached.cpu.try_mulx_adx_chain(20) == 20 && uncached.cpu.try_mulx_adx_chain(20) == 20,
++                    "valid rotated chain was not admitted");
++            scalar_tail(scalar.cpu);
++            same(cached.cpu, scalar.cpu);
++            same(uncached.cpu, scalar.cpu);
++        }
++    }
++    require(cached.cpu.mulx_adx_code_checks() == 16 && cached.cpu.mulx_adx_code_cache_hits() == 112,
++            "sixteen sites did not retain exact structural decoding");
++    require(uncached.cpu.mulx_adx_code_checks() == 128 && !uncached.cpu.mulx_adx_code_cache_hits(),
++            "uncached control skipped structural checks");
++}
++
++void invalidation_and_guards() {
++    PcMachine m;
++    initialize(m);
++    warm(m);
++    auto& c = m.cpu;
++    enter(c);
++    refused(c, 19);
++    c.set_flag(Cpu::TF, true); refused(c); c.set_flag(Cpu::TF, false);
++    c.step_trace_hook = [](const auto&) {}; refused(c); c.step_trace_hook = {};
++    c.irq_trace_hook = [](const auto&) {}; refused(c); c.irq_trace_hook = {};
++    c.write8(kCode + 11, 0x66);  // ADOX -> ADCX after a positive lookup was populated.
++    refused(c);
++    const auto bytes = row(3);
++    c.memory.write_block(kCode, bytes.data(), bytes.size());
++    require(c.try_mulx_adx_chain(20) == 20 && c.mulx_adx_code_checks() == 3,
++            "self-modification did not invalidate positive decoding");
++    enter(c);
++    c.memory.enable_code_page_versions(false);
++    require(c.try_mulx_adx_chain(20) == 20, "disabled versions lost exact byte path");
++    const auto before = c.mulx_adx_code_checks();
++    enter(c);
++    c.memory.enable_code_page_versions(true);
++    require(c.try_mulx_adx_chain(20) == 20 && c.mulx_adx_code_checks() == before + 1,
++            "version reinitialization reused an old identity");
++
++    enter(c);
++    c.regs[Cpu::ECX] = kData + 4096 - 16;
++    refused(c);  // Positive code identity does not waive an input page boundary.
++    enter(c);
++    unsigned reads = 0;
++    c.mmio_claim_hook = [](std::uint64_t p) { return p >= kData + 8 && p < kData + 16; };
++    c.mmio_range_claim_hook = [](std::uint64_t p, std::size_t n) {
++        return p < kData + 16 && p + n > kData + 8;
++    };
++    c.mmio_read64_hook = [&](std::uint64_t p) -> std::optional<std::uint64_t> {
++        if (p != kData + 8) return {};
++        ++reads; return 0x123456789abcdef0ULL;
++    };
++    refused(c);
++    require(!reads, "positive code probe performed speculative MMIO");
++    m.run(20);
++    require(reads == 1 && !c.fault, "scalar fallback did not perform the MMIO read");
++}
++
++void mapping_and_fault_guards() {
++    // CR3 and physical remapping after a cached positive result: same virtual RIP,
++    // a different valid rotation, and different input bytes.
++    PcMachine fast, reference;
++    for (auto* m : {&fast, &reference}) {
++        initialize(*m); warm(*m); enter(m->cpu);
++        const auto bytes = row(5);
++        m->cpu.memory.write_block(kOtherCode, bytes.data(), bytes.size());
++        for (unsigned i = 0; i < 7; ++i) m->cpu.write64(kOtherData + 8 * i, ~std::uint64_t(17 * i));
++        page_tables(m->cpu, 0x10000, kOtherCode | 0x23, kOtherData | 0x23);
++    }
++    require(fast.cpu.try_mulx_adx_chain(20) == 20, "new CR3 mapping was not admitted");
++    scalar_tail(reference.cpu);
++    same(fast.cpu, reference.cpu);
++    require(fast.cpu.mulx_adx_code_checks() == 2, "remapped code reused physical identity");
++
++    // Keep CR3 and virtual RIP unchanged while restoring their original physical
++    // code/data mappings. The prior rotation must not survive this remap.
++    for (auto* m : {&fast, &reference}) {
++        enter(m->cpu, 0, Cpu::OF, 781);
++        page_tables(m->cpu, 0x10000);
++    }
++    const auto before_remap_checks = fast.cpu.mulx_adx_code_checks();
++    require(fast.cpu.try_mulx_adx_chain(20) == 20, "same-CR3 remapping was not admitted");
++    scalar_tail(reference.cpu);
++    same(fast.cpu, reference.cpu);
++    require(fast.cpu.mulx_adx_code_checks() == before_remap_checks,
++            "valid original physical structure could not be reused after remapping");
++
++    // Changing only permissions must invalidate admission even though the
++    // code bytes and their watched physical version are unchanged.
++    PcMachine nx, missing, nx_scalar, missing_scalar, code_cross;
++    for (auto* m : {&nx, &missing, &nx_scalar, &missing_scalar, &code_cross}) {
++        initialize(*m); warm(*m); enter(m->cpu);
++    }
++    for (auto* m : {&nx, &nx_scalar}) {
++        m->cpu.efer |= 0x800;
++        page_tables(m->cpu, 0x10000, (1ULL << 63) | kCode | 0x23);
++    }
++    refused(nx.cpu);
++    for (auto* m : {&missing, &missing_scalar}) page_tables(m->cpu, 0x10000, kCode | 0x23, 0);
++    refused(missing.cpu);
++    nx.run(20);
++    missing.run(20);
++    for (auto* m : {&nx_scalar, &missing_scalar}) {
++        for (unsigned i = 0; i < 5 && !m->cpu.fault; ++i) m->cpu.step();
++        require(m->cpu.fault.has_value(), "exact fallback did not deliver the guest page fault");
++    }
++    same(nx.cpu, nx_scalar.cpu);
++    same(missing.cpu, missing_scalar.cpu);
++    const auto bytes = row(0);
++    const auto across = kCode + 4096 - 48;
++    code_cross.cpu.memory.write_block(across, bytes.data(), bytes.size());
++    code_cross.cpu.eip = across;
++    require(code_cross.cpu.step() == StepResult::Executed, "cross-page head");
++    refused(code_cross.cpu);
++}
++
++void eviction_reset_and_device_grants() {
++    PcMachine m;
++    initialize(m, 32);
++    for (unsigned site = 0; site < 32; ++site) {
++        enter(m.cpu, site);
++        require(m.cpu.try_mulx_adx_chain(20) == 20, "cache eviction changed admission");
++    }
++    const auto checks_before = m.cpu.mulx_adx_code_checks();
++    enter(m.cpu);
++    require(m.cpu.try_mulx_adx_chain(20) == 20 && m.cpu.mulx_adx_code_checks() == checks_before + 1,
++            "bounded cache did not evict old sites");
++    initialize(m);
++    require(!m.cpu.mulx_adx_code_checks() && !m.cpu.mulx_adx_code_cache_hits(), "CPU reset retained code state");
++    for (unsigned grant : {19U, 20U}) {
++        PcMachine gated;
++        initialize(gated); warm(gated); enter(gated.cpu);
++        unsigned ticks = 0, jumped = 0;
++        gated.device_step_hook = [&] { ++ticks; };
++        gated.device_batch_limit_hook = [=](unsigned requested) { return std::min(grant, requested); };
++        gated.device_batch_advance_hook = [&](unsigned n) { jumped += n; ticks += n; };
++        const auto before = gated.cpu.mulx_adx_chain_batches();
++        gated.run(20);
++        require(ticks == 20 && (grant == 20 ? jumped == 19 && gated.cpu.mulx_adx_chain_batches() == before + 1
++                                         : jumped == 0 && gated.cpu.mulx_adx_chain_batches() == before),
++                "cached chain crossed a device observation boundary");
++    }
++}
++
++struct Measurement {
++    double ns = 0;
++    std::uint64_t digest = 0, steps = 0, checks = 0, hits = 0;
++};
++
++Measurement measure(bool cached, unsigned sites, unsigned iterations) {
++    PcMachine m;
++    initialize(m, sites);
++    m.cpu.enable_mulx_adx_code_cache(cached);
++    for (unsigned i = 0; i < 256; ++i) {
++        enter(m.cpu, i % sites, 0, i + 1);
++        require(m.cpu.try_mulx_adx_chain(20) == 20, "benchmark warm-up");
++    }
++    auto& c = m.cpu;
++    const auto start_steps = c.instructions, start_checks = c.mulx_adx_code_checks();
++    const auto start_hits = c.mulx_adx_code_cache_hits();
++    std::uint64_t digest = 0;
++    const auto start = std::chrono::steady_clock::now();
++    for (unsigned i = 0; i < iterations; ++i) {
++        c.eip = kCode + (i % sites) * kStride;
++        c.regs[Cpu::ECX] = kData;
++        c.regs[Cpu::EDX] = 0x8000000000000001ULL + i;
++        c.eflags = 2 | ((i & 1) ? Cpu::CF : 0) | ((i & 2) ? Cpu::OF : 0);
++        // Input changes remain part of both measured workloads.
++        c.write64(kData + 8, 0xfedcba9876543210ULL ^ i);
++        if (c.step() != StepResult::Executed || c.try_mulx_adx_chain(20) != 20)
++            throw std::runtime_error("benchmark did not retire the exact chain");
++        digest ^= c.regs[kAcc[i & 7]] + c.regs[Cpu::EAX] + c.regs[Cpu::EBX] + c.eflags;
++    }
++    const auto elapsed = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count();
++    return {elapsed / iterations, digest, c.instructions - start_steps,
++            c.mulx_adx_code_checks() - start_checks, c.mulx_adx_code_cache_hits() - start_hits};
++}
++
++void benchmark(unsigned iterations) {
++#if defined(__aarch64__) || defined(_M_ARM64)
++    constexpr auto arch = "arm64";
++#elif defined(__x86_64__) || defined(_M_X64)
++    constexpr auto arch = "x86_64";
++#else
++    constexpr auto arch = "other";
++#endif
++    for (unsigned sites : {1U, 8U, 16U}) {
++        std::array<std::vector<double>, 2> times;
++        for (unsigned repeat = 0; repeat < 7; ++repeat) {
++            std::array<Measurement, 2> result;
++            // Alternate the order to reduce a systematic warm-host bias.
++            for (unsigned pass = 0; pass < 2; ++pass) {
++                const unsigned mode = pass ^ (repeat & 1U);
++                result[mode] = measure(mode != 0, sites, iterations);
++                times[mode].push_back(result[mode].ns);
++                const auto& r = result[mode];
++                std::cout << std::setprecision(12) << "{\"schema\":\"prime-mulx-cache-benchmark-v1\",\"arch\":\"" << arch
++                          << "\",\"cached\":" << (mode ? "true" : "false") << ",\"sites\":" << sites
++                          << ",\"repeat\":" << repeat << ",\"iterations\":" << iterations << ",\"ns_per_chain\":" << r.ns
++                          << ",\"guest_steps\":" << r.steps << ",\"code_checks\":" << r.checks
++                          << ",\"code_hits\":" << r.hits << ",\"digest\":" << r.digest << "}\n";
++            }
++            require(result[0].digest == result[1].digest && result[0].steps == result[1].steps &&
++                    result[0].steps == std::uint64_t(iterations) * 21, "A/B benchmark changed guest work");
++            require(result[0].checks == iterations && result[1].checks == 0 && result[1].hits == iterations,
++                    "A/B benchmark did not isolate positive structural reuse");
++        }
++        for (auto& values : times) std::sort(values.begin(), values.end());
++        std::cout << "{\"schema\":\"prime-mulx-cache-median-v1\",\"arch\":\"" << arch << "\",\"sites\":" << sites
++                  << ",\"uncached_ns\":" << times[0][3] << ",\"cached_ns\":" << times[1][3]
++                  << ",\"ratio\":" << times[0][3] / times[1][3] << "}\n";
++    }
++}
++} // namespace
++
++int main(int argc, char** argv) {
++    try {
++        if (argc > 1 && std::string(argv[1]) == "--benchmark") {
++            const auto iterations = argc > 2 ? std::stoul(argv[2]) : 50000UL;
++            if (!iterations || iterations > 10000000UL) throw std::invalid_argument("benchmark iteration count");
++            benchmark(static_cast<unsigned>(iterations));
++        } else if (argc == 1) {
++            differential_and_multisite();
++            invalidation_and_guards();
++            mapping_and_fault_guards();
++            eviction_reset_and_device_grants();
++        } else throw std::invalid_argument("Usage: mulx_adx_cache_test [--benchmark [iterations]]");
++        std::cout << "PRIME_MULX_ADX_CACHE_PASS checks=" << checks << '\n';
++        return 0;
++    } catch (const std::exception& e) {
++        std::cerr << "mulx_adx_cache_test: " << e.what() << '\n';
++        return 1;
++    }
++}
+diff --git a/tests/qram_qssd_dma_fixture.hpp b/tests/qram_qssd_dma_fixture.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..420c263ea2118cf93fc2a8c1ea8dc741270f8763
+--- /dev/null
++++ b/tests/qram_qssd_dma_fixture.hpp
+@@ -0,0 +1,260 @@
++#pragma once
++
++#include "memory_fabric.hpp"
++#include "qssd_ahci.hpp"
++#include "qssd_disk.hpp"
++#include "qssd_nvme_installer.hpp"
++
++#include <chrono>
++#include <filesystem>
++#include <iostream>
++#include <memory>
++#include <string>
++
++namespace qram_qssd_test {
++
++using Bytes = std::vector<std::uint8_t>;
++using reverse_windows::QssdDisk;
++using reverse_windows::QssdAhci;
++using reverse_windows::QssdNvme;
++using reverse_windows::ReadSeedPage;
++using reverse_windows::SeedDmaStats;
++constexpr std::size_t page = mundo_x::EtherSeedPageV1::page_bytes;
++constexpr std::uint64_t capacity = 2'000'000'000'000ULL;
++constexpr std::uint64_t ram_capacity = 64ULL << 30;
++constexpr std::uint64_t source_base = 0x100200000ULL;
++constexpr std::uint64_t disk_base = capacity - 256ULL * 1024 * 1024;
++constexpr auto disk_seed = reverse_windows::qssd_seed::system_seed;
++
++inline void need(bool condition, const std::string& reason) {
++    if (!condition) throw std::runtime_error(reason);
++}
++
++struct TempDirectory {
++    std::filesystem::path path;
++    TempDirectory() {
++        auto name = (std::filesystem::temp_directory_path() / "qram-qssd-dma-XXXXXX").string();
++        const auto* result = ::mkdtemp(name.data());
++        if (!result) throw std::runtime_error("Create QRAM/QSSD DMA fixture directory");
++        path = result;
++    }
++    ~TempDirectory() {
++        std::error_code error;
++        std::filesystem::remove_all(path, error);
++    }
++};
++
++enum class Bus { Ahci, Nvme };
++inline const char* name(Bus bus) { return bus == Bus::Ahci ? "ahci" : "nvme"; }
++enum class Data { Zero, Seed, Sparse, Dense, Repeated, RepeatedExisting };
++inline const char* name(Data data) {
++    switch (data) {
++    case Data::Zero: return "zero";
++    case Data::Seed: return "seed";
++    case Data::Sparse: return "sparse";
++    case Data::Dense: return "dense";
++    case Data::Repeated: return "repeated";
++    case Data::RepeatedExisting: return "repeated_existing";
++    }
++    return "invalid";
++}
++struct Span { std::uint64_t address; std::size_t bytes; };
++
++inline Bytes bytes(cosmic_pc::MemoryFabric& memory, std::uint64_t address, std::size_t size) {
++    Bytes result(size);
++    memory.read_block(address, result.data(), result.size());
++    return result;
++}
++
++inline void prepare(cosmic_pc::MemoryFabric& memory, Data data,
++                    std::uint64_t address, std::size_t pages) {
++    if (data == Data::Seed) return; // Unmodified coordinate field; no host byte buffer.
++    if (data == Data::Repeated || data == Data::RepeatedExisting) {
++        for (std::size_t i = 1; i < pages; ++i)
++            need(memory.try_copy_compact_page(address, address + i * page),
++                 "Fixture copies original coordinate through existing compact RAM path");
++        return;
++    }
++    if (data == Data::Zero) { memory.fill(address, 0, pages * page); return; }
++    if (data == Data::Sparse) {
++        for (std::size_t i = 0; i < pages; ++i) {
++            const auto first = address + i * page;
++            for (const auto offset : {13U, 1009U, 2017U, 3901U})
++                memory.write_byte(first + offset, memory.read_byte(first + offset) ^ 0x5a);
++        }
++        return;
++    }
++    Bytes data_bytes(pages * page);
++    std::uint64_t state = address ^ UINT64_C(0x3141592653589793);
++    for (auto& value : data_bytes) {
++        state ^= state << 13; state ^= state >> 7; state ^= state << 17;
++        value = static_cast<std::uint8_t>(state >> 24);
++    }
++    memory.write_block(address, data_bytes.data(), data_bytes.size());
++}
++
++inline void read_exact(QssdDisk& disk, std::uint64_t offset, const Bytes& expected,
++                       const std::string& label) {
++    Bytes actual(expected.size());
++    need(disk.read_bytes(offset, actual.data(), actual.size()) && actual == expected, label);
++}
++
++// Uses actual PCI command enable, controller registers, command queues/PRDT,
++// MemoryFabric DMA callbacks and QssdDisk durability. Fixture setup and the
++// optional differential readback are excluded by the benchmark timer.
++class Dma {
++public:
++    cosmic_pc::MemoryFabric memory{ram_capacity, 32ULL << 20};
++    std::uint64_t dma_read_bytes = 0;
++
++    Dma(QssdDisk& disk, Bus bus, bool hints, ReadSeedPage custom = {}) : bus_(bus) {
++        static_assert(cosmic_pc::MemoryFabric::kUsesStateRam, "Test must use production QRAM authority");
++        memory.configure_seeded_field(0, 1ULL << 20, true);
++        const auto read = [this](std::uint64_t address, std::uint8_t* target, std::size_t size) {
++            if (address > memory.size() || size > memory.size() - address) return false;
++            try { memory.read_block(address, target, size); dma_read_bytes += size; return true; }
++            catch (const std::exception&) { return false; }
++        };
++        const auto write = [this](std::uint64_t address, const std::uint8_t* source, std::size_t size) {
++            if (address > memory.size() || size > memory.size() - address) return false;
++            try { memory.write_block(address, source, size); return true; }
++            catch (const std::exception&) { return false; }
++        };
++        ReadSeedPage provider;
++        if (hints) provider = custom ? std::move(custom) : ReadSeedPage([this](std::uint64_t address) {
++            return memory.seed_page_snapshot(address);
++        });
++        if (bus == Bus::Ahci) {
++            ahci_ = std::make_unique<QssdAhci>(disk, read, write, QssdAhci::Interrupt{}, nullptr,
++                                               std::move(provider));
++            ahci_->set_config(4, 2, 6);
++            areg(0x18, 0); areg(0, ahci_list, 8); areg(8, ahci_fis, 8);
++            areg(0x18, 0x10); areg(0x2c, 1); areg(0x2c, 0);
++            areg(0x30, 1U << 16); areg(0x10, UINT32_MAX); areg(0x18, 0x11);
++        } else {
++            nvme_ = std::make_unique<QssdNvme>(disk, read, write, QssdNvme::Interrupt{},
++                QssdNvme::DmaReference{}, QssdNvme::Access::ReadWrite, nullptr, std::move(provider));
++            nvme_->set_config(4, 2, 6);
++            nreg(0x24, ((depth - 1) << 16) | (depth - 1));
++            nreg(0x28, admin_sq, 8); nreg(0x30, admin_cq, 8); nreg(0x14, 0x00460001);
++            need(nvme_->evidence().ready, "NVMe fixture controller becomes ready");
++            ncommand(0, 5, 0, io_cq, 0, ((depth - 1) << 16) | 1, 1, 0);
++            ncommand(0, 1, 0, io_sq, 0, ((depth - 1) << 16) | 1, (1U << 16) | 1, 0);
++        }
++    }
++
++    void write(std::uint64_t destination, std::initializer_list<Span> source) {
++        write(destination, std::vector<Span>(source));
++    }
++    void write(std::uint64_t destination, const std::vector<Span>& source) {
++        std::size_t total = 0;
++        for (const auto& span : source) {
++            need(span.bytes && span.address <= memory.size() && span.bytes <= memory.size() - span.address,
++                 "DMA fixture source range");
++            total += span.bytes;
++        }
++        need(total && !(destination % 512) && !(total % 512), "DMA fixture sector alignment");
++        if (bus_ == Bus::Ahci) write_ahci(destination, source, total);
++        else write_nvme(destination, source, total);
++    }
++
++    SeedDmaStats stats() const { return ahci_ ? ahci_->evidence().seed_hints : nvme_->evidence().seed_hints; }
++
++private:
++    Bus bus_;
++    std::unique_ptr<QssdAhci> ahci_;
++    std::unique_ptr<QssdNvme> nvme_;
++    static constexpr std::uint64_t ahci_list = 0x20000, ahci_fis = 0x21000, ahci_table = 0x22000;
++    static constexpr std::uint64_t admin_sq = 0x1000, admin_cq = 0x2000, io_cq = 0x3000, io_sq = 0x4000;
++    static constexpr std::uint64_t prp_list = 0x10000;
++    static constexpr unsigned depth = 16;
++    std::array<std::uint64_t, 2> next_{};
++
++    void put(std::uint64_t address, std::uint64_t value, unsigned size) {
++        std::array<std::uint8_t, 8> raw{};
++        for (unsigned i = 0; i < size; ++i) raw[i] = static_cast<std::uint8_t>(value >> (i * 8));
++        memory.write_block(address, raw.data(), size);
++    }
++    std::uint64_t get(std::uint64_t address, unsigned size) {
++        std::array<std::uint8_t, 8> raw{};
++        memory.read_block(address, raw.data(), size);
++        std::uint64_t value = 0;
++        for (unsigned i = 0; i < size; ++i) value |= std::uint64_t(raw[i]) << (i * 8);
++        return value;
++    }
++    void areg(unsigned offset, std::uint64_t value, unsigned size = 4) {
++        ahci_->write_mmio(std::uint64_t(QssdAhci::initial_bar) + 0x100 + offset, size, value);
++    }
++    void nreg(unsigned offset, std::uint64_t value, unsigned size = 4) {
++        nvme_->write_mmio(std::uint64_t(QssdNvme::initial_bar) + offset, size, value);
++    }
++    void write_ahci(std::uint64_t destination, const std::vector<Span>& spans, std::size_t total) {
++        need(spans.size() <= 65535 && total / 512 <= 65536, "AHCI fixture command size");
++        const auto lba = destination / 512;
++        memory.fill(ahci_list, 0, 32);
++        memory.fill(ahci_table, 0, 128 + spans.size() * 16);
++        put(ahci_list, 5 | 64 | (spans.size() << 16), 4);
++        put(ahci_list + 8, ahci_table, 8);
++        put(ahci_table, 0x00358027, 4);
++        put(ahci_table + 4, 0x40000000U | (lba & 0xffffffU), 4);
++        put(ahci_table + 8, lba >> 24, 4);
++        put(ahci_table + 12, total / 512, 2);
++        for (std::size_t i = 0; i < spans.size(); ++i) {
++            need(spans[i].bytes <= 4ULL * 1024 * 1024, "AHCI fixture PRDT length");
++            put(ahci_table + 128 + i * 16, spans[i].address, 8);
++            put(ahci_table + 140 + i * 16, 0x80000000U | (spans[i].bytes - 1), 4);
++        }
++        areg(0x38, 1);
++        const auto ev = ahci_->evidence();
++        need(!ev.errors && !ev.command_issue[0] && ev.task_file[0] == 0x50 &&
++             get(ahci_list + 4, 4) == total, "AHCI real DMA write completion");
++        areg(0x10, UINT32_MAX);
++    }
++    void ncommand(unsigned qid, unsigned opcode, unsigned nsid, std::uint64_t prp1,
++                  std::uint64_t prp2, std::uint32_t dword10, std::uint32_t dword11,
++                  std::uint32_t dword12) {
++        const auto sequence = next_[qid]++;
++        const auto slot = sequence % depth;
++        const auto head = (slot + 1) % depth;
++        const auto cid = static_cast<std::uint16_t>(sequence + 1);
++        const auto cmd = (qid ? io_sq : admin_sq) + slot * 64;
++        memory.fill(cmd, 0, 64);
++        put(cmd, opcode, 1); put(cmd + 2, cid, 2); put(cmd + 4, nsid, 4);
++        put(cmd + 24, prp1, 8); put(cmd + 32, prp2, 8);
++        put(cmd + 40, dword10, 4); put(cmd + 44, dword11, 4); put(cmd + 48, dword12, 4);
++        nreg(0x1000 + qid * 8, head);
++        const auto cqe = (qid ? io_cq : admin_cq) + slot * 16;
++        const auto status = get(cqe + 14, 2);
++        need(!(status >> 1) && (status & 1) == (1 ^ ((sequence / depth) & 1)) &&
++             get(cqe + 12, 2) == cid && get(cqe + 10, 2) == qid && get(cqe + 8, 2) == head,
++             "NVMe real queue completion status=" + std::to_string(status));
++        nreg(0x1004 + qid * 8, head);
++    }
++    void write_nvme(std::uint64_t destination, const std::vector<Span>& spans, std::size_t total) {
++        need(total <= QssdNvme::max_transfer, "NVMe fixture transfer size");
++        std::vector<std::uint64_t> pages;
++        std::size_t done = 0;
++        for (const auto& span : spans) {
++            std::size_t offset = 0;
++            while (offset < span.bytes) {
++                const auto address = span.address + offset;
++                need(pages.empty() || !(address % page), "NVMe fixture continuation alignment");
++                const auto count = std::min(span.bytes - offset, page - std::size_t(address % page));
++                need(count == page - address % page || done + count == total,
++                     "NVMe fixture PRP boundary");
++                pages.push_back(address); offset += count; done += count;
++            }
++        }
++        std::uint64_t second = 0;
++        if (pages.size() == 2) second = pages[1];
++        else if (pages.size() > 2) {
++            second = prp_list;
++            for (std::size_t i = 1; i < pages.size(); ++i) put(prp_list + (i - 1) * 8, pages[i], 8);
++        }
++        const auto lba = destination / 512;
++        ncommand(1, 1, 1, pages.front(), second, static_cast<std::uint32_t>(lba),
++                 static_cast<std::uint32_t>(lba >> 32), static_cast<std::uint32_t>(total / 512 - 1));
++    }
++};
++
++} // namespace qram_qssd_test
+diff --git a/tests/qram_qssd_seed_dma_bench.cpp b/tests/qram_qssd_seed_dma_bench.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..745a92c91b968b61ac6d3729576ec15e46a7877e
+--- /dev/null
++++ b/tests/qram_qssd_seed_dma_bench.cpp
+@@ -0,0 +1,154 @@
++#include "qram_qssd_dma_fixture.hpp"
++
++#include <algorithm>
++#include <iomanip>
++
++using namespace qram_qssd_test;
++
++namespace {
++
++struct Result {
++    std::uint64_t elapsed_ns = 0, journal_bytes = 0, physical_write_bytes = 0;
++    std::uint64_t sync_calls = 0, sync_ns = 0, commits = 0, dma_bytes = 0;
++    QssdDisk::SeedHintStats hints;
++    SeedDmaStats acquisition;
++};
++
++Result trial(const std::filesystem::path& directory, Bus bus, Data data, bool hints,
++             unsigned sequence, unsigned commands, unsigned pages) {
++    const auto file = directory / (std::string(name(bus)) + '-' + name(data) + '-' +
++        (hints ? "hint-" : "byte-") + std::to_string(sequence) + ".rqvd");
++    QssdDisk::create_bytes(file, capacity);
++    Result result;
++    {
++        QssdDisk disk(file, QssdDisk::Access::ReadWrite, {}, disk_seed);
++        Dma dma(disk, bus, hints);
++        prepare(dma.memory, data, source_base, std::size_t(commands) * pages);
++        if (data == Data::RepeatedExisting) {
++            const auto original = bytes(dma.memory, source_base, page);
++            need(disk.write_bytes(disk_base - page, page, original.data()),
++                 "Prepare an existing raw dedup candidate before the measurement");
++        }
++        const auto before = disk.io_stats();
++        const auto before_stats = disk.stats();
++        const auto start_bytes = before_stats.physical_bytes;
++        const auto dma_before = dma.dma_read_bytes;
++        const auto started = std::chrono::steady_clock::now();
++        for (unsigned i = 0; i < commands; ++i) {
++            const auto offset = std::uint64_t(i) * pages * page;
++            dma.write(disk_base + offset, {{source_base + offset, std::size_t(pages) * page}});
++        }
++        result.elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - started).count();
++        const auto after = disk.io_stats();
++        result.journal_bytes = disk.stats().physical_bytes - start_bytes;
++        result.physical_write_bytes = after.write_bytes - before.write_bytes;
++        result.sync_calls = after.sync_calls - before.sync_calls;
++        result.sync_ns = after.sync_ns - before.sync_ns;
++        result.commits = disk.stats().commits - before_stats.commits;
++        result.dma_bytes = dma.dma_read_bytes - dma_before;
++        result.hints = disk.seed_hint_stats();
++        result.acquisition = dma.stats();
++        need(result.sync_calls == commands && result.commits == commands &&
++             result.journal_bytes == result.physical_write_bytes, "Benchmark matches actual fsync and journal bytes");
++        for (unsigned i = 0; i < commands; ++i) {
++            const auto offset = std::uint64_t(i) * pages * page;
++            read_exact(disk, disk_base + offset, bytes(dma.memory, source_base + offset, pages * page),
++                       "Benchmark verifies every byte outside the timer");
++        }
++    }
++    {
++        QssdDisk reopened(file, QssdDisk::Access::ReadOnly);
++        cosmic_pc::MemoryFabric memory(ram_capacity, 32ULL << 20);
++        memory.configure_seeded_field(0, 1ULL << 20, true);
++        prepare(memory, data, source_base, std::size_t(commands) * pages);
++        for (unsigned i = 0; i < commands; ++i) {
++            const auto offset = std::uint64_t(i) * pages * page;
++            read_exact(reopened, disk_base + offset, bytes(memory, source_base + offset, pages * page),
++                       "Benchmark verifies every committed byte after reopen");
++        }
++    }
++    std::filesystem::remove(file);
++    return result;
++}
++
++Result median(std::vector<Result> results) {
++    std::sort(results.begin(), results.end(), [](const auto& a, const auto& b) { return a.elapsed_ns < b.elapsed_ns; });
++    return results[results.size() / 2];
++}
++
++void output(Bus bus, Data data, unsigned repetitions, unsigned commands, unsigned pages,
++            const Result& old, const Result& hint) {
++#if defined(__aarch64__)
++    constexpr auto arch = "aarch64";
++#elif defined(__x86_64__)
++    constexpr auto arch = "x86_64";
++#else
++    constexpr auto arch = "other";
++#endif
++    std::cout << "{\"benchmark\":\"qram_qssd_seed_dma\",\"arch\":\"" << arch
++              << "\",\"bus\":\"" << name(bus) << "\",\"data\":\"" << name(data)
++              << "\",\"repetitions\":" << repetitions << ",\"commands\":" << commands
++              << ",\"pages_per_command\":" << pages << ",\"logical_bytes\":" << std::uint64_t(commands) * pages * page
++              << ",\"byte_ns\":" << old.elapsed_ns << ",\"hint_ns\":" << hint.elapsed_ns
++              << ",\"time_ratio_hint_over_byte\":" << std::setprecision(6)
++              << double(hint.elapsed_ns) / double(old.elapsed_ns)
++              << ",\"byte_journal_bytes\":" << old.journal_bytes << ",\"hint_journal_bytes\":" << hint.journal_bytes
++              << ",\"byte_physical_write_bytes\":" << old.physical_write_bytes
++              << ",\"hint_physical_write_bytes\":" << hint.physical_write_bytes
++              << ",\"byte_sync_calls\":" << old.sync_calls << ",\"hint_sync_calls\":" << hint.sync_calls
++              << ",\"byte_sync_ns\":" << old.sync_ns << ",\"hint_sync_ns\":" << hint.sync_ns
++              << ",\"byte_dma_read_bytes\":" << old.dma_bytes << ",\"hint_dma_read_bytes\":" << hint.dma_bytes
++              << ",\"considered_pages\":" << hint.acquisition.considered_pages
++              << ",\"acquired_pages\":" << hint.acquisition.acquired_pages
++              << ",\"unavailable_pages\":" << hint.acquisition.unavailable_pages
++              << ",\"provider_failures\":" << hint.acquisition.provider_failures
++              << ",\"zero_prefix_skips\":" << hint.acquisition.zero_prefix_skips
++              << ",\"offered_pages\":" << hint.hints.offered_pages
++              << ",\"accepted_pages\":" << hint.hints.accepted_pages
++              << ",\"invalid_pages\":" << hint.hints.invalid_pages
++              << ",\"mismatch_pages\":" << hint.hints.mismatch_pages
++              << ",\"skipped_dedup_hints\":" << hint.hints.skipped_dedup_hints
++              << ",\"verified_bytes\":" << hint.hints.verified_bytes
++              << ",\"recipe_bytes\":" << hint.hints.recipe_bytes
++              << ",\"record_bytes\":" << hint.hints.record_bytes
++              << ",\"same_commit_fsync\":true,\"reopen_exact\":true}\n";
++}
++
++} // namespace
++
++int main(int argc, char** argv) {
++    try {
++        const auto repetitions = argc > 1 ? std::stoul(argv[1]) : 5UL;
++        const auto commands = argc > 2 ? std::stoul(argv[2]) : 8UL;
++        const auto pages = argc > 3 ? std::stoul(argv[3]) : 64UL;
++        need(repetitions && repetitions <= 31 && commands && commands <= 64 && pages && pages <= 64,
++             "Usage: qram_qssd_seed_dma_bench [repetitions 1..31] [commands 1..64] [pages 1..64]");
++        TempDirectory directory;
++        for (const auto bus : {Bus::Ahci, Bus::Nvme}) {
++            for (const auto data : {Data::Zero, Data::Seed, Data::Sparse, Data::Dense,
++                                   Data::Repeated, Data::RepeatedExisting}) {
++                std::vector<Result> baseline, candidate;
++                for (unsigned i = 0; i < repetitions; ++i) {
++                    // Alternate order to avoid always giving the second route a warm filesystem.
++                    if (i & 1U) {
++                        candidate.push_back(trial(directory.path, bus, data, true, i, commands, pages));
++                        baseline.push_back(trial(directory.path, bus, data, false, i, commands, pages));
++                    } else {
++                        baseline.push_back(trial(directory.path, bus, data, false, i, commands, pages));
++                        candidate.push_back(trial(directory.path, bus, data, true, i, commands, pages));
++                    }
++                    need(baseline.back().dma_bytes == candidate.back().dma_bytes &&
++                         baseline.back().sync_calls == candidate.back().sync_calls &&
++                         baseline.back().commits == candidate.back().commits,
++                         "Benchmark routes have identical DMA bytes and durability work");
++                }
++                output(bus, data, repetitions, commands, pages, median(baseline), median(candidate));
++            }
++        }
++        return 0;
++    } catch (const std::exception& error) {
++        std::cerr << "QRAM_QSSD_SEED_DMA_BENCH_FAIL " << error.what() << '\n';
++        return 1;
++    }
++}
+diff --git a/tests/qram_qssd_seed_dma_test.cpp b/tests/qram_qssd_seed_dma_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..063075faef1bd64d6d8ab8cba4aeece7e36ed83d
+--- /dev/null
++++ b/tests/qram_qssd_seed_dma_test.cpp
+@@ -0,0 +1,369 @@
++#include "qram_qssd_dma_fixture.hpp"
++
++using namespace qram_qssd_test;
++
++namespace {
++
++struct BoundByte final : cosmic_pc::EtherStateRam::QuantumAuthority {
++    std::uint64_t address;
++    mutable unsigned reads = 0;
++    explicit BoundByte(std::uint64_t at) : address(at) {}
++    bool contains(std::uint64_t at) const noexcept override { return at == address; }
++    std::vector<std::uint64_t> bound_addresses(std::uint64_t first, std::size_t count) const override {
++        return address >= first && address - first < count ? std::vector<std::uint64_t>{address}
++                                                          : std::vector<std::uint64_t>{};
++    }
++    std::uint8_t read(std::uint64_t) const override { ++reads; throw std::runtime_error("Unresolved binding"); }
++    void write(const std::vector<std::pair<std::uint64_t, std::uint8_t>>&) override {
++        throw std::runtime_error("Fixture has no classical quantum writes");
++    }
++    std::uint64_t revision() const noexcept override { return 1; }
++    std::size_t state_bytes() const noexcept override { return sizeof(*this); }
++    void reset() noexcept override {}
++};
++
++void check_acquisition() {
++    cosmic_pc::MemoryFabric memory(ram_capacity, 16ULL << 20);
++    need(!memory.seed_page_snapshot(source_base), "Ordinary zero RAM has no seed provenance");
++    memory.configure_seeded_field(0, 1ULL << 20, true);
++    need(!memory.seed_page_snapshot(0) && !memory.seed_page_snapshot(source_base + 1) &&
++         !memory.seed_page_snapshot(ram_capacity), "Reject zero prefix, partial and out of range pages");
++    auto original = memory.seed_page_snapshot(source_base);
++    need(original && original->valid() && original->corrections.empty() && original->seed != disk_seed &&
++         original->first_word == source_base / 8, "Snapshot preserves independent RAM seed and >4 GiB coordinate");
++    const auto before = bytes(memory, source_base, page);
++    prepare(memory, Data::Sparse, source_base, 1);
++    const auto sparse = memory.seed_page_snapshot(source_base);
++    need(sparse && sparse->corrections.size() == 4, "Sparse writes export bounded XOR corrections");
++    Bytes projected(page);
++    need(reverse_windows::qssd_seed::decode(reverse_windows::qssd_seed::from_snapshot(*sparse), projected.data()) &&
++         projected == bytes(memory, source_base, page), "Canonical projection reproduces every corrected byte");
++    need(reverse_windows::qssd_seed::decode(reverse_windows::qssd_seed::from_snapshot(*original), projected.data()) &&
++         projected == before, "Owned snapshot survives mutation without a dangling page pointer");
++    const auto dense = source_base + page;
++    for (unsigned i = 0; i < mundo_x::EtherSeedPageV1::max_corrections + 1; ++i)
++        memory.write_byte(dense + i * 8, memory.read_byte(dense + i * 8) ^ 0x5a);
++    need(!memory.seed_page_snapshot(dense), "Over-budget correction list is ineligible before metadata copy");
++    prepare(memory, Data::Dense, dense + page, 1);
++    need(!memory.seed_page_snapshot(dense + page), "Dense RAM retains ordinary materialized DMA path");
++    memory.attach_window(source_base + 4 * page, page, [](auto) { return std::uint8_t(0); }, [](auto, auto) {});
++    need(!memory.seed_page_snapshot(source_base + 4 * page), "MMIO/device windows never gain RAM provenance");
++    auto bound = std::make_shared<BoundByte>(source_base + 5 * page + 13);
++    memory.attach_quantum_authority(bound);
++    need(!memory.seed_page_snapshot(source_base + 5 * page) && !bound->reads,
++         "Unresolved quantum bindings are excluded without measurement or read");
++}
++
++struct Region { std::uint64_t disk; Bytes data; };
++
++std::vector<Region> exercise_dma(QssdDisk& disk, Bus bus, bool enabled) {
++    Dma dma(disk, bus, enabled);
++    for (unsigned i = 0; i < 4; ++i) prepare(dma.memory, static_cast<Data>(i), source_base + i * page, 1);
++    std::vector<Region> expected{{disk_base, bytes(dma.memory, source_base, 4 * page)}};
++    dma.write(disk_base, {{source_base, 4 * page}});
++    const auto a = source_base + 16 * page, b = source_base + 32 * page;
++    prepare(dma.memory, Data::Sparse, b, 1);
++    auto combined = bytes(dma.memory, a, page);
++    const auto second = bytes(dma.memory, b, page);
++    combined.insert(combined.end(), second.begin(), second.end());
++    expected.push_back({disk_base + 8 * page, combined});
++    dma.write(expected.back().disk, {{a, page}, {b, page}});
++    // A later partial write must preserve all unmodified bytes of a Seeded record.
++    constexpr auto partial_ram = source_base + 48 * page;
++    dma.memory.fill(partial_ram, 0x77, 512);
++    dma.write(disk_base + page + 512, {{partial_ram, 512}});
++    std::fill_n(expected.front().data.begin() + page + 512, 512, 0x77);
++    // Partial destination blocks and source pages deliberately take byte fallback.
++    expected.push_back({disk_base + 24 * page + 512, bytes(dma.memory, a, page)});
++    dma.write(expected.back().disk, {{a, page}});
++    expected.push_back({disk_base + 32 * page, bytes(dma.memory, a + 512, page)});
++    dma.write(expected.back().disk, {{a + 512, page}});
++    for (const auto& region : expected) read_exact(disk, region.disk, region.data, "DMA byte differential while mounted");
++    const auto stats = disk.seed_hint_stats();
++    const auto source = dma.stats();
++    need(stats.accepted_pages == (enabled ? 4U : 0U) && !stats.invalid_pages && !stats.mismatch_pages,
++         "Only four complete eligible pages select the origin recipe");
++    need(source.considered_pages == (enabled ? 6U : 0U) && source.acquired_pages == (enabled ? 4U : 0U) &&
++         source.unavailable_pages == (enabled ? 1U : 0U) && source.zero_prefix_skips == (enabled ? 1U : 0U) &&
++         !source.provider_failures,
++         "Source telemetry distinguishes coordinate, zero and dense paths");
++    need(disk.io_stats().sync_calls == 5 && disk.stats().commits == 5,
++         "Hinted and baseline use identical five commits and fsync calls");
++    need(stats.verified_bytes == (enabled ? 4U * page : 0) &&
++         stats.record_bytes == stats.recipe_bytes + stats.accepted_pages * 56,
++         "Journal counters count stored bytes, including actual record envelope");
++    return expected;
++}
++
++void check_dma(const std::filesystem::path& directory, Bus bus) {
++    std::vector<Region> baseline;
++    std::uint64_t baseline_size = 0, hinted_size = 0;
++    for (const bool enabled : {false, true}) {
++        const auto file = directory / (std::string(name(bus)) + (enabled ? "-hints.rqvd" : "-bytes.rqvd"));
++        QssdDisk::create_bytes(file, capacity);
++        std::vector<Region> expected;
++        {
++            QssdDisk disk(file, QssdDisk::Access::ReadWrite, {}, disk_seed);
++            expected = exercise_dma(disk, bus, enabled);
++            if (enabled) hinted_size = disk.stats().physical_bytes;
++            else baseline_size = disk.stats().physical_bytes;
++        }
++        {
++            // Recovery is independent of the configured write seed and RAM lifetime.
++            QssdDisk disk(file);
++            need(!disk.recovery_stats().used_checkpoint, "Replay the unmodified journal format");
++            for (const auto& region : expected) read_exact(disk, region.disk, region.data, "Reopen reconstructs all bytes");
++            need(disk.checkpoint(), "Save ordinary v2 checkpoint for origin-coordinate records");
++        }
++        {
++            QssdDisk disk(file, QssdDisk::Access::ReadOnly);
++            need(disk.recovery_stats().used_checkpoint, "Reopen origin recipes through standard checkpoint");
++            for (const auto& region : expected) read_exact(disk, region.disk, region.data, "Checkpoint byte differential");
++        }
++        if (!enabled) baseline = expected;
++        else {
++            need(baseline.size() == expected.size(), "Differential region count");
++            for (std::size_t i = 0; i < expected.size(); ++i)
++                need(baseline[i].disk == expected[i].disk && baseline[i].data == expected[i].data,
++                     "Old byte path and hint path have identical disk-visible content");
++        }
++    }
++    need(hinted_size < baseline_size, "Real DMA mixed workload reduces journal bytes");
++    std::cout << "QRAM_QSSD_DMA_CASE bus=" << name(bus) << " baseline_bytes=" << baseline_size
++              << " hinted_bytes=" << hinted_size << " fsync_each=5 reopened=1 partial=1\n";
++}
++
++void check_rejected_hints(const std::filesystem::path& directory) {
++    const auto file = directory / "rejected.rqvd";
++    QssdDisk::create_bytes(file, capacity);
++    cosmic_pc::MemoryFabric memory(ram_capacity, 16ULL << 20);
++    memory.configure_seeded_field(0, 1ULL << 20, true);
++    const auto snapshot = *memory.seed_page_snapshot(source_base);
++    auto data = bytes(memory, source_base, page);
++    std::vector<Region> expected;
++    {
++        QssdDisk disk(file, QssdDisk::Access::ReadWrite, {}, disk_seed);
++        const auto submit = [&](mundo_x::EtherSeedPageV1 hint, Bytes operand, std::size_t hint_offset = 0) {
++            const auto offset = disk_base + expected.size() * page;
++            need(disk.write_bytes_hinted(offset, operand.size(), operand.data(), {{hint_offset, std::move(hint)}}),
++                 "Rejected descriptor preserves a successful exact byte write");
++            expected.push_back({offset, std::move(operand)});
++        };
++        auto bad = snapshot; bad.format += 1; submit(bad, data);
++        bad = snapshot; bad.first_word += 1; submit(bad, data);
++        bad = snapshot; bad.corrections = {{512, 1}}; submit(bad, data);
++        bad = snapshot; bad.corrections = {{1, 1}, {1, 2}}; submit(bad, data);
++        bad = snapshot; bad.corrections = {{1, 0}}; submit(bad, data);
++        bad = snapshot;
++        for (unsigned i = 0; i <= mundo_x::EtherSeedPageV1::max_corrections; ++i)
++            bad.corrections.push_back({static_cast<std::uint16_t>(i), 1});
++        submit(bad, data);
++        submit(snapshot, data, 1); // Not an aligned, complete operand page.
++        memory.write_byte(source_base + 213, memory.read_byte(source_base + 213) ^ 0x80);
++        submit(snapshot, bytes(memory, source_base, page)); // Snapshot now stale.
++        const auto stats = disk.seed_hint_stats();
++        need(stats.offered_pages == 8 && stats.invalid_pages == 7 && stats.mismatch_pages == 1 &&
++             !stats.accepted_pages && stats.verified_bytes == page,
++             "Malformed and stale fallbacks are separately counted, never silently trusted");
++        for (const auto& region : expected) read_exact(disk, region.disk, region.data, "Rejected hint exact bytes");
++    }
++    QssdDisk disk(file, QssdDisk::Access::ReadOnly);
++    for (const auto& region : expected) read_exact(disk, region.disk, region.data, "Rejected hint persists exact bytes");
++}
++
++void check_provider_failure(const std::filesystem::path& directory, Bus bus) {
++    const auto file = directory / (std::string(name(bus)) + "-provider-failure.rqvd");
++    QssdDisk::create_bytes(file, capacity);
++    QssdDisk disk(file, QssdDisk::Access::ReadWrite, {}, disk_seed);
++    Dma dma(disk, bus, true, [](std::uint64_t) -> std::optional<mundo_x::EtherSeedPageV1> {
++        throw std::runtime_error("Optional provider unavailable");
++    });
++    const auto expected = bytes(dma.memory, source_base, page);
++    dma.write(disk_base, {{source_base, page}});
++    read_exact(disk, disk_base, expected, "Provider failure does not fail ordinary DMA");
++    need(dma.stats().provider_failures == 1 && !disk.seed_hint_stats().offered_pages,
++         "Provider failure has explicit fallback telemetry");
++}
++
++void check_stale_dma(const std::filesystem::path& directory, Bus bus) {
++    const auto file = directory / (std::string(name(bus)) + "-stale-dma.rqvd");
++    QssdDisk::create_bytes(file, capacity);
++    cosmic_pc::MemoryFabric old_ram(ram_capacity, 16ULL << 20);
++    old_ram.configure_seeded_field(0, 1ULL << 20, true);
++    const auto old_page = old_ram.seed_page_snapshot(source_base);
++    QssdDisk disk(file, QssdDisk::Access::ReadWrite, {}, disk_seed);
++    Dma dma(disk, bus, true, [old_page](std::uint64_t) { return old_page; });
++    prepare(dma.memory, Data::Sparse, source_base, 1);
++    const auto expected = bytes(dma.memory, source_base, page);
++    dma.write(disk_base, {{source_base, page}});
++    read_exact(disk, disk_base, expected, "Stale provenance cannot override authoritative captured DMA bytes");
++    need(disk.seed_hint_stats().mismatch_pages == 1 && !disk.seed_hint_stats().accepted_pages,
++         "Real DMA stale-descriptor mismatch is counted");
++}
++
++void check_ahci_chunk_boundary(const std::filesystem::path& directory) {
++    const auto file = directory / "ahci-chunk.rqvd";
++    QssdDisk::create_bytes(file, capacity);
++    constexpr auto chunk = 4U << 20;
++    Bytes expected;
++    {
++        QssdDisk disk(file, QssdDisk::Access::ReadWrite, {}, disk_seed);
++        Dma dma(disk, Bus::Ahci, true);
++        const auto second = source_base + chunk * 2;
++        expected = bytes(dma.memory, source_base, chunk);
++        const auto tail = bytes(dma.memory, second, page);
++        expected.insert(expected.end(), tail.begin(), tail.end());
++        dma.write(disk_base, {{source_base, chunk}, {second, page}});
++        need(disk.stats().commits == 2 && disk.io_stats().sync_calls == 2 &&
++             disk.seed_hint_stats().accepted_pages == chunk / page + 1,
++             "Large ATA command keeps original two transaction boundaries and rebases every hint");
++        read_exact(disk, disk_base, expected, "Hints at 4 MiB chunk boundary reconstruct exactly");
++    }
++    QssdDisk reopened(file, QssdDisk::Access::ReadOnly);
++    read_exact(reopened, disk_base, expected, "Both large ATA commits survive reopen");
++}
++
++void check_zero_prefix(const std::filesystem::path& directory, Bus bus) {
++    const auto file = directory / (std::string(name(bus)) + "-zero-prefix.rqvd");
++    QssdDisk::create_bytes(file, capacity);
++    Bytes expected;
++    {
++        QssdDisk disk(file, QssdDisk::Access::ReadWrite, {}, disk_seed);
++        Dma dma(disk, bus, true);
++        for (unsigned i = 0; i < 16; ++i) dma.memory.write_byte(source_base + i, 0);
++        need(bool(dma.memory.seed_page_snapshot(source_base)), "A zero prefix can have a valid generated recipe");
++        expected = bytes(dma.memory, source_base, page);
++        need(std::any_of(expected.begin() + 16, expected.end(), [](auto byte) { return byte != 0; }),
++             "Zero-prefix fixture retains nonzero generated tail");
++        dma.write(disk_base, {{source_base, page}});
++        need(dma.stats().zero_prefix_skips == 1 && !dma.stats().acquired_pages &&
++             !disk.seed_hint_stats().offered_pages, "Sixteen-byte heuristic skips only the optional hint");
++        read_exact(disk, disk_base, expected, "Zero prefix never discards or assumes the rest of the page");
++    }
++    QssdDisk reopened(file, QssdDisk::Access::ReadOnly);
++    read_exact(reopened, disk_base, expected, "Zero-prefix fallback preserves generated tail after reopen");
++}
++
++void check_repeated_existing(const std::filesystem::path& directory, Bus bus) {
++    std::array<std::uint64_t, 2> stored{};
++    for (const bool hints : {false, true}) {
++        const auto file = directory / (std::string(name(bus)) + (hints ? "-repeat-hint.rqvd" : "-repeat-byte.rqvd"));
++        QssdDisk::create_bytes(file, capacity);
++        Bytes expected;
++        {
++            QssdDisk disk(file, QssdDisk::Access::ReadWrite, {}, disk_seed);
++            Dma dma(disk, bus, hints);
++            prepare(dma.memory, Data::RepeatedExisting, source_base, 64);
++            expected = bytes(dma.memory, source_base, 64 * page);
++            need(disk.write_bytes(disk_base - page, page, expected.data()), "Preexisting ordinary raw dedup candidate");
++            const auto before = disk.stats().physical_bytes;
++            dma.write(disk_base, {{source_base, expected.size()}});
++            stored[hints ? 1 : 0] = disk.stats().physical_bytes - before;
++            if (hints)
++                need(disk.seed_hint_stats().accepted_pages == 64 && disk.seed_hint_stats().recipe_bytes == 18 &&
++                     disk.seed_hint_stats().record_bytes == 74 && !disk.seed_hint_stats().skipped_dedup_hints,
++                     "Repeated descriptors and every page's bytes share one existing Seeded range record");
++            read_exact(disk, disk_base, expected, "Repeated source coordinate matches existing dedup bytes");
++            need(disk.stats().commits == 2 && disk.io_stats().sync_calls == 2,
++                 "Existing dedup comparison keeps identical transaction durability");
++        }
++        QssdDisk reopened(file, QssdDisk::Access::ReadOnly);
++        read_exact(reopened, disk_base, expected, "Repeated source rule survives reopen");
++    }
++    std::cout << "QRAM_QSSD_REPEAT_EXISTING bus=" << name(bus) << " byte_journal=" << stored[0]
++              << " hinted_journal=" << stored[1] << '\n';
++    need(stored[1] < stored[0], "Validated repeated coordinates beat individual existing dedup references");
++}
++
++void check_range_boundaries(const std::filesystem::path& directory) {
++    const auto file = directory / "range-boundaries.rqvd";
++    QssdDisk::create_bytes(file, capacity);
++    cosmic_pc::MemoryFabric memory(ram_capacity, 16ULL << 20);
++    memory.configure_seeded_field(0, 1ULL << 20, true);
++    const auto a = *memory.seed_page_snapshot(source_base);
++    const auto b = *memory.seed_page_snapshot(source_base + page);
++    const auto bytes_a = bytes(memory, source_base, page), bytes_b = bytes(memory, source_base + page, page);
++    auto invalid_a = a; ++invalid_a.format;
++    auto invalid_b = b; invalid_b.corrections.push_back({512, 1});
++    // Two ordinary zero pages must stop their range exactly at the first hint.
++    // Then valid ranges are split by malformed metadata, stale content and a
++    // different valid coordinate; the trailing partial page must stay intact.
++    Bytes expected(12 * page + 512, 0);
++    for (const auto index : {2U, 3U, 4U, 5U, 6U, 10U})
++        std::copy(bytes_a.begin(), bytes_a.end(), expected.begin() + index * page);
++    for (const auto index : {7U, 8U, 9U, 11U})
++        std::copy(bytes_b.begin(), bytes_b.end(), expected.begin() + index * page);
++    std::fill_n(expected.begin() + 12 * page, 512, 0x3d);
++    const reverse_windows::BlockDisk::SeedHints hints{
++        {2 * page, a}, {3 * page, a}, {4 * page, invalid_a}, {5 * page, a}, {6 * page, a},
++        {7 * page, a}, {8 * page, b}, {9 * page, b}, {10 * page, a}, {11 * page, invalid_b}};
++    {
++        QssdDisk disk(file, QssdDisk::Access::ReadWrite, {}, disk_seed);
++        need(disk.write_bytes_hinted(disk_base, expected.size(), expected.data(), hints),
++             "Range boundaries preserve a complete committed transaction");
++        read_exact(disk, disk_base, expected, "Malformed/stale hints split ranges without skipping operands");
++        const auto stats = disk.seed_hint_stats();
++        need(stats.offered_pages == 10 && stats.accepted_pages == 7 && stats.invalid_pages == 2 &&
++             stats.mismatch_pages == 1 && stats.verified_bytes == 8 * page &&
++             stats.recipe_bytes == 4 * 18 && stats.record_bytes == 4 * 74 && !stats.skipped_dedup_hints,
++             "Every accepted range page is verified and four real records are counted exactly");
++        Bytes sector(512, 0x77);
++        need(disk.write_bytes(disk_base + 3 * page + 512, sector.size(), sector.data()),
++             "Partial overwrite of a member of a hinted range");
++        std::copy(sector.begin(), sector.end(), expected.begin() + 3 * page + 512);
++        read_exact(disk, disk_base, expected, "Partial overwrite leaves other range members and tail unchanged");
++        std::uint64_t expected_xor = 0;
++        for (std::size_t i = 0; i < expected.size(); i += 8)
++            expected_xor ^= reverse_windows::qssd_seed::detail::load_word(expected.data() + i);
++        need(disk.xor_summary().word == expected_xor, "Range aggregate equals exact logical bytes after partial update");
++    }
++    QssdDisk reopened(file, QssdDisk::Access::ReadOnly);
++    read_exact(reopened, disk_base, expected, "Range splits and partial update recover exactly without RAM");
++}
++
++void check_single_existing(const std::filesystem::path& directory, Bus bus) {
++    const auto file = directory / (std::string(name(bus)) + "-single-existing.rqvd");
++    QssdDisk::create_bytes(file, capacity);
++    Bytes expected;
++    {
++        QssdDisk disk(file, QssdDisk::Access::ReadWrite, {}, disk_seed);
++        Dma dma(disk, bus, true);
++        expected = bytes(dma.memory, source_base, page);
++        need(disk.write_bytes(disk_base - page, page, expected.data()), "Seed existing raw single-page candidate");
++        const auto before = disk.stats().physical_bytes;
++        dma.write(disk_base, {{source_base, page}});
++        const auto stats = disk.seed_hint_stats();
++        need(stats.skipped_dedup_hints == 1 && !stats.accepted_pages && !stats.mismatch_pages &&
++             disk.stats().physical_bytes - before == 112,
++             "A single existing raw page uses the ordinary Reference and Commit after exact comparison");
++        read_exact(disk, disk_base, expected, "Dedup preference preserves captured DMA bytes");
++    }
++    QssdDisk reopened(file, QssdDisk::Access::ReadOnly);
++    read_exact(reopened, disk_base, expected, "Dedup preference persists the same source coordinate");
++}
++
++} // namespace
++
++int main() {
++    try {
++        TempDirectory directory;
++        check_acquisition();
++        check_rejected_hints(directory.path);
++        for (const auto bus : {Bus::Ahci, Bus::Nvme}) {
++            check_dma(directory.path, bus);
++            check_provider_failure(directory.path, bus);
++            check_stale_dma(directory.path, bus);
++            check_zero_prefix(directory.path, bus);
++            check_repeated_existing(directory.path, bus);
++            check_single_existing(directory.path, bus);
++        }
++        check_ahci_chunk_boundary(directory.path);
++        check_range_boundaries(directory.path);
++        std::cout << "QRAM_QSSD_SEED_DMA_PASS ram=68719476736 disk=2000000000000 journal_format=1"
++                     " exact_bytes=1 malformed=7 stale=1 quantum_excluded=1 source_independent=1\n";
++        return 0;
++    } catch (const std::exception& error) {
++        std::cerr << "QRAM_QSSD_SEED_DMA_FAIL " << error.what() << '\n';
++        return 1;
++    }
++}

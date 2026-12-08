@@ -1,0 +1,292 @@
+name: REVERSE Windows v87 runtime refinement
+
+on:
+  push:
+    branches: [feat/runtime-refine-v87-20261208]
+    paths:
+      - 'integration/**'
+      - 'v82-reloj-source.parts/**'
+      - '.github/workflows/v87-runtime-integration.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prime-v87-runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native_arm64:
+    name: Native ARM64 exact-state regressions and paired benchmarks
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Require actual AArch64 and install build dependencies
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config zlib1g-dev
+      - name: Restore the candidate and preserve the exact benchmark baseline
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/runtime-v87-arm64-logs"
+          mkdir -p "$logs"
+          python integration/restore-runtime-v87.py --source-root "$RUNNER_TEMP/reverse-v87" 2>&1 | tee "$logs/restore.log"
+          prime="$RUNNER_TEMP/reverse-v87/Fuentes/Prime"
+          git -C "$prime/deps/mundo-X" worktree add --detach "$RUNNER_TEMP/mundo-x-v82-baseline" 5510a3f3a9bb4487cee7a42dfb34b9894bf7b339
+          cp integration/runtime-v87-manifest.json "$logs/integration-manifest.json"
+          uname -a > "$logs/host.txt"
+          lscpu >> "$logs/host.txt"
+      - name: Build and exercise the affected execution, memory, storage and clock contracts
+        run: |
+          set -euo pipefail
+          prime="$RUNNER_TEMP/reverse-v87/Fuentes/Prime"
+          build="$RUNNER_TEMP/runtime-v87-arm64"
+          logs="$RUNNER_TEMP/runtime-v87-arm64-logs"
+          cmake -S "$prime" -B "$build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release '-DCMAKE_CXX_FLAGS_RELEASE=-O2 -DNDEBUG' \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON -DREVERSE_WINDOWS_GLES_GUEST=OFF \
+            -DREVERSE_WINDOWS_RAM_BUS_BITS=256 -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=ON \
+            -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 \
+            -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 2>&1 | tee "$logs/configure.log"
+          cmake --build "$build" --parallel 2 --target \
+            reverse_windows_ether_jit_cache_lazy_test reverse_windows_ether_jit_cache_lazy_guest_test \
+            reverse_windows_mulx_adx_cache_test reverse_windows_qram_qssd_seed_dma_test \
+            reverse_windows_qram_qssd_seed_dma_bench reverse_windows_x86_mulx_adx_chain_test \
+            reverse_windows_x86_ether_cache_abi_test reverse_windows_x86_ether_jit_safety_test \
+            reverse_windows_x86_ether_seeded_reads_test reverse_windows_prime_ether_arm64_test \
+            reverse_windows_ci_mulsub32_smp_test reverse_windows_ci_mulsub32_handoff_test reverse_windows_work_clock_test \
+            reverse_windows_jit_cache_governor_test reverse_windows_ether_state_ram_test \
+            reverse_windows_ether_state_ram_ranges_test reverse_windows_pc_memory_fabric_test \
+            reverse_windows_qssd_seed_storage_test reverse_windows_qssd_disk_test \
+            reverse_windows_qssd_nvme_stream_test reverse_windows_qssd_nvme_power_test \
+            2>&1 | tee "$logs/build.log"
+          pattern='^reverse_windows_(ether_jit_cache_lazy|ether_jit_cache_lazy_guest|mulx_adx_cache|qram_qssd_seed_dma|x86_mulx_adx_chain|x86_ether_cache_abi|x86_ether_jit_safety|x86_ether_seeded_reads|prime_ether_arm64|ci_mulsub32_smp|ci_mulsub32_handoff|work_clock_contract|work_clock_broadcast|work_clock_threaded|jit_cache_governor|ether_state_ram|ether_state_ram_ranges|pc_memory_fabric|qssd_seed_storage|qssd_sparse_atomic_reboot_x86|qssd_nvme_stream|qssd_nvme_power)$'
+          ctest --test-dir "$build" --no-tests=error --output-on-failure --output-junit "$logs/tests.xml" -R "$pattern" 2>&1 | tee "$logs/ctest.log"
+          python - "$logs/tests.xml" <<'PYTEST'
+          import sys, xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).getroot().findall('.//testcase')
+          assert len(cases) == 22, [case.attrib for case in cases]
+          assert all(case.find('skipped') is None and case.find('failure') is None for case in cases)
+          PYTEST
+          cp "$build/CMakeCache.txt" "$build/compile_commands.json" "$logs/"
+      - name: Alternate baseline and candidate on the same native runner
+        run: |
+          set -euo pipefail
+          prime="$RUNNER_TEMP/reverse-v87/Fuentes/Prime"
+          export TMPDIR="$RUNNER_TEMP/runtime-v87-durable-bench"
+          mkdir -p "$TMPDIR"
+          stat -f -c "%T" "$TMPDIR" | tee "$RUNNER_TEMP/runtime-v87-arm64-logs/benchmark-filesystem.txt"
+          python "$prime/scripts/bench_runtime_v87.py" \
+            --candidate "$prime" --baseline-mundo-x "$RUNNER_TEMP/mundo-x-v82-baseline" \
+            --candidate-build "$RUNNER_TEMP/runtime-v87-arm64" \
+            --output "$RUNNER_TEMP/runtime-v87-arm64-benchmarks" --repetitions 5 \
+            2>&1 | tee "$RUNNER_TEMP/runtime-v87-arm64-logs/benchmarks.log"
+          test -z "$(git -C "$prime" status --porcelain --untracked-files=normal)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Runtime-v87-native-ARM64-evidence
+          path: |
+            ${{ runner.temp }}/runtime-v87-arm64-logs/
+            ${{ runner.temp }}/runtime-v87-arm64-benchmarks/*.json
+            ${{ runner.temp }}/runtime-v87-arm64-benchmarks/*.jsonl
+            ${{ runner.temp }}/runtime-v87-arm64-benchmarks/*.log
+            ${{ runner.temp }}/runtime-v87-arm64/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  native_x64:
+    name: Retained GPU, diagnostic JSON and DMA integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      EGL_PLATFORM: surfaceless
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native build and Mesa dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config zlib1g-dev libegl-dev libgles-dev libgl1-mesa-dri
+      - name: Restore and build the targeted integration regressions
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/runtime-v87-x64-logs"
+          mkdir -p "$logs"
+          python integration/restore-runtime-v87.py --source-root "$RUNNER_TEMP/reverse-v87" 2>&1 | tee "$logs/restore.log"
+          prime="$RUNNER_TEMP/reverse-v87/Fuentes/Prime"
+          build="$RUNNER_TEMP/runtime-v87-x64"
+          cmake -S "$prime" -B "$build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG' \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON -DREVERSE_WINDOWS_GLES_GUEST=ON \
+            -DREVERSE_WINDOWS_RAM_BUS_BITS=256 -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=ON \
+            -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 \
+            -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 2>&1 | tee "$logs/configure.log"
+          cmake --build "$build" --parallel 2 --target \
+            reverse_windows_prime_vertex_assembly_test reverse_windows_prime_display_blit_test \
+            reverse_windows_prime_gpu_display_test reverse_windows_boot_wait_probe_test \
+            reverse_windows_prime_gpu_guest_test reverse_windows_prime_vbe_guest_test \
+            reverse_windows_diagnostic_session_snapshot_test reverse_windows_qram_qssd_seed_dma_test \
+            2>&1 | tee "$logs/build.log"
+          pattern='^reverse_windows_(prime_vertex_assembly|prime_display_blit|prime_gpu_display|boot_wait_probe|prime_gpu_guest|prime_vbe_guest|diagnostic_session_snapshot|qram_qssd_seed_dma)$'
+          ctest --test-dir "$build" --no-tests=error --output-on-failure --output-junit "$logs/tests.xml" -R "$pattern" 2>&1 | tee "$logs/ctest.log"
+          python - "$logs/tests.xml" <<'PYTEST'
+          import sys, xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).getroot().findall('.//testcase')
+          assert len(cases) == 8, [case.attrib for case in cases]
+          assert all(case.find('skipped') is None and case.find('failure') is None for case in cases)
+          PYTEST
+          test -z "$(git -C "$prime" status --porcelain --untracked-files=normal)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Runtime-v87-x64-integration-evidence
+          path: |
+            ${{ runner.temp }}/runtime-v87-x64-logs/
+            ${{ runner.temp }}/runtime-v87-x64/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  android:
+    name: Signed ARM64 APK after runtime correctness and benchmark gates
+    needs: [native_arm64, native_x64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      QRAM_RAM_BUS_BITS: '256'
+      QRAM_EXPERIMENTAL_RAM_READ_SPANS: 'ON'
+      QRAM_BUILD_JOBS: '4'
+      PRIME_BUILD_JOBS: '4'
+      QRAM_WORK_CLOCK_STEPS_PER_SECOND: '32000000'
+      QRAM_CI_MULSUB32_HOOK: 'ON'
+      QRAM_JIT_CACHE_BUDGET_MIB: '512'
+      QRAM_APK_PACKAGE_SUFFIX: '.qramlab.runtime87'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git curl build-essential autoconf automake libtool pkg-config perl unzip zip util-linux
+      - uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1'
+      - name: Restore verified sources and check the v87 identity
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/runtime-v87-android-logs"
+          python integration/restore-runtime-v87.py --source-root "$RUNNER_TEMP/reverse-v87" 2>&1 | tee "$RUNNER_TEMP/runtime-v87-android-logs/restore.log"
+          python - "$RUNNER_TEMP/reverse-v87/Fuentes/Prime/config/integration-manifest.json" <<'PY'
+          import json, pathlib, sys
+          release = json.loads(pathlib.Path(sys.argv[1]).read_text())['qram_release']
+          assert release['version_code'] == 87, release
+          assert release['version_name'] == '1.0.0-beta.1-runtime.1', release
+          assert release['package_suffix'] == '.qramlab.runtime87', release
+          PY
+      - name: Build the APK with an ephemeral signing key
+        run: |
+          set -euo pipefail
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+          export QRAM_CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          export QRAM_BUILD_DIR="$RUNNER_TEMP/runtime-v87-android"
+          export QRAM_APK_OUTPUT="$QRAM_BUILD_DIR/REVERSE-Windows-v87-Runtime-arm64-v8a.apk"
+          prime="$RUNNER_TEMP/reverse-v87/Fuentes/Prime"
+          mkdir -p "$QRAM_BUILD_DIR" "$RUNNER_TEMP/runtime-v87-signing"
+          chmod 700 "$RUNNER_TEMP/runtime-v87-signing"
+          export QRAM_KEYSTORE="$RUNNER_TEMP/runtime-v87-signing/development.p12"
+          export QRAM_KEY_ALIAS=prime-runtime-v87
+          QRAM_SIGNING_PASSWORD=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
+          printf '::add-mask::%s\n' "$QRAM_SIGNING_PASSWORD"
+          export QRAM_SIGNING_PASSWORD
+          trap 'rm -f -- "$QRAM_KEYSTORE"' EXIT
+          keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$QRAM_KEYSTORE" -alias "$QRAM_KEY_ALIAS" \
+            -dname 'CN=REVERSE Windows Runtime v87 Development' -keyalg RSA -keysize 3072 -validity 3650 \
+            -storepass:env QRAM_SIGNING_PASSWORD -keypass:env QRAM_SIGNING_PASSWORD
+          bash "$prime/scripts/construir-apk.sh" "$prime" 2>&1 | tee "$RUNNER_TEMP/runtime-v87-android-logs/build.log"
+          unset QRAM_SIGNING_PASSWORD
+      - name: Verify APK, ARM64 payload, source identity and retained configuration
+        run: |
+          set -euo pipefail
+          prime="$RUNNER_TEMP/reverse-v87/Fuentes/Prime"
+          build="$RUNNER_TEMP/runtime-v87-android"
+          apk="$build/REVERSE-Windows-v87-Runtime-arm64-v8a.apk"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          delivery="$RUNNER_TEMP/runtime-v87-delivery"
+          mkdir -p "$delivery/evidence/native"
+          test -s "$apk"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" | tee "$delivery/evidence/apk-signature.txt"
+          "$tools/zipalign" -c -P 16 4 "$apk" > "$delivery/evidence/apk-alignment.txt"
+          "$tools/aapt" dump badging "$apk" | tee "$delivery/evidence/apk-badging.txt"
+          grep -Fq "package: name='com.reversewindows.android.eter.qramlab.runtime87' versionCode='87' versionName='1.0.0-beta.1-runtime.1'" "$delivery/evidence/apk-badging.txt"
+          grep -Fxq "native-code: 'arm64-v8a'" "$delivery/evidence/apk-badging.txt"
+          if grep -Fxq 'application-debuggable' "$delivery/evidence/apk-badging.txt"; then exit 1; fi
+          python - "$apk" "$prime" "$build/evidence" <<'PY'
+          import json, pathlib, subprocess, sys, zipfile
+          apk, prime, evidence = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+          with zipfile.ZipFile(apk) as archive:
+              lock = archive.read('assets/dependencies.lock.json')
+              assert lock == (prime / 'config/dependencies.lock.json').read_bytes()
+              manifest = json.loads(archive.read('assets/integration-manifest.json'))
+              assert manifest['version_code'] == 87
+              assert manifest['application_id'] == 'com.reversewindows.android.eter.qramlab.runtime87'
+              assert manifest['ram_bus_bits'] == 256 and manifest['default_ram_rule_mode'] == 'seeded'
+              commit = subprocess.check_output(['git', '-C', str(prime), 'rev-parse', 'HEAD'], text=True).strip()
+              assert archive.read('assets/build-source.txt').decode().strip() == commit
+              native = archive.read('lib/arm64-v8a/libreverse_windows_android.so')
+              for marker in [b'vram_presentations', b'c08-scanout', b'windows_pnp', b'gpu_mmio_writes', b'decoded_block_payload_bytes',
+                             b'mulx_adx_code_cache_hits', b'seed_hints']:
+                  assert marker in native, marker
+          builds = [entry for entry in evidence.iterdir() if entry.is_dir()]
+          assert len(builds) == 1, builds
+          cache = (builds[0] / 'CMakeCache.txt').read_text()
+          for expected in ['REVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND:STRING=32000000',
+                           'REVERSE_WINDOWS_CI_MULSUB32_HOOK:BOOL=ON',
+                           'REVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB:STRING=512']:
+              assert expected in cache, expected
+          PY
+          test -z "$(git -C "$prime" status --porcelain --untracked-files=normal)"
+          cp "$apk" "$delivery/"
+          cp -a "$build/evidence/." "$delivery/evidence/native/"
+          cp integration/runtime-v87-manifest.json "$delivery/evidence/integration-manifest.json"
+          cp "$RUNNER_TEMP/runtime-v87-android-logs/"*.log "$delivery/evidence/"
+          cd "$delivery"
+          sha256sum ./*.apk > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: REVERSE-Windows-v87-Runtime-ARM64
+          path: ${{ runner.temp }}/runtime-v87-delivery/
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Prime-Runtime-v87-Android-logs
+          path: |
+            ${{ runner.temp }}/runtime-v87-android-logs/
+            ${{ runner.temp }}/runtime-v87-android/evidence/
+          if-no-files-found: warn
+          retention-days: 30
