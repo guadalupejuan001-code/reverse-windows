@@ -1,0 +1,178 @@
+name: v87 Claude exact sources and Laplace reference
+
+# Create this delivery branch from carrier
+# 94336d08725c5a94af05d392115c3aa3a86553c5. Production branches are untouched.
+on:
+  push:
+    branches: [delivery/v87-claude-20261208]
+    paths:
+      - 'integration/**'
+      - 'v82-reloj-source.parts/**'
+      - '.github/workflows/v87-claude-source-export.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v87-claude-export-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  export_sources:
+    name: Restore pinned trees, export ZIPs and verify offline restoration
+    if: github.ref == 'refs/heads/delivery/v87-claude-20261208'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARRIER_BASE: 94336d08725c5a94af05d392115c3aa3a86553c5
+      PRIME_COMMIT: 7406af325eb63084f9d765abe97a3a755664d71e
+      MUNDO_COMMIT: 1969c8bf6f216ca862e3224721bc9856e63b4159
+      BASELINE_COMMIT: 5510a3f3a9bb4487cee7a42dfb34b9894bf7b339
+      BASELINE_TREE: 8bce78934169851761fc45fa4d491e7fa4d6e043
+      LAPLACE_COMMIT: 285fc787562a5f30989f26ff68dddfbbc35f94b2
+      LAPLACE_TREE: 038dc4fb6c2a1e24590d3f32baea6e9c6463205b
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Initialize export receipts
+        run: |
+          set -euo pipefail
+          delivery="$RUNNER_TEMP/v87-claude-delivery"
+          mkdir -p "$delivery/logs"
+          git --version > "$delivery/logs/tools.txt"
+          python --version >> "$delivery/logs/tools.txt"
+          git rev-parse HEAD > "$delivery/logs/delivery-carrier-commit.txt"
+          printf '%s\n' "$CARRIER_BASE" > "$delivery/logs/approved-carrier-base.txt"
+          test -f integration/export_v87_sources.py
+          test -f integration/export_laplace_reference.py
+
+      - name: Restore exact Prime v87 from the archived milestone
+        run: |
+          set -euo pipefail
+          delivery="$RUNNER_TEMP/v87-claude-delivery"
+          python integration/restore-runtime-v87.py \
+            --source-root "$RUNNER_TEMP/reverse-v87-export" \
+            2>&1 | tee "$delivery/logs/restore-runtime.log"
+          prime="$RUNNER_TEMP/reverse-v87-export/Fuentes/Prime"
+          test "$(git -C "$prime" rev-parse HEAD)" = "$PRIME_COMMIT"
+          test "$(git -C "$prime/deps/mundo-X" rev-parse HEAD)" = "$MUNDO_COMMIT"
+          cp "$RUNNER_TEMP/reverse-v87-export/runtime-restore-receipt.json" "$delivery/logs/"
+          cp integration/runtime-v87-manifest.json "$delivery/logs/"
+
+      - name: Preserve the archived benchmark baseline without changing the checkout
+        run: |
+          set -euo pipefail
+          delivery="$RUNNER_TEMP/v87-claude-delivery"
+          mundo="$RUNNER_TEMP/reverse-v87-export/Fuentes/Prime/deps/mundo-X"
+          before=$(git -C "$mundo" rev-parse HEAD)
+          test "$before" = "$MUNDO_COMMIT"
+          # restore-runtime-v87.py first restores the archive containing 5510,
+          # then fetches/checks out 1969. Its original object database survives.
+          # 5510 is not publicly fetchable; never substitute a remote branch.
+          if ! git -C "$mundo" cat-file -e "$BASELINE_COMMIT^{commit}"; then
+            echo '::error::Archived Mundo X baseline object 5510 is missing; restore the original v82 source archive, not a replacement branch.'
+            exit 1
+          fi
+          test "$(git -C "$mundo" rev-parse "$BASELINE_COMMIT^{tree}")" = "$BASELINE_TREE"
+          git -C "$mundo" update-ref refs/claude-export/baseline-v86 "$BASELINE_COMMIT"
+          test "$(git -C "$mundo" rev-parse HEAD)" = "$before"
+          test -z "$(git -C "$mundo" status --porcelain --untracked-files=normal)"
+          printf 'BASELINE_FROM_ORIGINAL_ARCHIVE commit=%s tree=%s current_head=%s\n' \
+            "$BASELINE_COMMIT" "$BASELINE_TREE" "$before" | tee "$delivery/logs/baseline-identity.txt"
+
+      - name: Export exact runtime sources and test offline Git restoration
+        run: |
+          set -euo pipefail
+          delivery="$RUNNER_TEMP/v87-claude-delivery"
+          python integration/export_v87_sources.py \
+            --prime "$RUNNER_TEMP/reverse-v87-export/Fuentes/Prime" \
+            --output "$delivery" 2>&1 | tee "$delivery/logs/source-export.log"
+
+      - name: Fetch the exact public Laplace reference commit
+        run: |
+          set -euo pipefail
+          delivery="$RUNNER_TEMP/v87-claude-delivery"
+          laplace="$RUNNER_TEMP/entidad-laplace-reference"
+          git init --quiet "$laplace"
+          git -C "$laplace" -c credential.helper= fetch --quiet --no-tags --depth=1 \
+            https://github.com/guadalupejuan001-code/entidad-laplace.git "$LAPLACE_COMMIT" \
+            2>&1 | tee "$delivery/logs/laplace-fetch.log"
+          git -C "$laplace" checkout --quiet --detach "$LAPLACE_COMMIT"
+          test "$(git -C "$laplace" rev-parse HEAD)" = "$LAPLACE_COMMIT"
+          test "$(git -C "$laplace" rev-parse HEAD^{tree})" = "$LAPLACE_TREE"
+          test -z "$(git -C "$laplace" status --porcelain --untracked-files=normal)"
+          printf 'LAPLACE_REFERENCE commit=%s tree=%s\n' "$LAPLACE_COMMIT" "$LAPLACE_TREE" \
+            > "$delivery/logs/laplace-identity.txt"
+
+      - name: Export the separate Laplace source reference
+        run: |
+          set -euo pipefail
+          delivery="$RUNNER_TEMP/v87-claude-delivery"
+          python integration/export_laplace_reference.py \
+            --repo "$RUNNER_TEMP/entidad-laplace-reference" \
+            --output "$delivery" 2>&1 | tee "$delivery/logs/laplace-export.log"
+
+      - name: Record the completed delivery inventory
+        run: |
+          set -euo pipefail
+          python - "$RUNNER_TEMP/v87-claude-delivery" <<'PY'
+          import hashlib, json, os, pathlib, sys, zipfile
+          root = pathlib.Path(sys.argv[1])
+          names = ['01-FUENTES-EXACTAS-v87.zip', '03-LAPLACE-FUENTES-REFERENCIA.zip']
+          files = []
+          for name in names:
+              path = root / name
+              assert path.is_file() and path.stat().st_size > 0, name
+              with zipfile.ZipFile(path) as archive:
+                  assert archive.testzip() is None, name
+              digest = hashlib.sha256()
+              with path.open('rb') as stream:
+                  for block in iter(lambda: stream.read(1024 * 1024), b''):
+                      digest.update(block)
+              files.append({'file': name, 'bytes': path.stat().st_size, 'sha256': digest.hexdigest()})
+          result = {'schema': 'v87-claude-source-delivery-v1',
+                    'carrier_base': os.environ['CARRIER_BASE'],
+                    'delivery_commit': os.environ['GITHUB_SHA'], 'run_id': os.environ['GITHUB_RUN_ID'],
+                    'prime': os.environ['PRIME_COMMIT'], 'mundo_x': os.environ['MUNDO_COMMIT'],
+                    'mundo_x_baseline': os.environ['BASELINE_COMMIT'],
+                    'laplace_reference': os.environ['LAPLACE_COMMIT'],
+                    'compilation_run': False, 'files': files}
+          (root / 'DELIVERY-SOURCE-INVENTORY.json').write_text(json.dumps(result, indent=2) + '\n')
+          (root / 'DELIVERY-SHA256SUMS.txt').write_text(''.join(x['sha256'] + '  ' + x['file'] + '\n' for x in files))
+          print(json.dumps(result))
+          PY
+
+      - name: Upload verified source ZIPs and manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: v87-Claude-Exact-Sources-and-Laplace
+          path: |
+            ${{ runner.temp }}/v87-claude-delivery/*.zip
+            ${{ runner.temp }}/v87-claude-delivery/*.sha256
+            ${{ runner.temp }}/v87-claude-delivery/*.json
+            ${{ runner.temp }}/v87-claude-delivery/DELIVERY-SHA256SUMS.txt
+            ${{ runner.temp }}/v87-claude-delivery/FUENTES-v87-restore-verification.log
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+
+      - name: Upload export logs and restoration receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v87-Claude-Source-Export-Logs
+          path: ${{ runner.temp }}/v87-claude-delivery/logs/
+          if-no-files-found: warn
+          retention-days: 90
