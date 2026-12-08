@@ -1,0 +1,123 @@
+name: Native ARM64 full-path throughput
+
+on:
+  push:
+    branches: [perf/alpha-v1-throughput-20261208]
+    paths:
+      - 'integration/throughput-v2/**'
+      - '.github/workflows/throughput-v2.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  arm64-contracts:
+    name: ARM64 complete suite RAM${{ matrix.ram_bits }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        ram_bits: [256, 512]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native build tools
+        run: |
+          test "$(uname -m)" = aarch64
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config zlib1g-dev python3 unzip
+      - name: Restore exact baseline and candidate
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/evidence"
+          python3 integration/throughput-v2/restore_alpha.py \
+            --parts alpha-v1-source.parts --output "$RUNNER_TEMP/alpha" \
+            | tee "$RUNNER_TEMP/evidence/restore.log"
+          python3 integration/throughput-v2/apply_all.py \
+            --prime "$RUNNER_TEMP/alpha/Fuentes/Prime" --output "$RUNNER_TEMP/chain" \
+            | tee "$RUNNER_TEMP/evidence/apply.log"
+          cp "$RUNNER_TEMP/chain/candidate/receipt.json" "$RUNNER_TEMP/evidence/"
+          cp integration/throughput-v2/manifest.json "$RUNNER_TEMP/evidence/patch-manifest.json"
+      - name: Configure exact sources with one global width
+        shell: bash
+        run: |
+          set -euo pipefail
+          opts=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+            -DREVERSE_WINDOWS_GLES_GUEST=OFF -DREVERSE_WINDOWS_RAM_BUS_BITS=${{ matrix.ram_bits }}
+            -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=ON -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON
+            -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512
+            -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512)
+          cmake -S "$RUNNER_TEMP/chain/baseline/Prime" -B "$RUNNER_TEMP/base-inventory" "${opts[@]}" \
+            > "$RUNNER_TEMP/evidence/base-configure.log" 2>&1
+          cmake -S "$RUNNER_TEMP/chain/candidate/Prime" -B "$RUNNER_TEMP/arm64-build" "${opts[@]}" \
+            > "$RUNNER_TEMP/evidence/configure.log" 2>&1
+          ctest --test-dir "$RUNNER_TEMP/base-inventory" --show-only=json-v1 > "$RUNNER_TEMP/evidence/baseline-tests.json"
+          ctest --test-dir "$RUNNER_TEMP/arm64-build" --show-only=json-v1 > "$RUNNER_TEMP/evidence/candidate-tests.json"
+          cp "$RUNNER_TEMP/arm64-build/CMakeCache.txt" "$RUNNER_TEMP/evidence/"
+          lscpu > "$RUNNER_TEMP/evidence/host.txt"
+          g++ --version > "$RUNNER_TEMP/evidence/compiler.txt"
+      - name: Build every target
+        run: |
+          cmake --build "$RUNNER_TEMP/arm64-build" --parallel 4 \
+            > "$RUNNER_TEMP/evidence/build.log" 2>&1
+      - name: Require every registered ARM64 test to pass
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0
+          ctest --test-dir "$RUNNER_TEMP/arm64-build" --timeout 900 -j 4 \
+            --output-junit "$RUNNER_TEMP/evidence/tests.xml" \
+            > "$RUNNER_TEMP/evidence/ctest.log" 2>&1 || rc=$?
+          tail -45 "$RUNNER_TEMP/evidence/ctest.log"
+          python3 "$RUNNER_TEMP/chain/candidate/Prime/scripts/verify_arm64_suite.py" \
+            --baseline-list "$RUNNER_TEMP/evidence/baseline-tests.json" \
+            --candidate-list "$RUNNER_TEMP/evidence/candidate-tests.json" \
+            --junit "$RUNNER_TEMP/evidence/tests.xml" --ctest-exit-code "$rc" \
+            --require-aarch64 --expected-baseline-count 162 \
+            | tee "$RUNNER_TEMP/evidence/gate.json"
+      - name: Show useful failure details
+        if: failure()
+        run: |
+          for file in base-configure.log configure.log build.log ctest.log; do
+            test ! -f "$RUNNER_TEMP/evidence/$file" || tail -100 "$RUNNER_TEMP/evidence/$file"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: throughput-v2-arm64-contracts-${{ matrix.ram_bits }}
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: error
+          retention-days: 30
+
+  arm64-measurements:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native compiler
+        run: |
+          test "$(uname -m)" = aarch64
+          sudo apt-get update
+          sudo apt-get install -y build-essential python3 git zlib1g-dev unzip
+      - name: Restore exact comparison trees
+        run: |
+          python3 integration/throughput-v2/restore_alpha.py \
+            --parts alpha-v1-source.parts --output "$RUNNER_TEMP/alpha"
+          python3 integration/throughput-v2/apply_all.py \
+            --prime "$RUNNER_TEMP/alpha/Fuentes/Prime" --output "$RUNNER_TEMP/chain"
+      - name: Compare complete payload paths and isolated changes
+        run: |
+          python3 "$RUNNER_TEMP/chain/candidate/Prime/scripts/bench_throughput.py" \
+            --baseline "$RUNNER_TEMP/chain/baseline/Prime" --candidate "$RUNNER_TEMP/chain/candidate/Prime" \
+            --output "$RUNNER_TEMP/measurements" --repetitions 6 --require-aarch64
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: throughput-v2-arm64-measurements
+          path: ${{ runner.temp }}/measurements/
+          if-no-files-found: error
+          retention-days: 30

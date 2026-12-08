@@ -1,0 +1,1820 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f31909388dc6edf72f4487f6755a4a7e386dcec6..21f9c8da60dc121a142f106892435887137574ba 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -101,6 +101,7 @@ include(CTest)
+ if(BUILD_TESTING)
+   find_package(Python3 REQUIRED COMPONENTS Interpreter)
+   include(cmake/BusReadTests.cmake)
++  include(cmake/AlphaReadFixTests.cmake)
+   foreach(gpu_test IN ITEMS prime_vertex_assembly prime_display_blit)
+     add_executable(reverse_windows_${gpu_test}_test tests/${gpu_test}_test.cpp)
+     add_test(NAME reverse_windows_${gpu_test} COMMAND reverse_windows_${gpu_test}_test)
+diff --git a/cmake/AlphaReadFixTests.cmake b/cmake/AlphaReadFixTests.cmake
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b20c0d4231c07612b754fd3d01eab59ac397e4c
+--- /dev/null
++++ b/cmake/AlphaReadFixTests.cmake
+@@ -0,0 +1,33 @@
++# Alpha v1 read-path corrections: preserve every original test and add direct
++# contracts for compact resolution, emitted ARM64 reads and transport bounds.
++foreach(read_contract IN ITEMS ether_read_resolution x86_ether_compact_reads)
++  add_executable(reverse_windows_${read_contract}_test
++    "${REVERSE_MUNDO_X_ROOT}/pc-android/native/tests/${read_contract}_test.cpp")
++  target_link_libraries(reverse_windows_${read_contract}_test PRIVATE
++    reverse_windows_component_headers)
++  add_test(NAME reverse_windows_${read_contract} COMMAND reverse_windows_${read_contract}_test)
++  set_tests_properties(reverse_windows_${read_contract} PROPERTIES TIMEOUT 180)
++endforeach()
++set_tests_properties(reverse_windows_x86_ether_compact_reads PROPERTIES SKIP_RETURN_CODE 77)
++
++add_executable(reverse_windows_transport512_boundary_test tests/transport512_boundary_test.cpp)
++target_include_directories(reverse_windows_transport512_boundary_test PRIVATE
++  "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REVERSE_MUNDO_X_ROOT}/pc-android/native")
++add_dependencies(reverse_windows_transport512_boundary_test reverse_windows_verify_mundo_x)
++add_test(NAME reverse_windows_transport512_boundary COMMAND reverse_windows_transport512_boundary_test)
++set_tests_properties(reverse_windows_transport512_boundary PROPERTIES TIMEOUT 180)
++
++# The normal build keeps the same global transport policy in every translation
++# unit. The measurement runner separately compiles this single-TU contract with
++# the experimental policy enabled to check ON/OFF counter symmetry.
++add_executable(reverse_windows_gpu_vram_transport_contract_test
++  tests/gpu_vram_transport_contract_test.cpp)
++target_link_libraries(reverse_windows_gpu_vram_transport_contract_test PRIVATE
++  reverse_windows_component_headers)
++add_test(NAME reverse_windows_gpu_vram_transport_contract
++  COMMAND reverse_windows_gpu_vram_transport_contract_test)
++set_tests_properties(reverse_windows_gpu_vram_transport_contract PROPERTIES TIMEOUT 180)
++
++add_test(NAME reverse_windows_arm64_suite_gate
++  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_arm64_suite_test.py")
++set_tests_properties(reverse_windows_arm64_suite_gate PROPERTIES TIMEOUT 60)
+diff --git a/cmake/RamBus.cmake b/cmake/RamBus.cmake
+index 1cce4480becc29300b5fd844696b7e55e34091be..d155bc87e9a8f0ad15a63ae06a1568abe0fcc23e 100644
+--- a/cmake/RamBus.cmake
++++ b/cmake/RamBus.cmake
+@@ -16,6 +16,25 @@ if(REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512)
+ endif()
+ add_compile_definitions(MUNDO_X_RAM_BUS_BITS=${REVERSE_WINDOWS_RAM_BUS_BITS})
+ 
++# Keep the read-path and transport experiments independent. The unified probe
++# changes page resolution, not guest operand width or the QRAM representation.
++option(REVERSE_WINDOWS_ETHER_UNIFIED_READ_PROBE
++       "Resolve compact JIT reads and optional resident views in one page lookup" ON)
++option(REVERSE_WINDOWS_RAM_BUS512_REFINEMENT
++       "Use exact bounded snapshots and vector tails for the 512-bit RAM transport" ON)
++option(REVERSE_WINDOWS_RAM_BUS512_BULK
++       "Experiment with an explicit 512-bit bulk RAM mover" OFF)
++option(REVERSE_WINDOWS_VRAM_BUS512_REFINEMENT
++       "Use exact bounded snapshots for the optional 512-bit VRAM transport" ON)
++option(REVERSE_WINDOWS_VRAM_BUS512_BULK
++       "Experiment with an explicit 512-bit bulk VRAM mover" OFF)
++add_compile_definitions(
++  MUNDO_X_ETHER_UNIFIED_READ_PROBE=$<BOOL:${REVERSE_WINDOWS_ETHER_UNIFIED_READ_PROBE}>
++  MUNDO_X_RAM_BUS512_REFINEMENT=$<BOOL:${REVERSE_WINDOWS_RAM_BUS512_REFINEMENT}>
++  MUNDO_X_RAM_BUS512_BULK=$<BOOL:${REVERSE_WINDOWS_RAM_BUS512_BULK}>
++  REVERSE_WINDOWS_VRAM_BUS512_REFINEMENT=$<BOOL:${REVERSE_WINDOWS_VRAM_BUS512_REFINEMENT}>
++  REVERSE_WINDOWS_VRAM_BUS512_BULK=$<BOOL:${REVERSE_WINDOWS_VRAM_BUS512_BULK}>)
++
+ # Keep one definition across the emulator and its private QuantumRam provider.
+ # The generated-rule experiment is opt-in until host/target controls improve.
+ option(REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS
+diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
+index 27ca4c305d99265221fe0143fb60de6be4afcaf9..32a04fa5a5a18d7ec088d997604d93aab52e8f3d 100644
+--- a/config/dependencies.lock.json
++++ b/config/dependencies.lock.json
+@@ -6,10 +6,10 @@
+     {
+       "key": "mundo_x",
+       "repository": "guadalupejuan001-code/mundo-X",
+-      "commit": "9d0d0a8d8f04f0712925354a1df436a2a2965ab4",
++      "commit": "76d648eaa994b8e370f2c728577a1eb98cfdc16f",
+       "checkout": "deps/mundo-X",
+       "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
+-      "status": "candidate-alpha-v1",
++      "status": "candidate-alpha-v1-read-fixes",
+       "required_paths": [
+         "pc-android/native/pc_machine.hpp",
+         "pc-android/native/x86_aes.inc",
+@@ -123,7 +123,9 @@
+         "pc-android/native/tests/x86_ether_cache_abi_test.cpp",
+         "pc-android/native/tests/ram_bus_width_test.cpp",
+         "pc-android/native/tests/ether_seeded_read_span_test.cpp",
+-        "pc-android/native/tests/ether_seeded_read_bench.cpp"
++        "pc-android/native/tests/ether_seeded_read_bench.cpp",
++        "pc-android/native/tests/ether_read_resolution_test.cpp",
++        "pc-android/native/tests/x86_ether_compact_reads_test.cpp"
+       ]
+     },
+     {
+diff --git a/scripts/bench_alpha_read_fixes.py b/scripts/bench_alpha_read_fixes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cb941d1214571be898fb466185f58d0341441d3
+--- /dev/null
++++ b/scripts/bench_alpha_read_fixes.py
+@@ -0,0 +1,426 @@
++#!/usr/bin/env python3
++"""Reproduce alpha-v1 read/transport comparisons with identical harness sources.
++
++Default: six alternating rounds, 50,000 JIT iterations per fixture and 32 MiB
++of requested copy work per transport case. Every measured executable inherits
++one CPU affinity. Negative change_percent means less elapsed time. Slower
++results are retained and never fail this runner; incorrect results do fail it.
++
++The native run is synthetic host evidence, not Android/Windows throughput or
++physical bus bandwidth. --smoke is an explicitly non-release validation mode:
++it uses small workloads and, on other hosts, the JIT fixture's interpreter
++oracle. Interpreter smoke results cannot satisfy --require-aarch64 or serve as
++JIT performance evidence. All JSONL, commands, compiler logs, source hashes and
++summaries remain in --output, including when a later command fails.
++"""
++
++from __future__ import annotations
++
++import argparse
++from collections import defaultdict
++from datetime import datetime, timezone
++import hashlib
++import json
++import math
++import os
++from pathlib import Path
++import platform
++import shlex
++import statistics
++import subprocess
++import sys
++import time
++
++
++FIXTURES = ("seeded_plain", "seeded_patched", "zero_patched", "dense_seeded", "mixed")
++COPY_COUNTS = (1, 4, 8, 16, 31, 32, 33, 47, 63, 64, 65, 95, 96, 127, 128,
++               129, 255, 256, 257, 4096, 65536)
++GPU_COUNTS = (64, 65, 96, 127, 128, 256, 4096, 65536)
++OPERATIONS = ("ram-copy", "ram-xor", "vram-copy", "libc-memmove")
++COMMON_FLAGS = ["-std=c++17", "-O3", "-DNDEBUG", "-pthread", "-frounding-math",
++                "-DMUNDO_X_PC_STATE_RAM=1", "-DMUNDO_X_EXPERIMENTAL_RAM_READ_SPANS=1"]
++
++
++def sha256(path):
++    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
++
++
++def write_json(path, value):
++    Path(path).write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
++
++
++def git_state(path):
++    def query(*args):
++        result = subprocess.run(["git", "-C", str(path), *args], capture_output=True)
++        return result.stdout if result.returncode == 0 else None
++    head, tree = query("rev-parse", "HEAD"), query("rev-parse", "HEAD^{tree}")
++    status, diff = query("status", "--porcelain", "--untracked-files=normal"), query("diff", "--binary", "HEAD")
++    return {"path": str(path), "commit": head.decode().strip() if head else None,
++            "tree": tree.decode().strip() if tree else None,
++            "status": status.decode(errors="replace").splitlines() if status is not None else None,
++            "tracked_diff_sha256": hashlib.sha256(diff).hexdigest() if diff is not None else None}
++
++
++def includes(tree):
++    return ["-I" + str(tree / relative) for relative in (
++        "src", "deps/mundo-X/pc-android/native", "deps/mundo-X/native/include",
++        "deps/Virtual-qSSD-/include", "deps/GPU-VIRTUAL/include")]
++
++
++def policy(bits=512, refinement=1, ram_bulk=0, vram_bulk=0, probe=0, experimental=0):
++    return {"MUNDO_X_RAM_BUS_BITS": bits, "MUNDO_X_ETHER_UNIFIED_READ_PROBE": probe,
++            "MUNDO_X_RAM_BUS512_REFINEMENT": refinement, "MUNDO_X_RAM_BUS512_BULK": ram_bulk,
++            "REVERSE_WINDOWS_VRAM_BUS512_REFINEMENT": refinement,
++            "REVERSE_WINDOWS_VRAM_BUS512_BULK": vram_bulk,
++            "REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512": experimental}
++
++
++def case_key(family, row, runtime_pair=False):
++    if family == "jit":
++        return (row["fixture"],)
++    if family == "transport":
++        return (row["operation"], row["count"], row["offset"])
++    return (row["bytes_per_read"],) if runtime_pair else (row["bytes_per_read"], row["enabled"])
++
++
++def case_description(family, key):
++    names = {"jit": ("fixture",), "transport": ("operation", "count", "offset"),
++             "gpu": ("bytes_per_read", "enabled")}[family]
++    return dict(zip(names, key))
++
++
++def metric(family, row):
++    if family == "jit":
++        return float(row["elapsed_ns"])
++    if family == "transport":
++        return row["elapsed_ns"] / row["iterations"]
++    return row["ns_total"] / row["iterations"]
++
++
++def observable(family, row):
++    fields = {
++        "jit": ("state_digest", "data_digest", "retired", "native_steps", "iterations",
++                "total_loads", "requested_load_bytes", "widths", "run_grants", "max_run_grant"),
++        "transport": ("checksum", "expected_checksum", "iterations", "count", "offset",
++                      "slots", "stride", "active_working_set_bytes"),
++        "gpu": ("checksum", "expected_checksum", "iterations", "bytes_per_read",
++                "resident_input_bytes", "timed_write_commits"),
++    }[family]
++    return json.dumps({field: row[field] for field in fields}, sort_keys=True)
++
++
++def validate_rows(family, rows, native, iterations):
++    expected = ({(kind,) for kind in FIXTURES} if family == "jit" else
++                {(op, count, offset) for op in OPERATIONS for count in COPY_COUNTS for offset in (0, 7)}
++                if family == "transport" else {(count, enabled) for count in GPU_COUNTS for enabled in (False, True)})
++    keys = [case_key(family, row) for row in rows]
++    if len(keys) != len(set(keys)) or set(keys) != expected:
++        raise RuntimeError(f"{family}: missing, duplicate or unexpected scenarios")
++    for row in rows:
++        value = metric(family, row)
++        if not math.isfinite(value) or value <= 0:
++            raise RuntimeError(f"{family}: invalid elapsed measurement")
++        if family == "jit":
++            if (row["status"] != "pass" or row["exact_retirement"] is not True
++                    or row["iterations"] != iterations or row["retired"] != 6 * iterations + 1
++                    or row["total_loads"] != 4 * iterations or row["requested_load_bytes"] != 15 * iterations
++                    or row["widths"] != [1, 2, 4, 8] or row["native_arm64"] != native):
++                raise RuntimeError("JIT workload or architectural retirement differs")
++            if native and (row["native_steps"] != 6 * iterations or row["native_steps"] <= 0
++                           or row["hits"] + row["callbacks"] != 4 * iterations):
++                raise RuntimeError("JIT measurement did not execute the native read path")
++        elif row["exact"] is not True or row["checksum"] != row["expected_checksum"]:
++            raise RuntimeError(f"{family}: incorrect payload or digest")
++        if family == "transport" and row["accounting"] != "off":
++            raise RuntimeError("transport measurement unexpectedly includes asymmetric counters")
++        if family == "gpu" and row["timed_write_commits"] != 0:
++            raise RuntimeError("GPU resident read changed durable state")
++        observable(family, row)  # Require every cross-build evidence field.
++
++
++def medians(records):
++    groups = defaultdict(list)
++    for record in records:
++        groups[(record["family"], record["variant"], case_key(record["family"], record["result"]))].append(record)
++    result = []
++    for (family, variant, key), group in sorted(groups.items()):
++        values = [metric(family, item["result"]) for item in group]
++        result.append({"family": family, "variant": variant, "case": case_description(family, key),
++                       "samples": len(values), "median_ns": statistics.median(values),
++                       "minimum_ns": min(values), "maximum_ns": max(values),
++                       "unit": "ns_per_fixture" if family == "jit" else "ns_per_operation",
++                       "paths": sorted({item["result"].get("path", "guest-scalar-read-callback") for item in group})})
++    return result
++
++
++def compare(records, family, before, after, name, repetitions, *, operations=None,
++            before_enabled=None, after_enabled=None, isolated=True, description=""):
++    runtime_pair = before_enabled is not None or after_enabled is not None
++    sides = []
++    for variant, enabled in ((before, before_enabled), (after, after_enabled)):
++        selected = {}
++        for record in records:
++            row = record["result"]
++            if record["family"] != family or record["variant"] != variant:
++                continue
++            if operations is not None and row["operation"] not in operations:
++                continue
++            if enabled is not None and row["enabled"] != enabled:
++                continue
++            key = (record["repetition"], case_key(family, row, runtime_pair))
++            if key in selected:
++                raise RuntimeError(name + ": duplicate paired measurement")
++            selected[key] = row
++        sides.append(selected)
++    left, right = sides
++    if not left or left.keys() != right.keys():
++        raise RuntimeError(name + ": comparison workloads or repetitions differ")
++    groups = defaultdict(list)
++    for (repetition, key), old in left.items():
++        new = right[(repetition, key)]
++        if observable(family, old) != observable(family, new):
++            raise RuntimeError(f"{name}: unequal digests/work for repetition {repetition}, {key}")
++        groups[key].append((metric(family, old), metric(family, new), old, new))
++    result = []
++    for key, group in sorted(groups.items()):
++        if len(group) != repetitions:
++            raise RuntimeError(name + ": missing a paired repetition")
++        old = statistics.median(pair[0] for pair in group)
++        new = statistics.median(pair[1] for pair in group)
++        result.append({"family": family, "comparison": name, "case": case_description(family, key),
++                       "before": before, "after": after, "paired_samples": repetitions,
++                       "before_median_ns": old, "after_median_ns": new,
++                       "change_percent": 100 * (new / old - 1),
++                       "paired_change_percent_median": statistics.median(100 * (p[1] / p[0] - 1) for p in group),
++                       "equal_observable_digests_and_work": True, "isolated_active_policy": isolated,
++                       "scope": description, "before_enabled": before_enabled, "after_enabled": after_enabled,
++                       "before_paths": sorted({p[2].get("path", "guest-scalar-read-callback") for p in group}),
++                       "after_paths": sorted({p[3].get("path", "guest-scalar-read-callback") for p in group})})
++    return result
++
++
++def main(argv=None):
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--baseline", required=True, type=Path)
++    parser.add_argument("--candidate", required=True, type=Path)
++    parser.add_argument("--output", required=True, type=Path)
++    parser.add_argument("--repetitions", type=int, default=6)
++    parser.add_argument("--require-aarch64", action="store_true")
++    parser.add_argument("--cxx", default=os.environ.get("CXX", "g++"))
++    parser.add_argument("--smoke", action="store_true")
++    args = parser.parse_args(argv)
++    native = platform.machine().lower() in ("aarch64", "arm64")
++    if args.require_aarch64 and not native:
++        parser.error("--require-aarch64 requires a native ARM64 host")
++    if not native and not args.smoke:
++        parser.error("native JIT measurements require ARM64; use --smoke only for local validation")
++    if not 1 <= args.repetitions <= 20 or (not args.smoke and args.repetitions < 3):
++        parser.error("use 3..20 repetitions, or 1..20 for --smoke")
++    base, candidate, out = args.baseline.resolve(), args.candidate.resolve(), args.output.resolve()
++    if base == candidate or not base.is_dir() or not candidate.is_dir():
++        parser.error("baseline and candidate must be distinct existing source trees")
++    if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
++        parser.error("Linux CPU affinity is required")
++    compiler = shlex.split(args.cxx)
++    if not compiler:
++        parser.error("empty compiler command")
++    iterations, byte_budget = (64, 4096) if args.smoke else (50000, 32 * 1024 * 1024)
++    out.mkdir(parents=True, exist_ok=True)
++    binaries = out / "binaries"
++    binaries.mkdir(exist_ok=True)
++    original_affinity = sorted(os.sched_getaffinity(0))
++    selected_cpu = original_affinity[0]
++    manifest = {"schema": "alpha-read-fixes-benchmark-v1", "status": "running",
++                "started_utc": datetime.now(timezone.utc).isoformat(), "platform": platform.platform(),
++                "architecture": platform.machine(), "native_arm64": native, "smoke_only": args.smoke,
++                "scope": "synthetic native host read/copy evidence; not Android/Windows or physical bandwidth",
++                "repetitions": args.repetitions, "jit_iterations": iterations, "copy_byte_budget": byte_budget,
++                "original_cpu_affinity": original_affinity, "measurement_cpu": selected_cpu,
++                "common_flags": COMMON_FLAGS, "runner_sha256": sha256(__file__),
++                "compiler_argv": compiler, "sources": {},
++                "harnesses": {}, "commands": [], "variants": {},
++                "ordering": "forward variant order on even rounds; reversed on odd rounds; no concurrent measurements",
++                "notes": ["Negative change_percent is faster; no speed threshold controls success.",
++                          "32-byte operands remain 32 bytes even in a 512-bit transport build.",
++                          "Bulk RAM and bulk VRAM toggles are measured in separate executable variants.",
++                          "Alpha real GpuVram has asymmetric Stats; its integration comparison is explicitly non-isolated."]}
++    manifest_path = out / "manifest.json"
++    records = []
++
++    def save():
++        write_json(manifest_path, manifest)
++
++    def run(name, command, *, measured=False, timeout=600):
++        argv = list(map(str, command))
++        log = out / (name + ".log")
++        print("START " + name, flush=True)
++        started = time.monotonic()
++        if measured:
++            os.sched_setaffinity(0, {selected_cpu})
++        try:
++            with log.open("w", encoding="utf-8") as stream:
++                proc = subprocess.run(argv, stdout=stream, stderr=subprocess.STDOUT, timeout=timeout,
++                                      env={**os.environ, "LC_ALL": "C"})
++        finally:
++            if measured:
++                os.sched_setaffinity(0, original_affinity)
++        manifest["commands"].append({"name": name, "argv": argv, "returncode": proc.returncode,
++                                     "elapsed_seconds": time.monotonic() - started,
++                                     "cpu_affinity": [selected_cpu] if measured else original_affinity,
++                                     "log": log.name, "log_sha256": sha256(log)})
++        save()
++        if proc.returncode:
++            print(log.read_text(encoding="utf-8", errors="replace")[-12000:], flush=True)
++            raise RuntimeError(f"{name} exited {proc.returncode}")
++        print("PASS " + name, flush=True)
++        return log
++
++    def compile_variant(name, tree, harness, definitions, alpha=False):
++        definitions = {**definitions, "TRANSPORT_BENCH_ALPHA": int(alpha)}
++        flags = ["-D" + key + "=" + str(value) for key, value in definitions.items()]
++        identity = manifest["sources"]["baseline_prime" if tree == base else "candidate_prime"]["commit"]
++        flags.append('-DTRANSPORT_SOURCE_ID="' + (identity or "unversioned") + '"')
++        command = [*compiler, *COMMON_FLAGS, *flags, *includes(tree), harness, "-pthread", "-lz", "-o", binaries / name]
++        manifest["variants"][name] = {"tree": str(tree), "harness": str(harness), "definitions": definitions,
++                                     "alpha_adapter": alpha}
++        run("compile-" + name, command)
++        manifest["variants"][name]["binary_sha256"] = sha256(binaries / name)
++        save()
++
++    try:
++        compiler_info = subprocess.check_output([*compiler, "--version"], text=True)
++        manifest["compiler_version"] = compiler_info
++        (out / "compiler.txt").write_text(compiler_info, encoding="utf-8")
++        for label, tree in (("baseline", base), ("candidate", candidate)):
++            for component, relative in (("prime", "."), ("mundo_x", "deps/mundo-X"),
++                                        ("qssd", "deps/Virtual-qSSD-"), ("gpu", "deps/GPU-VIRTUAL")):
++                manifest["sources"][label + "_" + component] = git_state(tree / relative)
++        harnesses = {"jit": candidate / "deps/mundo-X/pc-android/native/tests/x86_ether_compact_reads_test.cpp",
++                     "transport": candidate / "tests/transport512_policy_benchmark.cpp",
++                     "boundary": candidate / "tests/transport512_boundary_test.cpp",
++                     "gpu_contract": candidate / "tests/gpu_vram_transport_contract_test.cpp",
++                     "gpu": candidate / "tests/gpu_vram_bus512_benchmark.cpp"}
++        manifest["harnesses"] = {name: {"path": str(path), "sha256": sha256(path)} for name, path in harnesses.items()}
++        manifest["input_header_sha256"] = {
++            label + "/" + relative: sha256(tree / relative)
++            for label, tree in (("baseline", base), ("candidate", candidate)) for relative in (
++                "src/vram_bus512.hpp", "src/graphics_memory.hpp",
++                "deps/mundo-X/pc-android/native/ram_bus.hpp", "deps/mundo-X/pc-android/native/ether_state_ram.hpp",
++                "deps/mundo-X/pc-android/native/memory_fabric.hpp", "deps/mundo-X/pc-android/native/x86_ether_arm64.inc",
++                "deps/mundo-X/pc-android/native/x86_ether_arm64.hpp")}
++        save()
++
++        jit_variants = ("jit-alpha256", "jit-candidate256-probe0", "jit-candidate256-probe1")
++        for name, tree, probe in ((jit_variants[0], base, 0), (jit_variants[1], candidate, 0),
++                                  (jit_variants[2], candidate, 1)):
++            compile_variant(name, tree, harnesses["jit"],
++                            policy(bits=256, probe=probe, refinement=0 if tree == base else 1), tree == base)
++            if native:
++                log = run("contract-" + name, [binaries / name], measured=True)
++                if "ETHER_COMPACT_JIT_PASS" not in log.read_text():
++                    raise RuntimeError(name + ": native contract success marker absent")
++
++        transport_specs = (
++            ("transport-alpha256", base, policy(bits=256, refinement=0), True),
++            ("transport-alpha512", base, policy(refinement=0), True),
++            ("transport-candidate256", candidate, policy(bits=256), False),
++            ("transport-candidate512-refine0", candidate, policy(refinement=0), False),
++            ("transport-candidate512-refine1", candidate, policy(), False),
++            ("transport-candidate512-ram-bulk1", candidate, policy(ram_bulk=1), False),
++            ("transport-candidate512-vram-bulk1", candidate, policy(vram_bulk=1), False))
++        for name, tree, definitions, alpha in transport_specs:
++            compile_variant(name, tree, harnesses["transport"], definitions, alpha)
++        for name, definitions in (("boundary512-refine0", policy(refinement=0)),
++                                  ("boundary512-refine1", policy()),
++                                  ("boundary512-bulk1", policy(ram_bulk=1, vram_bulk=1))):
++            compile_variant(name, candidate, harnesses["boundary"], definitions)
++            log = run("contract-" + name, [binaries / name], measured=True)
++            if "TRANSPORT512_BOUNDARY_PASS" not in log.read_text():
++                raise RuntimeError(name + ": boundary success marker absent")
++        compile_variant("gpu-contract", candidate, harnesses["gpu_contract"], policy(bits=256, experimental=1))
++        log = run("contract-gpu", [binaries / "gpu-contract"], measured=True)
++        if "GPU_VRAM_TRANSPORT_CONTRACT_PASS" not in log.read_text() or "experimental_compiled=1" not in log.read_text():
++            raise RuntimeError("experimental GpuVram contract was not executed")
++        gpu_specs = (("gpu-alpha", base, policy(bits=256, refinement=0, experimental=1), True),
++                     ("gpu-candidate-refine0", candidate, policy(bits=256, refinement=0, experimental=1), False),
++                     ("gpu-candidate-refine1", candidate, policy(bits=256, experimental=1), False))
++        for name, tree, definitions, alpha in gpu_specs:
++            compile_variant(name, tree, harnesses["gpu"], definitions, alpha)
++
++        families = (("jit", jit_variants), ("transport", tuple(spec[0] for spec in transport_specs)),
++                    ("gpu", tuple(spec[0] for spec in gpu_specs)))
++        with (out / "measurements.jsonl").open("w", encoding="utf-8") as raw:
++            for repetition in range(args.repetitions):
++                for family, variants in families:
++                    order = variants if repetition % 2 == 0 else tuple(reversed(variants))
++                    for variant in order:
++                        command = [binaries / variant]
++                        if family == "jit":
++                            command += ["--benchmark" if native else "--validate-fixture",
++                                        "--iterations", iterations, "--samples", 1]
++                        else:
++                            command += ["--trial", repetition, "--byte-budget", byte_budget]
++                            if family == "transport":
++                                command += ["--slots", 16]
++                        log = run(f"measure-{family}-{repetition:02d}-{variant}", command, measured=True)
++                        rows = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
++                        validate_rows(family, rows, native, iterations)
++                        for row in rows:
++                            record = {"family": family, "variant": variant, "repetition": repetition,
++                                      "smoke_only": args.smoke, "result": row}
++                            records.append(record)
++                            raw.write(json.dumps(record, sort_keys=True) + "\n")
++                        raw.flush()
++
++        summaries = []
++        def add(family, before, after, name, **kw):
++            summaries.extend(compare(records, family, before, after, name, args.repetitions, **kw))
++        add("jit", jit_variants[0], jit_variants[1], "alpha-vs-disabled-probe-control")
++        add("jit", jit_variants[1], jit_variants[2], "unified-probe-only")
++        add("jit", jit_variants[0], jit_variants[2], "alpha-vs-unified-probe")
++        ram_ops = ("ram-copy", "ram-xor")
++        add("transport", "transport-alpha256", "transport-alpha512", "alpha-width-256-to-512", operations=ram_ops)
++        add("transport", "transport-alpha256", "transport-candidate256", "unchanged-256-control", operations=ram_ops)
++        add("transport", "transport-alpha512", "transport-candidate512-refine0", "alpha-policy-control",
++            operations=("ram-copy", "ram-xor", "vram-copy"))
++        add("transport", "transport-candidate256", "transport-candidate512-refine1", "candidate-width-256-to-512", operations=ram_ops)
++        add("transport", "transport-candidate512-refine0", "transport-candidate512-refine1", "bounded-policy-only",
++            operations=("ram-copy", "ram-xor", "vram-copy"),
++            description="Only the active operation's bounded payload policy changes; no Stats on either side.")
++        add("transport", "transport-candidate512-refine1", "transport-candidate512-ram-bulk1", "ram-bulk-only", operations=("ram-copy",))
++        add("transport", "transport-candidate512-refine1", "transport-candidate512-vram-bulk1", "vram-bulk-only", operations=("vram-copy",))
++        add("gpu", "gpu-alpha", "gpu-candidate-refine0", "real-gpu-accounting-integration", isolated=False,
++            description="Alpha OFF omits Stats and uses memcpy; candidate OFF uses matched Stats and memmove. Integration comparison, not bus-width attribution.")
++        add("gpu", "gpu-candidate-refine0", "gpu-candidate-refine1", "real-gpu-bounded-policy-only")
++        add("gpu", "gpu-candidate-refine1", "gpu-candidate-refine1", "real-gpu-runtime-policy-only",
++            before_enabled=False, after_enabled=True,
++            description="Same executable and matched Stats; runtime payload selection changes.")
++        write_json(out / "medians.json", medians(records))
++        write_json(out / "comparisons.json", summaries)
++        for name, path in harnesses.items():
++            if sha256(path) != manifest["harnesses"][name]["sha256"]:
++                raise RuntimeError("harness changed during the run: " + name)
++        manifest["status"] = "smoke-pass" if args.smoke else "pass"
++        manifest["rows"] = len(records)
++        manifest["comparison_cases"] = len(summaries)
++        manifest["completed_utc"] = datetime.now(timezone.utc).isoformat()
++        manifest["outputs_sha256"] = {name: sha256(out / name) for name in (
++            "measurements.jsonl", "medians.json", "comparisons.json")}
++        save()
++        for summary in summaries:
++            print("BENCH_COMPARISON " + json.dumps(summary, sort_keys=True), flush=True)
++        print("ALPHA_READ_FIX_BENCH_PASS " + json.dumps({"native_arm64": native,
++              "smoke_only": args.smoke, "rows": len(records), "comparisons": len(summaries),
++              "repetitions": args.repetitions, "output": str(out)}, sort_keys=True), flush=True)
++        return 0
++    except Exception as error:
++        manifest["status"] = "failed"
++        manifest["error"] = str(error)
++        manifest["completed_utc"] = datetime.now(timezone.utc).isoformat()
++        save()
++        print("ALPHA_READ_FIX_BENCH_FAILED: " + str(error), file=sys.stderr, flush=True)
++        return 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/scripts/verify_arm64_suite.py b/scripts/verify_arm64_suite.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cbc7e9aba35401dfced102cdc6df8363920b7698
+--- /dev/null
++++ b/scripts/verify_arm64_suite.py
+@@ -0,0 +1,217 @@
++#!/usr/bin/env python3
++"""Require the complete alpha-v1 test suite and every newly registered test.
++
++Produce the two inventories from identically configured, separate checkouts:
++
++    ctest --test-dir BASE_BUILD --show-only=json-v1 > baseline-tests.json
++    ctest --test-dir NEW_BUILD --show-only=json-v1 > candidate-tests.json
++    ctest --test-dir NEW_BUILD --output-junit candidate-tests.xml
++    python3 scripts/verify_arm64_suite.py \
++        --baseline-list baseline-tests.json \
++        --candidate-list candidate-tests.json --junit candidate-tests.xml \
++        --ctest-exit-code "$ctest_exit_code" --require-aarch64
++
++Capture the actual CTest exit code if the shell continues after CTest fails.
++Generate all three files afresh for the same build; do not filter the inventory
++or test execution. The default requires exactly 157 tests in the unchanged
++alpha-v1 baseline. All baseline names must remain registered in the candidate,
++and every candidate test must have exactly one successful JUnit result. A
++successful old 42-test gate is insufficient.
++
++The inventories establish coverage, not source identity. The caller must also
++verify the baseline/candidate commits, configure the same test profile and run
++on a native ARM64 host. --require-aarch64 checks this script's execution host;
++it does not turn cross-compiled or historical results into a native execution.
++"""
++
++from __future__ import annotations
++
++import argparse
++import hashlib
++import json
++from pathlib import Path
++import platform
++import sys
++import xml.etree.ElementTree as ET
++
++
++class GateError(ValueError):
++    """A report is incomplete, inconsistent, malformed or unsuccessful."""
++
++
++def _unique_json_object(pairs):
++    result = {}
++    for key, value in pairs:
++        if key in result:
++            raise GateError(f"duplicate JSON key: {key!r}")
++        result[key] = value
++    return result
++
++
++def read_json(path: Path):
++    try:
++        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
++    except (OSError, UnicodeError, json.JSONDecodeError) as error:
++        raise GateError(f"cannot read JSON {path}: {error}") from error
++
++
++def inventory_names(document, label: str) -> set[str]:
++    if not isinstance(document, dict) or document.get("kind") != "ctestInfo":
++        raise GateError(f"{label}: expected CTest --show-only=json-v1 output")
++    version = document.get("version")
++    if not isinstance(version, dict) or version.get("major") != 1:
++        raise GateError(f"{label}: unsupported CTest JSON version")
++    tests = document.get("tests")
++    if not isinstance(tests, list) or not tests:
++        raise GateError(f"{label}: missing or empty test inventory")
++    names = set()
++    for test in tests:
++        if not isinstance(test, dict):
++            raise GateError(f"{label}: malformed test entry")
++        name = test.get("name")
++        if not isinstance(name, str) or not name.strip():
++            raise GateError(f"{label}: test without a nonempty name")
++        if name in names:
++            raise GateError(f"{label}: duplicate test name: {name}")
++        names.add(name)
++        properties = test.get("properties", [])
++        if not isinstance(properties, list):
++            raise GateError(f"{label}: malformed properties for {name}")
++        for prop in properties:
++            if not isinstance(prop, dict):
++                raise GateError(f"{label}: malformed property for {name}")
++            if prop.get("name") == "DISABLED":
++                value = prop.get("value")
++                if value not in (False, 0, "0", "FALSE", "OFF", "NO", ""):
++                    raise GateError(f"{label}: disabled test: {name}")
++    return names
++
++
++def _tag(element: ET.Element) -> str:
++    return element.tag.rsplit("}", 1)[-1]
++
++
++def _case_name(case: ET.Element) -> str:
++    name = case.get("name")
++    if name is None or not name.strip():
++        raise GateError("JUnit: testcase without a nonempty name")
++    return name
++
++
++def junit_passed_names(document: ET.Element) -> set[str]:
++    if _tag(document) not in ("testsuite", "testsuites"):
++        raise GateError("JUnit: root must be testsuite or testsuites")
++    cases = [element for element in document.iter() if _tag(element) == "testcase"]
++    if not cases:
++        raise GateError("JUnit: no testcases")
++    names = set()
++    for case in cases:
++        name = _case_name(case)
++        if name in names:
++            raise GateError(f"JUnit: duplicate result: {name}")
++        names.add(name)
++        children = {_tag(element) for element in case}
++        unsuccessful = children.intersection({"failure", "error", "skipped"})
++        if unsuccessful:
++            raise GateError(f"JUnit: {name} has {', '.join(sorted(unsuccessful))}")
++        # CTest writes status="run" on successful testcases. Standard JUnit
++        # may omit it; tolerate an explicit pass, but fail closed on unknown,
++        # skipped, disabled, notrun, failed or interrupted statuses.
++        status = case.get("status")
++        if status not in (None, "run", "pass", "passed"):
++            raise GateError(f"JUnit: unsuccessful or unknown status for {name}: {status!r}")
++        result = case.get("result")
++        if result not in (None, "pass", "passed", "completed"):
++            raise GateError(f"JUnit: unsuccessful or unknown result for {name}: {result!r}")
++        for attribute in ("disabled", "skipped"):
++            if case.get(attribute) not in (None, "false", "False", "0"):
++                raise GateError(f"JUnit: {name} is marked {attribute}")
++    # Do not trust a green list of testcase elements when an enclosing suite
++    # explicitly reports a failure, skip, disabled test or incomplete count.
++    for suite in document.iter():
++        if _tag(suite) not in ("testsuite", "testsuites"):
++            continue
++        observed = sum(_tag(element) == "testcase" for element in suite.iter())
++        for attribute in ("tests", "failures", "errors", "skipped", "disabled"):
++            value = suite.get(attribute)
++            if value is None:
++                continue
++            try:
++                count = int(value)
++            except ValueError as error:
++                raise GateError(f"JUnit: invalid suite {attribute}={value!r}") from error
++            required = observed if attribute == "tests" else 0
++            if count != required:
++                raise GateError(f"JUnit: suite {attribute}={count}, expected {required}")
++    return names
++
++
++def verify_suite(baseline, candidate, junit_root: ET.Element,
++                 expected_baseline_count: int = 157, ctest_exit_code: int = 0) -> dict:
++    if expected_baseline_count < 1:
++        raise GateError("expected baseline count must be positive")
++    if ctest_exit_code != 0:
++        raise GateError(f"CTest exited with code {ctest_exit_code}")
++    baseline_names = inventory_names(baseline, "baseline")
++    if len(baseline_names) != expected_baseline_count:
++        raise GateError(f"baseline: found {len(baseline_names)} tests; expected exactly {expected_baseline_count}")
++    candidate_names = inventory_names(candidate, "candidate")
++    removed = baseline_names - candidate_names
++    if removed:
++        raise GateError(f"candidate removed baseline tests: {', '.join(sorted(removed))}")
++    passed_names = junit_passed_names(junit_root)
++    missing = candidate_names - passed_names
++    unexpected = passed_names - candidate_names
++    if missing:
++        raise GateError(f"JUnit missing registered tests: {', '.join(sorted(missing))}")
++    if unexpected:
++        raise GateError(f"JUnit contains unregistered tests: {', '.join(sorted(unexpected))}")
++    return {
++        "schema": "reverse-alpha-arm64-suite-gate-v1",
++        "status": "pass",
++        "baseline_tests": len(baseline_names),
++        "candidate_tests": len(candidate_names),
++        "passed_tests": len(passed_names),
++        "added_tests": sorted(candidate_names - baseline_names),
++        "ctest_exit_code": ctest_exit_code,
++    }
++
++
++def main(argv=None) -> int:
++    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--baseline-list", required=True, type=Path)
++    parser.add_argument("--candidate-list", required=True, type=Path)
++    parser.add_argument("--junit", required=True, type=Path)
++    parser.add_argument("--expected-baseline-count", type=int, default=157)
++    parser.add_argument("--ctest-exit-code", type=int, default=0)
++    parser.add_argument("--require-aarch64", action="store_true")
++    args = parser.parse_args(argv)
++    try:
++        architecture = platform.machine().lower()
++        if args.require_aarch64 and architecture not in ("aarch64", "arm64"):
++            raise GateError(f"gate host is {architecture}, expected native ARM64")
++        baseline = read_json(args.baseline_list)
++        candidate = read_json(args.candidate_list)
++        try:
++            junit = ET.parse(args.junit).getroot()
++        except (OSError, ET.ParseError) as error:
++            raise GateError(f"cannot read JUnit {args.junit}: {error}") from error
++        result = verify_suite(baseline, candidate, junit,
++                              args.expected_baseline_count, args.ctest_exit_code)
++        result["gate_host_architecture"] = architecture
++        result["inputs_sha256"] = {
++            key: hashlib.sha256(path.read_bytes()).hexdigest()
++            for key, path in (("baseline_list", args.baseline_list),
++                              ("candidate_list", args.candidate_list), ("junit", args.junit))
++        }
++        print(json.dumps(result, sort_keys=True))
++        print(f"ARM64_SUITE_GATE_PASS original={result['baseline_tests']} "
++              f"new={len(result['added_tests'])} total={result['passed_tests']}")
++        return 0
++    except (GateError, OSError) as error:
++        print(f"ARM64_SUITE_GATE_REJECTED: {error}", file=sys.stderr)
++        return 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/src/graphics_memory.hpp b/src/graphics_memory.hpp
+index c380d8c7f753b3b7f4dd0075d72878c254aa00e2..1dfcf1f3040e96ba43635999e65ee7af74a58daa 100644
+--- a/src/graphics_memory.hpp
++++ b/src/graphics_memory.hpp
+@@ -237,15 +237,15 @@ class GpuVram {
+ 
+   void copy_payload(std::uint8_t* target, const std::uint8_t* source, std::size_t bytes) noexcept {
+ #if REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512
+-    if (bus512_enabled_) {
+-      vram_bus::transfer(target, source, bytes, bus_stats_);
+-      return;
+-    }
+-#endif
++    // Both runtime policies account calls and logical bytes. Previously only
++    // the enabled policy paid for Stats, confounding its copy comparison.
++    vram_bus::transfer(target, source, bytes, bus_stats_, bus512_enabled_);
++#else
+     // The default build retains exactly the original copy: no transport
+     // selector, experimental object state or counters on the payload path.
+     // PCIe DMA accounting remains independent of this optional experiment.
+     std::memcpy(target, source, bytes);
++#endif
+   }
+ 
+   QssdDisk& volume() {
+diff --git a/src/vram_bus512.hpp b/src/vram_bus512.hpp
+index 3428029da74a76bc906ee8106a1a77ba739d8ba4..ebceea98863362c967394e4f2e3d8f8ac2b099a9 100644
+--- a/src/vram_bus512.hpp
++++ b/src/vram_bus512.hpp
+@@ -16,47 +16,141 @@ namespace reverse_windows::vram_bus {
+ // 128-bit NEON vectors. Keep long copies on the tuned host bulk mover: forcing
+ // every multi-MiB DMA through a scalar packet loop would add avoidable overhead.
+ inline constexpr std::size_t kBeatBytes = 64;
+-// Multi-beat and tail dispatch regressed in the integrated host control. Keep
+-// only the exact 64-B operand; every other size retains the host bulk mover.
+-inline constexpr std::size_t kInlineBurstBytes = 64;
++inline constexpr std::size_t kInlineBurstBytes = 128;
++#ifndef REVERSE_WINDOWS_VRAM_BUS512_REFINEMENT
++#define REVERSE_WINDOWS_VRAM_BUS512_REFINEMENT 1
++#endif
++#ifndef REVERSE_WINDOWS_VRAM_BUS512_BULK
++#define REVERSE_WINDOWS_VRAM_BUS512_BULK 0
++#endif
++static_assert(REVERSE_WINDOWS_VRAM_BUS512_REFINEMENT == 0 || REVERSE_WINDOWS_VRAM_BUS512_REFINEMENT == 1);
++static_assert(REVERSE_WINDOWS_VRAM_BUS512_BULK == 0 || REVERSE_WINDOWS_VRAM_BUS512_BULK == 1);
++inline constexpr bool kRefined512 = REVERSE_WINDOWS_VRAM_BUS512_REFINEMENT != 0;
++inline constexpr bool kBulk512 = REVERSE_WINDOWS_VRAM_BUS512_BULK != 0;
+ 
+ struct Stats {
++  // Logical payload bytes, not physical register traffic. Edge operands may
++  // overlap inside count: duplicate loads are never counted as extra payload.
+   std::uint64_t calls = 0, bytes = 0, beat512_bytes = 0, tail_bytes = 0;
+   std::uint64_t bulk_bytes = 0, overlap_bytes = 0, baseline_bytes = 0;
+ };
+ 
+ namespace detail {
++template<std::size_t Bytes> struct OperandType {
++  using type = std::array<std::uint64_t, Bytes / sizeof(std::uint64_t)>;
++};
+ #if defined(__aarch64__) && defined(__ARM_NEON)
+-using Beat = uint8x16x4_t;
+-inline Beat load(const std::uint8_t* source) noexcept { return vld1q_u8_x4(source); }
+-inline void store(std::uint8_t* target, const Beat& value) noexcept { vst1q_u8_x4(target, value); }
++template<> struct OperandType<8> { using type = uint8x8_t; };
++template<> struct OperandType<16> { using type = uint8x16_t; };
++template<> struct OperandType<32> { using type = uint8x16x2_t; };
++template<> struct OperandType<64> { using type = uint8x16x4_t; };
++#endif
++template<std::size_t Bytes> using Operand = typename OperandType<Bytes>::type;
++template<std::size_t Bytes>
++inline Operand<Bytes> load_operand(const std::uint8_t* source) noexcept {
++#if defined(__aarch64__) && defined(__ARM_NEON)
++  if constexpr (Bytes == 8) return vld1_u8(source);
++  else if constexpr (Bytes == 16) return vld1q_u8(source);
++  else if constexpr (Bytes == 32) return vld1q_u8_x2(source);
++  else return vld1q_u8_x4(source);
+ #else
+-using Beat = std::array<std::uint64_t, 8>;
+-inline Beat load(const std::uint8_t* source) noexcept {
+-  Beat value; std::memcpy(value.data(), source, kBeatBytes); return value;
+-}
+-inline void store(std::uint8_t* target, const Beat& value) noexcept {
+-  std::memcpy(target, value.data(), kBeatBytes);
++  Operand<Bytes> value; std::memcpy(value.data(), source, Bytes); return value;
++#endif
+ }
++template<std::size_t Bytes>
++inline void store_operand(std::uint8_t* target, const Operand<Bytes>& value) noexcept {
++#if defined(__aarch64__) && defined(__ARM_NEON)
++  if constexpr (Bytes == 8) vst1_u8(target, value);
++  else if constexpr (Bytes == 16) vst1q_u8(target, value);
++  else if constexpr (Bytes == 32) vst1q_u8_x2(target, value);
++  else vst1q_u8_x4(target, value);
++#else
++  std::memcpy(target, value.data(), Bytes);
+ #endif
++}
++using Beat = Operand<64>;
++inline Beat load(const std::uint8_t* source) noexcept { return load_operand<64>(source); }
++inline void store(std::uint8_t* target, const Beat& value) noexcept { store_operand<64>(target, value); }
+ static_assert(sizeof(Beat) == kBeatBytes);
++
++template<std::size_t Bytes>
++inline void copy_edges(std::uint8_t* target, const std::uint8_t* source, std::size_t count) noexcept {
++  const auto first = load_operand<Bytes>(source);
++  const auto last = load_operand<Bytes>(source + count - Bytes);
++  store_operand<Bytes>(target, first);
++  store_operand<Bytes>(target + count - Bytes, last);
++}
++template<class Word>
++inline void copy_scalar_edges(std::uint8_t* target, const std::uint8_t* source, std::size_t count) noexcept {
++  Word first, last;
++  std::memcpy(&first, source, sizeof(Word));
++  std::memcpy(&last, source + count - sizeof(Word), sizeof(Word));
++  std::memcpy(target, &first, sizeof(Word));
++  std::memcpy(target + count - sizeof(Word), &last, sizeof(Word));
++}
++// 1..128 bytes. In particular 33..63 snapshots two overlapping 32-byte
++// operands before storing, and 65..127 does the same with 64-byte operands.
++inline void copy_short(std::uint8_t* target, const std::uint8_t* source, std::size_t count) noexcept {
++  if (count == 64) store(target, load(source));
++  else if (count > 64) copy_edges<64>(target, source, count);
++  else if (count == 32) store_operand<32>(target, load_operand<32>(source));
++  else if (count > 32) copy_edges<32>(target, source, count);
++  else if (count >= 16) copy_edges<16>(target, source, count);
++  else if (count >= 8) copy_edges<8>(target, source, count);
++  else if (count >= 4) copy_scalar_edges<std::uint32_t>(target, source, count);
++  else if (count >= 2) copy_scalar_edges<std::uint16_t>(target, source, count);
++  else *target = *source;
++}
++inline void copy_bulk(std::uint8_t* target, const std::uint8_t* source, std::size_t count) noexcept {
++  const auto from = reinterpret_cast<std::uintptr_t>(source);
++  const auto to = reinterpret_cast<std::uintptr_t>(target);
++  if (to > from && to - from < count) {
++    while (count >= 64) {
++      count -= 64;
++      const auto value = load(source + count);
++      store(target + count, value);
++    }
++    if (count) copy_short(target, source, count);
++  } else {
++    while (count >= 64) {
++      const auto value = load(source);
++      store(target, value);
++      source += 64; target += 64; count -= 64;
++    }
++    if (count) copy_short(target, source, count);
++  }
++}
++
++} // namespace detail
++
++// Payload-only entry for matched benchmarks (or callers that account outside
++// the copy). It has no counters. Both enabled and disabled policies use it.
++inline void transfer_payload(std::uint8_t* target, const std::uint8_t* source, std::size_t count,
++                             bool enabled = true) noexcept {
++  if (!count || target == source) return;
++  if (!enabled) { std::memmove(target, source, count); return; }
++  if constexpr (kRefined512) {
++    if (count <= kInlineBurstBytes) detail::copy_short(target, source, count);
++    else if constexpr (kBulk512) detail::copy_bulk(target, source, count);
++    else std::memmove(target, source, count);
++  } else {
++    // Alpha v1 payload policy, without its accounting, for an isolated A/B.
++    if (count == kBeatBytes) detail::store(target, detail::load(source));
++    else std::memmove(target, source, count);
++  }
+ }
+ 
+ inline void transfer(std::uint8_t* target, const std::uint8_t* source, std::size_t count,
+                      Stats& stats, bool enabled = true) noexcept {
+   if (!count || target == source) return;
+   ++stats.calls; stats.bytes += count;
+-  if (enabled && count == kBeatBytes) {
+-    // All 64 source bytes are loaded before the first store, including for
+-    // overlapping ranges. No speculative overread or extra alias branch.
+-    const auto value = detail::load(source);
+-    detail::store(target, value);
+-    stats.beat512_bytes += kBeatBytes;
+-    return;
+-  }
+-  std::memmove(target, source, count);
+-  if (enabled) stats.bulk_bytes += count;
+-  else stats.baseline_bytes += count;
++  transfer_payload(target, source, count, enabled);
++  if (!enabled) stats.baseline_bytes += count;
++  else if (kRefined512 && (count <= kInlineBurstBytes || kBulk512)) {
++    stats.beat512_bytes += count - count % kBeatBytes;
++    stats.tail_bytes += count % kBeatBytes;
++  } else if (count == kBeatBytes) stats.beat512_bytes += count;
++  else stats.bulk_bytes += count;
+ }
+ 
+ } // namespace reverse_windows::vram_bus
+diff --git a/tests/gpu_vram_bus512_benchmark.cpp b/tests/gpu_vram_bus512_benchmark.cpp
+index 6b499b361b7dca59d71c0e79b1cc96f48c3048bc..430a8daf49893a8575d6ab6abcf500777510f24b 100644
+--- a/tests/gpu_vram_bus512_benchmark.cpp
++++ b/tests/gpu_vram_bus512_benchmark.cpp
+@@ -15,22 +15,56 @@ namespace {
+ constexpr bool compiled = false;
+ constexpr const char* implementation = "prime7406";
+ constexpr const char* variant = "baseline";
+-std::array<std::uint64_t,2> counters(const GpuVram&){return {};}
++constexpr bool symmetric_accounting = false;
++std::array<std::uint64_t,7> counters(const GpuVram&){return {};}
+ void select_transport(GpuVram&,bool){}
+ #else
+ constexpr bool compiled = GpuVram::bus512_compiled();
++#if defined(TRANSPORT_BENCH_ALPHA) && TRANSPORT_BENCH_ALPHA
++constexpr const char* implementation = "alpha-v1";
++constexpr bool symmetric_accounting = false;
++#else
+ constexpr const char* implementation = "candidate";
++constexpr bool symmetric_accounting = true;
++#endif
+ constexpr const char* variant = compiled ? "experimental" : "default";
+-std::array<std::uint64_t,2> counters(const GpuVram& vram){const auto& s=vram.bus_stats();return {s.beat512_bytes,s.bulk_bytes};}
++std::array<std::uint64_t,7> counters(const GpuVram& vram){const auto& s=vram.bus_stats();return {s.calls,s.bytes,s.beat512_bytes,s.tail_bytes,s.bulk_bytes,s.overlap_bytes,s.baseline_bytes};}
+ void select_transport(GpuVram& vram,bool enabled){vram.set_bus512_enabled(enabled);}
+ #endif
++const char* accounting(bool enabled){
++  if(!compiled)return "off";
++  if(symmetric_accounting)return "enabled-and-disabled-stats";
++  return enabled?"alpha-enabled-only-stats":"alpha-disabled-no-stats";
++}
++const char* payload_path(unsigned size,bool enabled){
++  if(!compiled||!enabled)return compiled&&symmetric_accounting?"resident-read+libc-memmove":"resident-read+libc-memcpy";
++#if defined(REVERSE_WINDOWS_VRAM_BUS512_REFINEMENT) && REVERSE_WINDOWS_VRAM_BUS512_REFINEMENT
++  if(size==64)return "resident-read+snapshot64";
++  if(size<=128)return "resident-read+edges64-snapshot";
++#if defined(REVERSE_WINDOWS_VRAM_BUS512_BULK) && REVERSE_WINDOWS_VRAM_BUS512_BULK
++  return "resident-read+bulk64-forward";
++#endif
++#endif
++  return size==64?"resident-read+snapshot64":"resident-read+shared-libc-memmove";
++}
+ struct Temporary {
+   std::filesystem::path path;
+   Temporary(){auto n=(std::filesystem::temp_directory_path()/"prime-vram-bus-bench-XXXXXX").string();if(!mkdtemp(n.data()))throw std::runtime_error("mkdtemp");path=n;}
+   ~Temporary(){std::error_code ignored;std::filesystem::remove_all(path,ignored);}
+ };
+ }
+-int main(){try{
++int main(int argc,char** argv){try{
++  unsigned first_trial=0,trials=5,byte_budget=16000000;
++  for(int arg=1;arg<argc;arg+=2){
++    if(arg+1==argc)throw std::runtime_error("missing option value");
++    const std::string option=argv[arg],value=argv[arg+1];
++    if(value.empty()||value.front()=='-')throw std::runtime_error("expected unsigned option value");
++    std::size_t used=0;const auto parsed=std::stoull(value,&used);
++    if(used!=value.size()||parsed>1073741824ULL)throw std::runtime_error("invalid option value");
++    if(option=="--trial"){first_trial=unsigned(parsed);trials=1;}
++    else if(option=="--byte-budget"&&parsed)byte_budget=unsigned(parsed);
++    else throw std::runtime_error("unknown or invalid option");
++  }
+   using Clock=std::chrono::steady_clock;
+   Temporary tmp;GpuVram vram(tmp.path/"data.rqvd");
+ #ifndef PRIME_VRAM_BASELINE_7406
+@@ -46,26 +80,46 @@ int main(){try{
+   const auto journal=vram.journal_bytes(),commits=vram.commits();
+   std::cout<<std::setprecision(10);
+   for(const auto size:{64U,65U,96U,127U,128U,256U,4096U,65536U}){
+-    const auto iterations=std::max(2000U,16000000U/size);
+-    for(unsigned trial=0;trial<5;++trial)for(unsigned phase=0;phase<(compiled?2U:1U);++phase){
++    const auto iterations=std::max(2000U,byte_budget/size);
++    for(unsigned trial=first_trial;trial<first_trial+trials;++trial)for(unsigned phase=0;phase<(compiled?2U:1U);++phase){
+       const bool enabled=compiled&&((trial+phase)%2);select_transport(vram,enabled);
+       const auto before=counters(vram);std::size_t at=0;
+       const auto started=Clock::now();
+       for(unsigned i=0;i<iterations;++i){
+         at=(std::size_t(i)*193+1)%(input.size()-size+1);
+         if(vram.read(at,output.data(),size)!=GpuVram::Result::Complete)throw std::runtime_error("resident read");
++#if defined(__GNUC__) || defined(__clang__)
++        asm volatile("" : : "r"(output.data()),"r"(size) : "memory");
++#endif
+       }
+       const auto ns=std::chrono::duration<double,std::nano>(Clock::now()-started).count();
+       if(!std::equal(input.begin()+at,input.begin()+at+size,output.begin()))throw std::runtime_error("read bytes differ");
++      std::uint64_t checksum=1469598103934665603ULL,expected_checksum=checksum;
++      for(unsigned byte=0;byte<size;++byte){checksum=(checksum^output[byte])*1099511628211ULL;expected_checksum=(expected_checksum^input[at+byte])*1099511628211ULL;}
++      if(checksum!=expected_checksum)throw std::runtime_error("read checksum differs");
+       if(vram.journal_bytes()!=journal||vram.commits()!=commits)throw std::runtime_error("read changed durable data");
+       const auto after=counters(vram);
+-      if(!compiled&&(after[0]||after[1]))throw std::runtime_error("uncompiled transport counters");
++      const auto accounted_calls=compiled&&(enabled||symmetric_accounting)?std::uint64_t(iterations):0;
++      const auto accounted_bytes=accounted_calls*size;
++      if(after[0]-before[0]!=accounted_calls||after[1]-before[1]!=accounted_bytes)
++        throw std::runtime_error("resident payload/call accounting differs from selected policy");
++      std::uint64_t category_bytes=0;
++      for(unsigned category=2;category<7;++category)category_bytes+=after[category]-before[category];
++      if(category_bytes!=accounted_bytes)throw std::runtime_error("payload category conservation");
++      if(compiled&&symmetric_accounting&&after[6]-before[6]!=(enabled?0:accounted_bytes))
++        throw std::runtime_error("runtime route descriptor");
+       std::cout<<"{\"schema\":\"gpu-vram-resident-bus512-v1\",\"host_only\":true,\"implementation\":\""<<implementation
+         <<"\",\"variant\":\""<<variant<<"\",\"compiled\":"<<(compiled?"true":"false")<<",\"trial\":"<<trial
++        <<",\"accounting\":\""<<accounting(enabled)<<"\",\"path\":\""<<payload_path(size,enabled)<<'"'
+         <<",\"bytes_per_read\":"<<size<<",\"iterations\":"<<iterations<<",\"enabled\":"<<(enabled?"true":"false")
++        <<",\"resident_input_bytes\":"<<input.size()<<",\"checksum\":\""<<checksum<<"\",\"expected_checksum\":\""<<expected_checksum<<'"'
+         <<",\"ns_total\":"<<ns<<",\"ns_per_read\":"<<ns/iterations
+-        <<",\"beat512_bytes\":"<<after[0]-before[0]
+-        <<",\"host_copy_bytes\":"<<after[1]-before[1]
++        <<",\"accounted_calls\":"<<after[0]-before[0]
++        <<",\"accounted_payload_bytes\":"<<after[1]-before[1]
++        <<",\"beat512_bytes\":"<<after[2]-before[2]
++        <<",\"tail_bytes\":"<<after[3]-before[3]
++        <<",\"host_copy_bytes\":"<<after[4]-before[4]
++        <<",\"baseline_bytes\":"<<after[6]-before[6]
+         <<",\"journal_bytes\":"<<journal<<",\"initial_durable_commits\":"<<commits
+         <<",\"timed_write_commits\":0,\"exact\":true}\n";
+     }
+diff --git a/tests/gpu_vram_transport_contract_test.cpp b/tests/gpu_vram_transport_contract_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b356f8ed46724feb899f4c7fc0818cdff732f70
+--- /dev/null
++++ b/tests/gpu_vram_transport_contract_test.cpp
+@@ -0,0 +1,91 @@
++#include "graphics_memory.hpp"
++
++#include <algorithm>
++#include <cstdint>
++#include <filesystem>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++#include <unistd.h>
++
++namespace {
++using reverse_windows::GpuVram;
++using reverse_windows::vram_bus::Stats;
++std::uint64_t checks = 0;
++void require(bool value, const char* why) {
++  ++checks;
++  if (!value) throw std::runtime_error(why);
++}
++struct Temporary {
++  std::filesystem::path path;
++  Temporary() {
++    auto name = (std::filesystem::temp_directory_path() / "prime-vram-contract-XXXXXX").string();
++    require(mkdtemp(name.data()) != nullptr, "mkdtemp");
++    path = name;
++  }
++  ~Temporary() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
++};
++std::uint64_t categories(const Stats& s) {
++  return s.beat512_bytes + s.tail_bytes + s.bulk_bytes + s.overlap_bytes + s.baseline_bytes;
++}
++void test() {
++  Temporary tmp;
++  GpuVram vram(tmp.path / "contract.rqvd");
++  std::vector<std::uint8_t> input(8192);
++  for (std::size_t i = 0; i < input.size(); ++i) input[i] = std::uint8_t((i * 173) ^ (i >> 3));
++  require(vram.write(0, input.data(), input.size()) == GpuVram::Result::Complete, "initial durable write");
++  const auto journal = vram.journal_bytes(), commits = vram.commits();
++  const auto backend_reads = vram.backend_reads();
++  std::uint64_t phase_calls[2]{}, phase_bytes[2]{};
++  for (unsigned phase = 0; phase < 2; ++phase) {
++    const bool enabled = phase != 0;
++    vram.set_bus512_enabled(enabled);
++    require(vram.bus512_enabled() == (enabled && GpuVram::bus512_compiled()), "runtime opt-in selection");
++    const Stats start = vram.bus_stats();
++    for (std::size_t count : {0U, 1U, 4U, 8U, 16U, 31U, 32U, 33U, 47U, 63U, 64U,
++                              65U, 95U, 96U, 127U, 128U, 129U, 257U, 4096U}) {
++      for (std::size_t offset : {std::size_t{0}, std::size_t{1}, std::size_t{7}, input.size() - count}) {
++        std::vector<std::uint8_t> got(count + 32, 0xa6), expected = got;
++        std::copy_n(input.data() + offset, count, expected.data() + 13);
++        const Stats before = vram.bus_stats();
++        require(vram.read(offset, got.data() + 13, count) == GpuVram::Result::Complete, "resident read");
++        require(got == expected, "resident read bytes or destination guards changed");
++        const Stats after = vram.bus_stats();
++        if (GpuVram::bus512_compiled()) {
++          require(after.calls - before.calls == (count != 0), "runtime policy call accounting differs");
++          require(after.bytes - before.bytes == count, "runtime policy payload accounting differs");
++          require(categories(after) - categories(before) == count, "payload category conservation");
++          require(after.baseline_bytes - before.baseline_bytes == (enabled ? 0 : count), "runtime route descriptor");
++        } else {
++          require(after.calls == 0 && after.bytes == 0 && categories(after) == 0, "default build acquired transport counters");
++        }
++      }
++    }
++    const Stats end = vram.bus_stats();
++    phase_calls[phase] = end.calls - start.calls;
++    phase_bytes[phase] = end.bytes - start.bytes;
++  }
++  require(phase_calls[0] == phase_calls[1] && phase_bytes[0] == phase_bytes[1], "ON/OFF accounting is asymmetric");
++  require(vram.backend_reads() == backend_reads, "test stopped using resident payload path");
++  require(vram.journal_bytes() == journal && vram.commits() == commits, "resident reads changed durable data");
++  if (GpuVram::bus512_compiled()) {
++    require(phase_calls[0] != 0 && phase_bytes[0] != 0, "experimental policies were not exercised");
++    require(vram.bus_stats().baseline_bytes != 0 && vram.bus_stats().beat512_bytes != 0,
++            "enabled and disabled route descriptors not exercised");
++  }
++  vram.reset();
++  require(vram.bus_stats().calls == 0 && vram.bus_stats().bytes == 0 && categories(vram.bus_stats()) == 0,
++          "reset kept stale transport statistics");
++}
++} // namespace
++
++int main() {
++  try {
++    test();
++    std::cout << "GPU_VRAM_TRANSPORT_CONTRACT_PASS checks=" << checks
++              << " experimental_compiled=" << GpuVram::bus512_compiled() << '\n';
++  } catch (const std::exception& error) {
++    std::cerr << "GPU_VRAM_TRANSPORT_CONTRACT_FAIL " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/tests/transport512_boundary_test.cpp b/tests/transport512_boundary_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1f8f9b1fb5edea57a7244b132b4ceb9dc60b8ac
+--- /dev/null
++++ b/tests/transport512_boundary_test.cpp
+@@ -0,0 +1,167 @@
++#include "ram_bus.hpp"
++#include "vram_bus512.hpp"
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++#include <sys/mman.h>
++#include <unistd.h>
++
++namespace ram = cosmic_pc::ram_bus;
++namespace vram = reverse_windows::vram_bus;
++namespace {
++std::uint64_t checks = 0;
++void require(bool ok, const char* message) {
++  ++checks;
++  if (!ok) throw std::runtime_error(message);
++}
++void fill(std::uint8_t* p, std::size_t n, unsigned seed) {
++  for (std::size_t i = 0; i < n; ++i) p[i] = std::uint8_t(i * 79 + (i >> 3) * 31 + seed);
++}
++using Copy = void(*)(std::uint8_t*, const std::uint8_t*, std::size_t);
++void copy_ram(std::uint8_t* d, const std::uint8_t* s, std::size_t n) { ram::transfer(d, s, n); }
++void copy_vram(std::uint8_t* d, const std::uint8_t* s, std::size_t n) { vram::transfer_payload(d, s, n); }
++void copy_vram_off(std::uint8_t* d, const std::uint8_t* s, std::size_t n) { vram::transfer_payload(d, s, n, false); }
++
++class Guarded {
++ public:
++  const std::size_t page = std::size_t(sysconf(_SC_PAGESIZE));
++  const std::size_t bytes = page * 2;
++  std::uint8_t* area;
++  std::uint8_t* data;
++  Guarded() {
++    area = static_cast<std::uint8_t*>(mmap(nullptr, page * 4, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++    if (area == MAP_FAILED) throw std::runtime_error("guard mmap failed");
++    data = area + page;
++    if (mprotect(data, bytes, PROT_READ | PROT_WRITE)) throw std::runtime_error("guard mprotect failed");
++  }
++  ~Guarded() { munmap(area, page * 4); }
++  Guarded(const Guarded&) = delete;
++  Guarded& operator=(const Guarded&) = delete;
++};
++
++void disjoint_and_overlap(Copy copy) {
++  for (std::size_t n = 0; n <= 257; ++n) {
++    for (std::size_t a = 0; a < 32; ++a) for (std::size_t b = 0; b < 32; b += 3) {
++      std::vector<std::uint8_t> source(384), got(384, 0xa7), expected = got;
++      fill(source.data(), source.size(), unsigned(n + a));
++      std::memmove(expected.data() + b, source.data() + a, n);
++      copy(got.data() + b, source.data() + a, n);
++      require(got == expected, "disjoint copy or out-of-count write");
++    }
++    for (int delta = -129; delta <= 129; ++delta) {
++      std::vector<std::uint8_t> got(640), expected;
++      fill(got.data(), got.size(), unsigned(n)); expected = got;
++      const std::size_t from = 192, to = std::size_t(192 + delta);
++      std::memmove(expected.data() + to, expected.data() + from, n);
++      copy(got.data() + to, got.data() + from, n);
++      require(got == expected, "short overlapping copy differs from memmove");
++    }
++  }
++  for (const auto n : {511U, 512U, 513U, 1023U, 1024U, 4095U, 4096U, 8191U, 8192U}) {
++    for (int delta = -129; delta <= 129; ++delta) {
++      std::vector<std::uint8_t> got(n + 512), expected;
++      fill(got.data(), got.size(), n); expected = got;
++      const std::size_t from = 192, to = std::size_t(192 + delta);
++      std::memmove(expected.data() + to, expected.data() + from, n);
++      copy(got.data() + to, got.data() + from, n);
++      require(got == expected, "bulk overlap direction or tail differs from memmove");
++    }
++  }
++}
++
++void guards(Copy copy) {
++  Guarded source, target;
++  fill(source.data, source.bytes, 19);
++  require(mprotect(source.data, source.bytes, PROT_READ) == 0, "source read-only protection");
++  std::vector<std::size_t> sizes;
++  for (std::size_t n = 0; n <= 257; ++n) sizes.push_back(n);
++  for (const auto n : {511U, 512U, 513U, 1023U, 4095U, 4096U, 8191U, 8192U}) sizes.push_back(n);
++  for (const auto n : sizes) for (bool source_end : {false, true}) for (bool target_end : {false, true}) {
++    if (n > source.bytes) continue;
++    std::memset(target.data, 0xa6, target.bytes);
++    const auto* s = source_end ? source.data + source.bytes - n : source.data;
++    auto* d = target_end ? target.data + target.bytes - n : target.data;
++    std::vector<std::uint8_t> expected(target.bytes, 0xa6);
++    std::memcpy(expected.data() + (d - target.data), s, n);
++    copy(d, s, n);
++    require(std::equal(expected.begin(), expected.end(), target.data), "guarded copy mismatch or extra write");
++  }
++  // Source and destination overlap in a guarded region. Place the union at
++  // either edge so underreads, overreads and oversized stores fault as well.
++  for (std::size_t n = 1; n <= 257; ++n) {
++    for (const auto delta : {1U, 3U, 7U, 15U, 31U, 32U, 33U, 63U, 64U, 65U}) {
++      for (bool end : {false, true}) for (bool backward : {false, true}) {
++        fill(target.data, target.bytes, unsigned(n + delta));
++        std::vector<std::uint8_t> expected(target.data, target.data + target.bytes);
++        const auto start = end ? target.bytes - n - delta : 0;
++        const auto from = start + (backward ? 0 : delta);
++        const auto to = start + (backward ? delta : 0);
++        std::memmove(expected.data() + to, expected.data() + from, n);
++        copy(target.data + to, target.data + from, n);
++        require(std::equal(expected.begin(), expected.end(), target.data), "guarded overlapping copy");
++      }
++    }
++  }
++}
++
++void basis_contract() {
++  Guarded source, basis, target;
++  fill(source.data, source.bytes, 37); fill(basis.data, basis.bytes, 81);
++  require(mprotect(source.data, source.bytes, PROT_READ) == 0, "XOR source protection");
++  require(mprotect(basis.data, basis.bytes, PROT_READ) == 0, "XOR basis protection");
++  for (std::size_t n = 0; n <= 257; ++n) {
++    for (bool se : {false, true}) for (bool be : {false, true}) for (bool de : {false, true}) {
++      const auto* s = se ? source.data + source.bytes - n : source.data;
++      const auto* b = be ? basis.data + basis.bytes - n : basis.data;
++      auto* d = de ? target.data + target.bytes - n : target.data;
++      std::memset(target.data, 0x9b, target.bytes);
++      std::vector<std::uint8_t> expected(target.bytes, 0x9b);
++      for (std::size_t i = 0; i < n; ++i) expected[std::size_t(d - target.data) + i] = s[i] ^ b[i];
++      ram::transfer_with_basis(d, s, b, n);
++      require(std::equal(expected.begin(), expected.end(), target.data), "guarded XOR source/basis/destination");
++    }
++    // The public XOR contract allows identical source/destination, and
++    // disjoint coefficient storage; it does not promise arbitrary XOR alias.
++    std::vector<std::uint8_t> got(n + 64), b(n + 64), expected;
++    fill(got.data(), got.size(), 43); fill(b.data(), b.size(), 17); expected = got;
++    for (std::size_t i = 0; i < n; ++i) expected[13 + i] ^= b[7 + i];
++    ram::transfer_with_basis(got.data() + 13, got.data() + 13, b.data() + 7, n);
++    require(got == expected, "in-place XOR remainder");
++  }
++}
++
++void accounting() {
++  std::array<std::uint8_t, 1024> source{}, enabled{}, disabled{};
++  fill(source.data(), source.size(), 7);
++  vram::Stats on, off;
++  std::uint64_t calls = 0, bytes = 0;
++  for (std::size_t n = 0; n <= 768; ++n) {
++    vram::transfer(enabled.data(), source.data(), n, on, true);
++    vram::transfer(disabled.data(), source.data(), n, off, false);
++    require(enabled == disabled, "accounted ON/OFF payload differs");
++    calls += n != 0; bytes += n;
++  }
++  require(on.calls == calls && off.calls == calls && on.bytes == bytes && off.bytes == bytes,
++          "matched ON/OFF accounting differs");
++  for (const auto* stats : {&on, &off})
++    require(stats->bytes == stats->beat512_bytes + stats->tail_bytes + stats->bulk_bytes +
++              stats->overlap_bytes + stats->baseline_bytes, "logical byte accounting not conserved");
++}
++}
++
++int main() {
++  try {
++    for (auto copy : {copy_ram, copy_vram, copy_vram_off}) { disjoint_and_overlap(copy); guards(copy); }
++    basis_contract(); accounting();
++    std::cout << "TRANSPORT512_BOUNDARY_PASS checks=" << checks << " ram_bits=" << MUNDO_X_RAM_BUS_BITS
++              << " ram_refined=" << ram::kRefined512 << " ram_bulk=" << ram::kBulk512
++              << " vram_refined=" << vram::kRefined512 << " vram_bulk=" << vram::kBulk512 << '\n';
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "TRANSPORT512_BOUNDARY_FAIL " << error.what() << '\n'; return 1;
++  }
++}
+diff --git a/tests/transport512_policy_benchmark.cpp b/tests/transport512_policy_benchmark.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4c1eee236b23a85d300b540c6a01c2aad387d01
+--- /dev/null
++++ b/tests/transport512_policy_benchmark.cpp
+@@ -0,0 +1,273 @@
++#include "ram_bus.hpp"
++#include "vram_bus512.hpp"
++
++#include <algorithm>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <iomanip>
++#include <iostream>
++#include <limits>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++// Compile THIS source against either tree using -I, without rewriting includes.
++// Alpha predates transfer_payload. Its small adapter below copies only the
++// original payload policy (64 bytes: snapshot; otherwise: memmove), deliberately
++// removing Stats from BOTH timed candidates. Counters are tested separately in
++// transport512_boundary_test, never added to only one side of this measurement.
++#ifndef TRANSPORT_BENCH_ALPHA
++#define TRANSPORT_BENCH_ALPHA 0
++#endif
++#ifndef TRANSPORT_SOURCE_ID
++#define TRANSPORT_SOURCE_ID "unspecified"
++#endif
++
++namespace ram = cosmic_pc::ram_bus;
++namespace vram = reverse_windows::vram_bus;
++
++namespace {
++#if TRANSPORT_BENCH_ALPHA
++constexpr bool ram_refined = false, ram_bulk = false;
++constexpr bool vram_refined = false, vram_bulk = false;
++#else
++constexpr bool ram_refined = ram::kRefined512, ram_bulk = ram::kBulk512;
++constexpr bool vram_refined = vram::kRefined512, vram_bulk = vram::kBulk512;
++#endif
++
++#if defined(__aarch64__) && defined(__ARM_NEON)
++constexpr const char* backend = "aarch64-neon128";
++#else
++constexpr const char* backend = "portable-cpp-no-neon";
++#endif
++
++#if defined(__GNUC__) || defined(__clang__)
++#define BENCH_NOINLINE __attribute__((noinline))
++inline void observe(std::uint8_t* p, std::size_t n) noexcept {
++  // Make each produced range observable to the optimizer without reading it
++  // inside the timed loop. The same barrier and call ABI apply to every policy.
++  asm volatile("" : : "r"(p), "r"(n) : "memory");
++}
++#else
++#error "This harness requires the GCC/Clang memory barrier used by the ARM64 CI"
++#endif
++
++using Copy = void (*)(std::uint8_t*, const std::uint8_t*, const std::uint8_t*, std::size_t);
++
++BENCH_NOINLINE void copy_ram(std::uint8_t* d, const std::uint8_t* s,
++                             const std::uint8_t*, std::size_t n) {
++  ram::transfer(d, s, n);
++}
++BENCH_NOINLINE void xor_ram(std::uint8_t* d, const std::uint8_t* s,
++                            const std::uint8_t* b, std::size_t n) {
++  ram::transfer_with_basis(d, s, b, n);
++}
++BENCH_NOINLINE void copy_vram(std::uint8_t* d, const std::uint8_t* s,
++                              const std::uint8_t*, std::size_t n) {
++#if TRANSPORT_BENCH_ALPHA
++  if (!n || d == s) return;
++  if (n == vram::kBeatBytes) {
++    const auto value = vram::detail::load(s);
++    vram::detail::store(d, value);
++  } else std::memmove(d, s, n);
++#else
++  vram::transfer_payload(d, s, n, true);
++#endif
++}
++BENCH_NOINLINE void copy_libc(std::uint8_t* d, const std::uint8_t* s,
++                              const std::uint8_t*, std::size_t n) {
++  std::memmove(d, s, n);
++}
++
++struct Options {
++  std::uint64_t trial = 0;
++  std::size_t slots = 16;
++  std::size_t byte_budget = 8 * 1024 * 1024;
++};
++
++std::size_t number(const char* value) {
++  if (!*value || *value == '-') throw std::runtime_error("expected unsigned integer");
++  char* end = nullptr;
++  const auto out = std::strtoull(value, &end, 10);
++  if (*end || out > std::numeric_limits<std::size_t>::max())
++    throw std::runtime_error("invalid unsigned integer");
++  return static_cast<std::size_t>(out);
++}
++
++Options options(int argc, char** argv) {
++  Options result;
++  for (int i = 1; i < argc; i += 2) {
++    if (i + 1 == argc) throw std::runtime_error("missing option value");
++    const std::string key = argv[i];
++    const auto value = number(argv[i + 1]);
++    if (key == "--trial") result.trial = value;
++    else if (key == "--slots") result.slots = value;
++    else if (key == "--byte-budget") result.byte_budget = value;
++    else throw std::runtime_error("unknown option: " + key);
++  }
++  if (!result.slots || result.slots > 1024 || (result.slots & (result.slots - 1)))
++    throw std::runtime_error("--slots must be a power of two from 1 through 1024");
++  if (!result.byte_budget || result.byte_budget > std::size_t{1024} * 1024 * 1024)
++    throw std::runtime_error("--byte-budget must be between 1 and 1073741824");
++  return result;
++}
++
++// Labels describe the branch selected by these runtime sizes and compile flags;
++// they are determined outside timing. "shared-libc" must not be interpreted as
++// a measurement of a 512-bit mover. NEON128 is four vectors for a 64-byte operand,
++// not a hardware 512-bit instruction or a claim about physical RAM channels.
++std::string short_path(std::size_t n) {
++  if (n == 64) return "snapshot64";
++  if (n > 64) return "edges64-all-loaded-before-store";
++  if (n == 32) return "snapshot32";
++  if (n > 32) return "edges32-all-loaded-before-store";
++  if (n >= 16) return "edges16-all-loaded-before-store";
++  if (n >= 8) return "edges8-all-loaded-before-store";
++  if (n >= 4) return "edges4-all-loaded-before-store";
++  if (n >= 2) return "edges2-all-loaded-before-store";
++  return "scalar1";
++}
++
++std::string ram_path(std::size_t n, bool with_basis) {
++  const auto bytes = ram::kBeatBytes;
++  if (with_basis) {
++    std::string path;
++    const auto add = [&](const char* kind, std::size_t width, std::size_t times) {
++      if (!times) return;
++      if (!path.empty()) path += '+';
++      path += kind + std::to_string(width) + "x" + std::to_string(times);
++    };
++    add("xor", bytes, n / bytes);
++    auto left = n % bytes;
++    if (bytes == 64 && ram_refined) {
++      for (const std::size_t width : {32U, 16U, 8U}) {
++        add("xor", width, left / width);
++        left %= width;
++      }
++    }
++    add("scalar-xor", 8, left / 8);
++    add("scalar-xor", 1, left % 8);
++    return path;
++  }
++  if (bytes == 64 && ram_refined) {
++    if (n <= 128) return short_path(n);
++    return ram_bulk ? "bulk64-forward+bounded-tail" : "shared-libc-memmove";
++  }
++  if (n == 32) return "fixed32-exact-operand";
++  if (n <= bytes)
++    return n == bytes ? "snapshot" + std::to_string(bytes) : "shared-libc-memmove";
++  if (n > 128) return "shared-libc-memmove";
++  return "chunks" + std::to_string(bytes) + "+libc-tail";
++}
++
++std::string vram_path(std::size_t n) {
++  if (vram_refined) {
++    if (n <= 128) return short_path(n);
++    return vram_bulk ? "bulk64-forward+bounded-tail" : "shared-libc-memmove";
++  }
++  return n == 64 ? "snapshot64" : "shared-libc-memmove";
++}
++
++struct AlignedBytes {
++  std::vector<std::uint8_t> storage;
++  std::uint8_t* data;
++  explicit AlignedBytes(std::size_t count) : storage(count + 63) {
++    const auto address = reinterpret_cast<std::uintptr_t>(storage.data());
++    data = reinterpret_cast<std::uint8_t*>((address + 63) & ~std::uintptr_t{63});
++  }
++};
++
++void fill(std::uint8_t* data, std::size_t count, std::uint64_t seed) {
++  for (std::size_t i = 0; i < count; ++i) {
++    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
++    data[i] = static_cast<std::uint8_t>(seed);
++  }
++}
++
++std::uint64_t checksum(const std::uint8_t* data, std::size_t count) {
++  std::uint64_t value = 1469598103934665603ULL;
++  for (std::size_t i = 0; i < count; ++i) value = (value ^ data[i]) * 1099511628211ULL;
++  return value;
++}
++
++void run_case(const Options& opt, const char* operation, Copy copy, bool with_basis,
++              std::size_t count, std::size_t offset, const std::string& path) {
++  // Ring of contiguous slots, padded to cache-line boundaries. Buffers are
++  // disjoint, 64-byte aligned before offset, and each case warms every slot.
++  // This measures a hot/reused working set, not cold DRAM bandwidth.
++  const auto stride = (count + offset + 63) & ~std::size_t{63};
++  const auto bytes = opt.slots * stride;
++  AlignedBytes source(bytes), basis(bytes), destination(bytes);
++  fill(source.data, bytes, 0x9e3779b97f4a7c15ULL ^ opt.trial);
++  fill(basis.data, bytes, 0xd1b54a32d192ed03ULL ^ opt.trial);
++  std::memset(destination.data, 0xa6, bytes);
++  std::vector<std::uint8_t> expected(bytes, 0xa6);
++  for (std::size_t slot = 0; slot < opt.slots; ++slot) {
++    const auto start = slot * stride + offset;
++    for (std::size_t i = 0; i < count; ++i)
++      expected[start + i] = source.data[start + i] ^ (with_basis ? basis.data[start + i] : 0);
++    copy(destination.data + start, source.data + start, basis.data + start, count);
++    observe(destination.data + start, count);
++  }
++  if (std::memcmp(destination.data, expected.data(), bytes))
++    throw std::runtime_error(std::string(operation) + ": warm-up differs from oracle");
++
++  // Keep tiny copies on the same byte budget too; a fixed iteration cap would
++  // otherwise reduce one-byte cases from 32 MiB to only 1 MiB in the native run.
++  const auto iterations = std::max<std::size_t>(256, opt.byte_budget / count);
++  const auto mask = opt.slots - 1;
++  const auto begin = std::chrono::steady_clock::now();
++  for (std::size_t i = 0; i < iterations; ++i) {
++    const auto start = (i & mask) * stride + offset;
++    copy(destination.data + start, source.data + start, basis.data + start, count);
++    observe(destination.data + start, count);
++  }
++  const auto elapsed = std::chrono::steady_clock::now() - begin;
++  const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
++  if (std::memcmp(destination.data, expected.data(), bytes))
++    throw std::runtime_error(std::string(operation) + ": measured output differs from oracle");
++  const auto actual_hash = checksum(destination.data, bytes);
++  const auto expected_hash = checksum(expected.data(), bytes);
++  if (actual_hash != expected_hash) throw std::runtime_error("checksum verification failed");
++
++  std::cout << "{\"schema\":1,\"source\":\"" << TRANSPORT_SOURCE_ID
++    << "\",\"headers\":\"" << (TRANSPORT_BENCH_ALPHA ? "alpha" : "candidate")
++    << "\",\"backend\":\"" << backend << "\",\"operation\":\"" << operation
++    << "\",\"path\":\"" << path << "\",\"accounting\":\"off\",\"cache\":\"warmed-slot-ring\""
++    << ",\"trial\":" << opt.trial << ",\"ram_bits\":" << ram::kBeatBytes * 8
++    << ",\"ram_refinement\":" << ram_refined << ",\"ram_bulk\":" << ram_bulk
++    << ",\"vram_refinement\":" << vram_refined << ",\"vram_bulk\":" << vram_bulk
++    << ",\"count\":" << count << ",\"offset\":" << offset
++    << ",\"slots\":" << opt.slots << ",\"stride\":" << stride
++    << ",\"active_buffers\":" << (with_basis ? 3 : 2)
++    << ",\"active_working_set_bytes\":" << bytes * (with_basis ? 3 : 2)
++    << ",\"allocated_payload_bytes\":" << bytes * 3
++    << ",\"iterations\":" << iterations << ",\"elapsed_ns\":" << ns
++    << ",\"ns_per_operation\":" << std::setprecision(10) << double(ns) / iterations
++    << ",\"checksum\":\"" << actual_hash << "\",\"expected_checksum\":\"" << expected_hash
++    << "\",\"exact\":true}" << '\n';
++}
++} // namespace
++
++int main(int argc, char** argv) {
++  try {
++    const auto opt = options(argc, argv);
++    constexpr std::size_t counts[] = {
++      1, 4, 8, 16, 31, 32, 33, 47, 63, 64, 65, 95, 96, 127, 128,
++      129, 255, 256, 257, 4096, 65536
++    };
++    constexpr std::size_t offsets[] = {0, 7};
++    for (const auto count : counts) for (const auto offset : offsets) {
++      run_case(opt, "ram-copy", copy_ram, false, count, offset, ram_path(count, false));
++      run_case(opt, "ram-xor", xor_ram, true, count, offset, ram_path(count, true));
++      run_case(opt, "vram-copy", copy_vram, false, count, offset, vram_path(count));
++      run_case(opt, "libc-memmove", copy_libc, false, count, offset, "shared-libc-memmove");
++    }
++  } catch (const std::exception& error) {
++    std::cerr << "TRANSPORT_BENCHMARK_ERROR: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/tests/verify_arm64_suite_test.py b/tests/verify_arm64_suite_test.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f93eec760ee9f0b493bcd9f7e81054e23abf5aa
+--- /dev/null
++++ b/tests/verify_arm64_suite_test.py
+@@ -0,0 +1,173 @@
++#!/usr/bin/env python3
++"""Check that the complete-suite gate cannot silently lose test coverage."""
++
++import copy
++import importlib.util
++import json
++from pathlib import Path
++import tempfile
++import unittest
++from unittest import mock
++import xml.etree.ElementTree as ET
++
++
++spec = importlib.util.spec_from_file_location(
++    "verify_arm64_suite", Path(__file__).resolve().parents[1] / "scripts/verify_arm64_suite.py")
++gate = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(gate)
++
++
++def inventory(names):
++    return {"kind": "ctestInfo", "version": {"major": 1, "minor": 0},
++            "tests": [{"name": name, "properties": []} for name in names]}
++
++
++def report(names):
++    suite = ET.Element("testsuite", tests=str(len(names)), failures="0", errors="0", skipped="0", disabled="0")
++    for name in names:
++        ET.SubElement(suite, "testcase", name=name, status="run", time="0.001")
++    return suite
++
++
++class CompleteSuiteGateTest(unittest.TestCase):
++    def setUp(self):
++        self.names = [f"original_{number:03d}" for number in range(157)]
++        self.baseline = inventory(self.names)
++        self.candidate = inventory(self.names + ["new_contract"])
++        self.xml = report(self.names + ["new_contract"])
++
++    def verify(self, **kwargs):
++        return gate.verify_suite(self.baseline, self.candidate, self.xml, **kwargs)
++
++    def rejected(self, pattern, **kwargs):
++        with self.assertRaisesRegex(gate.GateError, pattern):
++            self.verify(**kwargs)
++
++    def test_accepts_all_original_and_new_tests(self):
++        result = self.verify()
++        self.assertEqual(result["baseline_tests"], 157)
++        self.assertEqual(result["passed_tests"], 158)
++        self.assertEqual(result["added_tests"], ["new_contract"])
++
++    def test_rejects_reduced_old_gate(self):
++        self.baseline = inventory(self.names[:42])
++        self.rejected("expected exactly 157")
++
++    def test_rejects_wrong_baseline_profile(self):
++        self.baseline["tests"].pop()
++        self.rejected("expected exactly 157")
++
++    def test_rejects_removed_baseline_registration(self):
++        self.candidate["tests"].pop(2)
++        self.rejected("removed baseline tests: original_002")
++
++    def test_rejects_original_result_missing(self):
++        self.xml.remove(self.xml[2])
++        self.xml.set("tests", "157")
++        self.rejected("missing registered tests: original_002")
++
++    def test_rejects_new_result_missing(self):
++        self.xml.remove(self.xml[-1])
++        self.xml.set("tests", "157")
++        self.rejected("missing registered tests: new_contract")
++
++    def test_rejects_unregistered_result(self):
++        ET.SubElement(self.xml, "testcase", name="unregistered", status="run")
++        self.xml.set("tests", "159")
++        self.rejected("unregistered tests: unregistered")
++
++    def test_rejects_failure_error_and_skip_even_with_pass_status(self):
++        for tag in ("failure", "error", "skipped"):
++            with self.subTest(tag=tag):
++                self.xml = report(self.names + ["new_contract"])
++                self.xml[-1].set("status", "pass")
++                ET.SubElement(self.xml[-1], tag)
++                self.rejected("new_contract has " + tag)
++
++    def test_rejects_unsuccessful_or_unknown_status(self):
++        for status in ("notrun", "disabled", "skip", "fail", "error", "interrupted", "mystery"):
++            with self.subTest(status=status):
++                self.xml[-1].set("status", status)
++                self.rejected("unsuccessful or unknown status")
++
++    def test_rejects_inconsistent_result_attribute(self):
++        self.xml[-1].set("result", "suppressed")
++        self.rejected("unsuccessful or unknown result")
++
++    def test_rejects_duplicate_result(self):
++        ET.SubElement(self.xml, "testcase", name=self.names[0], status="run")
++        self.xml.set("tests", "159")
++        self.rejected("duplicate result")
++
++    def test_rejects_duplicate_inventory_name(self):
++        self.candidate["tests"].append(copy.deepcopy(self.candidate["tests"][0]))
++        self.rejected("duplicate test name")
++
++    def test_rejects_disabled_registration(self):
++        self.candidate["tests"][-1]["properties"].append({"name": "DISABLED", "value": True})
++        self.rejected("disabled test: new_contract")
++
++    def test_rejects_summary_disagreement(self):
++        for key, value in (("tests", "157"), ("failures", "1"), ("errors", "1"),
++                           ("skipped", "1"), ("disabled", "1"), ("tests", "bad")):
++            with self.subTest(key=key, value=value):
++                self.xml = report(self.names + ["new_contract"])
++                self.xml.set(key, value)
++                self.rejected("suite")
++
++    def test_rejects_nonzero_ctest_exit_code(self):
++        self.rejected("CTest exited with code 8", ctest_exit_code=8)
++
++    def test_accepts_nested_junit_and_checks_all_summaries(self):
++        first = report(self.names)
++        second = report(["new_contract"])
++        self.xml = ET.Element("testsuites", tests="158", failures="0")
++        self.xml.extend([first, second])
++        self.assertEqual(self.verify()["passed_tests"], 158)
++        second.set("errors", "1")
++        self.rejected("suite errors=1")
++
++    def test_accepts_standard_junit_without_status(self):
++        for case in self.xml:
++            del case.attrib["status"]
++        self.assertEqual(self.verify()["passed_tests"], 158)
++
++    def test_rejects_empty_and_malformed_inventory(self):
++        for document in ({}, [], {"kind": "wrong"}, inventory([])):
++            with self.subTest(document=document):
++                self.candidate = document
++                self.rejected("candidate:")
++
++    def test_rejects_empty_wrong_root_and_unnamed_junit(self):
++        for xml in (ET.Element("testsuite"), ET.Element("other"), report([""])):
++            with self.subTest(root=xml.tag):
++                self.xml = xml
++                self.rejected("JUnit:")
++
++    def test_cli_success_rejection_and_native_host_check(self):
++        with tempfile.TemporaryDirectory(prefix="complete-suite-gate-") as tmp:
++            paths = [Path(tmp) / name for name in ("base.json", "new.json", "results.xml")]
++            paths[0].write_text(json.dumps(self.baseline))
++            paths[1].write_text(json.dumps(self.candidate))
++            ET.ElementTree(self.xml).write(paths[2], encoding="utf-8")
++            args = ["--baseline-list", str(paths[0]), "--candidate-list", str(paths[1]),
++                    "--junit", str(paths[2]), "--require-aarch64"]
++            with mock.patch.object(gate.platform, "machine", return_value="aarch64"), \
++                    mock.patch.object(gate.sys, "stdout"), mock.patch.object(gate.sys, "stderr"):
++                self.assertEqual(gate.main(args), 0)
++                paths[2].write_text("<testsuite>")
++                self.assertEqual(gate.main(args), 1)
++            with mock.patch.object(gate.platform, "machine", return_value="x86_64"), \
++                    mock.patch.object(gate.sys, "stderr"):
++                self.assertEqual(gate.main(args), 1)
++
++    def test_rejects_duplicate_json_fields(self):
++        with tempfile.TemporaryDirectory(prefix="complete-suite-json-") as tmp:
++            path = Path(tmp) / "duplicate.json"
++            path.write_text('{"tests": [], "tests": []}')
++            with self.assertRaisesRegex(gate.GateError, "duplicate JSON key"):
++                gate.read_json(path)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/vram_bus512_test.cpp b/tests/vram_bus512_test.cpp
+index 0451a07ceec68de7e6d8875030b18f06bba53d5c..573dda8b1d9adce0d445e9db5093075505be7228 100644
+--- a/tests/vram_bus512_test.cpp
++++ b/tests/vram_bus512_test.cpp
+@@ -42,7 +42,12 @@ void test(){
+     require(std::equal(source,source+n,target),"guarded tail");
+   }
+   munmap(area,page*4);
+-  require(stats.beat512_bytes&&stats.bulk_bytes,"transport paths unexercised");
++  require(stats.beat512_bytes,"64-byte payload path unexercised");
++  // The optional bulk64 loop classifies its payload as beats/tails; with the
++  // default bulk OFF, larger copies must still reach the host bulk mover.
++  if(bus::kRefined512&&bus::kBulk512)
++    require(stats.bulk_bytes==0&&stats.tail_bytes,"experimental bulk64 path not selected");
++  else require(stats.bulk_bytes,"host bulk-copy path unexercised");
+   require(stats.bytes==stats.beat512_bytes+stats.tail_bytes+stats.bulk_bytes+stats.overlap_bytes+stats.baseline_bytes,"byte conservation");
+ }
+ }

@@ -1,0 +1,608 @@
+diff --git a/pc-android/native/ether_coordinate_field.hpp b/pc-android/native/ether_coordinate_field.hpp
+index 3530b7e0a618aaf4886e2ff46514b258ab921b90..c95152a71b5f2cb2a4dbd5a74c8a66718a0f3afa 100644
+--- a/pc-android/native/ether_coordinate_field.hpp
++++ b/pc-android/native/ether_coordinate_field.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "mundo_x/ether_seed_page.hpp"
++#include "ram_bus.hpp"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -13,6 +14,11 @@
+ #include <optional>
+ #include <utility>
+ 
++#ifndef MUNDO_X_ETHER_BULK_RULE_READ
++#define MUNDO_X_ETHER_BULK_RULE_READ 1
++#endif
++static_assert(MUNDO_X_ETHER_BULK_RULE_READ == 0 || MUNDO_X_ETHER_BULK_RULE_READ == 1);
++
+ namespace mundo_x {
+ 
+ // EterVirtual's direct SplitMix64 projection. A coordinate is a word index
+@@ -34,11 +40,51 @@ struct EtherCoordinateRule {
+     return static_cast<std::uint8_t>(word(offset / 8) >> ((offset % 8) * 8));
+   }
+   void read(std::size_t offset, std::uint8_t* output, std::size_t count) const noexcept {
++    if (!count) return;
+     const auto low = static_cast<std::uint8_t>(value);
+     if (!generated() && value == 0x0101010101010101ull * low) {
+       std::memset(output, low, count);
+       return;
+     }
++#if MUNDO_X_ETHER_BULK_RULE_READ
++    // Resolve the two partial words once. Interior producers emit a complete
++    // selected transport beat (8/16/32/64 bytes), instead of repeating a
++    // variable-length memcpy and boundary calculation for every eight bytes.
++    // The SplitMix v1 formula and requested byte interval remain unchanged.
++    const auto fragment = [&](std::size_t at, std::uint8_t* into, std::size_t bytes) {
++      auto bits = word(at / 8) >> ((at % 8) * 8);
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++      std::memcpy(into, &bits, bytes);
++#else
++      for (std::size_t i = 0; i < bytes; ++i) into[i] = static_cast<std::uint8_t>(bits >> (i * 8));
++#endif
++    };
++    if (const auto skip = offset % 8) {
++      const auto head = std::min(count, 8 - skip);
++      fragment(offset, output, head);
++      offset += head; output += head; count -= head;
++    }
++    constexpr auto beat = cosmic_pc::ram_bus::kBeatBytes;
++    while (count >= beat) {
++      std::array<std::uint64_t, beat / 8> words;
++      for (std::size_t lane = 0; lane < words.size(); ++lane)
++        words[lane] = word(offset / 8 + lane);
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++      cosmic_pc::ram_bus::store_beat(output, cosmic_pc::ram_bus::load_beat(
++          reinterpret_cast<const std::uint8_t*>(words.data())));
++#else
++      for (std::size_t lane = 0; lane < words.size(); ++lane)
++        for (std::size_t byte = 0; byte < 8; ++byte)
++          output[lane * 8 + byte] = static_cast<std::uint8_t>(words[lane] >> (byte * 8));
++#endif
++      offset += beat; output += beat; count -= beat;
++    }
++    while (count >= 8) {
++      fragment(offset, output, 8);
++      offset += 8; output += 8; count -= 8;
++    }
++    if (count) fragment(offset, output, count);
++#else
+     while (count) {
+       const auto skip = offset % 8;
+       const auto chunk = std::min(count, 8 - skip);
+@@ -52,6 +98,7 @@ struct EtherCoordinateRule {
+       output += chunk;
+       count -= chunk;
+     }
++#endif
+   }
+ };
+ 
+diff --git a/pc-android/native/ether_state_ram.hpp b/pc-android/native/ether_state_ram.hpp
+index af9685217e11c0b31cfafaddb575f1490ac1bdd1..fd444789db0a070f3464b405c1f3c980bbdf2bea 100644
+--- a/pc-android/native/ether_state_ram.hpp
++++ b/pc-android/native/ether_state_ram.hpp
+@@ -32,6 +32,11 @@ static_assert(MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS == 0 ||
+               MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS == 1,
+               "Experimental QRAM read spans must be 0 or 1");
+ 
++#ifndef MUNDO_X_ETHER_DENSE_WRITE_REUSE
++#define MUNDO_X_ETHER_DENSE_WRITE_REUSE 1
++#endif
++static_assert(MUNDO_X_ETHER_DENSE_WRITE_REUSE == 0 || MUNDO_X_ETHER_DENSE_WRITE_REUSE == 1);
++
+ namespace cosmic_pc {
+ 
+ // Guest RAM represented by computational-basis rules and optional coherent
+@@ -1019,6 +1024,12 @@ class EtherStateRam {
+       }
+       if (try_write_rule(page, address, source, count, previous)) return;
+     }
++#if MUNDO_X_ETHER_DENSE_WRITE_REUSE
++    else if (try_write_existing_dense(address, source, count, previous)) {
++      if (seeded_field() && !full_page_batch) remember_complete_pages(address, count);
++      return;
++    }
++#endif
+     const auto bindings = quantum_addresses(address, count);
+     std::vector<std::pair<std::uint64_t, std::uint8_t>> updates;
+     updates.reserve(bindings.size());
+@@ -1727,22 +1738,47 @@ class EtherStateRam {
+       std::optional<PageRecipe> recipe;
+       std::unique_ptr<const EtherPageConnector> connector;
+       std::shared_ptr<Bytes> dense;
++#if MUNDO_X_ETHER_DENSE_WRITE_REUSE
++      BasisPage* reusable = nullptr;
++#endif
+     };
+     std::vector<PageUpdate> updates;
+     updates.reserve(count);
+     ReplacementBudget replaced;
+     std::uint64_t next_payload = 0;
+     bool has_recipe = false;
++#if MUNDO_X_ETHER_DENSE_WRITE_REUSE
++    bool independent_source = true;
++#endif
+     for (std::size_t i = 0; i < count; ++i) {
+       const auto index = first + i;
+       auto recipe = g2_recipe(index, source + i * kPageSize);
+       auto connector = !recipe && field_writes() ? field_recipe(index, source + i * kPageSize) : nullptr;
+       next_payload += recipe ? recipe->payload : connector ? connector->retained_bytes() : kPageSize;
+-      if (const auto* old = find_page(index)) replaced.replace(*old);
++      if (const auto* old = find_page(index)) {
++        replaced.replace(*old);
++#if MUNDO_X_ETHER_DENSE_WRITE_REUSE
++        if (old->packed) {
++          const auto from = reinterpret_cast<std::uintptr_t>(source);
++          const auto to = reinterpret_cast<std::uintptr_t>(old->packed->data());
++          const auto source_bytes = count * kPageSize;
++          const bool overlap = to >= from ? to - from < source_bytes : from - to < kPageSize;
++          independent_source &= !overlap;
++        }
++#endif
++      }
+       has_recipe |= recipe.has_value();
+       updates.push_back({std::move(recipe), std::move(connector), {}});
+     }
+     if (!has_recipe && !field_writes()) return false;
++    const auto additional = next_payload > replaced.released ? next_payload - replaced.released : 0;
++#if MUNDO_X_ETHER_DENSE_WRITE_REUSE
++    // A borrowed source outside the target range could otherwise be reclaimed
++    // by the budget preflight. Defer copying only when that preflight cannot
++    // reclaim anything and no target mutation can invalidate the source.
++    const bool reuse_allowed = independent_source && !additional &&
++        allocated_bytes() <= resident_payload_limit();
++#endif
+ 
+     // Prepare the entire store before exposing a single byte. In particular,
+     // the source may be a currently resident span being replaced by the store.
+@@ -1752,11 +1788,19 @@ class EtherStateRam {
+       if (update.recipe && !update.recipe->payload) continue;
+       if (!find_page(first + i)) new_nodes.try_emplace(first + i);
+       if (!update.recipe && !update.connector) {
++#if MUNDO_X_ETHER_DENSE_WRITE_REUSE
++        // Keep a unique dense allocation only when no destination can modify
++        // any part of the captured source. COW/alias cases retain the complete
++        // snapshot allocation. No byte is committed until every recipe,
++        // allocation and budget check for the whole store has succeeded.
++        auto* old = reuse_allowed ? find_page(first + i) : nullptr;
++        if (old && old->writable()) update.reusable = old;
++        if (update.reusable) continue;
++#endif
+         update.dense = state().dense_pages_pool.allocate();
+         transfer_basis(0, source + i * kPageSize, update.dense->data(), kPageSize);
+       }
+     }
+-    const auto additional = next_payload > replaced.released ? next_payload - replaced.released : 0;
+     ensure_space(additional, first, first + count - 1, new_nodes.size());
+     state().pages.merge(new_nodes);
+     for (std::size_t i = 0; i < count; ++i) {
+@@ -1774,6 +1818,12 @@ class EtherStateRam {
+           continue;
+         }
+         if (field_writes()) ++state().write_field_stats.coefficient_pages;
++#if MUNDO_X_ETHER_DENSE_WRITE_REUSE
++        if (update.reusable) {
++          transfer_basis(0, source + i * kPageSize, page.packed->data(), kPageSize);
++          continue;
++        }
++#endif
+         remove_accounting(page);
+         page.packed = std::move(update.dense);
+         page.connector.reset();
+@@ -2054,6 +2104,12 @@ class EtherStateRam {
+     const auto end = inside + count;
+     auto cursor = inside;
+     const auto base_span = [&](std::size_t first, std::size_t last) {
++#if MUNDO_X_ETHER_BULK_RULE_READ && MUNDO_X_RAM_BUS_BITS == 512
++      // Eight independent seed words form a complete64-byte producer beat.
++      // The measured32-byte producer is less effective for patched gaps;
++      // preserve its existing scalar interior in the narrower build.
++      rule.read(first, destination + first - inside, last - first);
++#else
+       // A gap ends at a correction's word boundary. Handle partial edges
+       // once, then use fixed eight-byte stores for the interior, rather than
+       // rechecking alignment and issuing a variable-size memcpy per word.
+@@ -2073,6 +2129,7 @@ class EtherStateRam {
+         first += kPatternSize;
+       }
+       if (first != last) rule.read(first, destination + first - inside, last - first);
++#endif
+     };
+     for (auto it = first_change; it != last_change; ++it) {
+       const auto begin = std::size_t(it->word()) * kPatternSize;
+@@ -2606,6 +2663,61 @@ class EtherStateRam {
+       address += chunk; count -= chunk;
+     }
+   }
++#if MUNDO_X_ETHER_DENSE_WRITE_REUSE
++#if defined(_MSC_VER)
++  __declspec(noinline)
++#elif defined(__GNUC__) || defined(__clang__)
++  __attribute__((noinline))
++#endif
++  bool try_write_existing_dense(std::uint64_t address, const std::uint8_t* source,
++                                 std::size_t count, std::uint8_t* previous) {
++    // A DMA-sized store reuses the page lookup performed during preflight.
++    // COW, budget pressure, quantum bindings and larger stores retain the
++    // ordinary allocating transaction. Keep this bounded stack frame out of
++    // the tiny-operand write path.
++    constexpr std::size_t max_bytes = 1U << 20;
++    constexpr std::size_t max_pages = max_bytes / kPageSize + 1;
++    if (count > max_bytes || allocated_bytes() > resident_payload_limit() ||
++        quantum_intersects(address, count)) return false;
++    std::array<BasisPage*, max_pages> pages;
++    const auto overlaps = [](const std::uint8_t* a, std::size_t a_size,
++                             const std::uint8_t* b, std::size_t b_size) {
++      const auto first = reinterpret_cast<std::uintptr_t>(a);
++      const auto second = reinterpret_cast<std::uintptr_t>(b);
++      return first <= second ? second - first < a_size : first - second < b_size;
++    };
++    if (previous && overlaps(source, count, previous, count)) return false;
++    const auto first = address / kPageSize;
++    const auto first_inside = static_cast<std::size_t>(address % kPageSize);
++    const auto page_count = (first_inside + count + kPageSize - 1) / kPageSize;
++    for (std::size_t i = 0; i < page_count; ++i) {
++      auto* page = find_page(first + i);
++      if (!page || !page->writable() ||
++          overlaps(source, count, page->packed->data(), kPageSize) ||
++          (previous && overlaps(previous, count, page->packed->data(), kPageSize))) return false;
++      pages[i] = page;
++    }
++    // No publication before all pages qualify. Capture the complete undo
++    // operand before dirtying any page, exactly as the general path does.
++    if (previous) {
++      auto left = count;
++      auto inside = first_inside;
++      for (std::size_t i = 0; i < page_count; ++i) {
++        const auto part = std::min(left, kPageSize - inside);
++        transfer_basis(inside, pages[i]->packed->data() + inside, previous, part);
++        previous += part; left -= part; inside = 0;
++      }
++    }
++    auto inside = first_inside;
++    for (std::size_t i = 0; i < page_count; ++i) {
++      const auto part = std::min(count, kPageSize - inside);
++      mark_write(first + i, *pages[i]);
++      transfer_basis(inside, source, pages[i]->packed->data() + inside, part);
++      source += part; count -= part; inside = 0;
++    }
++    return true;
++  }
++#endif
+   void commit_bytes(std::uint64_t address, const std::uint8_t* source, std::size_t count,
+                      const std::vector<std::uint64_t>& bindings) noexcept {
+     for_each_chunk(address, count, [&](std::uint64_t index, std::size_t inside, std::size_t chunk) {
+diff --git a/pc-android/native/ram_bus.hpp b/pc-android/native/ram_bus.hpp
+index f8eec66c3a4fe718ed12a1806f5e4584a19b2327..7af6ad9da183dd478f78c02433b6ea5259cbedb3 100644
+--- a/pc-android/native/ram_bus.hpp
++++ b/pc-android/native/ram_bus.hpp
+@@ -198,16 +198,18 @@ inline void transfer_width(std::uint8_t* destination, const std::uint8_t* source
+                            std::size_t count) noexcept {
+   static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32 || Bytes == 64);
+   if (!count || destination == source) return;
++  // Keep the frequent exact32 operand ahead of the variable512 dispatcher.
++  // The requested access is still32 bytes in every selected transport width.
++  if (count == 32) {
++    detail::transfer32<Bytes>(destination, source);
++    return;
++  }
+   if constexpr (Bytes == 64 && kRefined512) {
+     if (count <= kInlineBurstBytes) detail::transfer512_short(destination, source, count);
+     else if constexpr (kBulk512) detail::transfer512_bulk(destination, source, count);
+     else std::memmove(destination, source, count);
+     return;
+   }
+-  if (count == 32) {
+-    detail::transfer32<Bytes>(destination, source);
+-    return;
+-  }
+   if (count <= Bytes) {
+     if (count == Bytes) detail::store<Bytes>(destination, detail::load<Bytes>(source));
+     else std::memmove(destination, source, count);
+@@ -238,6 +240,26 @@ template <std::size_t Bytes>
+ inline void transfer_with_basis_width(std::uint8_t* destination, const std::uint8_t* source,
+                                      const std::uint8_t* basis, std::size_t count) noexcept {
+   static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32 || Bytes == 64);
++  if constexpr (Bytes == 64 && kRefined512) {
++    // Scalar guest operands must not pay the64/32/16/8 remainder dispatch.
++    // Each load remains bounded by count, including a guard-page tail.
++    if (count < 8) {
++      if (count >= 4) {
++        std::uint32_t data, mask;
++        std::memcpy(&data, source, 4); std::memcpy(&mask, basis, 4);
++        data ^= mask; std::memcpy(destination, &data, 4);
++        source += 4; basis += 4; destination += 4; count -= 4;
++      }
++      if (count >= 2) {
++        std::uint16_t data, mask;
++        std::memcpy(&data, source, 2); std::memcpy(&mask, basis, 2);
++        data ^= mask; std::memcpy(destination, &data, 2);
++        source += 2; basis += 2; destination += 2; count -= 2;
++      }
++      if (count) *destination = *source ^ *basis;
++      return;
++    }
++  }
+   while (count >= Bytes) {
+     detail::store<Bytes>(destination,
+         detail::apply_basis<Bytes>(detail::load<Bytes>(source), detail::load<Bytes>(basis)));
+diff --git a/pc-android/native/tests/ether_throughput_test.cpp b/pc-android/native/tests/ether_throughput_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4e2060aec5bd2c15081778d25871f95f7ca8348
+--- /dev/null
++++ b/pc-android/native/tests/ether_throughput_test.cpp
+@@ -0,0 +1,269 @@
++#include "memory_fabric.hpp"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <iostream>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#if defined(__unix__) || defined(__APPLE__)
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
++
++namespace {
++using Memory = cosmic_pc::MemoryFabric;
++using Clock = std::chrono::steady_clock;
++constexpr std::size_t page = Memory::kPageSize;
++constexpr std::uint64_t seed = UINT64_C(0xb715a3d459e6f821);
++constexpr std::uint64_t base = 4 * page;
++unsigned checks = 0;
++void need(bool ok, const char* why) {
++  ++checks;
++  if (!ok) throw std::runtime_error(why);
++}
++std::uint64_t mix(std::uint64_t x) {
++  x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
++  x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
++  return x ^ (x >> 31);
++}
++std::uint8_t seeded_byte(std::uint64_t address) {
++  return static_cast<std::uint8_t>(mix(seed + (address / 8 + 1) *
++      UINT64_C(0x9e3779b97f4a7c15)) >> ((address % 8) * 8));
++}
++std::vector<std::uint8_t> random_bytes(std::size_t bytes) {
++  std::vector<std::uint8_t> result(bytes);
++  for (std::size_t i = 0; i < bytes; i += 8) {
++    const auto value = mix(UINT64_C(0x4617ab48352ca69e) + i);
++    for (std::size_t j = 0; j < std::min(std::size_t{8}, bytes - i); ++j)
++      result[i + j] = static_cast<std::uint8_t>(value >> (8 * j));
++  }
++  return result;
++}
++void coordinate_bounds() {
++  constexpr std::array<std::size_t, 31> sizes{{0,1,2,3,4,7,8,9,15,16,17,31,32,33,
++      63,64,65,127,128,129,255,256,257,511,512,513,1023,2048,4095,4096,8193}};
++  for (const mundo_x::EtherCoordinateRule rule : {
++      mundo_x::EtherCoordinateRule{seed, 0}, {seed, UINT64_MAX - 32},
++      {UINT64_C(0x5a1937e25fc38b71)}, {UINT64_C(0x5353535353535353)}}) {
++    for (std::size_t offset = 0; offset < 64; ++offset) for (const auto count : sizes) {
++      std::vector<std::uint8_t> actual(count + 18, 0xa7);
++      rule.read(offset, actual.data() + 9, count);
++      for (std::size_t i = 0; i < count; ++i)
++        need(actual[9 + i] == rule.byte(offset + i), "coordinate burst differs from scalar rule");
++      need(std::all_of(actual.begin(), actual.begin() + 9, [](auto v) { return v == 0xa7; }) &&
++          std::all_of(actual.end() - 9, actual.end(), [](auto v) { return v == 0xa7; }),
++          "coordinate burst wrote beyond count");
++    }
++  }
++#if defined(__unix__) || defined(__APPLE__)
++  const auto host_page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
++  auto* mapping = static_cast<std::uint8_t*>(mmap(nullptr, 3 * host_page,
++      PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++  need(mapping != MAP_FAILED, "guard mapping failed");
++  need(mprotect(mapping + host_page, host_page, PROT_READ | PROT_WRITE) == 0,
++      "guard page protection failed");
++  const mundo_x::EtherCoordinateRule rule{seed, 37};
++  for (const auto count : sizes) if (count && count <= host_page) {
++    rule.read(3, mapping + 2 * host_page - count, count);
++    need(mapping[2 * host_page - 1] == rule.byte(count + 2), "guarded tail differs");
++    rule.read(7, mapping + host_page, count);
++    need(mapping[host_page] == rule.byte(7), "guarded head differs");
++  }
++  munmap(mapping, 3 * host_page);
++#endif
++}
++void dense_reuse_contract() {
++  for (bool field : {false, true}) {
++    Memory memory(64ULL << 30, 32 * page);
++    memory.configure_seeded_field(seed, 0, field);
++    auto first = random_bytes(4 * page);
++    auto second = first;
++    for (auto& b : second) b ^= 0x69;
++    memory.write_block(base, first.data(), first.size());
++    const auto pages = memory.allocated_pages();
++    need(pages == 4, "dense fixture unexpectedly compressed");
++    const auto before = memory.resident_read_view(base, page).bytes;
++    memory.write_block(base, second.data(), second.size());
++    std::vector<std::uint8_t> actual(first.size());
++    memory.read_block(base, actual.data(), actual.size());
++    need(actual == second && memory.allocated_pages() == pages, "dense overwrite changed data or page count");
++#if defined(MUNDO_X_ETHER_DENSE_WRITE_REUSE) && MUNDO_X_ETHER_DENSE_WRITE_REUSE
++    if (field) need(memory.resident_read_view(base, page).bytes == before,
++        "unique disjoint dense store failed to reuse its page");
++#else
++    (void)before;
++#endif
++    // Borrowed packed bytes may be source values, including coefficient mode.
++    // Reuse must not destroy them before the whole store has been captured.
++    const auto view = memory.resident_read_view(base, page);
++    std::vector<std::uint8_t> captured(view.bytes, view.bytes + page);
++    memory.write_block(base, view.bytes, page);
++    memory.read_block(base, actual.data(), page);
++    need(std::equal(captured.begin(), captured.end(), actual.begin()), "aliased dense source lost snapshot semantics");
++
++    need(memory.try_copy_to_implicit_page(base, base + 5 * page), "COW fixture did not share");
++    memory.write_block(base, first.data(), page);
++    memory.read_block(base + 5 * page, actual.data(), page);
++    need(std::equal(captured.begin(), captured.end(), actual.begin()), "dense overwrite corrupted COW peer");
++    memory.read_block(base, actual.data(), page);
++    need(std::equal(first.begin(), first.begin() + page, actual.begin()), "COW writer has wrong bytes");
++
++    // Borrowed sources on either side of a crossing destination retain the
++    // fallback's bounded memmove semantics; they must not enter dense reuse.
++    for (std::size_t source_page : {std::size_t{0}, std::size_t{1}}) {
++      memory.write_block(base, first.data(), first.size());
++      const auto source_view = memory.resident_read_view(base + source_page * page, 64);
++      std::array<std::uint8_t, 64> source_copy;
++      std::copy_n(source_view.bytes, source_copy.size(), source_copy.data());
++      memory.write_block(base + page - 16, source_view.bytes, source_copy.size());
++      memory.read_block(base + page - 16, actual.data(), source_copy.size());
++      need(std::equal(source_copy.begin(), source_copy.end(), actual.begin()),
++          "borrowed cross-page store corrupted its captured source");
++    }
++    // An undo request must capture the complete old range before mutation.
++    std::vector<std::uint8_t> previous(3 * page + 17), expected(previous.size());
++    memory.read_block(base + 7, expected.data(), expected.size());
++    memory.write_ram_block_with_previous(base + 7, second.data(), previous.data(), previous.size());
++    need(previous == expected, "bulk undo operand was not captured exactly");
++    memory.read_block(base + 7, actual.data(), previous.size());
++    need(std::equal(second.begin(), second.begin() + previous.size(), actual.begin()), "unaligned dense write differs");
++    const auto m = memory.metrics();
++    need(!m.backing_reads && !m.backing_writes && !m.spilled_pages, "dense overwrite unexpectedly used backing");
++  }
++}
++struct Fixture {
++  std::string storage;
++  std::size_t extent;
++  Memory memory;
++  std::vector<std::uint8_t> expected, alternate, output;
++  Fixture(std::string kind, std::size_t bytes)
++      : storage(std::move(kind)), extent(bytes), memory(64ULL << 30, 2 * bytes + (1ULL << 20)),
++        expected(bytes + 8), alternate(bytes + 8), output(bytes + 8, 0xcc) {
++    const bool dense = storage.rfind("dense", 0) == 0;
++    if (storage == "dense_packed") memory.configure_qram_packed();
++    else memory.configure_seeded_field(seed, 0, true);
++    if (dense) {
++      expected = random_bytes(bytes + 8);
++      memory.write_block(base, expected.data(), expected.size());
++      need(memory.allocated_pages() >= bytes / page, "benchmark dense fixture not resident");
++    } else {
++      for (std::size_t i = 0; i < expected.size(); ++i) expected[i] = seeded_byte(base + i);
++      if (storage == "compact_patched") {
++        for (std::size_t i = 0; i < bytes; i += page) {
++          for (auto at : {0U, 33U, 127U, 2047U, 4095U}) if (i + at < expected.size()) {
++            expected[i + at] ^= 0xad;
++            memory.write_byte(base + i + at, expected[i + at]);
++          }
++        }
++      }
++      need(!memory.allocated_pages(), "benchmark compact fixture materialized pages");
++    }
++    alternate = expected;
++    for (auto& b : alternate) b ^= 0x5b;
++  }
++};
++std::uint64_t digest(const std::uint8_t* bytes, std::size_t count, std::uint64_t value) {
++  for (std::size_t i = 0; i < count; ++i) value = (value ^ bytes[i]) * UINT64_C(1099511628211);
++  return value;
++}
++void measure(Fixture& f, const std::string& operation, std::size_t count, std::size_t offset, bool smoke) {
++  if (count > f.extent) return;
++  const bool compact_write = operation == "write" && f.storage == "compact_patched";
++  const auto stride = compact_write ? page : count;
++  const auto slots = f.extent / stride;
++  const auto calls = std::min(slots, smoke ? std::size_t{2048} : std::size_t{65536});
++  const auto step = std::max(std::size_t{1}, slots / calls);
++  // Small compact writes rotate between two exact values at a bounded number
++  // of words per page. They remain compact instead of covertly becoming a
++  // dense-write benchmark. An odd pass count leaves alternate as the oracle.
++  const auto passes = compact_write && calls < 4096 ? (4096 / calls) * 2 + 1 : 1;
++  std::vector<std::size_t> positions(calls);
++  for (std::size_t i = 0; i < calls; ++i)
++    positions[i] = i * step * stride + offset + (compact_write ? 512 : 0);
++  // Every case is one explicitly counted pass through separated locations.
++  // For small operands this samples the stated address span rather than
++  // pretending to read all64MiB. Output and RAM reside over that whole span.
++  const auto before = f.memory.allocated_pages();
++  const auto retained = f.memory.allocated_bytes();
++  const auto started = Clock::now();
++  if (operation == "read") {
++    for (auto pos : positions) f.memory.read_block(base + pos, f.output.data() + pos, count);
++  } else {
++    for (std::size_t pass = 0; pass < passes; ++pass) {
++      const auto* source = pass % 2 ? f.expected.data() : f.alternate.data();
++      for (auto pos : positions) f.memory.write_block(base + pos, source + pos, count);
++    }
++  }
++  const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count();
++  if (operation == "write") {
++    for (auto pos : positions) std::memcpy(f.expected.data() + pos, f.alternate.data() + pos, count);
++    for (auto pos : positions) f.memory.read_block(base + pos, f.output.data() + pos, count);
++  }
++  std::uint64_t actual_hash = UINT64_C(1469598103934665603), expected_hash = actual_hash;
++  bool exact = true;
++  for (auto pos : positions) {
++    exact &= std::memcmp(f.output.data() + pos, f.expected.data() + pos, count) == 0;
++    actual_hash = digest(f.output.data() + pos, count, actual_hash);
++    expected_hash = digest(f.expected.data() + pos, count, expected_hash);
++  }
++  const auto metrics = f.memory.metrics();
++  need(exact && actual_hash == expected_hash, "throughput oracle mismatch");
++  need(operation != "read" || before == f.memory.allocated_pages(), "read materialized RAM");
++  need(!compact_write || !f.memory.allocated_pages(), "compact write became dense");
++  need(!metrics.backing_reads && !metrics.backing_writes && !metrics.spilled_pages, "benchmark unexpectedly spilled");
++  std::cout << "{\"family\":\"qram\",\"case_id\":\"" << f.storage << '/' << operation << '/' << count
++      << '/' << offset << '/' << f.extent << "\",\"operation\":\"" << operation << "\",\"storage\":\"" << f.storage
++      << "\",\"count\":" << count << ",\"offset\":" << offset << ",\"logical_span_bytes\":" << f.extent
++      << ",\"working_set_bytes\":" << retained + f.output.size() + (operation == "write" ? f.alternate.size() : 0)
++      << ",\"retained_ram_bytes\":" << retained << ",\"iterations\":" << calls * passes << ",\"requested_bytes\":" << count * calls * passes
++      << ",\"elapsed_ns\":" << elapsed << ",\"checksum\":\"" << actual_hash << "\",\"expected_checksum\":\"" << expected_hash
++      << "\",\"exact\":true,\"materialized_pages_before\":" << before << ",\"materialized_pages_after\":" << f.memory.allocated_pages()
++      << ",\"backing_reads\":" << metrics.backing_reads << ",\"backing_writes\":" << metrics.backing_writes
++      << ",\"pass_count\":" << passes << ",\"source_buffers_bytes\":" << (operation == "write" ? f.alternate.size() : 0)
++      << ",\"destination_buffer_bytes\":" << f.output.size() << "}\n";
++  // Make subsequent writes real mutations without reallocating or using a
++  // cached answer. Reads later in the matrix compare against current bytes.
++  if (operation == "write") for (auto pos : positions)
++    for (std::size_t i = 0; i < count; ++i) f.alternate[pos + i] = f.expected[pos + i] ^ 0x5b;
++}
++void benchmark(bool smoke) {
++  for (const auto extent : {std::size_t{64} << 10, (smoke ? std::size_t{2} : std::size_t{64}) << 20}) {
++    for (const auto* storage : {"compact_seed", "compact_patched", "dense_packed", "dense_seeded"}) {
++      Fixture f(storage, extent);
++      for (const auto count : {std::size_t{1}, std::size_t{8}, std::size_t{32}, std::size_t{64}, std::size_t{4096}, std::size_t{1048576}})
++        for (const auto offset : {std::size_t{0}, std::size_t{7}}) {
++          measure(f, "read", count, offset, smoke);
++          if (f.storage.rfind("dense", 0) == 0 || (f.storage == "compact_patched" && count <= 64))
++            measure(f, "write", count, offset, smoke);
++        }
++    }
++  }
++}
++} // namespace
++int main(int argc, char** argv) {
++  try {
++    bool bench = false, smoke = false;
++    for (int i = 1; i < argc; ++i) {
++      const std::string arg = argv[i];
++      if (arg == "--benchmark") bench = true;
++      else if (arg == "--smoke") smoke = true;
++      else throw std::runtime_error("unknown argument");
++    }
++    if (bench) benchmark(smoke);
++    else {
++      coordinate_bounds();
++      dense_reuse_contract();
++      std::cout << "PASS ether throughput contracts checks=" << checks << '\n';
++    }
++    return 0;
++  } catch (const std::exception& e) {
++    std::cerr << "FAIL ether throughput: " << e.what() << '\n';
++    return 1;
++  }
++}

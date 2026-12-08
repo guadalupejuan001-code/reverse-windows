@@ -1,0 +1,889 @@
+diff --git a/pc-android/native/ether_state_ram.hpp b/pc-android/native/ether_state_ram.hpp
+index 973507ac28e791c33095deba50cf11942687fd04..af9685217e11c0b31cfafaddb575f1490ac1bdd1 100644
+--- a/pc-android/native/ether_state_ram.hpp
++++ b/pc-android/native/ether_state_ram.hpp
+@@ -642,6 +642,35 @@ class EtherStateRam {
+     const auto* mask = state().coefficient_mask.get();
+     return {packed->data() + inside, mask ? mask->data() + inside : nullptr};
+   }
++  enum class ReadResolution { Unavailable, ResidentView, InlineValue };
++
++  // Resolve one checked, page-local read with one page-table lookup. A dense
++  // page supplies the same whole-page borrowed view as resident_read_view;
++  // an ordinary compact rule supplies only the requested bytes in value.
++  // No representation is materialized or cached. Media, connectors, backing
++  // and quantum cells retain the existing general-reader path. After the
++  // binding guard, compact evaluation runs no external reader/decoder and
++  // cannot invalidate another borrowed view.
++  ReadResolution try_read_view_or_value(std::uint64_t address, std::uint8_t* value,
++                                       std::size_t count, ResidentReadView& view) const {
++    view = {};
++    const auto inside = static_cast<std::size_t>(address % kPageSize);
++    const auto start = address - inside;
++    if (!value || !count || start >= size() || kPageSize > size() - start ||
++        count > kPageSize - inside || quantum_intersects(start, kPageSize))
++      return ReadResolution::Unavailable;
++    const auto index = start / kPageSize;
++    const auto* page = find_page(index);
++    if (page && page->packed) {
++      const auto* mask = state().coefficient_mask.get();
++      view = {page->packed->data(), mask ? mask->data() : nullptr};
++      return ReadResolution::ResidentView;
++    }
++    if (page && (page->spilled || page->from_media() || page->connector))
++      return ReadResolution::Unavailable;
++    copy_rule<false>(index, page, inside, value, count);
++    return ReadResolution::InlineValue;
++  }
+   const std::uint8_t* resident_span(std::uint64_t address, std::size_t count) const noexcept {
+     if (field_writes()) return nullptr;
+     const auto* bytes = packed_span(address, count);
+diff --git a/pc-android/native/memory_fabric.hpp b/pc-android/native/memory_fabric.hpp
+index 8ca116dc15d8d50ae0c54a30cafc0340e4413290..b131d3c8dda56b20d6826a1f8e3fa437b78bcc1a 100644
+--- a/pc-android/native/memory_fabric.hpp
++++ b/pc-android/native/memory_fabric.hpp
+@@ -597,6 +597,25 @@ class MemoryFabric {
+ #endif
+   }
+ 
++  using ReadResolution = EtherStateRam::ReadResolution;
++  template <bool ParallelRead = false>
++  ReadResolution try_read_view_or_value(std::uint64_t offset, std::uint8_t* value,
++                                       unsigned bytes, ResidentReadView& view) const {
++    const BootScalarTiming::Scope sample(ParallelRead ? nullptr : boot_scalar_timing_, BootTimePart::Ram);
++    view = {};
++    const auto inside = offset % kPageSize;
++    const auto start = offset - inside;
++    if (!value || !bytes || start >= size() || kPageSize > size() - start ||
++        bytes > kPageSize - inside || overlaps_window(start, kPageSize))
++      return ReadResolution::Unavailable;
++#if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
++    return ram_.try_read_view_or_value(offset, value, bytes, view);
++#else
++    view = {ram_.resident_span(start, kPageSize), nullptr};
++    return view.bytes ? ReadResolution::ResidentView : ReadResolution::Unavailable;
++#endif
++  }
++
+   bool has_writable_ram_representation(std::uint64_t offset, unsigned bytes) const noexcept {
+     if (overlaps_window(offset, bytes)) return false;
+ #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
+diff --git a/pc-android/native/ram_bus.hpp b/pc-android/native/ram_bus.hpp
+index b8a70daadd1952b4cba941cb7a5fefb21049bec2..f8eec66c3a4fe718ed12a1806f5e4584a19b2327 100644
+--- a/pc-android/native/ram_bus.hpp
++++ b/pc-android/native/ram_bus.hpp
+@@ -22,6 +22,20 @@ static_assert(MUNDO_X_RAM_BUS_BITS == 64 || MUNDO_X_RAM_BUS_BITS == 128 ||
+ inline constexpr std::size_t kBeatBytes = MUNDO_X_RAM_BUS_BITS / 8;
+ inline constexpr std::size_t kInlineBurstBytes = 128;
+ 
++// Keep the alpha policy available for controlled comparisons. These options,
++// like the width, must be identical in every translation unit of an executable.
++// Bulk 64-byte loops stay opt-in until the target host beats its libc mover.
++#ifndef MUNDO_X_RAM_BUS512_REFINEMENT
++#define MUNDO_X_RAM_BUS512_REFINEMENT 1
++#endif
++#ifndef MUNDO_X_RAM_BUS512_BULK
++#define MUNDO_X_RAM_BUS512_BULK 0
++#endif
++static_assert(MUNDO_X_RAM_BUS512_REFINEMENT == 0 || MUNDO_X_RAM_BUS512_REFINEMENT == 1);
++static_assert(MUNDO_X_RAM_BUS512_BULK == 0 || MUNDO_X_RAM_BUS512_BULK == 1);
++inline constexpr bool kRefined512 = MUNDO_X_RAM_BUS512_REFINEMENT != 0;
++inline constexpr bool kBulk512 = MUNDO_X_RAM_BUS512_BULK != 0;
++
+ namespace detail {
+ template <std::size_t Bytes>
+ struct BeatType {
+@@ -105,6 +119,66 @@ inline void transfer32(std::uint8_t* destination, const std::uint8_t* source) no
+     store<Bytes>(destination + 3 * Bytes, d);
+   }
+ }
++
++// Both edge operands are entirely inside [source, source + count). Snapshot
++// both before either store, so arbitrary short overlap has memmove semantics.
++// For 33..63 bytes this is two overlapping 32-byte loads, never two adjacent
++// loads which would touch bytes beyond count.
++template <std::size_t Bytes>
++inline void transfer_edges(std::uint8_t* destination, const std::uint8_t* source,
++                           std::size_t count) noexcept {
++  const auto first = load<Bytes>(source);
++  const auto last = load<Bytes>(source + count - Bytes);
++  store<Bytes>(destination, first);
++  store<Bytes>(destination + count - Bytes, last);
++}
++
++template <class Word>
++inline void transfer_scalar_edges(std::uint8_t* destination, const std::uint8_t* source,
++                                  std::size_t count) noexcept {
++  Word first, last;
++  std::memcpy(&first, source, sizeof(Word));
++  std::memcpy(&last, source + count - sizeof(Word), sizeof(Word));
++  std::memcpy(destination, &first, sizeof(Word));
++  std::memcpy(destination + count - sizeof(Word), &last, sizeof(Word));
++}
++
++// Precondition: 1 <= count <= 128. No widening of a guest memory access.
++inline void transfer512_short(std::uint8_t* destination, const std::uint8_t* source,
++                              std::size_t count) noexcept {
++  if (count == 64) store<64>(destination, load<64>(source));
++  else if (count > 64) transfer_edges<64>(destination, source, count);
++  else if (count == 32) store<32>(destination, load<32>(source));
++  else if (count > 32) transfer_edges<32>(destination, source, count);
++  else if (count >= 16) transfer_edges<16>(destination, source, count);
++  else if (count >= 8) transfer_edges<8>(destination, source, count);
++  else if (count >= 4) transfer_scalar_edges<std::uint32_t>(destination, source, count);
++  else if (count >= 2) transfer_scalar_edges<std::uint16_t>(destination, source, count);
++  else *destination = *source;
++}
++
++// Experimental bulk path. Each 64-byte chunk is loaded before it is stored;
++// direction protects the chunks not loaded yet, including overlap by one byte.
++inline void transfer512_bulk(std::uint8_t* destination, const std::uint8_t* source,
++                             std::size_t count) noexcept {
++  const auto from = reinterpret_cast<std::uintptr_t>(source);
++  const auto to = reinterpret_cast<std::uintptr_t>(destination);
++  if (to > from && to - from < count) {
++    while (count >= 64) {
++      count -= 64;
++      const auto value = load<64>(source + count);
++      store<64>(destination + count, value);
++    }
++    if (count) transfer512_short(destination, source, count);
++  } else {
++    while (count >= 64) {
++      const auto value = load<64>(source);
++      store<64>(destination, value);
++      source += 64; destination += 64; count -= 64;
++    }
++    if (count) transfer512_short(destination, source, count);
++  }
++}
+ }  // namespace detail
+ 
+ using Beat = detail::Beat<kBeatBytes>;
+@@ -124,6 +198,12 @@ inline void transfer_width(std::uint8_t* destination, const std::uint8_t* source
+                            std::size_t count) noexcept {
+   static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32 || Bytes == 64);
+   if (!count || destination == source) return;
++  if constexpr (Bytes == 64 && kRefined512) {
++    if (count <= kInlineBurstBytes) detail::transfer512_short(destination, source, count);
++    else if constexpr (kBulk512) detail::transfer512_bulk(destination, source, count);
++    else std::memmove(destination, source, count);
++    return;
++  }
+   if (count == 32) {
+     detail::transfer32<Bytes>(destination, source);
+     return;
+@@ -166,6 +246,25 @@ inline void transfer_with_basis_width(std::uint8_t* destination, const std::uint
+     basis += Bytes;
+     count -= Bytes;
+   }
++  if constexpr (Bytes == 64 && kRefined512) {
++    // A 32..63-byte remainder still has a real 32-byte vector operation. The
++    // alpha 512 policy fell directly into scalar uint64_t operations here.
++    if (count >= 32) {
++      const auto value = detail::apply_basis<32>(detail::load<32>(source), detail::load<32>(basis));
++      detail::store<32>(destination, value);
++      source += 32; destination += 32; basis += 32; count -= 32;
++    }
++    if (count >= 16) {
++      const auto value = detail::apply_basis<16>(detail::load<16>(source), detail::load<16>(basis));
++      detail::store<16>(destination, value);
++      source += 16; destination += 16; basis += 16; count -= 16;
++    }
++    if (count >= 8) {
++      const auto value = detail::apply_basis<8>(detail::load<8>(source), detail::load<8>(basis));
++      detail::store<8>(destination, value);
++      source += 8; destination += 8; basis += 8; count -= 8;
++    }
++  }
+   while (count >= sizeof(std::uint64_t)) {
+     std::uint64_t word, coefficient;
+     std::memcpy(&word, source, sizeof(word));
+diff --git a/pc-android/native/tests/ether_read_resolution_test.cpp b/pc-android/native/tests/ether_read_resolution_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..11b4ca8b9fba2e5504b7505463d6d0c3b0e2915f
+--- /dev/null
++++ b/pc-android/native/tests/ether_read_resolution_test.cpp
+@@ -0,0 +1,225 @@
++#include "memory_fabric.hpp"
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <iostream>
++#include <map>
++#include <memory>
++#include <random>
++#include <stdexcept>
++#include <tuple>
++#include <vector>
++
++namespace {
++using Ram = cosmic_pc::EtherStateRam;
++using Memory = cosmic_pc::MemoryFabric;
++using Resolution = Ram::ReadResolution;
++constexpr std::size_t page = Memory::kPageSize;
++constexpr std::uint64_t base = 2 * page;
++using Page = std::array<std::uint8_t, page>;
++unsigned checks = 0;
++void require(bool ok, const char* why) {
++  ++checks;
++  if (!ok) throw std::runtime_error(why);
++}
++auto state(const Memory& memory) {
++  const auto m = memory.metrics();
++  return std::make_tuple(m.allocated_pages, m.allocated_bytes, m.pattern_delta_pages,
++      m.pattern_delta_bytes, m.spilled_pages, m.backing_reads, m.backing_writes,
++      memory.connector_payload_bytes(), memory.media_reference_pages(),
++      memory.page_table_epoch());
++}
++Page random_page(unsigned seed) {
++  std::mt19937 generator(seed);
++  Page result;
++  for (auto& byte : result) byte = static_cast<std::uint8_t>(generator());
++  return result;
++}
++Page scalar_page(const Memory& memory, std::uint64_t address) {
++  Page result;
++  for (unsigned i = 0; i < page; ++i) result[i] = memory.read_byte(address + i);
++  return result;
++}
++void resolve_equals(Memory& memory, std::uint64_t address, unsigned count,
++                    Resolution expected_kind, const Page& oracle, unsigned inside) {
++  std::array<std::uint8_t, page + 2> value;
++  value.fill(0xa7);
++  Memory::ResidentReadView view;
++  const auto before = state(memory);
++  const auto result = memory.try_read_view_or_value(address, value.data() + 1, count, view);
++  require(result == expected_kind, "unexpected representation resolution");
++  require(state(memory) == before, "resolution changed RAM representation or backing state");
++  if (result == Resolution::ResidentView) {
++    require(view.bytes != nullptr, "dense resolution omitted its borrowed page");
++    for (unsigned i = 0; i < count; ++i) {
++      auto byte = view.bytes[inside + i];
++      if (view.xor_base) byte ^= view.xor_base[inside + i];
++      require(byte == oracle[inside + i], "borrowed page differs from scalar authority");
++    }
++    require(std::all_of(value.begin(), value.end(), [](auto b) { return b == 0xa7; }),
++            "borrowed resolution also wrote the output buffer");
++  } else {
++    require(!view.bytes && !view.xor_base, "compact resolution retained a borrowed pointer");
++    require(std::equal(value.begin() + 1, value.begin() + 1 + count, oracle.begin() + inside),
++            "compact result differs from scalar authority");
++    require(value.front() == 0xa7 &&
++        std::all_of(value.begin() + 1 + count, value.end(), [](auto b) { return b == 0xa7; }),
++        "resolution widened the requested destination");
++  }
++}
++void representation_matrix() {
++  constexpr unsigned offsets[]{0, 1, 7, 8, 31, 56, 63, 64, 4095};
++  constexpr unsigned sizes[]{1, 2, 4, 8, 16, 32, 63, 64, 128, 4096};
++  for (bool seeded : {false, true}) for (bool changed : {false, true}) {
++    Memory memory(64ULL << 30, 16 * page);
++    if (seeded) memory.configure_seeded_field(0x571bce83d9ULL, 0, true);
++    else memory.configure_qram_packed();
++    if (changed) for (unsigned at : {0U, 7U, 31U, 63U, 127U, 4095U})
++      memory.write_byte(base + at, memory.read_byte(base + at) ^ 0xa3);
++    const auto oracle = scalar_page(memory, base);
++    require(!memory.allocated_pages(), "compact fixture materialized a dense page");
++    for (const auto inside : offsets) for (const auto count : sizes) {
++      if (count > page - inside) continue;
++      resolve_equals(memory, base + inside, count, Resolution::InlineValue, oracle, inside);
++    }
++    require(scalar_page(memory, base) == oracle, "compact reader changed input bytes");
++    const auto dense = random_page(91);
++    memory.write_block(base, dense.data(), dense.size());
++    require(memory.resident_read_view(base, page).bytes != nullptr, "fixture is not dense");
++    for (const auto inside : offsets) for (const auto count : sizes) {
++      if (count > page - inside) continue;
++      resolve_equals(memory, base + inside, count, Resolution::ResidentView, dense, inside);
++    }
++    require(memory.try_copy_to_implicit_page(base, base + page), "COW fixture could not share page");
++    const auto shared = memory.resident_read_view(base + page, page).bytes;
++    require(shared == memory.resident_read_view(base, page).bytes, "COW fixture was not shared");
++    memory.write_byte(base + 7, dense[7] ^ 0xff);
++    const auto updated = scalar_page(memory, base);
++    require(memory.resident_read_view(base, page).bytes != shared, "write did not detach COW page");
++    resolve_equals(memory, base + 7, 8, Resolution::ResidentView, updated, 7);
++    resolve_equals(memory, base + page + 7, 8, Resolution::ResidentView, dense, 7);
++  }
++}
++void rejected(Memory& memory, std::uint64_t address, unsigned count, bool null_output = false) {
++  std::array<std::uint8_t, 32> bytes;
++  bytes.fill(0x75);
++  Memory::ResidentReadView view{bytes.data(), bytes.data()};
++  const auto before = state(memory);
++  require(memory.try_read_view_or_value(address, null_output ? nullptr : bytes.data(), count, view) ==
++              Resolution::Unavailable, "unsupported range was resolved");
++  require(!view.bytes && !view.xor_base, "rejected range exposed a stale borrowed pointer");
++  require(std::all_of(bytes.begin(), bytes.end(), [](auto b) { return b == 0x75; }),
++          "rejected range exposed a partial result");
++  require(state(memory) == before, "rejected range changed RAM state");
++}
++struct Cell final : Ram::QuantumAuthority {
++  mutable unsigned reads = 0;
++  std::uint64_t at = base + 83;
++  bool contains(std::uint64_t address) const noexcept override { return address == at; }
++  std::vector<std::uint64_t> bound_addresses(std::uint64_t start, std::size_t count) const override {
++    return at >= start && at - start < count ? std::vector<std::uint64_t>{at} : std::vector<std::uint64_t>{};
++  }
++  std::uint8_t read(std::uint64_t) const override { ++reads; throw std::runtime_error("unresolved cell"); }
++  void write(const std::vector<std::pair<std::uint64_t, std::uint8_t>>&) override {
++    throw std::runtime_error("test authority is read-only");
++  }
++  std::uint64_t revision() const noexcept override { return 1; }
++  std::size_t state_bytes() const noexcept override { return 1; }
++  void reset() noexcept override {}
++};
++void range_and_authority_guards() {
++  Memory memory(8 * page, 16 * page);
++  memory.configure_seeded_field(0x27dfc195, 0, true);
++  rejected(memory, base, 0);
++  rejected(memory, base, 8, true);
++  rejected(memory, base + page - 7, 8);
++  rejected(memory, memory.size(), 1);
++  rejected(memory, UINT64_MAX - 1, 8);
++  Memory partial(8 * page - 1, 16 * page);
++  rejected(partial, 7 * page, 8); // No complete page can be borrowed.
++  unsigned device_reads = 0, device_writes = 0;
++  memory.attach_window(base + 64, 16, [&](auto) { ++device_reads; return std::uint8_t{0xab}; },
++      [&](auto, auto) { ++device_writes; });
++  rejected(memory, base + 1, 8); // The operand is RAM but its page is mixed RAM/MMIO.
++  rejected(memory, base + 64, 8);
++  require(!device_reads && !device_writes, "read probe invoked the device window");
++
++  Memory quantum(8 * page, 16 * page);
++  quantum.configure_seeded_field(0x8817, 0, true);
++  auto cells = std::make_shared<Cell>();
++  quantum.attach_quantum_authority(cells);
++  rejected(quantum, base + 1, 8); // A borrowed page must exclude every bound cell.
++  rejected(quantum, cells->at, 1);
++  require(!cells->reads, "probe observed an unresolved external cell");
++}
++struct Backing final : Ram::PageBacking {
++  std::map<std::uint64_t, Page> pages;
++  unsigned reads = 0, writes = 0;
++  void read(std::uint64_t index, std::uint8_t* value) override {
++    ++reads; std::memcpy(value, pages.at(index).data(), page);
++  }
++  void write(std::uint64_t index, const std::uint8_t* value) override {
++    ++writes; std::memcpy(pages[index].data(), value, page);
++  }
++  void discard(std::uint64_t index) noexcept override { pages.erase(index); }
++  void reset() noexcept override { pages.clear(); }
++};
++void external_representations() {
++  const auto dense = random_page(407);
++  Memory media(8 * page, 16 * page);
++  media.configure_seeded_field(57, media.size(), true);
++  unsigned reads = 0;
++  require(media.attach_readonly_media(page, [&](auto offset, auto* out, auto count) {
++    ++reads; std::copy_n(dense.data() + offset, count, out); return true;
++  }), "media fixture failed to attach");
++  media.write_block(base, dense.data(), dense.size());
++  require(media.reference_media_transfer(base, 0, dense.data(), dense.size()) == 1,
++          "media fixture failed to acquire a reference");
++  const auto before = reads;
++  rejected(media, base + 3, 8);
++  require(reads == before, "probe consulted external media");
++
++  Memory connector(8 * page, 16 * page);
++  connector.configure_seeded_field(57, connector.size(), true);
++  connector.observe_connector_reads(true);
++  Page mixed{};
++  std::copy_n(dense.begin(), 1024, mixed.begin());
++  for (unsigned word = 128; word < mixed.size() / 8; ++word) mixed[word * 8] = 1 + word % 15;
++  connector.write_block(base, mixed.data(), mixed.size());
++  require(connector.connector_pages() == 1, "fixture did not create its compact connector");
++  const auto stats = connector.connector_reads();
++  rejected(connector, base + 13, 8);
++  const auto after = connector.connector_reads();
++  require(stats.decodes == after.decodes && stats.materialized_bytes == after.materialized_bytes &&
++          stats.field == after.field && stats.seed == after.seed, "probe executed a connector read");
++
++  Memory backed(8 * page, 16 * page);
++  backed.configure_qram_packed();
++  auto backing = std::make_unique<Backing>();
++  auto* host = backing.get();
++  backed.attach_page_backing(std::move(backing));
++  backed.write_block(base, dense.data(), dense.size());
++  require(backed.adjust_payload_budget(0, 8) == Ram::BudgetAdjustment::Applied &&
++          backed.metrics().spilled_pages == 1, "fixture did not spill");
++  const auto writes = host->writes;
++  rejected(backed, base + 7, 8);
++  require(!host->reads && host->writes == writes, "probe touched a paging provider");
++}
++}
++
++int main() {
++  try {
++    static_assert(Memory::kUsesStateRam, "test requires the actual QRAM authority");
++    representation_matrix();
++    range_and_authority_guards();
++    external_representations();
++    std::cout << "ETHER_READ_RESOLUTION_PASS checks=" << checks
++              << " exact_ranges=1 dense_views=1 compact_values=1 cow=1 no_external_reads=1\n";
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "ETHER_READ_RESOLUTION_FAIL " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/pc-android/native/tests/x86_ether_compact_reads_test.cpp b/pc-android/native/tests/x86_ether_compact_reads_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..120a48c81c3da4cfabc299df0553ed945d5eac3d
+--- /dev/null
++++ b/pc-android/native/tests/x86_ether_compact_reads_test.cpp
+@@ -0,0 +1,402 @@
++// The same source builds against unmodified alpha or the candidate selected
++// with -I. No new read-probe API is used by this guest-level harness.
++#include "pc_machine.hpp"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <memory>
++#include <random>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace {
++using cosmic_pc::Cpu;
++using cosmic_pc::MemoryFabric;
++using cosmic_pc::PcMachine;
++using cosmic_pc::StepResult;
++constexpr auto page = MemoryFabric::kPageSize;
++constexpr std::uint64_t code = 0xa000, linear = 0x200000, table = 0x4000;
++constexpr std::uint64_t first = 0x400000, second = first + page, remapped = 0x500000;
++constexpr std::uint64_t ready = 0x63, seed = 0x9732504ab21f98ULL;
++constexpr unsigned per_round = 6, loads_per_round = 4;
++constexpr std::array<std::uint8_t, 22> plain_loop{{
++    0x48,0x8b,0x06,             // MOV RAX,[RSI]
++    0x8b,0x56,0x08,             // MOV EDX,[RSI+8]
++    0x44,0x0f,0xb7,0x46,0x0c,  // MOVZX R8D,word [RSI+12]
++    0x44,0x0f,0xb6,0x4e,0x0f,  // MOVZX R9D,byte [RSI+15]
++    0x83,0xe9,0x01,0x75,0xeb,  // SUB ECX,1; JNZ
++    0xf4}};
++constexpr auto mixed_loop = [] {
++  auto value = plain_loop;
++  value[4] = 0x57;  // EDX uses RDI, a compact page following the dense page.
++  value[14] = 0x4f; // R9D uses RDI; compact reads must clear the old dense grant.
++  return value;
++}();
++using Page = std::array<std::uint8_t, page>;
++unsigned checks = 0;
++void require(bool condition, const char* message) {
++  ++checks;
++  if (!condition) throw std::runtime_error(message);
++}
++struct Hash {
++  std::uint64_t value = 1469598103934665603ULL;
++  void word(std::uint64_t input) {
++    for (unsigned i = 0; i < 8; ++i) { value ^= std::uint8_t(input >> (8 * i)); value *= 1099511628211ULL; }
++  }
++};
++std::uint64_t architectural_state(const Cpu& cpu) {
++  Hash hash;
++  for (auto value : cpu.regs) hash.word(value);
++  for (auto value : cpu.segments) hash.word(value);
++  for (auto value : {cpu.eip, cpu.cr2, cpu.cr3, cpu.efer, cpu.fs_base, cpu.gs_base}) hash.word(value);
++  hash.word(cpu.eflags); hash.word(cpu.cr0); hash.word(cpu.cr4);
++  hash.word(cpu.halted); hash.word(cpu.a20_enabled); hash.word(bool(cpu.fault));
++  hash.word(cpu.mxcsr);
++  for (const auto& reg : cpu.xmm) for (auto byte : reg) hash.word(byte);
++  for (const auto& reg : cpu.x87) for (auto byte : reg) hash.word(byte);
++  for (auto value : {cpu.fpu_control, cpu.fpu_status, cpu.fpu_tags, cpu.fpu_opcode,
++                    cpu.fpu_cs, cpu.fpu_ds}) hash.word(value);
++  hash.word(cpu.fpu_ip); hash.word(cpu.fpu_dp);
++  hash.word(cpu.gdtr.base); hash.word(cpu.gdtr.limit);
++  hash.word(cpu.idtr.base); hash.word(cpu.idtr.limit);
++  for (const auto* reg : {&cpu.ldtr, &cpu.tr}) {
++    hash.word(reg->selector); hash.word(reg->base); hash.word(reg->limit);
++    hash.word(reg->valid); hash.word(reg->tss16);
++  }
++  return hash.value;
++}
++std::uint64_t memory_state(const MemoryFabric& memory) {
++  Hash hash;
++  for (const auto base : {first, second, remapped}) {
++    Page bytes;
++    memory.read_block(base, bytes.data(), bytes.size());
++    for (auto byte : bytes) hash.word(byte);
++  }
++  return hash.value;
++}
++std::uint64_t scalar_word(const MemoryFabric& memory, std::uint64_t address, unsigned count) {
++  std::uint64_t value = 0;
++  for (unsigned i = 0; i < count; ++i) value |= std::uint64_t(memory.read_byte(address + i)) << (8 * i);
++  return value;
++}
++void dense_page(MemoryFabric& memory, std::uint64_t at) {
++  std::mt19937 random(911);
++  Page bytes;
++  for (auto& byte : bytes) byte = static_cast<std::uint8_t>(random());
++  memory.write_block(at, bytes.data(), bytes.size());
++  require(memory.resident_read_view(at, page).bytes != nullptr, "dense fixture is not resident");
++}
++struct Fixture {
++  PcMachine machine{64ULL << 30};
++  std::string kind;
++  bool mixed, native;
++  explicit Fixture(std::string representation, bool translated = true)
++      : kind(std::move(representation)), mixed(kind == "mixed"), native(translated) {
++    auto& cpu = machine.cpu;
++    cpu.memory.configure_seeded_field(seed, kind == "zero_patched" ? 64ULL << 30 : 1ULL << 20, true);
++    machine.boot_long_mode_demo();
++    machine.run(4000);
++    require(cpu.is_long_mode() && cpu.halted && !cpu.fault, "long-mode fixture failed");
++    cpu.enable_page_translation_cache();
++    cpu.enable_ether_arm64_blocks(translated);
++    cpu.enable_ether_arm64_resident_reads(true);
++    machine.enable_boot_acceleration();
++    const auto& program = mixed ? mixed_loop : plain_loop;
++    cpu.memory.write_block(code, program.data(), program.size());
++    cpu.write64(0x3008, table | ready);
++    cpu.write64(table, first | ready);
++    cpu.write64(table + 8, second | ready);
++    if (kind == "seeded_patched" || kind == "zero_patched" || mixed) {
++      for (const auto base : {first, second, remapped})
++        for (unsigned offset : {3U, 9U, 15U, 31U, 127U, 255U, 511U, 4095U})
++          cpu.memory.write_byte(base + offset, cpu.memory.read_byte(base + offset) ^ 0xa9);
++    }
++    if (kind == "dense_seeded" || mixed) dense_page(cpu.memory, first);
++    else require(!cpu.memory.resident_read_view(first, page).bytes,
++                 "compact fixture accidentally materialized its data page");
++  }
++  void reset(unsigned offset, unsigned rounds) {
++    auto& cpu = machine.cpu;
++    for (unsigned reg = 0; reg < cpu.regs.size(); ++reg) cpu.regs[reg] = 0x71429f0800000000ULL + reg;
++    cpu.regs[Cpu::ESI] = linear + offset;
++    cpu.regs[Cpu::EDI] = linear + page + offset;
++    cpu.regs[Cpu::ESP] = 0x90000;
++    cpu.regs[Cpu::ECX] = rounds;
++    cpu.eip = code;
++    cpu.eflags = 2 | Cpu::IF | Cpu::DF | Cpu::CF | Cpu::OF | Cpu::AF;
++    cpu.halted = false;
++    cpu.fault.reset();
++  }
++};
++struct Measurement {
++  std::uint64_t elapsed, retired, native_steps, hits, misses, callbacks, state_digest, data_digest;
++  unsigned run_grants, max_run_grant;
++};
++Measurement run(Fixture& fixture, unsigned offset, unsigned rounds, bool require_native) {
++  auto& cpu = fixture.machine.cpu;
++  const auto from_a = (cpu.read64(table) & ~0xfffULL) + offset;
++  const auto from_b = fixture.mixed ? second + offset : from_a;
++  const std::array<std::uint64_t, 4> values{{scalar_word(cpu.memory, from_a, 8),
++      scalar_word(cpu.memory, from_b + 8, 4), scalar_word(cpu.memory, from_a + 12, 2),
++      scalar_word(cpu.memory, from_b + 15, 1)}};
++  fixture.reset(offset, rounds);
++  auto expected = cpu.regs;
++  expected[Cpu::EAX] = values[0]; expected[Cpu::EDX] = values[1];
++  expected[Cpu::R8] = values[2]; expected[Cpu::R9] = values[3]; expected[Cpu::ECX] = 0;
++  const auto data_before = memory_state(cpu.memory);
++  const auto allocation_before = cpu.memory.metrics();
++  const auto instructions_before = cpu.instructions;
++  const auto before = cpu.ether_arm64_stats();
++  const auto expected_retired = std::uint64_t(per_round) * rounds + 1;
++  // Untimed PcMachine::run caps each call at kDefaultRunSteps. Keep each
++  // nonfinal grant at a whole loop boundary so every requested data load
++  // can still run through the JIT; reserve one step for the final HLT.
++  constexpr auto rounds_per_grant = (PcMachine::kDefaultRunSteps - 1) / per_round;
++  static_assert(rounds_per_grant != 0, "PcMachine grant must fit a whole guest loop");
++  unsigned remaining = rounds, run_grants = 0, max_run_grant = 0;
++  const auto start = std::chrono::steady_clock::now();
++  while (remaining) {
++    const auto batch = std::min(remaining, rounds_per_grant);
++    const auto next_remaining = remaining - batch;
++    const auto grant = per_round * batch + (next_remaining == 0);
++    const auto grant_before = cpu.instructions;
++    fixture.machine.run(grant);
++    ++run_grants;
++    max_run_grant = std::max(max_run_grant, grant);
++    ++checks;
++    if (cpu.instructions - grant_before != grant || cpu.fault ||
++        (next_remaining && (cpu.halted || cpu.eip != code || cpu.regs[Cpu::ECX] != next_remaining))) {
++      std::ostringstream why;
++      why << "guest run grant diverged fixture=" << fixture.kind << " grant=" << run_grants
++          << " expected_grant_retired=" << grant << " observed_grant_retired=" << cpu.instructions - grant_before
++          << " expected_total_retired=" << expected_retired
++          << " observed_total_retired=" << cpu.instructions - instructions_before
++          << " expected_ecx=" << next_remaining << " observed_ecx=" << cpu.regs[Cpu::ECX]
++          << " rip=0x" << std::hex << cpu.eip << " flags=0x" << cpu.eflags << std::dec
++          << " halted=" << cpu.halted << " fault=" << bool(cpu.fault);
++      if (cpu.fault) why << " fault_detail=" << cpu.fault->describe();
++      throw std::runtime_error(why.str());
++    }
++    remaining = next_remaining;
++  }
++  const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
++      std::chrono::steady_clock::now() - start).count();
++  const auto after = cpu.ether_arm64_stats();
++  const auto data_after = memory_state(cpu.memory);
++  const auto allocation_after = cpu.memory.metrics();
++  constexpr auto expected_flags = 2 | Cpu::IF | Cpu::DF | Cpu::ZF | Cpu::PF;
++  ++checks;
++  if (!(cpu.halted && !cpu.fault && cpu.regs == expected && cpu.eip == code + plain_loop.size() &&
++      cpu.eflags == expected_flags && cpu.instructions - instructions_before == expected_retired)) {
++    std::ostringstream why;
++    why << "guest architectural state or exact retirement diverged fixture=" << fixture.kind
++        << " expected_retired=" << expected_retired << " observed_retired=" << cpu.instructions - instructions_before
++        << " expected_halted=1 observed_halted=" << cpu.halted << " expected_fault=0 observed_fault=" << bool(cpu.fault)
++        << " expected_rip=0x" << std::hex << code + plain_loop.size() << " observed_rip=0x" << cpu.eip
++        << " expected_flags=0x" << expected_flags << " observed_flags=0x" << cpu.eflags;
++    for (unsigned reg = 0; reg < expected.size(); ++reg)
++      if (cpu.regs[reg] != expected[reg])
++        why << " reg[" << std::dec << reg << "] expected=0x" << std::hex << expected[reg]
++            << " observed=0x" << cpu.regs[reg];
++    if (cpu.fault) why << " fault_detail=" << cpu.fault->describe();
++    throw std::runtime_error(why.str());
++  }
++  require(data_before == data_after && allocation_before.allocated_pages == allocation_after.allocated_pages &&
++      allocation_before.allocated_bytes == allocation_after.allocated_bytes &&
++      allocation_before.backing_reads == allocation_after.backing_reads &&
++      allocation_before.backing_writes == allocation_after.backing_writes &&
++      allocation_before.spilled_pages == allocation_after.spilled_pages,
++      "read-only guest changed data, materialized pages or consulted backing");
++  Measurement m{std::uint64_t(elapsed), cpu.instructions - instructions_before,
++      after.steps - before.steps, after.resident_read_hits - before.resident_read_hits,
++      after.resident_read_misses - before.resident_read_misses,
++      after.ram_read_callbacks - before.ram_read_callbacks, architectural_state(cpu), data_after,
++      run_grants, max_run_grant};
++  if (require_native) {
++    ++checks;
++    if (m.native_steps != std::uint64_t(per_round) * rounds ||
++        m.hits + m.callbacks != std::uint64_t(loads_per_round) * rounds) {
++      std::ostringstream why;
++      why << "benchmark did not execute every requested load through the native JIT fixture=" << fixture.kind
++          << " expected_native_steps=" << std::uint64_t(per_round) * rounds << " observed_native_steps=" << m.native_steps
++          << " expected_loads=" << std::uint64_t(loads_per_round) * rounds
++          << " observed_hits=" << m.hits << " observed_callbacks=" << m.callbacks << " observed_misses=" << m.misses;
++      throw std::runtime_error(why.str());
++    }
++  }
++  return m;
++}
++unsigned warm(Fixture& fixture, unsigned offset = 13) {
++  auto& cpu = fixture.machine.cpu;
++  for (unsigned attempt = 0; attempt < 8; ++attempt) {
++    fixture.reset(offset, 8);
++    const auto before = architectural_state(cpu), retired = cpu.instructions;
++    const auto count = cpu.try_ether_arm64_block(48);
++    if (count) return count;
++    require(before == architectural_state(cpu) && retired == cpu.instructions,
++            "zero-step compilation/fallback changed guest state");
++  }
++  throw std::runtime_error("native fixture did not compile");
++}
++void expect_fallback(Fixture& fixture, unsigned offset) {
++  auto& cpu = fixture.machine.cpu;
++  fixture.reset(offset, 1);
++  const auto before = architectural_state(cpu), retired = cpu.instructions, data = memory_state(cpu.memory);
++  require(cpu.try_ether_arm64_block(per_round) == 0 && before == architectural_state(cpu) &&
++      retired == cpu.instructions && data == memory_state(cpu.memory),
++      "rejected callback published a partial guest result");
++}
++void native_guards() {
++  for (const auto* kind : {"seeded_plain", "seeded_patched", "zero_patched", "dense_seeded", "mixed"}) {
++    Fixture native(kind), scalar(kind, false);
++    warm(native);
++    for (unsigned offset : {0U, 7U, 13U, unsigned(page - 16)}) {
++      const auto n = run(native, offset, 8, true), s = run(scalar, offset, 8, false);
++      require(n.state_digest == s.state_digest && n.data_digest == s.data_digest && n.retired == s.retired,
++              "native and interpreter architectural states differ");
++    }
++    // Exercise more than one default run grant in the normal CTest gate.
++    // Short guard cases cannot catch a benchmark that silently hits that cap.
++    const auto n = run(native, 13, 10000, true), s = run(scalar, 13, 10000, false);
++    require(n.run_grants > 1 && n.state_digest == s.state_digest && n.data_digest == s.data_digest &&
++        n.retired == s.retired, "multi-grant native and interpreter states differ");
++  }
++  Fixture compact("seeded_patched");
++  auto& cpu = compact.machine.cpu;
++  warm(compact);
++  compact.reset(13, 8);
++  Cpu::EtherLoopWork work;
++  require(cpu.prepare_parallel_ether_arm64_resident_block(48, work), "resident-only prepare failed");
++  const auto unchanged = architectural_state(cpu), retired = cpu.instructions;
++  work.run();
++  require(cpu.retire_ether_arm64_loop(work) == 0 && architectural_state(cpu) == unchanged &&
++      cpu.instructions == retired, "ResidentOnly worker accepted compact-only bytes");
++
++  compact.reset(13, 8);
++  const auto grant_state = architectural_state(cpu);
++  require(cpu.try_ether_arm64_block(1) == 0 && architectural_state(cpu) == grant_state,
++          "JIT exceeded a one-instruction grant");
++  expect_fallback(compact, page - 3);
++  const auto cross_expected = scalar_word(cpu.memory, first + page - 3, 8);
++  require(cpu.step() == StepResult::Executed && cpu.regs[Cpu::EAX] == cross_expected,
++          "cross-page architectural fallback did not preserve exact bytes");
++
++  cpu.write64(table, remapped | ready);
++  run(compact, 13, 8, true);
++  cpu.write64(table, (first | ready) & ~0x20ULL);
++  expect_fallback(compact, 13);
++  require(!(cpu.read64(table) & 0x20) && cpu.step() == StepResult::Executed && (cpu.read64(table) & 0x20),
++          "speculative read modified A bits or blocked the architectural update");
++  cpu.write64(table, 0);
++  expect_fallback(compact, 13);
++  require(cpu.step() == StepResult::Faulted && cpu.fault, "unmapped read did not reach the architectural fault");
++
++  Fixture permission("seeded_patched");
++  auto& user = permission.machine.cpu;
++  for (auto address : {0x1000U, 0x2000U, 0x3000U, 0x3008U, unsigned(table)})
++    user.write64(address, user.read64(address) | 4);
++  user.write64(table, first | (ready & ~2ULL) | 4); // CPL3 read-only page remains readable.
++  user.segments[Cpu::CS] |= 3;
++  warm(permission);
++  require(user.cpl() == 3 && !(user.read64(table) & 2) &&
++          user.regs[Cpu::EAX] == scalar_word(user.memory, first + 13, 8),
++          "user read-only page was denied or changed");
++  user.write64(table, first | ready); // Revoke user permission after a warm grant.
++  expect_fallback(permission, 13);
++
++  Fixture mixed("mixed");
++  warm(mixed);
++  auto& mixed_cpu = mixed.machine.cpu;
++  unsigned device_reads = 0;
++  const auto device = second + 13 + 8;
++  mixed_cpu.mmio_claim_hook = [=](auto address) { return address >= device && address < device + 4; };
++  mixed_cpu.mmio_range_claim_hook = [=](auto start, auto count) {
++    return start < device + 4 && (start >= device || device - start < count);
++  };
++  mixed_cpu.mmio_read_hook = [&](auto address) -> std::optional<std::uint8_t> {
++    if (address < device || address >= device + 4) return std::nullopt;
++    ++device_reads; return 0xa0 + std::uint8_t(address - device);
++  };
++  expect_fallback(mixed, 13); // A prior dense load in the same block must not leak state.
++  require(!device_reads, "speculative callback accessed MMIO");
++}
++struct Options {
++  bool benchmark = false, validate_fixture = false;
++  unsigned iterations = 50000, samples = 3;
++  std::string fixture = "all";
++};
++Options options(int argc, char** argv) {
++  Options result;
++  for (int i = 1; i < argc; ++i) {
++    const std::string key = argv[i];
++    if (key == "--benchmark") result.benchmark = true;
++    else if (key == "--validate-fixture") result.validate_fixture = true;
++    else if ((key == "--iterations" || key == "--samples" || key == "--fixture") && i + 1 < argc) {
++      const std::string value = argv[++i];
++      if (key == "--iterations") result.iterations = std::stoul(value);
++      else if (key == "--samples") result.samples = std::stoul(value);
++      else result.fixture = value;
++    } else throw std::invalid_argument("unknown or incomplete option");
++  }
++  require(result.iterations && result.iterations <= 10000000 && result.samples && result.samples <= 31,
++          "invalid benchmark bounds");
++  return result;
++}
++void measurements(const Options& option, bool native) {
++  const std::vector<std::string> kinds{"seeded_plain", "seeded_patched", "zero_patched", "dense_seeded", "mixed"};
++  require(option.fixture == "all" || std::find(kinds.begin(), kinds.end(), option.fixture) != kinds.end(),
++          "unknown fixture");
++  for (const auto& kind : kinds) {
++    if (option.fixture != "all" && option.fixture != kind) continue;
++    Fixture fixture(kind, native);
++    if (native) warm(fixture);
++    run(fixture, 13, 32, native);
++    for (unsigned sample = 0; sample < option.samples; ++sample) {
++      const auto m = run(fixture, 13, option.iterations, native);
++#if defined(MUNDO_X_ETHER_UNIFIED_READ_PROBE)
++      constexpr unsigned enabled = MUNDO_X_ETHER_UNIFIED_READ_PROBE;
++#else
++      constexpr unsigned enabled = 0;
++#endif
++      std::cout << "{\"status\":\"pass\",\"fixture\":\"" << kind << "\",\"sample\":" << sample
++        << ",\"native_arm64\":" << (native ? "true" : "false")
++        << ",\"unified_probe\":" << enabled << ",\"bus_bits\":" << MemoryFabric::kRamBusBits
++        << ",\"widths\":[1,2,4,8],\"iterations\":" << option.iterations
++        << ",\"total_loads\":" << std::uint64_t(loads_per_round) * option.iterations
++        << ",\"requested_load_bytes\":" << std::uint64_t(15) * option.iterations
++        << ",\"retired\":" << m.retired << ",\"native_steps\":" << m.native_steps
++        << ",\"run_grants\":" << m.run_grants << ",\"max_run_grant\":" << m.max_run_grant
++        << ",\"hits\":" << m.hits << ",\"misses\":" << m.misses
++        << ",\"callbacks\":" << m.callbacks << ",\"elapsed_ns\":" << m.elapsed
++        << ",\"state_digest\":\"" << std::hex << m.state_digest
++        << "\",\"data_digest\":\"" << m.data_digest << std::dec
++        << "\",\"new_retained_pages\":0,\"exact_retirement\":true}\n";
++    }
++  }
++}
++}
++
++int main(int argc, char** argv) {
++  try {
++    const auto option = options(argc, argv);
++    if (option.validate_fixture) { measurements(option, false); return 0; }
++    if (!Cpu::ether_arm64_host()) return 77;
++    if (option.benchmark) measurements(option, true);
++    else {
++      native_guards();
++      std::cout << "ETHER_COMPACT_JIT_PASS checks=" << checks
++                << " interpreter_equal=1 exact_grants=1 multi_grant=1 resident_only=1 remap=1 accessed=1 permissions=1 mmio=1\n";
++    }
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "ETHER_COMPACT_JIT_FAIL " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/pc-android/native/x86_ether_arm64.hpp b/pc-android/native/x86_ether_arm64.hpp
+index a2eee285cff6c405b5ed4f5de0005f50fd618044..5be204eff3305d2c571b5025e01bc2b11e7de25c 100644
+--- a/pc-android/native/x86_ether_arm64.hpp
++++ b/pc-android/native/x86_ether_arm64.hpp
+@@ -5,6 +5,12 @@
+ #include <cstddef>
+ #include <cstdint>
+ 
++#ifndef MUNDO_X_ETHER_UNIFIED_READ_PROBE
++#define MUNDO_X_ETHER_UNIFIED_READ_PROBE 1
++#endif
++static_assert(MUNDO_X_ETHER_UNIFIED_READ_PROBE == 0 || MUNDO_X_ETHER_UNIFIED_READ_PROBE == 1,
++              "Unified JIT read probe must be 0 or 1");
++
+ #if defined(__aarch64__) && defined(__linux__) && \
+     defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+ #define MUNDO_X_ETHER_ARM64_BLOCKS 1
+diff --git a/pc-android/native/x86_ether_arm64.inc b/pc-android/native/x86_ether_arm64.inc
+index 0b24900331e3069a379275dda1065dbea1010f38..b8fb2d2ae984640ef934179633b789d5d512d1c2 100644
+--- a/pc-android/native/x86_ether_arm64.inc
++++ b/pc-android/native/x86_ether_arm64.inc
+@@ -1137,7 +1137,26 @@ inline unsigned Cpu::ether_arm64_read(ether_arm64::Frame* frame, std::uint64_t a
+       const auto offset = static_cast<unsigned>(address % page_bytes);
+       const auto start = *physical - offset;
+       if (cpu.bulk_ram_range(start, page_bytes)) {
+-        const auto view = cpu.memory.resident_read_view(start, page_bytes, !ParallelRead);
++        MemoryFabric::ResidentReadView view;
++#if MUNDO_X_ETHER_UNIFIED_READ_PROBE
++        if constexpr (!ResidentOnly) {
++          if (!frame->pending) {
++            std::array<std::uint8_t, 8> value;
++            const auto resolved = cpu.memory.try_read_view_or_value<ParallelRead>(
++                *physical, value.data(), width, view);
++            if (resolved == MemoryFabric::ReadResolution::InlineValue) {
++              // Preserve the old general-read invalidation. This resolution
++              // cannot materialize a page, read backing/authority values, or run
++              // a connector callback, and never retains a compact-rule pointer.
++              frame->resident = {};
++              frame->loaded = little_endian_word(value.data(), width);
++              return 1;
++            }
++          } else view = cpu.memory.resident_read_view(start, page_bytes, !ParallelRead);
++        } else view = cpu.memory.resident_read_view(start, page_bytes, !ParallelRead);
++#else
++        view = cpu.memory.resident_read_view(start, page_bytes, !ParallelRead);
++#endif
+         if (view.bytes) {
+           frame->resident.previous = frame->resident.recent;
+           frame->resident.recent = {view.bytes, address - offset, view.xor_base};
