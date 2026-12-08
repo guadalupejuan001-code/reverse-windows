@@ -97,6 +97,7 @@ def rollback(created, output):
     for source, path in reversed(created):
         try:
             git(path, "diff-files", "--quiet")
+            git(path, "diff-index", "--cached", "--quiet", "HEAD", "--")
             require(not git(path, "ls-files", "--others", "--exclude-standard"), "Untracked data")
             require(not git(path, "ls-files", "--others", "--ignored", "--exclude-standard"), "Ignored data")
             git(source, "worktree", "remove", "--force", str(path))

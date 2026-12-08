@@ -93,7 +93,7 @@ index d155bc87e9a8f0ad15a63ae06a1568abe0fcc23e..d01a981bd183890640001bdf73cb723c
  if(REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS)
 diff --git a/cmake/Throughput.cmake b/cmake/Throughput.cmake
 new file mode 100644
-index 0000000000000000000000000000000000000000..f9ea673aa4a68f378835e7540519ccf947f21a3f
+index 0000000000000000000000000000000000000000..002c62e3045639d8707e6124f67c5cfd2884d1fd
 --- /dev/null
 +++ b/cmake/Throughput.cmake
 @@ -0,0 +1,25 @@
@@ -109,7 +109,7 @@ index 0000000000000000000000000000000000000000..f9ea673aa4a68f378835e7540519ccf9
 +option(REVERSE_WINDOWS_QSSD_REPEAT_HASH
 +       "Experiment with verified repeated-page hash and encoding reuse" OFF)
 +option(REVERSE_WINDOWS_NVME_PRP_SCRATCH
-+       "Avoid initializing PRP entries that the controller reads before use" ON)
++       "Avoid clearing unused PRP scratch in commands without a PRP list" ON)
 +option(REVERSE_WINDOWS_GPU_CONTIGUOUS_COPY
 +       "Experiment with contiguous resident VRAM cache copies" OFF)
 +option(REVERSE_WINDOWS_GPU_RESIDENT_PRESENT
@@ -785,6 +785,98 @@ index 0000000000000000000000000000000000000000..d8b6c68d637921399a7b15ec7f2ff41e
 +
 +if __name__ == '__main__':
 +    main()
+diff --git a/scripts/construir-apk.sh b/scripts/construir-apk.sh
+index 9f39d55c02d4dc762fb6fa3709c048c40490f0dd..7fa98da443c0c0f4a1464f617832c804edc38129 100755
+--- a/scripts/construir-apk.sh
++++ b/scripts/construir-apk.sh
+@@ -3,8 +3,10 @@ set -euo pipefail
+ 
+ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+     printf '%s\n' 'bash scripts/construir-apk.sh [DIRECTORIO_PRIME]'
+-    printf '%s\n' 'QRAM_RAM_BUS_BITS=64|128|256|512 (256); QRAM_EXPERIMENTAL_RAM_READ_SPANS=ON|OFF (ON).'
++    printf '%s\n' 'QRAM_RAM_BUS_BITS=64|128|256|512 (256); QRAM_EXPERIMENTAL_RAM_READ_SPANS=ON|OFF (OFF).'
+     printf '%s\n' 'QRAM_EXPERIMENTAL_VRAM_BUS512=ON|OFF (OFF; transporte VRAM opcional para mediciones).'
++    printf '%s\n' 'QRAM_ETHER_BULK_RULE_READ, QRAM_ETHER_DENSE_WRITE_REUSE, QRAM_QSSD_READ_EXTENTS, QRAM_NVME_PRP_SCRATCH y QRAM_GPU_RESIDENT_PRESENT: ON|OFF (ON).'
++    printf '%s\n' 'QRAM_QSSD_REPEAT_HASH y QRAM_GPU_CONTIGUOUS_COPY: ON|OFF (OFF). Todas se registran y verifican en la compilación.'
+     printf '%s\n' 'QRAM_WORK_CLOCK_STEPS_PER_SECOND=0|3579545..1000000000 (32000000; 0 = reloj de host); QRAM_CI_MULSUB32_HOOK=ON|OFF (ON); QRAM_JIT_CACHE_BUDGET_MIB=0.. (512; 0 = sin tope).'
+     printf '%s\n' 'QRAM_WORK_CLOCK_TURN_STEPS=32..4096 (512); QRAM_ZERO_FILL_BURST_PAGES=1..512 (64; 1 = una página por toma del bus).'
+     printf '%s\n' 'QRAM_BUILD_DIR debe estar fuera del checkout; conserva configuración, comandos y ELF unstripped en evidence/.'
+@@ -54,12 +56,25 @@ IFS=$'\t' read -r version version_code local_suffix label <<< "$release"
+ : "${version:?Versión QRAM ausente}"
+ : "${version_code:?VersionCode QRAM ausente}"
+ ram_bus_bits=${QRAM_RAM_BUS_BITS:-256}
+-read_spans=${QRAM_EXPERIMENTAL_RAM_READ_SPANS:-ON}
++read_spans=${QRAM_EXPERIMENTAL_RAM_READ_SPANS:-OFF}
+ vram_bus512=${QRAM_EXPERIMENTAL_VRAM_BUS512:-OFF}
+ if [[ ! "$ram_bus_bits" =~ ^(64|128|256|512)$ || ! "$read_spans" =~ ^(ON|OFF)$ || ! "$vram_bus512" =~ ^(ON|OFF)$ ]]; then
+     printf '%s\n' 'QRAM_RAM_BUS_BITS requiere 64/128/256/512; QRAM_EXPERIMENTAL_RAM_READ_SPANS y QRAM_EXPERIMENTAL_VRAM_BUS512 requieren ON/OFF.' >&2
+     exit 2
+ fi
++throughput_args=()
++for throughput_option in ETHER_BULK_RULE_READ ETHER_DENSE_WRITE_REUSE QSSD_READ_EXTENTS \
++        QSSD_REPEAT_HASH NVME_PRP_SCRATCH GPU_CONTIGUOUS_COPY GPU_RESIDENT_PRESENT; do
++    throughput_default=ON
++    case "$throughput_option" in QSSD_REPEAT_HASH|GPU_CONTIGUOUS_COPY) throughput_default=OFF ;; esac
++    throughput_env="QRAM_$throughput_option"
++    throughput_value=${!throughput_env:-$throughput_default}
++    if [[ ! "$throughput_value" =~ ^(ON|OFF)$ ]]; then
++        printf '%s requiere ON/OFF.\n' "$throughput_env" >&2
++        exit 2
++    fi
++    throughput_args+=("-DREVERSE_WINDOWS_$throughput_option=$throughput_value")
++done
+ work_clock=${QRAM_WORK_CLOCK_STEPS_PER_SECOND:-32000000}
+ ci_hook=${QRAM_CI_MULSUB32_HOOK:-ON}
+ jit_cache_mib=${QRAM_JIT_CACHE_BUDGET_MIB:-512}
+@@ -143,18 +158,30 @@ configure_native() {
+         "-DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=$jit_cache_mib"
+         "-DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=$turn_steps"
+         "-DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=$zero_fill_pages"
++        "${throughput_args[@]}"
+         "-DPRIME_OPENSSL_ROOT:PATH=$crypto_root" "-DPRIME_LIBTPMS_ROOT:PATH=$tpms_root")
+     record_native_command "${command[@]}"
+     PATH="$(dirname "$cmake"):$PATH" "${command[@]}" 2>&1 | tee "$evidence/configure.log"
+     cp "$native/CMakeCache.txt" "$native/compile_commands.json" "$evidence/"
+-    python3 - "$evidence" "$ram_bus_bits" "$read_spans" "$vram_bus512" <<'PY'
++    python3 - "$evidence" "$ram_bus_bits" "$read_spans" "$vram_bus512" "${throughput_args[@]}" <<'PY'
+ import json
+ from pathlib import Path
+ import shlex
+ import sys
+ 
+ evidence = Path(sys.argv[1])
+-requested_bits, requested_spans, requested_vram = sys.argv[2:]
++requested_bits, requested_spans, requested_vram = sys.argv[2:5]
++throughput_macros = {
++    'REVERSE_WINDOWS_ETHER_BULK_RULE_READ': 'MUNDO_X_ETHER_BULK_RULE_READ',
++    'REVERSE_WINDOWS_ETHER_DENSE_WRITE_REUSE': 'MUNDO_X_ETHER_DENSE_WRITE_REUSE',
++    **{f'REVERSE_WINDOWS_{name}': f'REVERSE_WINDOWS_{name}' for name in (
++        'QSSD_READ_EXTENTS', 'QSSD_REPEAT_HASH', 'NVME_PRP_SCRATCH',
++        'GPU_CONTIGUOUS_COPY', 'GPU_RESIDENT_PRESENT')},
++}
++requested_throughput = dict(argument[2:].split('=', 1) for argument in sys.argv[5:])
++if set(requested_throughput) != set(throughput_macros) or any(
++        value not in ('ON', 'OFF') for value in requested_throughput.values()):
++    raise SystemExit('Incomplete or invalid throughput configuration')
+ cache = {}
+ for line in (evidence / 'CMakeCache.txt').read_text().splitlines():
+     if line and not line.startswith(('#', '//')) and ':' in line and '=' in line:
+@@ -168,6 +195,7 @@ expected = {
+     'REVERSE_WINDOWS_QRAM_ISO_REFERENCES': 'ON',
+     'CMAKE_BUILD_TYPE': 'Release',
+     'ANDROID_ABI': 'arm64-v8a',
++    **requested_throughput,
+ }
+ for name, value in expected.items():
+     if cache.get(name) != value:
+@@ -177,6 +205,7 @@ spans = cache['REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS'] == 'ON'
+ definitions = {
+     'MUNDO_X_RAM_BUS_BITS': bits,
+     'MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS': int(spans),
++    **{macro: int(cache[name] == 'ON') for name, macro in throughput_macros.items()},
+ }
+ commands = json.loads((evidence / 'compile_commands.json').read_text())
+ if not commands:
 diff --git a/src/c08_gpu_protocol.h b/src/c08_gpu_protocol.h
 index b6b1f4ee3217859827de56ef0c203c5a74cbbe08..8caa8da41bdeb9909bdcb9e09b723cb90c67dca3 100644
 --- a/src/c08_gpu_protocol.h
@@ -1386,6 +1478,48 @@ index 89d6ce7434e3625b06e7708da677791283c673c1..2b7810e801db8fd51cf9607a1f0e90e5
          if (pages == 1 && !page_pointer(next)) return false;
          if (pages > 1) {
              if (!read_prp_list(next,prps.data(),pages)) return false;
+diff --git a/tests/diagnostic_session_snapshot_test.cpp b/tests/diagnostic_session_snapshot_test.cpp
+index 44d9057f67fa31bda3697018ac0971597c5e19f8..07d1634695d29d10b405b06aa1b119ed698d751e 100644
+--- a/tests/diagnostic_session_snapshot_test.cpp
++++ b/tests/diagnostic_session_snapshot_test.cpp
+@@ -22,7 +22,9 @@ std::filesystem::path reports;
+ 
+ static_assert(Memory::kUsesStateRam && Memory::kRamBusBits == MUNDO_X_RAM_BUS_BITS && Memory::kRamBusBytes == MUNDO_X_RAM_BUS_BITS / 8);
+ static_assert(reverse_windows::kQramPackedBuild && reverse_windows::kQramIsoReferences);
+-static_assert(reverse_windows::kRamReadSpansEnabled);
++constexpr bool configured_read_spans = MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS == 1;
++static_assert(MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS == 0 || MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS == 1);
++static_assert(reverse_windows::kRamReadSpansEnabled == configured_read_spans);
+ static_assert(cosmic_pc::ether_arm64::kTranslationCacheSets *
+               cosmic_pc::ether_arm64::kTranslationCacheWays == 32768);
+ 
+@@ -40,6 +42,13 @@ std::uint64_t number(const std::string& json, const std::string& key) {
+   require(at < json.size() && json[at] >= '0' && json[at] <= '9', "non-numeric field: " + key);
+   return std::stoull(json.substr(at));
+ }
++bool boolean(const std::string& json, const std::string& key) {
++  const auto at = field(json, key);
++  const auto end = json.find_first_of(",}", at);
++  const auto token = json.substr(at, end - at);
++  require(token == "true" || token == "false", "non-boolean field: " + key);
++  return token == "true";
++}
+ std::string object(const std::string& json, const std::string& key) {
+   const auto start = field(json, key);
+   require(json[start] == '{', "non-object field: " + key);
+@@ -142,6 +151,12 @@ void session_contract(Session::BootSource source, Session::RamRuleMode mode) {
+     require(capacity == (cosmic_pc::Cpu::ether_arm64_host() ? 32768U : 0U),
+             "snapshot did not preserve the real host's translated capacity");
+     const auto ram = object(encoded, "ram_profile");
++    require(boolean(ram, "ram_read_spans_enabled") == configured_read_spans &&
++            boolean(ram, "ram_read_spans_session_eligible") ==
++                (configured_read_spans && mode == Session::RamRuleMode::Seeded),
++            "snapshot did not preserve the configured read-span state and session eligibility");
++    require(number(ram, "ram_read_spans_max_bytes") == cosmic_pc::EtherStateRam::kReadSpanMaxBytes,
++            "snapshot changed the authority's read-span bound");
+     require(number(ram, "usable_bytes") == (64ULL << 30) && number(ram, "ram_bus_width_bits") == Memory::kRamBusBits,
+             "snapshot changed RAM identity");
+     require(number(ram, "pattern_delta_pages") == number(object(direct, "ram_profile"), "pattern_delta_pages") &&
 diff --git a/tests/gpu_pipeline_throughput_benchmark.cpp b/tests/gpu_pipeline_throughput_benchmark.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..99d2df19c9de1515a566e0a59bf20529cfb5ea6e
@@ -1726,6 +1860,116 @@ index 0000000000000000000000000000000000000000..980b4956e098405d9085e73f6ba86d4e
 +    return 1;
 +  }
 +}
+diff --git a/tests/ram_bus_android_integration_test.cpp b/tests/ram_bus_android_integration_test.cpp
+index 727bf07e9d0e3ad7bd8a8cd08dafb7342c921d5d..2b17797384ea8717a7d339bd8af62233d50d5dc3 100644
+--- a/tests/ram_bus_android_integration_test.cpp
++++ b/tests/ram_bus_android_integration_test.cpp
+@@ -25,11 +25,13 @@ constexpr std::uint64_t logical_bytes = 64ULL << 30;
+ unsigned checks = 0;
+ std::filesystem::path reports;
+ 
+-// This executable tests the selected APK profile. Compile-time failures keep a
+-// host build with different switches from being presented as APK integration.
++// This executable tests the selected APK profile, including either state of
++// the optional span reader. Native diagnostics must report those exact switches.
+ static_assert(Memory::kUsesStateRam && Memory::kRamBusBits == MUNDO_X_RAM_BUS_BITS && Memory::kRamBusBytes == MUNDO_X_RAM_BUS_BITS / 8);
+ static_assert(reverse_windows::kQramPackedBuild && reverse_windows::kQramIsoReferences);
+-static_assert(reverse_windows::kRamReadSpansEnabled);
++constexpr bool configured_read_spans = MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS == 1;
++static_assert(MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS == 0 || MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS == 1);
++static_assert(reverse_windows::kRamReadSpansEnabled == configured_read_spans);
+ 
+ void require(bool condition, const std::string& message) {
+   ++checks;
+@@ -93,7 +95,7 @@ void check_transport_profile(const std::string& json, bool full,
+                              RuleMode mode = RuleMode::Packed, std::uint64_t seed = 0) {
+   const bool seeded = mode == RuleMode::Seeded;
+   const auto ram = object(json, "ram_profile");
+-  field_is(ram, "memory_backend", seeded ? "\"g2ram\"" : "\"qram-packed\"");
++  field_is(ram, "memory_backend", seeded ? "\"qram-seeded\"" : "\"qram-packed\"");
+   field_is(ram, "ram_rule_mode", seeded ? "\"seeded\"" : "\"packed\"");
+   field_is(ram, "ram_seed_hex", seeded ? '"' + reverse_windows::ram_seed_hex(seed) + '"' : "null");
+   require(number(ram, "usable_bytes") == logical_bytes, "Guest must retain 64 GiB usable RAM");
+@@ -101,12 +103,12 @@ void check_transport_profile(const std::string& json, bool full,
+   field_is(ram, "ram_bus_transfer_bytes", std::to_string(Memory::kRamBusBytes));
+   field_is(ram, "ram_read32_enabled", "true");
+   field_is(ram, "ram_read32_scope", "\"aligned-compact-rules\"");
+-  field_is(ram, "ram_read_spans_enabled", "true");
++  field_is(ram, "ram_read_spans_enabled", configured_read_spans ? "true" : "false");
+   field_is(ram, "ram_read_spans_scope", "\"generated-rules\"");
+-  field_is(ram, "ram_read_spans_max_bytes", "256");
++  field_is(ram, "ram_read_spans_max_bytes", std::to_string(cosmic_pc::EtherStateRam::kReadSpanMaxBytes));
+   // Compilation of the experiment does not make a zero-based packed guest a
+   // generated-rule session. The separate generated probe must not change this.
+-  field_is(ram, "ram_read_spans_session_eligible", seeded ? "true" : "false");
++  field_is(ram, "ram_read_spans_session_eligible", configured_read_spans && seeded ? "true" : "false");
+   if (full) {
+     field_is(ram, "field_seeded", seeded ? "true" : "false");
+     if (seeded) {
+@@ -124,15 +126,17 @@ void check_transport_profile(const std::string& json, bool full,
+ }
+ 
+ void check_probe_json(const std::string& probe) {
+-  for (const auto* name : {"passed", "isolated", "packed_read32", "generated_reads",
+-                           "no_backing", "reads_preserved_state", "ram_read_spans_enabled"})
++  for (const auto* name : {"passed", "isolated", "packed_read32", "no_backing", "reads_preserved_state"})
+     field_is(probe, name, "true");
++  field_is(probe, "ram_read_spans_enabled", configured_read_spans ? "true" : "false");
++  // OFF is an unexecuted optional probe, represented by null, never a fake pass.
++  field_is(probe, "generated_reads", configured_read_spans ? "true" : "null");
+   field_is(probe, "scope", "\"isolated-memory-fabric\"");
+   field_is(probe, "ram_bus_width_bits", std::to_string(Memory::kRamBusBits));
+   field_is(probe, "ram_bus_transfer_bytes", std::to_string(Memory::kRamBusBytes));
+   require(number(probe, "logical_bytes") == logical_bytes, "Probe must cover the 64 GiB logical range");
+   field_is(probe, "packed_read32_cases", "4");
+-  field_is(probe, "generated_read_cases", "12");
++  field_is(probe, "generated_read_cases", configured_read_spans ? "12" : "0");
+   for (const auto* name : {"spilled_pages", "backing_reads", "backing_writes"})
+     field_is(probe, name, "0");
+ }
+@@ -146,7 +150,8 @@ void check_standalone_probe() {
+   const auto before = unrelated.metrics();
+   require(!reverse_windows::ram_read_spans_session_eligible(unrelated), "Packed eligibility must be false");
+   const auto probe = reverse_windows::run_ram_bus_probe();
+-  require(probe.passed && probe.packed_read32 && probe.generated_reads.value_or(false) &&
++  require(probe.passed && probe.packed_read32 &&
++              (configured_read_spans ? probe.generated_reads.value_or(false) : !probe.generated_reads.has_value()) &&
+               probe.no_backing && probe.reads_preserved_state && probe.logical_bytes == logical_bytes,
+           "Isolated RAM transport probe failed");
+   require(probe.spilled_pages == 0 && probe.backing_reads == 0 && probe.backing_writes == 0,
+@@ -165,7 +170,8 @@ void check_standalone_probe() {
+   Memory generated(logical_bytes, 16 * Memory::kPageSize);
+   require(!reverse_windows::ram_read_spans_session_eligible(generated), "Zero background is not generated");
+   generated.configure_seeded_field(0x123456789abcdef0ULL, 0);
+-  require(reverse_windows::ram_read_spans_session_eligible(generated), "Seeded non-packed fabric is eligible");
++  require(reverse_windows::ram_read_spans_session_eligible(generated) == configured_read_spans,
++          "Seeded eligibility must follow the compiled span-reader policy");
+   require(!reverse_windows::ram_read_spans_session_eligible(unrelated), "Eligibility must belong to its fabric");
+ }
+ 
+@@ -217,8 +223,9 @@ void check_session_diagnostics() {
+     require(!session.has_ram_reclaim_backing(), "Guest execution must preserve the no-backing profile");
+     save(std::string(name) + "_after_execution", progressed);
+   }
+-  std::cout << "RAM_BUS_ANDROID_CONNECTION_PASS bus_bits=256 read32=1 read_spans=1 "
+-               "packed_spans_eligible=0 usable_bytes=68719476736 no_qssd_ram=1 android_executed=0\n";
++  std::cout << "RAM_BUS_ANDROID_CONNECTION_PASS bus_bits=" << Memory::kRamBusBits
++            << " read32=1 read_spans=" << (configured_read_spans ? 1 : 0)
++            << " packed_spans_eligible=0 usable_bytes=68719476736 no_qssd_ram=1 android_executed=0\n";
+ }
+ 
+ class TestDirectory {
+@@ -668,7 +675,9 @@ int main(int argc, char** argv) try {
+     }
+   }
+   std::cout << "RAM_BUS_ANDROID_INTEGRATION_PASS checks=" << checks
+-            << " bus_bits=256 read_spans=1 windows_booted=0 android_executed=0\n";
++            << " bus_bits=" << Memory::kRamBusBits
++            << " read_spans=" << (configured_read_spans ? 1 : 0)
++            << " windows_booted=0 android_executed=0\n";
+   return 0;
+ } catch (const std::exception& error) {
+   std::cerr << "RAM_BUS_ANDROID_INTEGRATION_FAIL checks=" << checks << ": " << error.what() << '\n';
 diff --git a/tests/storage_throughput_bench.cpp b/tests/storage_throughput_bench.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..ff405da7504a8be6b002f414714165a08850b5bb
