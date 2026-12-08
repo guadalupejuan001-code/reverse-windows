@@ -1,0 +1,304 @@
+name: REVERSE Windows v88 buses and reads
+
+on:
+  push:
+    branches: [feat/buses-read-v88-20261208]
+    paths:
+      - 'integration/**'
+      - '.github/workflows/v88-buses-integration.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prime-v88-buses-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native_arm64:
+    name: Native ARM64 bus contracts and paired benchmarks
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Require native AArch64 and install build dependencies
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config zlib1g-dev
+      - name: Restore exact v87 and apply the verified v88 patches
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/buses-v88-arm64-logs"
+          mkdir -p "$logs"
+          python integration/restore-runtime-v87.py --source-root "$RUNNER_TEMP/reverse-v87" 2>&1 | tee "$logs/restore.log"
+          python integration/buses-v88/apply_patches.py \
+            --prime "$RUNNER_TEMP/reverse-v87/Fuentes/Prime" \
+            --output "$RUNNER_TEMP/reverse-v88" 2>&1 | tee "$logs/apply-patches.log"
+          cp integration/buses-v88/manifest.json "$logs/patch-manifest.json"
+          cp "$RUNNER_TEMP/reverse-v88/receipt.json" "$logs/application-receipt.json"
+          uname -a > "$logs/host.txt"
+          lscpu >> "$logs/host.txt"
+          g++ --version > "$logs/compiler.txt"
+          cmake --version >> "$logs/compiler.txt"
+          python - "$RUNNER_TEMP/reverse-v87/Fuentes/Prime" "$RUNNER_TEMP/reverse-v88/Prime" "$logs/sources.json" <<'PY'
+          import json, os, pathlib, subprocess, sys
+          def git(path, *args):
+              return subprocess.check_output(['git', '-C', str(path), *args], text=True).strip()
+          sources = {}
+          for label, root in zip(('baseline', 'candidate'), map(pathlib.Path, sys.argv[1:3])):
+              for name in ('.', 'deps/mundo-X', 'deps/Virtual-qSSD-', 'deps/GPU-VIRTUAL', 'deps/REVERSE-PC'):
+                  path = root / name
+                  dirty = git(path, 'status', '--porcelain', '--untracked-files=all')
+                  assert not dirty, (label, name, dirty)
+                  sources[label + '/' + name] = {'commit': git(path, 'rev-parse', 'HEAD'),
+                                                 'tree': git(path, 'rev-parse', 'HEAD^{tree}')}
+          pathlib.Path(sys.argv[3]).write_text(json.dumps({'carrier_commit': os.environ['GITHUB_SHA'],
+              'sources': sources, 'architecture': 'aarch64'}, indent=2) + '\n')
+          PY
+      - name: Build the 28 selected memory, device, SMP and clock regressions
+        run: |
+          set -euo pipefail
+          prime="$RUNNER_TEMP/reverse-v88/Prime"
+          build="$RUNNER_TEMP/buses-v88-arm64-build"
+          logs="$RUNNER_TEMP/buses-v88-arm64-logs"
+          cmake -S "$prime" -B "$build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release '-DCMAKE_CXX_FLAGS_RELEASE=-O2 -DNDEBUG' \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON -DREVERSE_WINDOWS_GLES_GUEST=OFF \
+            -DREVERSE_WINDOWS_RAM_BUS_BITS=256 -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=ON \
+            -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 \
+            -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 \
+            2>&1 | tee "$logs/configure.log"
+          cmake --build "$build" --parallel 2 --target \
+            reverse_windows_pcie_endpoint_test reverse_windows_vram_bus512_test \
+            reverse_windows_gpu_pcie_dma_test reverse_windows_qssd_nvme_dma_test \
+            reverse_windows_bus_board_integration_test reverse_windows_ram_bus_width_test \
+            reverse_windows_ether_seeded_read_span_test \
+            reverse_windows_ether_state_ram_test reverse_windows_ether_state_ram_ranges_test \
+            reverse_windows_pc_memory_fabric_test reverse_windows_quantum_ram_authority_test \
+            reverse_windows_ether_state_ram_integration_test reverse_windows_qssd_uefi_nvme_test \
+            reverse_windows_qssd_nvme_stream_test reverse_windows_qssd_nvme_power_test \
+            reverse_windows_qssd_nvme_msix_test reverse_windows_qssd_nvme_volatile_features_test \
+            reverse_windows_qram_qssd_seed_dma_test reverse_windows_smp_guest_test \
+            reverse_windows_work_clock_test 2>&1 | tee "$logs/build.log"
+      - name: Run exactly 28 regressions with no skips
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/buses-v88-arm64-build"
+          logs="$RUNNER_TEMP/buses-v88-arm64-logs"
+          pattern='^reverse_windows_(pcie_endpoint|vram_bus512|gpu_pcie_dma|qssd_nvme_dma|bus_board_integration|ram_bus_width|ether_seeded_read_span|ether_state_ram|ether_state_ram_ranges|pc_memory_fabric|quantum_ram_authority|ether_state_ram_integration|qssd_uefi_nvme|qssd_uefi_usb3|qssd_nvme_gop|qssd_ahci|qssd_uefi_esp|qssd_uefi_reset|qssd_nvme_stream|qssd_nvme_power|qssd_nvme_msix|qssd_nvme_volatile_features|qram_qssd_seed_dma|smp_guest|smp_sixteen_on_seven|work_clock_contract|work_clock_broadcast|work_clock_threaded)$'
+          ctest --test-dir "$build" --show-only=json-v1 -R "$pattern" > "$logs/test-selection.json"
+          ctest --test-dir "$build" --no-tests=error --output-on-failure \
+            --output-junit "$logs/tests.xml" -R "$pattern" 2>&1 | tee "$logs/ctest.log"
+          python - "$logs/tests.xml" "$logs/test-selection.json" <<'PY'
+          import json, sys, xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).getroot().findall('.//testcase')
+          expected = [test['name'] for test in json.load(open(sys.argv[2]))['tests']]
+          assert len(expected) == len(set(expected)) == 28, expected
+          assert len(cases) == 28 and {c.get('name') for c in cases} == set(expected)
+          assert all(c.find(tag) is None for c in cases for tag in ('skipped', 'failure', 'error'))
+          print('ARM64_CTEST_PASS 28/28')
+          PY
+      - name: Build and run the two canonical 512-bit contracts
+        run: |
+          set -euo pipefail
+          python - "$RUNNER_TEMP/reverse-v88/Prime" "$RUNNER_TEMP/buses-v88-canonical512" "$RUNNER_TEMP/buses-v88-arm64-logs" <<'PY'
+          import json, pathlib, subprocess, sys, time, xml.etree.ElementTree as ET
+          prime, binaries, logs = map(pathlib.Path, sys.argv[1:])
+          binaries.mkdir(parents=True, exist_ok=True)
+          mx = prime / 'deps/mundo-X'
+          flags = ['-std=c++17', '-O2', '-DNDEBUG', '-pthread', '-DMUNDO_X_PC_STATE_RAM=1',
+                   '-DMUNDO_X_EXPERIMENTAL_RAM_READ_SPANS=1', '-DMUNDO_X_RAM_BUS_BITS=512',
+                   '-I' + str(mx / 'pc-android/native'), '-I' + str(mx / 'native/include')]
+          suite = ET.Element('testsuite', name='canonical512', tests='2')
+          commands, failures = [], 0
+          for name in ('ram_bus_width', 'ether_seeded_read_span'):
+              binary = binaries / (name + '_test')
+              compile_command = ['g++', *flags, str(mx / ('pc-android/native/tests/' + name + '_test.cpp')),
+                                 '-o', str(binary)]
+              case = ET.SubElement(suite, 'testcase', name='canonical512_' + name, classname='ram')
+              start = time.perf_counter()
+              try:
+                  for stage, command in (('compile', compile_command), ('run', [str(binary)])):
+                      log = logs / ('canonical512-' + name + '-' + stage + '.log')
+                      commands.append({'name': name, 'stage': stage, 'argv': command})
+                      with log.open('w') as stream:
+                          result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, timeout=180)
+                      commands[-1]['exit_code'] = result.returncode
+                      if result.returncode:
+                          print(log.read_text()[-9000:], flush=True)
+                      result.check_returncode()
+                  print('CANONICAL512_PASS ' + name, flush=True)
+              except (subprocess.SubprocessError, OSError) as error:
+                  failures += 1
+                  ET.SubElement(case, 'failure', message=str(error))
+                  print('CANONICAL512_FAIL ' + name + ': ' + str(error), flush=True)
+              case.set('time', str(time.perf_counter() - start))
+              suite.set('failures', str(failures))
+              ET.ElementTree(suite).write(logs / 'canonical512-tests.xml', encoding='utf-8', xml_declaration=True)
+              (logs / 'canonical512-commands.json').write_text(json.dumps(commands, indent=2) + '\n')
+          assert failures == 0, 'Canonical 512-bit contract failed'
+          assert len(suite.findall('testcase')) == 2
+          PY
+      - name: Measure paired v87 and v88 only after the correctness gates
+        run: |
+          set -euo pipefail
+          prime="$RUNNER_TEMP/reverse-v88/Prime"
+          logs="$RUNNER_TEMP/buses-v88-arm64-logs"
+          export TMPDIR="$RUNNER_TEMP/buses-v88-benchmark-temp"
+          mkdir -p "$TMPDIR"
+          stat -f -c '%T' "$TMPDIR" > "$logs/benchmark-filesystem.txt"
+          python "$prime/scripts/bench_buses_v88.py" \
+            --candidate "$prime" --baseline "$RUNNER_TEMP/reverse-v87/Fuentes/Prime" \
+            --output "$RUNNER_TEMP/buses-v88-arm64-benchmarks" \
+            --require-arm64 --repetitions 5 2>&1 | tee "$logs/benchmarks.log"
+          test -z "$(git -C "$prime" status --porcelain --untracked-files=all)"
+          test -z "$(git -C "$prime/deps/mundo-X" status --porcelain --untracked-files=all)"
+      - name: Collect configuration and test logs without build products
+        if: always()
+        run: |
+          python - "$RUNNER_TEMP/buses-v88-arm64-build" "$RUNNER_TEMP/buses-v88-arm64-logs" <<'PY'
+          import pathlib, shutil, sys
+          build, logs = map(pathlib.Path, sys.argv[1:])
+          logs.mkdir(parents=True, exist_ok=True)
+          for name in ('CMakeCache.txt', 'compile_commands.json', 'Testing/Temporary/LastTest.log'):
+              path = build / name
+              if path.is_file():
+                  shutil.copy2(path, logs / path.name)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Buses-v88-native-ARM64-evidence
+          path: |
+            ${{ runner.temp }}/buses-v88-arm64-logs/
+            ${{ runner.temp }}/buses-v88-arm64-benchmarks/**/*.json
+            ${{ runner.temp }}/buses-v88-arm64-benchmarks/**/*.jsonl
+            ${{ runner.temp }}/buses-v88-arm64-benchmarks/**/*.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  native_x64:
+    name: GLES, motherboard and diagnostic integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      EGL_PLATFORM: surfaceless
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build and Mesa dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config zlib1g-dev libegl-dev libgles-dev libgl1-mesa-dri
+      - name: Restore exact sources and record identities
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/buses-v88-x64-logs"
+          mkdir -p "$logs"
+          python integration/restore-runtime-v87.py --source-root "$RUNNER_TEMP/reverse-v87" 2>&1 | tee "$logs/restore.log"
+          python integration/buses-v88/apply_patches.py \
+            --prime "$RUNNER_TEMP/reverse-v87/Fuentes/Prime" \
+            --output "$RUNNER_TEMP/reverse-v88" 2>&1 | tee "$logs/apply-patches.log"
+          cp integration/buses-v88/manifest.json "$logs/patch-manifest.json"
+          cp "$RUNNER_TEMP/reverse-v88/receipt.json" "$logs/application-receipt.json"
+          uname -a > "$logs/host.txt"
+          lscpu >> "$logs/host.txt"
+          g++ --version > "$logs/compiler.txt"
+          cmake --version >> "$logs/compiler.txt"
+          python - "$RUNNER_TEMP/reverse-v87/Fuentes/Prime" "$RUNNER_TEMP/reverse-v88/Prime" "$logs/sources.json" <<'PY'
+          import json, os, pathlib, subprocess, sys
+          def git(path, *args):
+              return subprocess.check_output(['git', '-C', str(path), *args], text=True).strip()
+          sources = {}
+          for label, root in zip(('baseline', 'candidate'), map(pathlib.Path, sys.argv[1:3])):
+              for name in ('.', 'deps/mundo-X', 'deps/Virtual-qSSD-', 'deps/GPU-VIRTUAL', 'deps/REVERSE-PC'):
+                  path = root / name
+                  dirty = git(path, 'status', '--porcelain', '--untracked-files=all')
+                  assert not dirty, (label, name, dirty)
+                  sources[label + '/' + name] = {'commit': git(path, 'rev-parse', 'HEAD'),
+                                                 'tree': git(path, 'rev-parse', 'HEAD^{tree}')}
+          pathlib.Path(sys.argv[3]).write_text(json.dumps({'carrier_commit': os.environ['GITHUB_SHA'],
+              'sources': sources, 'architecture': 'x86_64'}, indent=2) + '\n')
+          PY
+      - name: Build the five GLES and motherboard integration regressions
+        run: |
+          set -euo pipefail
+          prime="$RUNNER_TEMP/reverse-v88/Prime"
+          build="$RUNNER_TEMP/buses-v88-x64-build"
+          logs="$RUNNER_TEMP/buses-v88-x64-logs"
+          cmake -S "$prime" -B "$build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG' \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON -DREVERSE_WINDOWS_GLES_GUEST=ON \
+            -DREVERSE_WINDOWS_RAM_BUS_BITS=256 -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=ON \
+            -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 \
+            -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 \
+            2>&1 | tee "$logs/configure.log"
+          python - "$build/compile_commands.json" <<'PY'
+          import json, sys
+          commands = json.load(open(sys.argv[1]))
+          selected = [row['command'] for row in commands if row['file'].endswith('/tests/prime_gpu_guest_test.cpp')]
+          assert len(selected) == 1 and '-DREVERSE_WINDOWS_GLES_GUEST=1' in selected[0], selected
+          PY
+          cmake --build "$build" --parallel 2 --target \
+            reverse_windows_diagnostic_session_snapshot_test reverse_windows_prime_gpu_guest_test \
+            reverse_windows_prime_gpu_display_test reverse_windows_bus_board_integration_test \
+            reverse_windows_qram_qssd_seed_dma_test 2>&1 | tee "$logs/build.log"
+      - name: Run exactly five integration tests with no skips
+        run: |
+          set -euo pipefail
+          prime="$RUNNER_TEMP/reverse-v88/Prime"
+          build="$RUNNER_TEMP/buses-v88-x64-build"
+          logs="$RUNNER_TEMP/buses-v88-x64-logs"
+          pattern='^reverse_windows_(diagnostic_session_snapshot|prime_gpu_guest|prime_gpu_display|bus_board_integration|qram_qssd_seed_dma)$'
+          ctest --test-dir "$build" --show-only=json-v1 -R "$pattern" > "$logs/test-selection.json"
+          ctest --test-dir "$build" --no-tests=error --output-on-failure \
+            --output-junit "$logs/tests.xml" -R "$pattern" 2>&1 | tee "$logs/ctest.log"
+          python - "$logs/tests.xml" "$logs/test-selection.json" <<'PY'
+          import json, sys, xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).getroot().findall('.//testcase')
+          expected = [test['name'] for test in json.load(open(sys.argv[2]))['tests']]
+          assert len(expected) == len(set(expected)) == 5, expected
+          assert len(cases) == 5 and {c.get('name') for c in cases} == set(expected)
+          assert all(c.find(tag) is None for c in cases for tag in ('skipped', 'failure', 'error'))
+          print('X64_CTEST_PASS 5/5')
+          PY
+          test -z "$(git -C "$prime" status --porcelain --untracked-files=all)"
+          test -z "$(git -C "$prime/deps/mundo-X" status --porcelain --untracked-files=all)"
+      - name: Collect JSON reports and configuration without build products
+        if: always()
+        run: |
+          python - "$RUNNER_TEMP/buses-v88-x64-build" "$RUNNER_TEMP/buses-v88-x64-logs" <<'PY'
+          import pathlib, shutil, sys
+          build, logs = map(pathlib.Path, sys.argv[1:])
+          logs.mkdir(parents=True, exist_ok=True)
+          for name in ('CMakeCache.txt', 'compile_commands.json', 'Testing/Temporary/LastTest.log'):
+              path = build / name
+              if path.is_file():
+                  shutil.copy2(path, logs / path.name)
+          reports = build / 'diagnostic-session-snapshot-reports'
+          for path in reports.rglob('*.json'):
+              target = logs / 'diagnostic-reports' / path.relative_to(reports)
+              target.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(path, target)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Buses-v88-x64-integration-evidence
+          path: ${{ runner.temp }}/buses-v88-x64-logs/
+          if-no-files-found: warn
+          retention-days: 30

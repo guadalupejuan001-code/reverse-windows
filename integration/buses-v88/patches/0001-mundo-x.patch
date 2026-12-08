@@ -1,0 +1,1316 @@
+diff --git a/pc-android/native/ether_state_ram.hpp b/pc-android/native/ether_state_ram.hpp
+index b639baa626f6dabee417e892954732973c10e963..973507ac28e791c33095deba50cf11942687fd04 100644
+--- a/pc-android/native/ether_state_ram.hpp
++++ b/pc-android/native/ether_state_ram.hpp
+@@ -46,6 +46,7 @@ namespace cosmic_pc {
+ class EtherStateRam {
+  public:
+   static constexpr std::size_t kPageSize = SparseRam::kPageSize;
++  static constexpr std::size_t kReadSpanMaxBytes = kPageSize;
+   static constexpr std::size_t kPatternSize = SparseRam::kPatternSize;
+   static constexpr std::size_t kCompactStoreBytes = 64;
+   static constexpr std::size_t kPagesPerTable = SparseRam::kPagesPerTable;
+@@ -2023,11 +2024,32 @@ class EtherStateRam {
+     // partial first/last words need no rounded access or allocation.
+     const auto end = inside + count;
+     auto cursor = inside;
++    const auto base_span = [&](std::size_t first, std::size_t last) {
++      // A gap ends at a correction's word boundary. Handle partial edges
++      // once, then use fixed eight-byte stores for the interior, rather than
++      // rechecking alignment and issuing a variable-size memcpy per word.
++      if (const auto skip = first % kPatternSize) {
++        const auto part = std::min(last - first, kPatternSize - skip);
++        rule.read(first, destination + first - inside, part);
++        first += part;
++      }
++      while (last - first >= kPatternSize) {
++        const auto bits = rule.word(first / kPatternSize);
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++        std::memcpy(destination + first - inside, &bits, kPatternSize);
++#else
++        for (std::size_t byte = 0; byte < kPatternSize; ++byte)
++          destination[first - inside + byte] = static_cast<std::uint8_t>(bits >> (byte * 8));
++#endif
++        first += kPatternSize;
++      }
++      if (first != last) rule.read(first, destination + first - inside, last - first);
++    };
+     for (auto it = first_change; it != last_change; ++it) {
+       const auto begin = std::size_t(it->word()) * kPatternSize;
+       if (begin >= end) break;
+       if (cursor < begin) {
+-        rule.read(cursor, destination + cursor - inside, begin - cursor);
++        base_span(cursor, begin);
+         cursor = begin;
+       }
+       const auto next = std::min(begin + kPatternSize, end);
+@@ -2036,7 +2058,7 @@ class EtherStateRam {
+       cursor = next;
+       if (cursor == end) return;
+     }
+-    if (cursor < end) rule.read(cursor, destination + cursor - inside, end - cursor);
++    if (cursor < end) base_span(cursor, end);
+   }
+ #endif
+ 
+@@ -2086,12 +2108,12 @@ class EtherStateRam {
+       return;
+     }
+ #if MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS
+-    // Limit this experiment to generated short rules, where measurements show
+-    // gains from avoiding repeated words. Keep uniform and long runs unchanged.
+-    // This 256-byte bound is independent of the 256-bit transport width.
+-    // The option is off by default: enabling it also changes compiler inlining
+-    // decisions in adjacent read paths, which still requires target profiling.
+-    if (rule.generated() && count <= 256) {
++    // Page-bounded generated reads visit each correction once and emit each
++    // requested word once, rather than generating a page and then regenerating
++    // its changed words. The caller already splits at page boundaries. This
++    // byte bound is independent of the selectable transport width. Keep the
++    // existing uniform-rule and fixed aligned 32-byte paths unchanged.
++    if (rule.generated() && count <= kReadSpanMaxBytes) {
+       copy_rule_spans(rule, first_change, page->changes.end(), inside, destination, count);
+       return;
+     }
+diff --git a/pc-android/native/ram_bus.hpp b/pc-android/native/ram_bus.hpp
+index 5d2a5a88d621d265836ea96dc191deb6cf44ff2b..b8a70daadd1952b4cba941cb7a5fefb21049bec2 100644
+--- a/pc-android/native/ram_bus.hpp
++++ b/pc-android/native/ram_bus.hpp
+@@ -17,14 +17,15 @@ namespace cosmic_pc::ram_bus {
+ // A build-time transport choice, not an x86 instruction/atomicity guarantee.
+ // All translation units in one executable must select the same width.
+ static_assert(MUNDO_X_RAM_BUS_BITS == 64 || MUNDO_X_RAM_BUS_BITS == 128 ||
+-              MUNDO_X_RAM_BUS_BITS == 256, "RAM bus supports 64, 128 or 256 bits");
++              MUNDO_X_RAM_BUS_BITS == 256 || MUNDO_X_RAM_BUS_BITS == 512,
++              "RAM bus supports 64, 128, 256 or 512 bits");
+ inline constexpr std::size_t kBeatBytes = MUNDO_X_RAM_BUS_BITS / 8;
+ inline constexpr std::size_t kInlineBurstBytes = 128;
+ 
+ namespace detail {
+ template <std::size_t Bytes>
+ struct BeatType {
+-  static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32);
++  static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32 || Bytes == 64);
+   using type = std::array<std::uint64_t, Bytes / sizeof(std::uint64_t)>;
+ };
+ 
+@@ -32,6 +33,7 @@ struct BeatType {
+ template <> struct BeatType<8> { using type = uint8x8_t; };
+ template <> struct BeatType<16> { using type = uint8x16_t; };
+ template <> struct BeatType<32> { using type = uint8x16x2_t; };
++template <> struct BeatType<64> { using type = uint8x16x4_t; };
+ #endif
+ 
+ template <std::size_t Bytes>
+@@ -42,7 +44,8 @@ inline Beat<Bytes> load(const std::uint8_t* source) noexcept {
+ #if defined(__aarch64__) && defined(__ARM_NEON)
+   if constexpr (Bytes == 8) return vld1_u8(source);
+   else if constexpr (Bytes == 16) return vld1q_u8(source);
+-  else return vld1q_u8_x2(source);
++  else if constexpr (Bytes == 32) return vld1q_u8_x2(source);
++  else return vld1q_u8_x4(source);
+ #else
+   Beat<Bytes> beat;
+   std::memcpy(beat.data(), source, Bytes);
+@@ -55,7 +58,8 @@ inline void store(std::uint8_t* destination, const Beat<Bytes>& beat) noexcept {
+ #if defined(__aarch64__) && defined(__ARM_NEON)
+   if constexpr (Bytes == 8) vst1_u8(destination, beat);
+   else if constexpr (Bytes == 16) vst1q_u8(destination, beat);
+-  else vst1q_u8_x2(destination, beat);
++  else if constexpr (Bytes == 32) vst1q_u8_x2(destination, beat);
++  else vst1q_u8_x4(destination, beat);
+ #else
+   std::memcpy(destination, beat.data(), Bytes);
+ #endif
+@@ -66,7 +70,10 @@ inline Beat<Bytes> apply_basis(Beat<Bytes> data, const Beat<Bytes>& basis) noexc
+ #if defined(__aarch64__) && defined(__ARM_NEON)
+   if constexpr (Bytes == 8) return veor_u8(data, basis);
+   else if constexpr (Bytes == 16) return veorq_u8(data, basis);
+-  else return {{veorq_u8(data.val[0], basis.val[0]), veorq_u8(data.val[1], basis.val[1])}};
++  else if constexpr (Bytes == 32)
++    return {{veorq_u8(data.val[0], basis.val[0]), veorq_u8(data.val[1], basis.val[1])}};
++  else return {{veorq_u8(data.val[0], basis.val[0]), veorq_u8(data.val[1], basis.val[1]),
++                veorq_u8(data.val[2], basis.val[2]), veorq_u8(data.val[3], basis.val[3])}};
+ #else
+   for (std::size_t lane = 0; lane < data.size(); ++lane) data[lane] ^= basis[lane];
+   return data;
+@@ -77,14 +84,18 @@ inline Beat<Bytes> apply_basis(Beat<Bytes> data, const Beat<Bytes>& basis) noexc
+ // loop. Snapshot all beats before storing, including for overlapping buffers.
+ template <std::size_t Bytes>
+ inline void transfer32(std::uint8_t* destination, const std::uint8_t* source) noexcept {
+-  const auto a = load<Bytes>(source);
+-  if constexpr (Bytes == 32) {
+-    store<Bytes>(destination, a);
++  if constexpr (Bytes >= 32) {
++    // A 512-bit transport must not widen a 32-byte guest operand. In
++    // particular its last byte may be immediately before an unmapped page.
++    const auto a = load<32>(source);
++    store<32>(destination, a);
+   } else if constexpr (Bytes == 16) {
++    const auto a = load<Bytes>(source);
+     const auto b = load<Bytes>(source + Bytes);
+     store<Bytes>(destination, a);
+     store<Bytes>(destination + Bytes, b);
+   } else {
++    const auto a = load<Bytes>(source);
+     const auto b = load<Bytes>(source + Bytes);
+     const auto c = load<Bytes>(source + 2 * Bytes);
+     const auto d = load<Bytes>(source + 3 * Bytes);
+@@ -111,7 +122,7 @@ static_assert(sizeof(Beat) == kBeatBytes);
+ template <std::size_t Bytes>
+ inline void transfer_width(std::uint8_t* destination, const std::uint8_t* source,
+                            std::size_t count) noexcept {
+-  static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32);
++  static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32 || Bytes == 64);
+   if (!count || destination == source) return;
+   if (count == 32) {
+     detail::transfer32<Bytes>(destination, source);
+@@ -146,7 +157,7 @@ inline void transfer_width(std::uint8_t* destination, const std::uint8_t* source
+ template <std::size_t Bytes>
+ inline void transfer_with_basis_width(std::uint8_t* destination, const std::uint8_t* source,
+                                      const std::uint8_t* basis, std::size_t count) noexcept {
+-  static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32);
++  static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32 || Bytes == 64);
+   while (count >= Bytes) {
+     detail::store<Bytes>(destination,
+         detail::apply_basis<Bytes>(detail::load<Bytes>(source), detail::load<Bytes>(basis)));
+diff --git a/pc-android/native/tests/ether_seeded_read_bench.cpp b/pc-android/native/tests/ether_seeded_read_bench.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4263417aa9bd0c68fe8cb13a2ef1eac19739abde
+--- /dev/null
++++ b/pc-android/native/tests/ether_seeded_read_bench.cpp
+@@ -0,0 +1,304 @@
++// Canonical fixture derived from the Prime v87 RAM experiments; extended for v88.
++// Variable-size reads through the actual MemoryFabric and EtherStateRam.
++// The byte oracle below independently evaluates the documented coordinate
++// projection; it does not call the implementation's copy_rule/rule.read.
++#include "memory_fabric.hpp"
++
++#ifndef MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS
++#define MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS 0
++#endif
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iomanip>
++#include <iostream>
++#include <numeric>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++#if defined(__unix__) || defined(__APPLE__)
++#include <sys/resource.h>
++#include <unistd.h>
++#endif
++
++namespace {
++using Fabric = cosmic_pc::MemoryFabric;
++using Clock = std::chrono::steady_clock;
++constexpr std::uint64_t kLogicalBytes = 64ULL << 30;
++constexpr std::uint64_t kBudgetBytes = 4ULL << 20;
++constexpr std::uint64_t kBase = (1ULL << 32) + 8192;
++constexpr std::uint64_t kSeed = 0x73412956bcd8a7f3ULL;
++constexpr std::size_t kPage = Fabric::kPageSize;
++constexpr std::size_t kMaxRead = 4096;
++using Buffer = std::array<std::uint8_t, kMaxRead>;
++static_assert(Fabric::kUsesStateRam, "this benchmark requires real EtherStateRam");
++
++struct Options {
++  std::string fixture = "zero_packed8";
++  std::size_t bytes = 32, offset = 0, pages = 256, iterations = 200000, samples = 2048;
++};
++void require(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
++std::uint64_t ns(Clock::duration d) {
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
++}
++std::uint64_t avalanche(std::uint64_t value) {
++  value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
++  value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
++  return value ^ (value >> 31);
++}
++std::uint64_t seed_word(std::uint64_t absolute_word) {
++  return avalanche(kSeed + (absolute_word + 1) * 0x9e3779b97f4a7c15ULL);
++}
++void store_le64(std::uint8_t* out, std::uint64_t value) {
++  for (unsigned i = 0; i < 8; ++i) out[i] = std::uint8_t(value >> (8 * i));
++}
++std::uint64_t load_le64(const std::uint8_t* in) {
++  std::uint64_t value = 0;
++  for (unsigned i = 0; i < 8; ++i) value |= std::uint64_t(in[i]) << (8 * i);
++  return value;
++}
++std::uint64_t sample_bytes(const std::uint8_t* data, std::size_t bytes) {
++  return std::uint64_t(data[0]) | (std::uint64_t(data[bytes / 2]) << 8) |
++         (std::uint64_t(data[bytes - 1]) << 16);
++}
++void consume(const Buffer& bytes) {
++#if defined(__GNUC__) || defined(__clang__)
++  asm volatile("" : : "m"(bytes) : "memory");
++#else
++  std::atomic_signal_fence(std::memory_order_seq_cst);
++#endif
++}
++std::uint64_t rss() {
++#if defined(__linux__)
++  std::ifstream input("/proc/self/statm");
++  std::uint64_t total = 0, resident = 0;
++  if (input >> total >> resident) return resident * std::uint64_t(sysconf(_SC_PAGESIZE));
++#endif
++  return 0;
++}
++std::uint64_t peak_rss() {
++#if defined(__unix__) || defined(__APPLE__)
++  rusage usage{};
++  if (getrusage(RUSAGE_SELF, &usage) == 0) {
++#if defined(__APPLE__)
++    return std::uint64_t(usage.ru_maxrss);
++#else
++    return std::uint64_t(usage.ru_maxrss) * 1024;
++#endif
++  }
++#endif
++  return 0;
++}
++std::string hex(std::uint64_t value) {
++  std::ostringstream text;
++  text << "0x" << std::hex << std::setw(16) << std::setfill('0') << value;
++  return text.str();
++}
++std::uint64_t percentile(std::vector<std::uint64_t> values, unsigned p) {
++  const auto index = (values.size() - 1) * p / 100;
++  std::nth_element(values.begin(), values.begin() + index, values.end());
++  return values[index];
++}
++std::uint64_t clock_pair_cost() {
++  std::vector<std::uint64_t> values;
++  values.reserve(2048);
++  for (unsigned i = 0; i < 2048; ++i) {
++    const auto start = Clock::now();
++    values.push_back(ns(Clock::now() - start));
++  }
++  return percentile(std::move(values), 50);
++}
++
++struct Fixture {
++  Fabric ram{kLogicalBytes, kBudgetBytes};
++  std::vector<std::uint8_t> reference;
++  bool seeded, dense;
++  unsigned patches;
++  explicit Fixture(const Options& opt)
++      : reference((opt.pages + 1) * kPage, 0),
++        seeded(opt.fixture.rfind("seeded_", 0) == 0), dense(opt.fixture == "dense"),
++        patches(opt.fixture.find("spread128") != std::string::npos ? 128 :
++                opt.fixture.find("spread64") != std::string::npos ? 64 :
++                opt.fixture.find("packed8") != std::string::npos ? 8 :
++                opt.fixture.find("spread16") != std::string::npos ? 16 : 0) {
++    if (seeded) ram.configure_seeded_field(kSeed, 0, true);
++    else ram.configure_qram_packed();
++    for (std::size_t word = 0; word < reference.size() / 8; ++word) {
++      const auto absolute = kBase / 8 + word;
++      const auto value = seeded ? seed_word(absolute) :
++          dense ? avalanche((absolute + 17) ^ kSeed) : 0;
++      store_le64(reference.data() + word * 8, value);
++    }
++    if (dense) {
++      const auto pins = ram.pin_writes();
++      ram.prepare_write(kBase, reference.size());
++      ram.write_block(kBase, reference.data(), reference.size());
++    } else if (patches) {
++      for (std::size_t page = 0; page <= opt.pages; ++page) {
++        for (unsigned patch = 0; patch < patches; ++patch) {
++          const auto word = patches == 8 ? patch : patch * (512 / patches);
++          const auto at = page * kPage + word * 8;
++          const auto delta = avalanche(kSeed ^ (page * 128 + patch + 1)) | 1ULL;
++          const auto changed = load_le64(reference.data() + at) ^ delta;
++          store_le64(reference.data() + at, changed);
++          ram.write_block(kBase + at, reference.data() + at, 8);
++        }
++      }
++    }
++    if (!dense) require(ram.allocated_pages() == 0, "compact fixture became dense");
++    if (seeded) require(ram.field_zero_prefix_bytes() == 0, "seeded fixture lost its generated background");
++  }
++};
++
++Options parse(int argc, char** argv) {
++  Options opt;
++  for (int i = 1; i < argc; ++i) {
++    const std::string key = argv[i];
++    if (key == "--help") {
++      std::cout << "ram_reads_bench --fixture NAME --bytes N --offset N [--pages 256]\n"
++        "  [--iterations 200000] [--latency-samples 2048]\n"
++        "Fixtures: dense, zero_plain, seeded_plain, zero_packed8, seeded_packed8, zero_spread16, seeded_spread16, seeded_spread64, seeded_spread128.\n"
++        "One JSON row per process. Generated fields use zero_prefix=0 and a real coefficient basis.\n";
++      std::exit(0);
++    }
++    if (i + 1 == argc) throw std::invalid_argument("missing option value");
++    const std::string value = argv[++i];
++    if (key == "--fixture") opt.fixture = value;
++    else if (key == "--bytes") opt.bytes = std::stoull(value);
++    else if (key == "--offset") opt.offset = std::stoull(value);
++    else if (key == "--pages") opt.pages = std::stoull(value);
++    else if (key == "--iterations") opt.iterations = std::stoull(value);
++    else if (key == "--latency-samples") opt.samples = std::stoull(value);
++    else throw std::invalid_argument("unknown argument: " + key);
++  }
++  const std::vector<std::string> names{"dense", "zero_plain", "seeded_plain", "zero_packed8",
++    "seeded_packed8", "zero_spread16", "seeded_spread16", "seeded_spread64", "seeded_spread128"};
++  require(std::find(names.begin(), names.end(), opt.fixture) != names.end(), "unknown fixture");
++  require(opt.bytes > 0 && opt.bytes <= kMaxRead && opt.offset < kPage, "invalid request range");
++  require(opt.pages >= 2 && opt.pages <= 512 && (opt.pages & (opt.pages - 1)) == 0, "pages must be a power of two in 2..512");
++  require(opt.iterations > 0 && opt.iterations <= 100000000 && opt.samples > 0 && opt.samples <= 65536,
++          "invalid iteration/sample count");
++  return opt;
++}
++
++void run(const Options& opt) {
++  const auto rss_before_fixture = rss();
++  Fixture f(opt);
++  alignas(64) Buffer output{};
++  const auto page_mask = opt.pages - 1;
++  // Verify every byte in every possible source range before taking timings.
++  // The benchmark checksum samples bytes only; this complete oracle prevents
++  // a broken middle/tail implementation from passing as a faster algorithm.
++  for (std::size_t page = 0; page < opt.pages; ++page) {
++    const auto at = page * kPage + opt.offset;
++    std::array<std::uint8_t, kMaxRead + 2> guarded;
++    guarded.fill(0xa5);
++    f.ram.read_block(kBase + at, guarded.data() + 1, opt.bytes);
++    require(std::memcmp(guarded.data() + 1, f.reference.data() + at, opt.bytes) == 0,
++            "full scalar oracle mismatch before timing");
++    require(guarded[0] == 0xa5 && guarded[opt.bytes + 1] == 0xa5, "read overran destination");
++  }
++  std::uint64_t expected_throughput_checksum = 0;
++  for (std::size_t i = 0; i < opt.iterations; ++i) {
++    const auto at = ((i * 73 + 7) & page_mask) * kPage + opt.offset;
++    expected_throughput_checksum += sample_bytes(f.reference.data() + at, opt.bytes);
++  }
++  for (std::size_t i = 0; i < std::min<std::size_t>(4096, opt.iterations); ++i) {
++    const auto at = ((i * 73 + 7) & page_mask) * kPage + opt.offset;
++    f.ram.read_block(kBase + at, output.data(), opt.bytes);
++    consume(output);
++  }
++  std::vector<std::uint64_t> latencies;
++  latencies.reserve(opt.samples);
++  const auto timer_cost = clock_pair_cost();
++  const auto before = f.ram.metrics();
++  const auto rss_before_measurements = rss();
++  std::uint64_t checksum = 0;
++  const auto start = Clock::now();
++  for (std::size_t i = 0; i < opt.iterations; ++i) {
++    const auto at = ((i * 73 + 7) & page_mask) * kPage + opt.offset;
++    f.ram.read_block(kBase + at, output.data(), opt.bytes);
++    consume(output);
++    checksum += sample_bytes(output.data(), opt.bytes);
++  }
++  const auto elapsed = ns(Clock::now() - start);
++  require(checksum == expected_throughput_checksum, "throughput checksum mismatch");
++  // Individually timestamped dependent reads: the previous result helps choose
++  // the next page. Raw latency includes both clock reads; no timer subtraction.
++  std::uint64_t page_state = 7, latency_checksum = 0;
++  for (std::size_t i = 0; i < opt.samples; ++i) {
++    const auto at = (page_state & page_mask) * kPage + opt.offset;
++    const auto read_start = Clock::now();
++    f.ram.read_block(kBase + at, output.data(), opt.bytes);
++    consume(output);
++    latencies.push_back(ns(Clock::now() - read_start));
++    const auto value = sample_bytes(output.data(), opt.bytes);
++    latency_checksum += value;
++    page_state = page_state * 1664525ULL + 1013904223ULL + value;
++  }
++  std::uint64_t expected_latency_checksum = 0, expected_page_state = 7;
++  for (std::size_t i = 0; i < opt.samples; ++i) {
++    const auto at = (expected_page_state & page_mask) * kPage + opt.offset;
++    const auto value = sample_bytes(f.reference.data() + at, opt.bytes);
++    expected_latency_checksum += value;
++    expected_page_state = expected_page_state * 1664525ULL + 1013904223ULL + value;
++  }
++  require(latency_checksum == expected_latency_checksum && page_state == expected_page_state,
++          "dependent latency checksum mismatch");
++  const auto after = f.ram.metrics();
++  require(after.logical_bytes == kLogicalBytes && !f.ram.has_page_backing() &&
++          after.backing_reads == 0 && after.backing_writes == 0 && after.spilled_pages == 0,
++          "64 GiB/no-spill contract changed");
++  require(before.allocated_bytes == after.allocated_bytes && before.metadata_bytes == after.metadata_bytes &&
++          before.allocated_pages == after.allocated_pages && before.pattern_pages == after.pattern_pages,
++          "read-only workload changed the RAM representation");
++  if (!f.dense) require(after.allocated_pages == 0, "reads materialized compact pages");
++  const auto transferred = std::uint64_t(opt.iterations) * opt.bytes;
++  const auto mean_latency = double(std::accumulate(latencies.begin(), latencies.end(), std::uint64_t{0})) / opt.samples;
++  std::cout << std::setprecision(12)
++    << "{\"schema\":\"reverse-ram-reads-bench-v1\",\"fixture\":\"" << opt.fixture
++    << "\",\"request_bytes\":" << opt.bytes << ",\"source_offset\":" << opt.offset
++    << ",\"transport_bits\":" << Fabric::kRamBusBits << ",\"logical_bytes\":" << after.logical_bytes
++    << ",\"experimental_read_spans\":" << (MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS ? "true" : "false")
++    << ",\"active_pages\":" << opt.pages << ",\"fixture_pages\":" << opt.pages + 1
++    << ",\"patch_words_per_page\":" << f.patches
++    << ",\"generated_background\":" << (f.seeded ? "true" : "false")
++    << ",\"seeded_zero_prefix_bytes\":" << (f.seeded ? f.ram.field_zero_prefix_bytes() : 0)
++    << ",\"iterations\":" << opt.iterations << ",\"transferred_bytes\":" << transferred
++    << ",\"elapsed_ns\":" << elapsed << ",\"ns_per_operation\":" << double(elapsed) / opt.iterations
++    << ",\"effective_MiB_per_second\":" << double(transferred) * 1e9 / double(elapsed) / (1024.0 * 1024.0)
++    << ",\"latency_samples\":" << opt.samples << ",\"latency_mean_ns\":" << mean_latency
++    << ",\"latency_p50_ns\":" << percentile(latencies, 50)
++    << ",\"latency_p95_ns\":" << percentile(latencies, 95)
++    << ",\"latency_p99_ns\":" << percentile(latencies, 99)
++    << ",\"clock_pair_p50_ns\":" << timer_cost
++    << ",\"throughput_instrumentation\":\"batched-clock;sparse-checksum;compiler-consume-full-buffer\""
++    << ",\"latency_instrumentation\":\"individual-clock-pairs;dependent-address;raw-no-subtraction\""
++    << ",\"payload_before_bytes\":" << before.allocated_bytes << ",\"payload_after_bytes\":" << after.allocated_bytes
++    << ",\"metadata_before_bytes\":" << before.metadata_bytes << ",\"metadata_after_bytes\":" << after.metadata_bytes
++    << ",\"dense_pages\":" << after.allocated_pages << ",\"rule_pages\":" << after.pattern_pages
++    << ",\"rule_delta_pages\":" << after.pattern_delta_pages << ",\"oracle_bytes\":" << f.reference.size()
++    << ",\"rss_before_fixture_bytes\":" << rss_before_fixture
++    << ",\"rss_before_measurements_bytes\":" << rss_before_measurements
++    << ",\"rss_after_measurements_bytes\":" << rss() << ",\"process_peak_rss_bytes\":" << peak_rss()
++    << ",\"rss_scope\":\"whole-process-including-oracle-and-latency-vector\""
++    << ",\"has_page_backing\":false,\"spilled_pages\":" << after.spilled_pages
++    << ",\"backing_reads\":" << after.backing_reads << ",\"backing_writes\":" << after.backing_writes
++    << ",\"workload_seed\":\"" << hex(kSeed) << "\",\"checksum\":\"" << hex(checksum)
++    << "\",\"latency_checksum\":\"" << hex(latency_checksum) << "\",\"verified\":true}\n";
++}
++}  // namespace
++int main(int argc, char** argv) {
++  try { run(parse(argc, argv)); return 0; }
++  catch (const std::exception& error) {
++    std::cerr << "RAM_READS_BENCH_FAILED: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/pc-android/native/tests/ether_seeded_read_span_test.cpp b/pc-android/native/tests/ether_seeded_read_span_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..95ce3e0072c2f3b03b74386ffcde9a6957c4522c
+--- /dev/null
++++ b/pc-android/native/tests/ether_seeded_read_span_test.cpp
+@@ -0,0 +1,320 @@
++// Canonical fixture derived from the Prime v87 RAM experiments; extended for v88.
++// Variable-sized compact QRAM reads. The oracle is captured through scalar
++// authority reads before patch writes, then changed byte by byte independently.
++// No read is allowed to allocate payload/metadata, spill, or widen its output.
++#include "memory_fabric.hpp"
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <limits>
++#include <new>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#if defined(__unix__) || defined(__APPLE__)
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
++
++namespace allocation_probe {
++thread_local bool enabled = false;
++thread_local std::uint64_t calls = 0;
++}
++// Counting ordinary C++ allocations detects temporary vectors introduced into
++// the read path as well as retained state. RAM metrics cover retained payload
++// and metadata independently. Aligned allocation is not counted by this probe.
++void* operator new(std::size_t bytes) {
++  if (allocation_probe::enabled) ++allocation_probe::calls;
++  if (auto* value = std::malloc(bytes ? bytes : 1)) return value;
++  throw std::bad_alloc();
++}
++void* operator new[](std::size_t bytes) { return ::operator new(bytes); }
++void operator delete(void* value) noexcept { std::free(value); }
++void operator delete[](void* value) noexcept { std::free(value); }
++void operator delete(void* value, std::size_t) noexcept { std::free(value); }
++void operator delete[](void* value, std::size_t) noexcept { std::free(value); }
++
++namespace {
++using Fabric = cosmic_pc::MemoryFabric;
++constexpr std::uint64_t kLogical = 64ULL << 30;
++#if defined(MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS) && MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS
++constexpr bool kExperimentalReadSpans = true;
++#else
++constexpr bool kExperimentalReadSpans = false;
++#endif
++constexpr std::size_t kPage = Fabric::kPageSize;
++constexpr std::size_t kExtent = 6 * kPage;
++constexpr std::array<std::size_t, 41> kSizes{{
++    0,1,2,3,4,7,8,9,15,16,17,23,24,25,31,32,33,63,64,65,
++    127,128,129,255,256,257,511,512,513,1023,1024,1025,2047,2048,2049,4095,4096,4097,8191,8192,8193}};
++std::uint64_t checks = 0, read_calls = 0, allocation_checks = 0;
++
++void need(bool value, const char* reason) {
++  ++checks;
++  if (!value) throw std::runtime_error(reason);
++}
++template<class Function> void rejects(Function&& fn, const char* reason) {
++  bool failed = false;
++  try { fn(); } catch (const std::exception&) { failed = true; }
++  need(failed, reason);
++}
++template<class Function> void without_new(Function&& fn) {
++  const auto before = allocation_probe::calls;
++  allocation_probe::enabled = true;
++  try { fn(); }
++  catch (...) { allocation_probe::enabled = false; throw; }
++  allocation_probe::enabled = false;
++  ++allocation_checks;
++  need(allocation_probe::calls == before, "ordinary C++ allocation occurred during a compact read");
++}
++
++struct Usage {
++  std::uint64_t payload, metadata, revision, budget;
++  std::size_t dense_pages, rule_pages;
++  explicit Usage(const Fabric& ram)
++      : payload(ram.allocated_bytes()), metadata(ram.metadata_bytes()),
++        revision(ram.quantum_revision()), budget(ram.budget_bytes()),
++        dense_pages(ram.allocated_pages()), rule_pages(ram.pattern_pages()) {}
++  void unchanged(const Fabric& ram) const {
++    need(payload == ram.allocated_bytes() && metadata == ram.metadata_bytes() &&
++             revision == ram.quantum_revision() && budget == ram.budget_bytes() &&
++             dense_pages == ram.allocated_pages() && rule_pages == ram.pattern_pages(),
++         "a read changed retained RAM state or allocation accounting");
++  }
++};
++void no_spill(const Fabric& ram) {
++  const auto m = ram.metrics();
++  need(ram.size() == kLogical && m.logical_bytes == kLogical, "64 GiB logical capacity changed");
++  need(!ram.has_page_backing() && !m.spilled_pages && !m.backing_bytes &&
++           !m.backing_reads && !m.backing_writes && !m.backing_cache_bytes,
++       "a compact read sent pages to backing storage");
++}
++
++struct Fixture {
++  Fabric ram{kLogical, 1ULL << 20};
++  const std::uint64_t base;
++  std::vector<std::uint8_t> oracle = std::vector<std::uint8_t>(kExtent);
++  Fixture(bool seeded, bool high, unsigned pattern)
++      : base(high ? kLogical - kExtent : 0) {
++    if (seeded) ram.configure_seeded_field(0xa17e925664ULL, 0, true);
++    else ram.configure_qram_packed();
++    // The scalar path does not use copy_rule, which is the function under test.
++    for (std::size_t i = 0; i < oracle.size(); ++i) oracle[i] = ram.read_byte(base + i);
++    if (pattern) {
++      constexpr std::array<unsigned, 24> sparse_words{{
++          0,1,2,3,7,8,15,16,31,32,63,64,127,128,255,256,383,384,503,504,507,508,510,511}};
++      for (std::size_t page = 0; page < 6; ++page) {
++        const auto count = pattern == 4 ? 128U : pattern == 3 ? 32U : static_cast<unsigned>(sparse_words.size());
++        for (unsigned index = 0; index < count; ++index) {
++          const auto word = pattern == 4 ? index * 4 : pattern == 3 ? index : sparse_words[index];
++          const auto offset = page * kPage + word * 8;
++          const auto first = pattern == 1 ? (index + page) % 8 : 0;
++          const auto bytes = pattern == 1 ? 1U : 8U;
++          for (unsigned i = 0; i < bytes; ++i)
++            oracle[offset + first + i] ^= static_cast<std::uint8_t>(0x81 + index + i + page);
++          ram.write_block(base + offset + first, oracle.data() + offset + first, bytes);
++        }
++      }
++    }
++    need(ram.allocated_pages() == 0, "read fixture accidentally materialized a dense page");
++    need(ram.allocated_bytes() < 6 * kPage, "sparse rule fixture lost its compact representation");
++    no_spill(ram);
++  }
++  void read(std::size_t offset, std::size_t count, unsigned alignment) {
++    need(offset <= oracle.size() && count <= oracle.size() - offset, "invalid oracle range");
++    constexpr std::size_t guard = 24;
++    const auto output_start = guard + alignment;
++    std::vector<std::uint8_t> output(output_start + count + guard, 0xc7);
++    auto* destination = output.data() + output_start;
++    const Usage before(ram);
++    without_new([&] { ram.read_block(base + offset, destination, count); });
++    ++read_calls;
++    need(std::equal(destination, destination + count, oracle.data() + offset),
++         "variable read differs from the independent byte oracle");
++    need(std::all_of(output.begin(), output.begin() + output_start, [](auto b) { return b == 0xc7; }) &&
++             std::all_of(output.begin() + output_start + count, output.end(), [](auto b) { return b == 0xc7; }),
++         "variable read wrote outside its requested byte interval");
++    before.unchanged(ram);
++    std::fill(output.begin(), output.end(), 0xd5);
++    bool present = false;
++    without_new([&] { present = ram.try_read_present_ram_block(base + offset, destination,
++                                                             static_cast<unsigned>(count)); });
++    ++read_calls;
++    const bool expected_present = count != 0 && count <= kPage - (base + offset) % kPage;
++    need(present == expected_present, "present-read eligibility disagrees with the page boundary");
++    if (present) {
++      need(std::equal(destination, destination + count, oracle.data() + offset),
++           "present-read shortcut differs from the independent byte oracle");
++      need(std::all_of(output.begin(), output.begin() + output_start, [](auto b) { return b == 0xd5; }) &&
++               std::all_of(output.begin() + output_start + count, output.end(), [](auto b) { return b == 0xd5; }),
++           "present-read shortcut wrote outside the requested byte interval");
++    } else need(std::all_of(output.begin(), output.end(), [](auto b) { return b == 0xd5; }),
++                "rejected present-read exposed partial output");
++    before.unchanged(ram);
++  }
++};
++
++void variable_matrix() {
++  for (const bool seeded : {false, true}) {
++    for (const bool high : {false, true}) {
++      for (unsigned pattern = 0; pattern < (seeded ? 5U : 4U); ++pattern) {
++        Fixture fixture(seeded, high, pattern);
++        for (const auto count : kSizes) {
++          for (unsigned alignment = 0; alignment < 8; ++alignment) {
++            const std::array<std::size_t, 5> positions{{
++                alignment, kPage - 64 + alignment, kPage - 8 + alignment,
++                2 * kPage + alignment, kExtent - count - alignment}};
++            for (const auto offset : positions) fixture.read(offset, count, alignment);
++          }
++        }
++        no_spill(fixture.ram);
++      }
++    }
++  }
++}
++
++void compact_patch_ranges() {
++  // Patches immediately before and after a requested range must not leak into
++  // it. Partial word stores also leave unchanged bytes within their own word.
++  for (const bool seeded : {false, true}) {
++    for (unsigned alignment = 0; alignment < 8; ++alignment) {
++      for (const auto count : {1U,2U,3U,7U,8U,9U,15U,16U,17U,31U,32U,33U,63U,64U,65U,127U,128U,129U,255U,256U,257U,
++                              511U,512U,1023U,1024U,2047U,2048U,4095U,4096U}) {
++        Fixture fixture(seeded, false, 0);
++        const auto first = 2 * kPage + 64 + alignment;
++        const auto end = first + count;
++        for (const auto position : {first - 1, first, first + count / 2, end - 1, end}) {
++          fixture.oracle[position] ^= 0x5b;
++          fixture.ram.write_byte(position, fixture.oracle[position]);
++        }
++        need(fixture.ram.allocated_pages() == 0, "targeted patch fixture became dense");
++        fixture.read(first, count, alignment);
++        fixture.read(first - 1, count + 2, 7 - alignment);
++        // Removing the patches must reconstruct the original base again.
++        for (const auto position : {first - 1, first, first + count / 2, end - 1, end}) {
++          fixture.oracle[position] ^= 0x5b;
++          fixture.ram.write_byte(position, fixture.oracle[position]);
++        }
++        fixture.read(first, count, alignment);
++      }
++    }
++  }
++}
++
++void repeating_rule_reads() {
++  // Non-generated rules have both a uniform-byte and a nonuniform eight-byte
++  // path. Keep this matrix small but cover tails, alignment and page splits.
++  for (const auto pattern : {UINT64_C(0x0123456789abcdef), UINT64_C(0x7b7b7b7b7b7b7b7b)}) {
++    Fixture fixture(false, false, 0);
++    for (std::size_t page = 0; page < 6; ++page) {
++      need(fixture.ram.try_fill_repeating_page(page * kPage, pattern), "repeating rule setup failed");
++      for (std::size_t byte = 0; byte < kPage; ++byte)
++        fixture.oracle[page * kPage + byte] = static_cast<std::uint8_t>(pattern >> ((byte % 8) * 8));
++    }
++    for (std::size_t page = 0; page < 6; ++page) {
++      for (const auto inside : {0U,7U,8U,15U,31U,32U,4095U}) {
++        const auto position = page * kPage + inside;
++        fixture.oracle[position] ^= 0x59;
++        fixture.ram.write_byte(position, fixture.oracle[position]);
++      }
++    }
++    need(fixture.ram.allocated_pages() == 0, "repeating rule fixture became dense");
++    for (const auto count : {0U,1U,3U,7U,8U,9U,17U,32U,33U,64U,65U,255U,257U,4095U,4096U,4097U}) {
++      for (unsigned alignment = 0; alignment < 8; ++alignment) {
++        fixture.read(2 * kPage + alignment, count, alignment);
++        fixture.read(kPage - 16 + alignment, count, 7 - alignment);
++      }
++    }
++    no_spill(fixture.ram);
++  }
++}
++
++void logical_boundaries() {
++  for (const bool seeded : {false, true}) {
++    Fixture fixture(seeded, true, 1);
++    for (const auto count : kSizes) fixture.read(kExtent - count, count, static_cast<unsigned>(count % 8));
++    fixture.ram.read_block(kLogical, nullptr, 0);
++    need(!fixture.ram.try_read_present_ram_block(kLogical, nullptr, 0), "empty present-read at logical end accepted");
++    std::array<std::uint8_t, 64> output{}; output.fill(0x69);
++    const Usage before(fixture.ram);
++    rejects([&] { fixture.ram.read_block(kLogical - 15, output.data(), 16); }, "logical-end overflow accepted");
++    need(std::all_of(output.begin(), output.end(), [](auto b) { return b == 0x69; }), "failed logical-end read exposed output");
++    rejects([&] { fixture.ram.read_block(UINT64_MAX - 7, output.data(), 16); }, "integer address overflow accepted");
++    rejects([&] { fixture.ram.read_block(kLogical + 1, nullptr, 0); }, "out-of-range zero-length read accepted");
++    rejects([&] { fixture.ram.read_block(0, nullptr, 1); }, "null nonempty destination accepted");
++    need(!fixture.ram.try_read_present_ram_block(kLogical - 15, output.data(), 16), "out-of-range present-read accepted");
++    need(!fixture.ram.try_read_present_ram_block(UINT64_MAX - 7, output.data(), 16), "overflowing present-read accepted");
++    need(std::all_of(output.begin(), output.end(), [](auto b) { return b == 0x69; }), "rejected present-read changed output");
++    before.unchanged(fixture.ram);
++    no_spill(fixture.ram);
++  }
++}
++
++void protected_output_pages() {
++#if defined(__unix__) || defined(__APPLE__)
++  const auto host_page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
++  const auto usable = ((kSizes.back() + host_page - 1) / host_page) * host_page;
++  void* allocation = ::mmap(nullptr, usable + 2 * host_page, PROT_NONE,
++                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  if (allocation == MAP_FAILED) throw std::runtime_error("protected-output mmap failed");
++  struct Cleanup {
++    void* pointer; std::size_t bytes;
++    ~Cleanup() { ::munmap(pointer, bytes); }
++  } cleanup{allocation, usable + 2 * host_page};
++  auto* start = static_cast<std::uint8_t*>(allocation) + host_page;
++  if (::mprotect(start, usable, PROT_READ | PROT_WRITE) != 0)
++    throw std::runtime_error("protected-output mprotect failed");
++  for (const bool seeded : {false, true}) {
++    Fixture fixture(seeded, true, 2);
++    for (const auto count : kSizes) {
++      for (unsigned alignment = 0; alignment < 8; ++alignment) {
++        const auto offset = kPage - 8 + alignment;
++        for (auto* destination : {start, start + usable - count}) {
++          std::fill_n(start, usable, 0xe3);
++          const Usage before(fixture.ram);
++          without_new([&] { fixture.ram.read_block(fixture.base + offset, destination, count); });
++          ++read_calls;
++          need(std::equal(destination, destination + count, fixture.oracle.data() + offset),
++               "read adjacent to protected output page changed bytes");
++          need(std::all_of(start, destination, [](auto b) { return b == 0xe3; }) &&
++                   std::all_of(destination + count, start + usable, [](auto b) { return b == 0xe3; }),
++               "protected-output read modified neighboring writable bytes");
++          before.unchanged(fixture.ram);
++        }
++      }
++    }
++    no_spill(fixture.ram);
++  }
++#endif
++}
++}  // namespace
++
++int main() {
++  try {
++    static_assert(Fabric::kUsesStateRam, "read tests require the actual EtherStateRam authority");
++    variable_matrix();
++    compact_patch_ranges();
++    repeating_rule_reads();
++    logical_boundaries();
++    protected_output_pages();
++    std::cout << "{\"status\":\"pass\",\"logical_bytes\":" << kLogical
++              << ",\"bus_bits\":" << Fabric::kRamBusBits
++              << ",\"experimental_read_spans\":" << (kExperimentalReadSpans ? "true" : "false")
++              << ",\"sizes\":" << kSizes.size()
++              << ",\"source_alignments\":8,\"checks\":" << checks << ",\"read_calls\":" << read_calls
++              << ",\"allocation_checks\":" << allocation_checks
++              << ",\"ordinary_new_calls_during_reads\":0,\"retained_read_allocations\":0,"
++                 "\"backing_reads\":0,\"backing_writes\":0,\"dense_fixtures\":0}\n";
++    return 0;
++  } catch (const std::exception& error) {
++    allocation_probe::enabled = false;
++    std::cerr << "RAM_READS_TEST_FAIL: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/pc-android/native/tests/ram_bus_width_test.cpp b/pc-android/native/tests/ram_bus_width_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..73fe4bdfacce9c2a60a59101a1af634a244f9057
+--- /dev/null
++++ b/pc-android/native/tests/ram_bus_width_test.cpp
+@@ -0,0 +1,498 @@
++// Canonical fixture derived from the Prime v87 RAM experiments; extended for v88.
++// Reproducible byte-oracle tests against the actual MemoryFabric/QRAM authority.
++// Compile with MUNDO_X_PC_STATE_RAM=1 and MUNDO_X_RAM_BUS_BITS=64, 128, 256 or 512.
++#include "memory_fabric.hpp"
++#include "ram_bus.hpp"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <iostream>
++#include <limits>
++#include <mutex>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <vector>
++
++#if defined(__unix__) || defined(__APPLE__)
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
++
++namespace {
++using Fabric = cosmic_pc::MemoryFabric;
++using Authority = cosmic_pc::EtherStateRam::QuantumAuthority;
++constexpr std::uint64_t kLogical = 64ULL << 30;
++constexpr std::size_t kPage = Fabric::kPageSize;
++std::uint64_t checks = 0;
++
++void need(bool value, const char* reason) {
++  ++checks;
++  if (!value) throw std::runtime_error(reason);
++}
++template<class Function> void rejected(Function&& fn, const char* reason) {
++  bool caught = false;
++  try { fn(); } catch (const std::exception&) { caught = true; }
++  need(caught, reason);
++}
++void no_spill(const Fabric& ram) {
++  const auto m = ram.metrics();
++  need(!ram.has_page_backing() && m.backing_reads == 0 && m.backing_writes == 0 &&
++           m.spilled_pages == 0 && m.backing_bytes == 0,
++       "QRAM sent payload to backing storage");
++  need(m.logical_bytes == kLogical, "64 GiB logical capacity changed");
++  need(m.metadata_bytes == ram.metadata_bytes() && m.metadata_bytes != 0,
++       "RAM metadata was omitted from the accounting");
++}
++std::vector<std::uint8_t> bytes_at(const Fabric& ram, std::uint64_t first, std::size_t count) {
++  std::vector<std::uint8_t> out(count);
++  ram.read_block(first, out.data(), out.size());
++  return out;
++}
++
++void transport_oracle() {
++  std::mt19937_64 rng(0x25612864);
++  // Test partial tails and both directions of overlap against host memmove.
++  for (unsigned trial = 0; trial < 12000; ++trial) {
++    std::array<std::uint8_t, 640> source{}, expected{}, actual{};
++    for (auto& b : source) b = static_cast<std::uint8_t>(rng());
++    actual = expected = source;
++    const auto count = static_cast<std::size_t>(rng() % 300);
++    const auto from = static_cast<std::size_t>(rng() % (source.size() - count));
++    const auto to = static_cast<std::size_t>(rng() % (source.size() - count));
++    std::memmove(expected.data() + to, expected.data() + from, count);
++    cosmic_pc::ram_bus::transfer(actual.data() + to, actual.data() + from, count);
++    need(actual == expected, "transport differs from memmove or corrupts a guard");
++  }
++  // Basis is independent of source/destination; exact in-place source is valid.
++  for (unsigned trial = 0; trial < 4000; ++trial) {
++    std::array<std::uint8_t, 512> source{}, basis{}, actual{}, expected{};
++    for (auto& b : source) b = static_cast<std::uint8_t>(rng());
++    for (auto& b : basis) b = static_cast<std::uint8_t>(rng());
++    const auto first = static_cast<std::size_t>(rng() % 64);
++    const auto mask_first = static_cast<std::size_t>(rng() % 64);
++    const auto count = static_cast<std::size_t>(rng() % 320);
++    const bool in_place = (trial & 1) != 0;
++    actual = expected = in_place ? source : basis;
++    for (std::size_t i = 0; i < count; ++i)
++      expected[first + i] = source[first + i] ^ basis[mask_first + i];
++    cosmic_pc::ram_bus::transfer_with_basis(actual.data() + first,
++        in_place ? actual.data() + first : source.data() + first,
++        basis.data() + mask_first, count);
++    need(actual == expected, "basis transfer differs from byte XOR or corrupts a guard");
++  }
++}
++
++void exact_width_and_overlap() {
++  // Exercise every source/destination alignment within a 64-byte beat and
++  // every overlap distance around both the 32-byte special case and a beat.
++  for (const auto count : {1U,31U,32U,33U,63U,64U,65U,127U,128U,129U}) {
++    for (unsigned alignment = 0; alignment < 64; ++alignment) {
++      for (int distance = -64; distance <= 64; ++distance) {
++        std::array<std::uint8_t, 384> got{}, expected{};
++        for (unsigned i = 0; i < got.size(); ++i) got[i] = std::uint8_t(i * 37 + (i >> 3));
++        expected = got;
++        const auto source = 64 + alignment;
++        const auto target = unsigned(int(source) + distance);
++        std::memmove(expected.data() + target, expected.data() + source, count);
++        cosmic_pc::ram_bus::transfer(got.data() + target, got.data() + source, count);
++        need(got == expected, "deterministic beat/alignment/overlap oracle failed");
++      }
++    }
++  }
++  std::array<std::uint8_t, 128> source{}, basis{}, target{};
++  for (unsigned i = 0; i < source.size(); ++i) { source[i] = std::uint8_t(i * 19); basis[i] = std::uint8_t(i ^ 0x69); }
++  for (unsigned alignment = 0; alignment < 64; ++alignment) {
++    const auto data = cosmic_pc::ram_bus::load_beat(source.data() + alignment);
++    const auto mask = cosmic_pc::ram_bus::load_beat(basis.data() + alignment);
++    target.fill(0x25);
++    cosmic_pc::ram_bus::store_beat(target.data() + alignment, cosmic_pc::ram_bus::apply_basis(data, mask));
++    for (unsigned i = 0; i < target.size(); ++i)
++      need(target[i] == (i >= alignment && i - alignment < Fabric::kRamBusBytes ?
++                           std::uint8_t(source[i] ^ basis[i]) : 0x25), "unaligned public beat API corrupted bytes");
++  }
++}
++
++void transfer_page_guards() {
++#if defined(__unix__) || defined(__APPLE__)
++  struct Guarded {
++    std::size_t page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
++    void* allocation = MAP_FAILED;
++    std::uint8_t* data = nullptr;
++    Guarded() {
++      allocation = ::mmap(nullptr, 3 * page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++      if (allocation == MAP_FAILED) throw std::runtime_error("guard-page mmap failed");
++      data = static_cast<std::uint8_t*>(allocation) + page;
++      if (::mprotect(data, page, PROT_READ | PROT_WRITE) != 0) {
++        ::munmap(allocation, 3 * page);
++        throw std::runtime_error("guard-page mprotect failed");
++      }
++    }
++    ~Guarded() { if (allocation != MAP_FAILED) ::munmap(allocation, 3 * page); }
++    Guarded(const Guarded&) = delete;
++    Guarded& operator=(const Guarded&) = delete;
++  } source, target, basis;
++  constexpr std::array<std::size_t, 26> sizes{{0,1,2,3,7,8,9,15,16,17,31,32,33,63,64,65,127,128,129,257,
++                                             511,512,513,1024,4095,4096}};
++  for (const auto count : sizes) {
++    auto* in = source.data + source.page - count;
++    auto* out = target.data + target.page - count;
++    auto* mask = basis.data + basis.page - count;
++    for (std::size_t i = 0; i < count; ++i) { in[i] = static_cast<std::uint8_t>(i * 17); mask[i] = static_cast<std::uint8_t>(i ^ 0xd3); }
++    cosmic_pc::ram_bus::transfer(out, in, count);
++    need(std::equal(in, in + count, out), "copy at a protected-page boundary changed bytes");
++    cosmic_pc::ram_bus::transfer_with_basis(out, in, mask, count);
++    for (std::size_t i = 0; i < count; ++i) need(out[i] == (in[i] ^ mask[i]), "basis copy at a protected-page boundary changed bytes");
++    // First-byte boundaries catch an implementation that rounds down its input.
++    std::fill_n(target.data, count, 0xa4);
++    cosmic_pc::ram_bus::transfer(target.data, source.data, count);
++    need(std::equal(source.data, source.data + count, target.data), "copy before a protected page changed bytes");
++  }
++#endif
++}
++
++void compact_read32_matrix() {
++  constexpr std::array<std::uint64_t, 8> addresses{{0,8,16,24,kPage-32,kPage-40,kPage-24,kLogical-32}};
++  for (const bool seeded : {false, true}) {
++    for (const auto address : addresses) {
++      for (unsigned mask = 0; mask < 16; ++mask) {
++        for (const bool partial : {false, true}) {
++          Fabric ram(kLogical, 4 * kPage);
++          if (seeded) ram.configure_seeded_field(0xe7e7256, 0, true);
++          else ram.configure_qram_packed();
++          std::array<std::uint8_t, 32> original{}, expected{};
++          for (std::size_t i = 0; i < original.size(); ++i) original[i] = ram.read_byte(address + i);
++          expected = original;
++          // All 16 distributions of four changed words, with complete and
++          // partial word patches. The oracle knows only original guest bytes.
++          for (unsigned word = 0; word < 4; ++word) if (mask & (1U << word)) {
++            const auto first = word * 8 + (partial ? 3 : 0);
++            const auto count = partial ? std::size_t{1} : std::size_t{8};
++            for (std::size_t i = 0; i < count; ++i) expected[first + i] ^= static_cast<std::uint8_t>(0x81 + word * 11 + i);
++            ram.write_block(address + first, expected.data() + first, count);
++          }
++          // Patches immediately outside the operand must not enter its result.
++          if (address > 0) ram.write_byte(address - 1, static_cast<std::uint8_t>(ram.read_byte(address - 1) ^ 0x53));
++          if (address + 32 < kLogical) ram.write_byte(address + 32, static_cast<std::uint8_t>(ram.read_byte(address + 32) ^ 0x7d));
++          std::array<std::uint8_t, 34> output{}; output.fill(0xb9);
++          ram.read_block(address, output.data() + 1, 32);
++          need(std::equal(expected.begin(), expected.end(), output.begin() + 1),
++               "aligned rule32 read lost a partial/full patch or seeded byte");
++          need(output.front() == 0xb9 && output.back() == 0xb9, "aligned rule32 read overwrote guards");
++          if ((address % kPage) <= kPage - 32) {
++            need(ram.allocated_pages() == 0, "compact rule32 fixture unexpectedly became dense");
++            std::array<std::uint8_t, 32> present{};
++            need(ram.try_read_present_ram_block(address, present.data(), present.size()) && present == expected,
++                 "present-RAM shortcut disagrees with compact rule32");
++          }
++          ram.write_block(address, original.data(), original.size());
++          need(bytes_at(ram, address, 32) == std::vector<std::uint8_t>(original.begin(), original.end()),
++               "removing compact patches changed the base rule");
++          no_spill(ram);
++        }
++      }
++    }
++  }
++}
++
++void logical_capacity_and_compact_rules() {
++  Fabric ram(kLogical, 8ULL << 20);
++  ram.configure_qram_packed();
++  need(ram.qram_packed() && ram.compact_writes_enabled(), "recent QRAM mode not selected");
++  need(ram.allocated_bytes() == 0 && ram.metadata_bytes() < (1ULL << 20),
++       "untouched logical capacity was materialized");
++  std::array<std::uint8_t, 32> data{};
++  for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::uint8_t>(i + 1);
++  ram.write_block(32, data.data(), data.size());
++  const auto compact = ram.metrics();
++  need(compact.allocated_bytes > 0 && compact.allocated_bytes < kPage && compact.allocated_pages == 0,
++       "a small store lost its compact Ether rule");
++  need(bytes_at(ram, 32, 32) == std::vector<std::uint8_t>(data.begin(), data.end()),
++       "compact 32-byte rule did not reconstruct exact guest bytes");
++  ram.write_block(kLogical - 32, data.data(), 32);
++  need(bytes_at(ram, kLogical - 32, 32) == std::vector<std::uint8_t>(data.begin(), data.end()),
++       "last 32 bytes of the 64 GiB space failed");
++  need(ram.read_byte(kLogical - 33) == 0 && ram.read_byte(1ULL << 32) == 0,
++       "high-address store aliased or widened a logical address");
++  ram.read_block(kLogical, nullptr, 0);
++  ram.write_block(kLogical, nullptr, 0);
++  std::array<std::uint8_t, 32> output{}; output.fill(0xa7);
++  rejected([&] { ram.read_block(kLogical - 31, output.data(), 32); }, "out-of-bounds read accepted");
++  need(std::all_of(output.begin(), output.end(), [](auto b) { return b == 0xa7; }),
++       "range failure exposed a partial operand");
++  const auto before = bytes_at(ram, kLogical - 32, 32);
++  rejected([&] { ram.write_block(kLogical - 31, data.data(), 32); }, "out-of-bounds write accepted");
++  need(bytes_at(ram, kLogical - 32, 32) == before, "range failure changed RAM");
++  rejected([&] { ram.read_block(UINT64_MAX - 7, output.data(), 32); }, "overflowing read accepted");
++  rejected([&] { ram.write_block(UINT64_MAX - 7, data.data(), 32); }, "overflowing write accepted");
++  rejected([&] { ram.read_block(0, nullptr, 32); }, "nonempty null read accepted");
++  rejected([&] { ram.write_block(0, nullptr, 32); }, "nonempty null write accepted");
++  no_spill(ram);
++}
++
++void byte_oracle(bool seeded) {
++  Fabric ram(kLogical, 8ULL << 20);
++  if (seeded) ram.configure_seeded_field(0x8e5778256ULL, 0, true);
++  else ram.configure_qram_packed();
++  constexpr std::size_t extent = 4 * kPage;
++  constexpr std::uint64_t base = (1ULL << 32) + 3 * kPage;
++  std::vector<std::uint8_t> oracle(extent);
++  // Initial seeded bytes come through the independent scalar authority path.
++  for (std::size_t i = 0; i < extent; ++i) oracle[i] = ram.read_byte(base + i);
++  std::mt19937_64 rng(seeded ? 0xe7e256 : 0x912856);
++  constexpr std::array<std::size_t, 22> sizes{{0,1,2,3,7,8,9,15,16,17,31,32,33,63,64,65,95,127,128,129,255,257}};
++  for (unsigned trial = 0; trial < 5000; ++trial) {
++    const auto count = sizes[trial % sizes.size()];
++    std::size_t first = static_cast<std::size_t>(rng() % (extent - count));
++    if (trial % 7 == 0 && count) first = kPage - std::min<std::size_t>(count, 17);
++    std::vector<std::uint8_t> input(count + 2), output(count + 2, 0xa3), previous(count + 2, 0x5d);
++    for (auto& b : input) b = static_cast<std::uint8_t>(rng());
++    if (trial % 3 == 0) {
++      ram.write_ram_block_with_previous(base + first, input.data() + 1, previous.data() + 1, count);
++      need(std::equal(previous.begin() + 1, previous.end() - 1, oracle.begin() + first),
++           "undo bytes disagree with the independent byte oracle");
++      need(previous.front() == 0x5d && previous.back() == 0x5d, "undo capture overwrote guards");
++    } else ram.write_block(base + first, input.data() + 1, count);
++    std::copy(input.begin() + 1, input.end() - 1, oracle.begin() + first);
++    ram.read_block(base + first, output.data() + 1, count);
++    need(std::equal(output.begin() + 1, output.end() - 1, oracle.begin() + first),
++         "block read disagrees with the byte oracle");
++    need(output.front() == 0xa3 && output.back() == 0xa3, "block read overwrote guards");
++    if (trial % 97 == 0) need(bytes_at(ram, base, extent) == oracle, "a transfer changed neighboring RAM");
++  }
++  need(bytes_at(ram, base, extent) == oracle, "complete RAM differs after random operations");
++  no_spill(ram);
++}
++
++void invalidation_and_undo() {
++  Fabric ram(kLogical, 4 * kPage);
++  ram.configure_qram_packed();
++  ram.enable_code_page_versions(true);
++  ram.enable_write_watch(0, 2 * kPage, 2 * kPage);
++  ram.acknowledge_write_watch();
++  const auto first = ram.watch_code_page(0), second = ram.watch_code_page(kPage);
++  need(first && second, "code watchers were not installed");
++  ram.watch_page_table(kPage);
++  const auto epoch = ram.page_table_epoch();
++  need(epoch != 0, "page table watcher was not installed");
++  std::array<std::uint8_t, 32> data{}, previous{};
++  data.fill(0x71);
++  {
++    const auto pins = ram.pin_writes();
++    ram.write_ram_block_with_previous(kPage - 16, data.data(), previous.data(), data.size());
++    need(std::all_of(previous.begin(), previous.end(), [](auto b) { return b == 0; }),
++         "cross-page undo did not capture the complete old value");
++    need(ram.code_page_version(0) == 0 && ram.code_page_version(kPage) == 0,
++         "cross-page write left stale translated code");
++    need(ram.page_table_epoch() == 0, "cross-page write left a stale page-table epoch");
++    const auto* watch = ram.write_watch();
++    need(watch && watch->pending() && !watch->full() && watch->pages().size() == 2,
++         "cross-page write did not record both dirty pages");
++    need(watch->bounds(0).begin == kPage - 16 && watch->bounds(0).end == kPage &&
++             watch->bounds(1).begin == 0 && watch->bounds(1).end == 16,
++         "write watch widened or truncated the byte interval");
++    for (std::size_t i = previous.size(); i != 0; --i)
++      need(ram.restore_byte(kPage - 16 + i - 1, previous[i - 1]), "CPU undo restoration failed");
++  }
++  need(bytes_at(ram, kPage - 16, 32) == std::vector<std::uint8_t>(32, 0), "undo changed guest-visible bytes");
++  no_spill(ram);
++
++  Fabric tight(kLogical, kPage);
++  tight.configure_qram_packed();
++  const auto pins = tight.pin_writes();
++  rejected([&] { tight.write_block(kPage - 16, data.data(), 32); },
++           "two-page transfer ignored its resident budget");
++  need(bytes_at(tight, kPage - 16, 32) == std::vector<std::uint8_t>(32, 0),
++       "budget failure committed part of a 32-byte transfer");
++  no_spill(tight);
++}
++
++void window_boundaries_and_rollback() {
++  Fabric ram(kLogical, 4 * kPage);
++  ram.configure_qram_packed();
++  constexpr auto base = kPage + 3;
++  std::array<std::uint8_t, 16> device{};
++  std::vector<std::uint64_t> read_addresses, write_addresses;
++  std::size_t block_reads = 0, block_writes = 0, last_block_bytes = 0;
++  bool fail_once = false;
++  ram.attach_window(base, device.size(),
++      [&](std::uint64_t at) { read_addresses.push_back(at); return device.at(at); },
++      [&](std::uint64_t at, std::uint8_t value) {
++        write_addresses.push_back(at);
++        if (fail_once && at == 7) { fail_once = false; throw std::runtime_error("injected device fault"); }
++        device.at(at) = value;
++      },
++      [&](std::uint64_t at, std::uint8_t* out, std::size_t count) {
++        ++block_reads; last_block_bytes = count;
++        if (at + count > device.size()) throw std::runtime_error("widened MMIO read");
++        std::copy_n(device.data() + at, count, out);
++      },
++      [&](std::uint64_t at, const std::uint8_t* in, std::size_t count) {
++        ++block_writes; last_block_bytes = count;
++        if (at + count > device.size()) throw std::runtime_error("widened MMIO write");
++        std::copy_n(in, count, device.data() + at);
++      });
++  std::array<std::uint8_t, 32> data{};
++  for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::uint8_t>(i + 5);
++  ram.write_block(base - 8, data.data(), 32);
++  need(write_addresses.size() == 16 && block_writes == 0,
++       "mixed transfer bypassed or widened byte device semantics");
++  write_addresses.clear(); read_addresses.clear();
++  need(bytes_at(ram, base - 8, 32) == std::vector<std::uint8_t>(data.begin(), data.end()),
++       "mixed RAM/device transfer lost data");
++  need(read_addresses.size() == 16 && block_reads == 0,
++       "mixed transfer read beyond the device window");
++  for (std::size_t i = 0; i < 16; ++i) need(read_addresses[i] == i, "device reads were reordered");
++  std::array<std::uint8_t, 8> small{};
++  ram.read_block(base + 4, small.data(), small.size());
++  need(block_reads == 1 && last_block_bytes == 8, "device block read was expanded to the bus width");
++  ram.write_block(base + 4, small.data(), small.size());
++  need(block_writes == 1 && last_block_bytes == 8, "device block write was expanded to the bus width");
++  rejected([&] { ram.read_parallel_ram_block(base - 8, data.data(), 32); },
++           "parallel ordinary-RAM path bypassed a device window");
++  const auto before = bytes_at(ram, base - 8, 32);
++  data.fill(0xec); fail_once = true;
++  rejected([&] { ram.write_block(base - 8, data.data(), 32); }, "device fault was swallowed");
++  need(bytes_at(ram, base - 8, 32) == before, "failed mixed transfer lost its rollback");
++  no_spill(ram);
++}
++
++struct Cells final : Authority {
++  std::uint64_t base = 2 * kPage - 16, generation = 0;
++  std::array<std::uint8_t, 32> value{};
++  bool unresolved = false, fail_write = false;
++  bool contains(std::uint64_t at) const noexcept override { return at == base + 2 || at == base + 31; }
++  std::vector<std::uint64_t> bound_addresses(std::uint64_t first, std::size_t count) const override {
++    std::vector<std::uint64_t> out;
++    for (auto at : {base + 2, base + 31}) if (at >= first && at - first < count) out.push_back(at);
++    return out;
++  }
++  std::uint8_t read(std::uint64_t at) const override {
++    if (!contains(at) || (unresolved && at == base + 31)) throw std::runtime_error("unresolved test cell");
++    return value.at(static_cast<std::size_t>(at - base));
++  }
++  void write(const std::vector<std::pair<std::uint64_t, std::uint8_t>>& updates) override {
++    for (const auto& item : updates) (void)read(item.first);
++    if (fail_write) throw std::runtime_error("injected authority failure");
++    for (const auto& item : updates) value.at(static_cast<std::size_t>(item.first - base)) = item.second;
++    ++generation;
++  }
++  std::uint64_t revision() const noexcept override { return generation; }
++  std::size_t state_bytes() const noexcept override { return value.size(); }
++  void reset() noexcept override { value = {}; unresolved = false; ++generation; }
++};
++void authority_failure_isolation() {
++  Fabric ram(kLogical, 8 * kPage);
++  ram.configure_qram_packed();
++  auto cells = std::make_shared<Cells>();
++  ram.attach_quantum_authority(cells);
++  std::array<std::uint8_t, 32> data{}; data.fill(0x43);
++  ram.write_block(cells->base, data.data(), data.size());
++  need(bytes_at(ram, cells->base, 32) == std::vector<std::uint8_t>(32, 0x43),
++       "ordinary and bound bytes acquired different owners");
++  cells->unresolved = true;
++  std::array<std::uint8_t, 32> output{}; output.fill(0xa5);
++  rejected([&] { ram.read_block(cells->base, output.data(), output.size()); }, "unresolved cell was implicitly measured");
++  need(std::all_of(output.begin(), output.end(), [](auto b) { return b == 0xa5; }),
++       "unresolved cell exposed a partial operand");
++  cells->unresolved = false; cells->fail_write = true;
++  const auto revision = cells->revision();
++  data.fill(0xd2);
++  rejected([&] { ram.write_block(cells->base, data.data(), data.size()); }, "failed authority write was swallowed");
++  need(cells->revision() == revision && bytes_at(ram, cells->base, 32) == std::vector<std::uint8_t>(32, 0x43),
++       "authority failure committed ordinary or bound bytes");
++  no_spill(ram);
++}
++
++void generated_quantum_read_ranges() {
++  Fabric ram(kLogical, 16 * kPage);
++  ram.configure_seeded_field(0x1653d06ef9ULL, 0, true);
++  auto cells = std::make_shared<Cells>();
++  ram.attach_quantum_authority(cells);
++  const auto first = cells->base - 8;
++  std::array<std::uint8_t, kPage> oracle{}, output{};
++  // The scalar authority path is independent of the generated span reader.
++  for (unsigned i = 0; i < oracle.size(); ++i) oracle[i] = ram.read_byte(first + i);
++  for (const auto count : {64U,127U,256U,257U,512U,1024U,2048U,4096U}) {
++    output.fill(0x59);
++    ram.read_block(first, output.data(), count);
++    need(std::equal(output.begin(), output.begin() + count, oracle.begin()), "generated/bound read lost authority bytes");
++    need(std::all_of(output.begin() + count, output.end(), [](auto b) { return b == 0x59; }), "quantum span widened output");
++    cells->unresolved = true;
++    output.fill(0x72);
++    rejected([&] { ram.read_block(first, output.data(), count); }, "large read measured an unresolved bound cell");
++    need(std::all_of(output.begin(), output.end(), [](auto b) { return b == 0x72; }), "unresolved large read exposed a prefix");
++    cells->unresolved = false;
++  }
++  no_spill(ram);
++}
++
++void concurrent_contract() {
++  Fabric ram(kLogical, 4ULL << 20);
++  ram.configure_qram_packed();
++  std::array<std::uint8_t, 2 * kPage> payload{};
++  for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>(i * 13 + (i >> 4));
++  ram.write_block(0, payload.data(), payload.size());
++  std::atomic<bool> mismatch{false};
++  std::vector<std::thread> readers;
++  // Contract permits parallel readers only while the owner keeps RAM stable.
++  for (unsigned thread = 0; thread < 4; ++thread) readers.emplace_back([&, thread] {
++    for (unsigned turn = 0; turn < 4000; ++turn) {
++      const auto at = (turn * 31 + thread * 7) % (payload.size() - 32);
++      std::array<std::uint8_t, 32> got{};
++      ram.read_parallel_ram_block(at, got.data(), got.size());
++      if (!std::equal(got.begin(), got.end(), payload.begin() + at)) mismatch.store(true);
++    }
++  });
++  for (auto& reader : readers) reader.join();
++  need(!mismatch.load(), "stable parallel readers saw inconsistent RAM");
++  readers.clear();
++  std::mutex owner;
++  std::uint64_t completed = 0;
++  // Every writer/reader operation uses the same external owner lock as the
++  // machine contract. This does not assert native 256-bit atomicity or TSO.
++  for (unsigned thread = 0; thread < 4; ++thread) readers.emplace_back([&, thread] {
++    for (unsigned turn = 0; turn < 3000; ++turn) {
++      std::lock_guard<std::mutex> guard(owner);
++      std::array<std::uint64_t, 4> record{{++completed, ~completed, completed ^ 0x9e3779b97f4a7c15ULL, thread}};
++      ram.write_block(64, reinterpret_cast<const std::uint8_t*>(record.data()), 32);
++      std::array<std::uint64_t, 4> got{};
++      ram.read_block(64, reinterpret_cast<std::uint8_t*>(got.data()), 32);
++      if (got != record) mismatch.store(true);
++    }
++  });
++  for (auto& worker : readers) worker.join();
++  need(completed == 12000 && !mismatch.load(), "owner-serialized writes lost a value");
++  no_spill(ram);
++}
++}  // namespace
++
++int main() {
++  try {
++    static_assert(Fabric::kUsesStateRam, "experiment requires the actual EtherStateRam authority");
++    transport_oracle();
++    exact_width_and_overlap();
++    transfer_page_guards();
++    compact_read32_matrix();
++    logical_capacity_and_compact_rules();
++    byte_oracle(false);
++    byte_oracle(true);
++    invalidation_and_undo();
++    window_boundaries_and_rollback();
++    authority_failure_isolation();
++    generated_quantum_read_ranges();
++    concurrent_contract();
++    std::cout << "{\"status\":\"pass\",\"bus_bits\":" << Fabric::kRamBusBits
++              << ",\"logical_bytes\":" << kLogical << ",\"checks\":" << checks
++              << ",\"backing_reads\":0,\"backing_writes\":0,\"spilled_pages\":0,"
++              << "\"oracle_seed\":\"0x25612864\",\"concurrency\":\"stable-readers-and-external-owner-lock\"}\n";
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "RAM_BUS_TEST_FAIL: " << error.what() << '\n';
++    return 1;
++  }
++}

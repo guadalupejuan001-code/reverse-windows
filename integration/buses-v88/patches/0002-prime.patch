@@ -1,0 +1,2698 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 161e471a862f44673d839955c9d031d944b1b1d5..a2cd9fc4b0f9b675f449a1e9a0a3e1bdf9c2f59e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -99,6 +99,7 @@ endif()
+ include(CTest)
+ if(BUILD_TESTING)
+   find_package(Python3 REQUIRED COMPONENTS Interpreter)
++  include(cmake/BusReadTests.cmake)
+   foreach(gpu_test IN ITEMS prime_vertex_assembly prime_display_blit)
+     add_executable(reverse_windows_${gpu_test}_test tests/${gpu_test}_test.cpp)
+     add_test(NAME reverse_windows_${gpu_test} COMMAND reverse_windows_${gpu_test}_test)
+diff --git a/cmake/BusReadTests.cmake b/cmake/BusReadTests.cmake
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbb00226e8eb4b08dbfa87adee0c0217b3fe2e9c
+--- /dev/null
++++ b/cmake/BusReadTests.cmake
+@@ -0,0 +1,46 @@
++# Buses/read refinement: unit contracts plus real motherboard integration.
++foreach(bus_unit IN ITEMS pcie_endpoint vram_bus512)
++  add_executable(reverse_windows_${bus_unit}_test tests/${bus_unit}_test.cpp)
++  target_include_directories(reverse_windows_${bus_unit}_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
++  add_test(NAME reverse_windows_${bus_unit} COMMAND reverse_windows_${bus_unit}_test)
++  set_tests_properties(reverse_windows_${bus_unit} PROPERTIES TIMEOUT 90)
++endforeach()
++
++foreach(bus_integration IN ITEMS gpu_pcie_dma qssd_nvme_dma bus_board_integration)
++  add_executable(reverse_windows_${bus_integration}_test tests/${bus_integration}_test.cpp)
++  target_link_libraries(reverse_windows_${bus_integration}_test PRIVATE reverse_windows_component_headers)
++  add_test(NAME reverse_windows_${bus_integration} COMMAND reverse_windows_${bus_integration}_test)
++  set_tests_properties(reverse_windows_${bus_integration} PROPERTIES TIMEOUT 180
++    ENVIRONMENT "EGL_PLATFORM=surfaceless;LIBGL_ALWAYS_SOFTWARE=1")
++endforeach()
++
++target_compile_definitions(reverse_windows_gpu_pcie_dma_test PRIVATE
++  REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=1)
++
++foreach(ram_contract IN ITEMS ram_bus_width ether_seeded_read_span)
++  add_executable(reverse_windows_${ram_contract}_test
++    "${REVERSE_MUNDO_X_ROOT}/pc-android/native/tests/${ram_contract}_test.cpp")
++  target_compile_definitions(reverse_windows_${ram_contract}_test PRIVATE MUNDO_X_PC_STATE_RAM=1)
++  target_include_directories(reverse_windows_${ram_contract}_test PRIVATE
++    "${REVERSE_MUNDO_X_ROOT}/pc-android/native" "${REVERSE_MUNDO_X_ROOT}/native/include")
++  target_link_libraries(reverse_windows_${ram_contract}_test PRIVATE Threads::Threads)
++  add_dependencies(reverse_windows_${ram_contract}_test reverse_windows_verify_mundo_x)
++  add_test(NAME reverse_windows_${ram_contract} COMMAND reverse_windows_${ram_contract}_test)
++  set_tests_properties(reverse_windows_${ram_contract} PROPERTIES TIMEOUT 180)
++endforeach()
++
++add_executable(reverse_windows_ether_seeded_read_bench
++  "${REVERSE_MUNDO_X_ROOT}/pc-android/native/tests/ether_seeded_read_bench.cpp")
++target_compile_definitions(reverse_windows_ether_seeded_read_bench PRIVATE MUNDO_X_PC_STATE_RAM=1)
++target_include_directories(reverse_windows_ether_seeded_read_bench PRIVATE
++  "${REVERSE_MUNDO_X_ROOT}/pc-android/native" "${REVERSE_MUNDO_X_ROOT}/native/include")
++target_link_libraries(reverse_windows_ether_seeded_read_bench PRIVATE Threads::Threads)
++add_dependencies(reverse_windows_ether_seeded_read_bench reverse_windows_verify_mundo_x)
++
++add_executable(reverse_windows_vram_bus512_benchmark tests/vram_bus512_benchmark.cpp)
++target_include_directories(reverse_windows_vram_bus512_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
++add_executable(reverse_windows_qssd_nvme_dma_bench tests/qssd_nvme_dma_bench.cpp)
++target_link_libraries(reverse_windows_qssd_nvme_dma_bench PRIVATE reverse_windows_component_headers)
++
++add_executable(reverse_windows_gpu_vram_bus512_benchmark tests/gpu_vram_bus512_benchmark.cpp)
++target_link_libraries(reverse_windows_gpu_vram_bus512_benchmark PRIVATE reverse_windows_component_headers)
+diff --git a/cmake/RamBus.cmake b/cmake/RamBus.cmake
+index ff0d81e57b23a6ae0035385ec2c910164835d3f8..1cce4480becc29300b5fd844696b7e55e34091be 100644
+--- a/cmake/RamBus.cmake
++++ b/cmake/RamBus.cmake
+@@ -1,16 +1,25 @@
+ # Select one virtual transport width for every translation unit, including
+ # QuantumRam. The default remains the current 32-byte / 256-bit path.
+-set(REVERSE_WINDOWS_RAM_BUS_BITS "256" CACHE STRING "Experimental RAM transport width: 64, 128 or 256")
+-set_property(CACHE REVERSE_WINDOWS_RAM_BUS_BITS PROPERTY STRINGS 64 128 256)
+-if(NOT REVERSE_WINDOWS_RAM_BUS_BITS MATCHES "^(64|128|256)$")
+-  message(FATAL_ERROR "REVERSE_WINDOWS_RAM_BUS_BITS must be 64, 128 or 256")
++set(REVERSE_WINDOWS_RAM_BUS_BITS "256" CACHE STRING "RAM transport width: 64, 128, 256 or 512")
++set_property(CACHE REVERSE_WINDOWS_RAM_BUS_BITS PROPERTY STRINGS 64 128 256 512)
++if(NOT REVERSE_WINDOWS_RAM_BUS_BITS MATCHES "^(64|128|256|512)$")
++  message(FATAL_ERROR "REVERSE_WINDOWS_RAM_BUS_BITS must be 64, 128, 256 or 512")
++endif()
++
++# Compile the optional VRAM transport only for explicit experiments. A runtime
++# OFF branch alone had measurable cost on tiny resident reads; production keeps
++# the original memcpy expression and object layout.
++option(REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512
++       "Compile the optional 512-bit GpuVram payload transport" OFF)
++if(REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512)
++  add_compile_definitions(REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=1)
+ endif()
+ add_compile_definitions(MUNDO_X_RAM_BUS_BITS=${REVERSE_WINDOWS_RAM_BUS_BITS})
+ 
+ # Keep one definition across the emulator and its private QuantumRam provider.
+ # The generated-rule experiment is opt-in until host/target controls improve.
+ option(REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS
+-       "Enable experimental one-pass short generated QRAM reads" OFF)
++       "Enable one-pass generated QRAM reads up to the validated page bound" OFF)
+ if(REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS)
+   add_compile_definitions(MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS=1)
+ else()
+diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
+index b5f740be4014d6c6bd927420e8047a62a056ddb0..9da015f92e5061d979bd321a4dc536d011fc3439 100644
+--- a/config/dependencies.lock.json
++++ b/config/dependencies.lock.json
+@@ -6,10 +6,10 @@
+     {
+       "key": "mundo_x",
+       "repository": "guadalupejuan001-code/mundo-X",
+-      "commit": "1969c8bf6f216ca862e3224721bc9856e63b4159",
++      "commit": "35062255e7a72f22fb71968691c7b207dedabd40",
+       "checkout": "deps/mundo-X",
+       "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
+-      "status": "candidate-runtime-v87",
++      "status": "candidate-buses-v88",
+       "required_paths": [
+         "pc-android/native/pc_machine.hpp",
+         "pc-android/native/x86_aes.inc",
+@@ -120,7 +120,10 @@
+         "pc-android/native/tests/sparse_ram_pressure_test.cpp",
+         "native/include/mundo_x/ether_seed_page.hpp",
+         "pc-android/native/x86_mulx_adx_chain.inc",
+-        "pc-android/native/tests/x86_ether_cache_abi_test.cpp"
++        "pc-android/native/tests/x86_ether_cache_abi_test.cpp",
++        "pc-android/native/tests/ram_bus_width_test.cpp",
++        "pc-android/native/tests/ether_seeded_read_span_test.cpp",
++        "pc-android/native/tests/ether_seeded_read_bench.cpp"
+       ]
+     },
+     {
+diff --git a/docs/buses-lecturas-v88.md b/docs/buses-lecturas-v88.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..838a97b7374d3ffbbbcac2750f3c03d8cadbf7dc
+--- /dev/null
++++ b/docs/buses-lecturas-v88.md
+@@ -0,0 +1,98 @@
++# Buses y lecturas v88 — integración sobre v87
++
++Esta revisión implementa capacidades PCIe, transferencias más amplias y lecturas
++por reglas con un límite comprobado. Su base exacta es Prime
++`7406af325eb63084f9d765abe97a3a755664d71e` y Mundo X
++`1969c8bf6f216ca862e3224721bc9856e63b4159`. El nuevo código canónico de Mundo X
++está fijado por `config/dependencies.lock.json`; las comprobaciones de identidad
++del compilador siguen siendo obligatorias.
++
++## Cambios de ejecución
++
++| Ruta | Implementación | Valor por defecto |
++|---|---|---|
++| RAM CPU/DMA | Transporte seleccionable 64/128/256/512 bits. ARM64 dispone de cuatro vectores NEON de 128 bits para el operando de 64 bytes. Un acceso de 32 bytes sigue accediendo exactamente a 32 bytes. | 256 bits |
++| QRAM con reglas y correcciones | Una pasada por las correcciones para reconstruir hasta 4096 bytes, con tratamiento exacto de bordes y cruces de página. | Activado por el perfil APK existente; CMake genérico requiere `REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=ON`. |
++| GPU C08 | Endpoint PCIe v2 con enlace virtual Gen5 ×16, MPS/MRRS configurables y contabilización de las transferencias RAM↔VRAM completadas. | Activo |
++| NVMe | Endpoint PCIe v2 con enlace virtual Gen5 ×4, enlazado después de MSI-X. MDTS=8: máximo 1 MiB con página mínima de 4 KiB. | Activo |
++| Servicio NVMe | Hasta cuatro comandos y 1 MiB por turno. Una solicitud que no cabe conserva prioridad para el siguiente turno. | Activo |
++| DMA NVMe con referencias | Une regiones contiguas tras validar el rango completo; conserva referencias y offsets por fragmento de página. Si falta la validación, mantiene la copia por página. | Activo cuando el rango es válido |
++| Transporte VRAM 512 | Copia exacta de 64 bytes conectada a GpuVram y seleccionable para medirla frente a la copia del anfitrión. | Desactivado: las mediciones locales de la ruta completa no justifican sustituir la copia previa. |
++
++La capacidad PCIe expresa la configuración y los límites del transporte virtual.
++El plan de paquetes respeta MPS, MRRS y el límite de 4 KiB. Los movimientos de
++datos siguen pasando por los callbacks reales, y sólo los completados alimentan
++la contabilidad. No se fragmentan los commits durables de QSSD para simular
++paquetes; el journal y las fences conservan su significado. El modelo no simula
++PHY, créditos, entrenamiento ni tiempo de enlace y no afirma proporcionar el
++ancho de banda físico de una tarjeta Gen5. Su JSON lo declara explícitamente.
++
++La ruta de 512 bits es un operando de software; en ARM64 se ejecuta mediante
++vectores NEON de 128 bits. Su disponibilidad no garantiza que sea más rápida.
++El experimento VRAM requiere compilar con
++`REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=ON` (APK:
++`QRAM_EXPERIMENTAL_VRAM_BUS512=ON`). Después,
++`GpuVram::set_bus512_enabled(true)` y
++`GuestGpuC08::set_vram_bus512_enabled(true)` habilitan el experimento VRAM.
++Las copias de otros tamaños y las de gran volumen usan la ruta del anfitrión.
++El build por defecto elimina por compilación incluso la rama y los contadores
++experimentales para no añadir coste a las lecturas pequeñas.
++
++## Configuración y APK
++
++El cambio no modifica la identidad de la aplicación, la clave de firma, el
++formato de QSSD ni el perfil de 16 vCPU / QRAM Seeded de 64 GiB. El spill sigue
++desactivado. Tampoco añade un controlador Windows Direct3D completo: los
++paquetes Display/Render/Transport de la base mantienen su alcance existente.
++
++Para el perfil recomendado de la APK:
++
++```sh
++QRAM_RAM_BUS_BITS=256 QRAM_EXPERIMENTAL_RAM_READ_SPANS=ON \
++  bash scripts/construir-apk.sh "$PWD"
++```
++
++Para medir la alternativa RAM512 se cambia sólo `QRAM_RAM_BUS_BITS=512`. El
++ancho se define de manera uniforme para todas las unidades de compilación,
++incluida QuantumRam. No se debe mezclar objetos de anchos diferentes. La
++integración final de la APK debe usar las herramientas y firma del proyecto.
++
++## Pruebas y reproducción
++
++`cmake/BusReadTests.cmake` integra los contratos de anchura, lecturas, PCIe,
++payload VRAM, DMA C08/NVMe y placa real C06. La prueba de placa utiliza ambos
++accesos de configuración, CF8/CFC y ECAM, además de un movimiento RAM↔VRAM.
++Las pruebas NVMe comprueban PRP contiguas y discontinuas, listas encadenadas,
++errores, orden datos→CQ→MSI-X y ausencia de inanición por tamaño de solicitud.
++
++```sh
++cmake -S . -B ../build-buses-v88 -DCMAKE_BUILD_TYPE=Release \
++  -DREVERSE_WINDOWS_RAM_BUS_BITS=256 \
++  -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=ON
++cmake --build ../build-buses-v88 --parallel 2 --target \
++  reverse_windows_pcie_endpoint_test reverse_windows_vram_bus512_test \
++  reverse_windows_gpu_pcie_dma_test reverse_windows_qssd_nvme_dma_test \
++  reverse_windows_bus_board_integration_test reverse_windows_ram_bus_width_test \
++  reverse_windows_ether_seeded_read_span_test
++ctest --test-dir ../build-buses-v88 --output-on-failure --no-tests=error \
++  -R '^reverse_windows_(pcie_endpoint|vram_bus512|gpu_pcie_dma|qssd_nvme_dma|bus_board_integration|ram_bus_width|ether_seeded_read_span)$'
++```
++
++Para comparar con la v87 intacta, en un anfitrión nativo:
++
++```sh
++python3 scripts/bench_buses_v88.py --baseline /ruta/Prime-v87 \
++  --candidate "$PWD" --output ../mediciones-buses-v88 --require-arm64
++```
++
++El script comprueba las bases exactas, usa el mismo harness para cada pareja,
++alterna el orden de ejecución y conserva todos los casos. RAM compara v87/256,
++v88/256 y v88/512. NVMe mantiene Mundo X v87 en ambas variantes para aislar el
++cambio de controlador, con memoria Seeded real y un control de memcpy. VRAM
++compara la base, la ruta actual por defecto y la alternativa512. Los resultados
++incluyen identidad, comandos, bytes, checksums y datos crudos; no miden el tiempo
++de arranque de Windows ni el rendimiento térmico de un teléfono Android.
++
++Los informes de la entrega separan los resultados locales de los obtenidos por
++CI ARM64. La configuración por defecto sólo debe cambiar cuando las mediciones
++de la ruta completa y del dispositivo de destino lo justifiquen.
+diff --git a/scripts/bench_buses_v88.py b/scripts/bench_buses_v88.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..851e2deb4c43f495c3750d1109ab5343c22632a1
+--- /dev/null
++++ b/scripts/bench_buses_v88.py
+@@ -0,0 +1,179 @@
++#!/usr/bin/env python3
++"""Reproduce v87/v88 bus and read measurements with identical harnesses.
++
++Run on native ARM64 for target-ISA evidence. x86_64 is accepted and labeled;
++neither platform is an Android/Windows end-to-end performance measurement.
++Every result, including slower cases and 512-bit OFF/ON, is retained.
++"""
++import argparse
++import hashlib
++import json
++import os
++from pathlib import Path
++import platform
++import statistics
++import subprocess
++import sys
++
++
++def git(path, *args):
++    return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--candidate", type=Path, default=Path(__file__).resolve().parents[1])
++    parser.add_argument("--baseline", type=Path, required=True, help="Clean Prime v87, including its dependencies")
++    parser.add_argument("--output", type=Path, required=True)
++    parser.add_argument("--cxx", default="g++")
++    parser.add_argument("--repetitions", type=int, default=5)
++    parser.add_argument("--iterations", type=int, default=60000)
++    parser.add_argument("--require-arm64", action="store_true")
++    args = parser.parse_args()
++    if args.require_arm64 and platform.machine().lower() not in ("aarch64", "arm64"):
++        parser.error("Native ARM64 is required for this run")
++    if not 3 <= args.repetitions <= 9 or not 1000 <= args.iterations <= 1000000:
++        parser.error("Use 3..9 repetitions and 1000..1000000 RAM iterations")
++    candidate, baseline, out = args.candidate.resolve(), args.baseline.resolve(), args.output.resolve()
++    out.mkdir(parents=True, exist_ok=True)
++    bins = out / "binaries"
++    bins.mkdir(exist_ok=True)
++    mx = {"baseline": baseline / "deps/mundo-X", "candidate": candidate / "deps/mundo-X"}
++    manifest = {"schema": "prime-buses-v88-benchmark-v1", "platform": platform.platform(),
++                "machine": platform.machine(), "native_arm64": platform.machine().lower() in ("aarch64", "arm64"),
++                "scope": "synthetic native host measurements; not Android, Windows or physical PCIe bandwidth",
++                "compiler": subprocess.check_output([args.cxx, "--version"], text=True).splitlines()[0],
++                "repetitions": args.repetitions, "ram_iterations": args.iterations, "sources": {},
++                "vram_paired_invocations": 3, "vram_internal_trials_per_invocation": 5,
++                "commands": []}
++    for name, path in {"baseline_prime": baseline, "candidate_prime": candidate,
++                       "baseline_mundo_x": mx["baseline"], "candidate_mundo_x": mx["candidate"]}.items():
++        if git(path, "status", "--porcelain", "--untracked-files=normal"):
++            raise RuntimeError(name + " must be clean")
++        manifest["sources"][name] = {"commit": git(path, "rev-parse", "HEAD"),
++                                     "tree": git(path, "rev-parse", "HEAD^{tree}")}
++    if manifest["sources"]["baseline_prime"]["commit"] != "7406af325eb63084f9d765abe97a3a755664d71e":
++        raise RuntimeError("Prime baseline is not exact v87")
++    if manifest["sources"]["baseline_mundo_x"]["commit"] != "1969c8bf6f216ca862e3224721bc9856e63b4159":
++        raise RuntimeError("Mundo X baseline is not exact v87")
++    harnesses = {"ram": mx["candidate"] / "pc-android/native/tests/ether_seeded_read_bench.cpp",
++                 "nvme": candidate / "tests/qssd_nvme_dma_bench.cpp",
++                 "vram": candidate / "tests/gpu_vram_bus512_benchmark.cpp"}
++    manifest["harness_sha256"] = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in harnesses.items()}
++
++    def save_manifest():
++        (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
++
++    def run(name, command):
++        command = list(map(str, command))
++        log = out / (name + ".log")
++        with log.open("w") as stream:
++            proc = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT)
++        manifest["commands"].append({"name": name, "argv": command, "exit_code": proc.returncode})
++        save_manifest()
++        if proc.returncode:
++            print(log.read_text()[-9000:], flush=True)
++            raise RuntimeError(name + " failed")
++        print(name + " PASS", flush=True)
++        return log
++
++    common = ["-std=c++17", "-O2", "-DNDEBUG", "-pthread", "-DMUNDO_X_PC_STATE_RAM=1",
++              "-DMUNDO_X_EXPERIMENTAL_RAM_READ_SPANS=1"]
++    for name, tree, bits in (("base256", mx["baseline"], 256),
++                             ("candidate256", mx["candidate"], 256),
++                             ("candidate512", mx["candidate"], 512)):
++        run("compile-ram-" + name, [args.cxx, *common, "-DMUNDO_X_RAM_BUS_BITS=" + str(bits),
++            "-I" + str(tree / "pc-android/native"), "-I" + str(tree / "native/include"),
++            harnesses["ram"], "-o", bins / name])
++    # An identical benchmark source and SPANS=ON for baseline and candidate.
++    run("ram-comparison", [sys.executable, candidate / "scripts/compare_ram_reads_v88.py",
++        "--bin-dir", bins, "--output", out / "ram", "--repetitions", args.repetitions,
++        "--iterations", args.iterations, "--pages", "64", "--include-512", "--cxx", args.cxx])
++
++    for name, prime in (("baseline", baseline), ("candidate", candidate)):
++        # Keep Mundo X v87 fixed here to isolate the NVMe change from the QRAM reader change.
++        flags = [*common, "-DMUNDO_X_RAM_BUS_BITS=256", "-I" + str(prime / "src"),
++                 "-I" + str(candidate / "tests"), "-I" + str(mx["baseline"] / "native/include"),
++                 "-I" + str(mx["baseline"] / "pc-android/native"),
++                 "-I" + str(baseline / "deps/Virtual-qSSD-/include")]
++        run("compile-nvme-" + name, [args.cxx, *flags, harnesses["nvme"], "-o", bins / ("nvme-" + name)])
++    for name, prime in (("baseline", baseline), ("default", candidate), ("experimental", candidate)):
++        flags = [*common, "-DMUNDO_X_RAM_BUS_BITS=256", "-I" + str(prime / "src"),
++                 "-I" + str(mx["baseline"] / "native/include"),
++                 "-I" + str(mx["baseline"] / "pc-android/native"),
++                 "-I" + str(baseline / "deps/Virtual-qSSD-/include")]
++        # Same real resident-GpuVram harness. Baseline omits only new selector/counter APIs.
++        if name == "baseline":
++            flags.append("-DPRIME_VRAM_BASELINE_7406=1")
++        if name == "experimental":
++            flags.append("-DREVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=1")
++        flags.append("-I" + str(baseline / "deps/GPU-VIRTUAL/include"))
++        run("compile-vram-" + name, [args.cxx, *flags, harnesses["vram"], "-o", bins / ("vram-" + name)])
++
++    rows = []
++    with (out / "nvme-rows.jsonl").open("w") as stream:
++        for backend in ("memcpy", "canonical"):
++            for repetition in range(args.repetitions):
++                order = ("baseline", "candidate") if repetition % 2 == 0 else ("candidate", "baseline")
++                for name in order:
++                    log = run(f"nvme-{backend}-{repetition}-{name}",
++                              [bins / ("nvme-" + name), "--benchmark", "1"] +
++                              (["--canonical-ram"] if backend == "canonical" else []))
++                    records = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
++                    if len(records) != 4:
++                        raise RuntimeError("NVMe benchmark omitted a scenario")
++                    for row in records:
++                        row.update(variant=name, paired_repetition=repetition)
++                        rows.append(row)
++                        stream.write(json.dumps(row) + "\n")
++                    stream.flush()
++    summaries = []
++    for backend in sorted({r["ram_backend"] for r in rows}):
++        for scenario in sorted({r["scenario"] for r in rows}):
++            selected = [r for r in rows if r["ram_backend"] == backend and r["scenario"] == scenario]
++            if len({(r["checksum"], r["logical_bytes"], r["reference_bytes"],
++                     r["service_slices"], r["interrupts"]) for r in selected}) != 1:
++                raise RuntimeError("NVMe A/B workload or observable completion work differs")
++            med = {name: statistics.median(r["host_ns"] for r in selected if r["variant"] == name)
++                   for name in ("baseline", "candidate")}
++            summaries.append({"backend": backend, "scenario": scenario,
++                "baseline_median_ns": med["baseline"], "candidate_median_ns": med["candidate"],
++                "change_percent": 100 * (med["candidate"] / med["baseline"] - 1),
++                "exact_payload": True, "equal_service_slices_and_interrupts": True})
++    (out / "nvme-summary.json").write_text(json.dumps(summaries, indent=2) + "\n")
++
++    vram = []
++    for repetition in range(3):
++        order = ("baseline", "default", "experimental") if repetition % 2 == 0 else ("experimental", "default", "baseline")
++        for name in order:
++            log = run(f"vram-{repetition}-{name}", [bins / ("vram-" + name)])
++            records = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
++            if len(records) != (80 if name == "experimental" else 40) or not all(r["exact"] for r in records):
++                raise RuntimeError("VRAM resident benchmark lost exact-state evidence")
++            if not all(r["compiled"] == (name == "experimental") for r in records):
++                raise RuntimeError("VRAM benchmark lost its compile-time control")
++            for row in records:
++                row.update(variant=name, paired_repetition=repetition)
++                vram.append(row)
++    (out / "vram-rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in vram))
++    summary = []
++    for size in sorted({r["bytes_per_read"] for r in vram}):
++        item = {"bytes_per_read": size}
++        for label, variant, enabled in (("baseline", "baseline", False),
++                                        ("production", "default", False),
++                                        ("experimental_off", "experimental", False),
++                                        ("experimental_on", "experimental", True)):
++            values = [r["ns_per_read"] for r in vram if r["bytes_per_read"] == size and
++                      r["variant"] == variant and r["enabled"] == enabled]
++            item[label + "_median_ns"] = statistics.median(values)
++        item["default_change_percent"] = 100 * (item["production_median_ns"] / item["baseline_median_ns"] - 1)
++        item["on_vs_off_change_percent"] = 100 * (item["experimental_on_median_ns"] / item["experimental_off_median_ns"] - 1)
++        summary.append(item)
++    (out / "vram-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
++    manifest["status"] = "PASS"
++    save_manifest()
++    print("BUS_READ_BENCHMARK_PASS " + str(out), flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/compare_ram_reads_v88.py b/scripts/compare_ram_reads_v88.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8a8c431015d193d12af093c726912382ece1d99
+--- /dev/null
++++ b/scripts/compare_ram_reads_v88.py
+@@ -0,0 +1,76 @@
++#!/usr/bin/env python3
++"""Alternate unchanged-benchmark binaries; report descriptive host measurements."""
++import argparse
++import csv
++import json
++import os
++import platform
++import statistics
++import subprocess
++from pathlib import Path
++
++p = argparse.ArgumentParser()
++p.add_argument('--bin-dir', type=Path, required=True)
++p.add_argument('--output', type=Path, required=True)
++p.add_argument('--repetitions', type=int, default=5)
++p.add_argument('--iterations', type=int, default=60000)
++p.add_argument('--pages', type=int, default=64)
++p.add_argument('--cpu', type=int)
++p.add_argument('--include-512', action='store_true')
++p.add_argument('--cxx', default='g++')
++a = p.parse_args()
++if a.cpu is not None:
++    os.sched_setaffinity(0, {a.cpu})
++a.output.mkdir(parents=True, exist_ok=True)
++variants = ['base256', 'candidate256'] + (['candidate512'] if a.include_512 else [])
++fixtures = ['seeded_plain', 'seeded_packed8', 'seeded_spread16',
++            'seeded_spread64', 'seeded_spread128', 'dense', 'zero_plain', 'zero_spread16']
++cases = [(f, n, o) for f in fixtures for n in [64, 256, 512, 1024, 4096] for o in [0, 7]]
++cases += [(f, n, o) for f in ['dense', 'seeded_packed8'] for n in [32, 128] for o in [0, 7]]
++rows = []
++with (a.output / 'host-rows.jsonl').open('w') as stream:
++    for ci, (fixture, size, offset) in enumerate(cases):
++        for rep in range(a.repetitions):
++            order = variants if rep % 2 == 0 else list(reversed(variants))
++            for variant in order:
++                command = [str(a.bin_dir / variant), '--fixture', fixture, '--bytes', str(size),
++                           '--offset', str(offset), '--pages', str(a.pages),
++                           '--iterations', str(a.iterations), '--latency-samples', '256']
++                r = json.loads(subprocess.check_output(command, text=True))
++                assert r['verified'] and r['experimental_read_spans']
++                assert r['payload_before_bytes'] == r['payload_after_bytes']
++                assert r['metadata_before_bytes'] == r['metadata_after_bytes']
++                r.update(variant=variant, repetition=rep)
++                rows.append(r)
++                stream.write(json.dumps(r, sort_keys=True) + '\n')
++                stream.flush()
++        print(f'{ci+1}/{len(cases)} {fixture} {size} offset={offset}', flush=True)
++summary = []
++for fixture, size, offset in cases:
++    selected = [r for r in rows if (r['fixture'], r['request_bytes'], r['source_offset']) == (fixture, size, offset)]
++    assert len({(r['checksum'], r['latency_checksum'], r['payload_after_bytes'],
++                 r['metadata_after_bytes']) for r in selected}) == 1, 'A/B state or workload mismatch'
++    item = dict(fixture=fixture, bytes=size, offset=offset, exact=True)
++    for variant in variants:
++        times = [r['ns_per_operation'] for r in selected if r['variant'] == variant]
++        item[variant + '_median_ns'] = statistics.median(times)
++        item[variant + '_min_ns'] = min(times)
++        item[variant + '_max_ns'] = max(times)
++    for variant in variants[1:]:
++        item[variant + '_change_percent'] = 100 * (item[variant + '_median_ns'] / item['base256_median_ns'] - 1)
++    if a.include_512:
++        item['width512_vs256_change_percent'] = 100 * (item['candidate512_median_ns'] / item['candidate256_median_ns'] - 1)
++    summary.append(item)
++report = dict(schema='mundo-x-ram-host-v88-v1', platform=platform.platform(),
++              cpu_affinity=sorted(os.sched_getaffinity(0)), repetitions=a.repetitions,
++              iterations=a.iterations, active_pages=a.pages, cases=len(cases), rows=len(rows),
++              compiler=subprocess.check_output([a.cxx, '--version'], text=True).splitlines()[0],
++              baseline='1969c8bf6f216ca862e3224721bc9856e63b4159',
++              experiment='same benchmark; spans ON for all; bus256 isolates reader, candidate512 isolates width',
++              summary=summary)
++(a.output / 'host-summary.json').write_text(json.dumps(report, indent=2) + '\n')
++with (a.output / 'host-summary.csv').open('w') as stream:
++    writer = csv.DictWriter(stream, fieldnames=list(summary[0]))
++    writer.writeheader()
++    writer.writerows(summary)
++print(json.dumps({k: report[k] for k in ['platform', 'cases', 'rows', 'repetitions']}))
+diff --git a/scripts/construir-apk.sh b/scripts/construir-apk.sh
+index 0c068e9d9270d0482d48f938abccfb9593e0022a..0cd6d015bbb33759c0906e67d8b383d7253e4838 100755
+--- a/scripts/construir-apk.sh
++++ b/scripts/construir-apk.sh
+@@ -3,7 +3,8 @@ set -euo pipefail
+ 
+ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+     printf '%s\n' 'bash scripts/construir-apk.sh [DIRECTORIO_PRIME]'
+-    printf '%s\n' 'QRAM_RAM_BUS_BITS=64|128|256 (256); QRAM_EXPERIMENTAL_RAM_READ_SPANS=ON|OFF (ON).'
++    printf '%s\n' 'QRAM_RAM_BUS_BITS=64|128|256|512 (256); QRAM_EXPERIMENTAL_RAM_READ_SPANS=ON|OFF (ON).'
++    printf '%s\n' 'QRAM_EXPERIMENTAL_VRAM_BUS512=ON|OFF (OFF; transporte VRAM opcional para mediciones).'
+     printf '%s\n' 'QRAM_WORK_CLOCK_STEPS_PER_SECOND=0|3579545..1000000000 (32000000; 0 = reloj de host); QRAM_CI_MULSUB32_HOOK=ON|OFF (ON); QRAM_JIT_CACHE_BUDGET_MIB=0.. (512; 0 = sin tope).'
+     printf '%s\n' 'QRAM_BUILD_DIR debe estar fuera del checkout; conserva configuración, comandos y ELF unstripped en evidence/.'
+     exit 0
+@@ -53,8 +54,9 @@ IFS=$'\t' read -r version version_code local_suffix label <<< "$release"
+ : "${version_code:?VersionCode QRAM ausente}"
+ ram_bus_bits=${QRAM_RAM_BUS_BITS:-256}
+ read_spans=${QRAM_EXPERIMENTAL_RAM_READ_SPANS:-ON}
+-if [[ ! "$ram_bus_bits" =~ ^(64|128|256)$ || ! "$read_spans" =~ ^(ON|OFF)$ ]]; then
+-    printf '%s\n' 'QRAM_RAM_BUS_BITS requiere 64/128/256 y QRAM_EXPERIMENTAL_RAM_READ_SPANS requiere ON/OFF.' >&2
++vram_bus512=${QRAM_EXPERIMENTAL_VRAM_BUS512:-OFF}
++if [[ ! "$ram_bus_bits" =~ ^(64|128|256|512)$ || ! "$read_spans" =~ ^(ON|OFF)$ || ! "$vram_bus512" =~ ^(ON|OFF)$ ]]; then
++    printf '%s\n' 'QRAM_RAM_BUS_BITS requiere 64/128/256/512; QRAM_EXPERIMENTAL_RAM_READ_SPANS y QRAM_EXPERIMENTAL_VRAM_BUS512 requieren ON/OFF.' >&2
+     exit 2
+ fi
+ work_clock=${QRAM_WORK_CLOCK_STEPS_PER_SECOND:-32000000}
+@@ -127,6 +129,7 @@ configure_native() {
+         -DREVERSE_WINDOWS_QRAM_PACKED=ON -DREVERSE_WINDOWS_QRAM_ISO_REFERENCES=ON
+         "-DREVERSE_WINDOWS_RAM_BUS_BITS=$ram_bus_bits"
+         "-DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=$read_spans"
++        "-DREVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=$vram_bus512"
+         "-DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=$work_clock"
+         "-DREVERSE_WINDOWS_CI_MULSUB32_HOOK=$ci_hook"
+         "-DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=$jit_cache_mib"
+@@ -134,14 +137,14 @@ configure_native() {
+     record_native_command "${command[@]}"
+     PATH="$(dirname "$cmake"):$PATH" "${command[@]}" 2>&1 | tee "$evidence/configure.log"
+     cp "$native/CMakeCache.txt" "$native/compile_commands.json" "$evidence/"
+-    python3 - "$evidence" "$ram_bus_bits" "$read_spans" <<'PY'
++    python3 - "$evidence" "$ram_bus_bits" "$read_spans" "$vram_bus512" <<'PY'
+ import json
+ from pathlib import Path
+ import shlex
+ import sys
+ 
+ evidence = Path(sys.argv[1])
+-requested_bits, requested_spans = sys.argv[2:]
++requested_bits, requested_spans, requested_vram = sys.argv[2:]
+ cache = {}
+ for line in (evidence / 'CMakeCache.txt').read_text().splitlines():
+     if line and not line.startswith(('#', '//')) and ':' in line and '=' in line:
+@@ -150,6 +153,7 @@ for line in (evidence / 'CMakeCache.txt').read_text().splitlines():
+ expected = {
+     'REVERSE_WINDOWS_RAM_BUS_BITS': requested_bits,
+     'REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS': requested_spans,
++    'REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512': requested_vram,
+     'REVERSE_WINDOWS_QRAM_PACKED': 'ON',
+     'REVERSE_WINDOWS_QRAM_ISO_REFERENCES': 'ON',
+     'CMAKE_BUILD_TYPE': 'Release',
+@@ -173,10 +177,16 @@ for entry in commands:
+         values = [arg.split('=', 1)[1] for arg in argv if arg.startswith(f'-D{name}=')]
+         if values != [str(value)]:
+             raise SystemExit(f'Inconsistent {name} in {entry["file"]}: {values!r}')
++    name = 'REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512'
++    values = [arg.split('=', 1)[1] for arg in argv if arg.startswith(f'-D{name}=')]
++    allowed = [['1']] if requested_vram == 'ON' else [[], ['0']]
++    if values not in allowed or f'-D{name}' in argv:
++        raise SystemExit(f'Inconsistent {name} in {entry["file"]}: {values!r}')
+ build_flags = {
+     'configuration_source': 'CMakeCache.txt+compile_commands.json',
+     'cmake': {name: cache[name] for name in expected},
+     'compile_definitions': definitions,
++    'vram_bus512_compiled': requested_vram == 'ON',
+     'translation_units_verified': len(commands),
+     'quantum_ram_authority_translation_units': [
+         entry['file'] for entry in commands if Path(entry['file']).name == 'quantum_ram_authority.cpp'
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index 5bcde7bc11a2e91978da4ac39c2f8643ff812226..eb215acdfec5959eddc6006c1591cbdfe4bf3320 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -2006,11 +2006,24 @@ class AndroidBootSession final {
+         << ",\"nvme_io_completion_queues\":" << state.io_cq_count
+         << ",\"nvme_io_service_slices\":" << state.io_service_slices
+         << ",\"nvme_io_service_max_commands\":" << state.io_service_max_commands
++        << ",\"nvme_max_transfer_bytes\":" << QssdNvme::max_transfer
++        << ",\"nvme_io_service_byte_budget\":" << QssdNvme::io_service_byte_budget
++        << ",\"nvme_io_service_max_bytes\":" << state.io_service_max_bytes
++        << ",\"nvme_io_service_requested_bytes\":" << state.io_service_requested_bytes
++        << ",\"nvme_dma\":{\"read_calls\":" << state.dma_read_calls
++        << ",\"write_calls\":" << state.dma_write_calls
++        << ",\"read_bytes\":" << state.dma_read_bytes
++        << ",\"write_bytes\":" << state.dma_write_bytes
++        << ",\"reference_merged_spans\":" << state.reference_dma_merged_spans
++        << ",\"reference_merged_pages\":" << state.reference_dma_merged_pages
++        << ",\"reference_fallbacks\":" << state.reference_dma_fallbacks << '}'
+         << ",\"msix\":{\"enabled\":" << (msix.enabled ? "true" : "false")
+         << ",\"function_mask\":" << (msix.function_mask ? "true" : "false")
+         << ",\"pending_vectors\":" << msix.pending << ",\"masked_vectors\":" << msix.vector_mask
+         << ",\"signaled\":" << msix.signaled << ",\"delivered\":" << msix.delivered
+         << ",\"rejected\":" << msix.rejected << '}';
++    out << ",\"pcie_link\":";
++    nvme.pcie().write_json(out);
+   }
+ 
+   void write_hal_evidence(std::ostream& out) const {
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index 0b1e1fd6d8a279cd9bc6294a59194ebe792b6ea8..d0909e33358287c69bf6dc22953633f9a859ff3a 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -3156,12 +3156,13 @@ class PcMotherboardC06 {
+                                                           std::move(installer_reference));
+       if (qssd_nvme_)
+         installer_nvme_=std::make_unique<QssdNvme>(*disk,read,write,interrupt,QssdNvme::DmaReference{},
+-                                                   QssdNvme::Access::ReadWrite,data_disk,seed_page);
++                                                   QssdNvme::Access::ReadWrite,data_disk,seed_page,dma_range);
+       else if (qssd_ahci)
+         qssd_ahci_ = std::make_unique<QssdAhci>(*disk, read, write, interrupt, data_disk,seed_page);
+       else if (installer && !usb3)
+         installer_nvme_=std::make_unique<QssdNvme>(*installer,read,write,interrupt,
+-                                                   std::move(installer_reference));
++                                                   std::move(installer_reference),QssdNvme::Access::ReadOnly,
++                                                   nullptr,ReadSeedPage{},dma_range);
+     }
+     if(!graphics_vram.empty())gpu_=std::make_unique<GuestGpuC08>(
+         pc_,graphics_vram,[this](auto address,auto data){return signal_pci_msi(address,data);},workers_,
+diff --git a/src/c08_guest_gpu.hpp b/src/c08_guest_gpu.hpp
+index 3d3e1012ddc6c3eef910b5defdd7b509b6495998..f21a7222f37aef0e8e95ac796c4428f7ee2e998c 100644
+--- a/src/c08_guest_gpu.hpp
++++ b/src/c08_guest_gpu.hpp
+@@ -7,6 +7,7 @@
+ #include "quantum_vram_backing.hpp"
+ #include "guest_triangle_work.hpp"
+ #include "pc_machine.hpp"
++#include "pcie_endpoint.hpp"
+ #include "prime_pci_clock.h"
+ #include "qssd/graphics_work_state.hpp"
+ #include "relaciones_gpu.hpp"
+@@ -60,6 +61,7 @@ class GuestGpuC08 {
+     quantum_saved_ = quantum_restored_ = quantum_gates_ = quantum_unavailable_ = 0;
+     quantum_blocks_ = 0;
+     pci_command_ = 0;
++    pcie_.reset();
+     pci_id_reads_ = bar_magic_reads_ = 0;
+     bar_ = RWGPU_BAR_DEFAULT;
+     scanout_bar_ = RWGPU_SCANOUT_BAR_DEFAULT;
+@@ -105,15 +107,17 @@ class GuestGpuC08 {
+   }
+ 
+   std::uint32_t config_word(unsigned offset) const noexcept {
++    if (PcieEndpoint::handles(offset, 4)) return pcie_.config_read(offset, 4);
+     switch (offset) {
+       case 0: return pci_id;
+-      case 4: return pci_command_ | (msi_ ? 0x00100000U : 0U); // PCI status capabilities bit.
++      case 4: return pci_command_ | 0x00100000U; // PCIe capability exists even without MSI.
+       case 8: return (pci_class << 8) | 1;
+       case RWGPU_PCI_SCANOUT_BAR: return probe_scanout_bar_ ? ~(RWGPU_SCANOUT_BAR_BYTES - 1) : scanout_bar_;
+       case RWGPU_PCI_CONTROL_BAR: return probe_bar_ ? ~(RWGPU_BAR_BYTES - 1) : bar_;
+       case 0x2c: return pci_id;
+-      case 0x34: return msi_ ? RWGPU_PCI_MSI_CAP : 0;
+-      case RWGPU_PCI_MSI_CAP: return msi_ ? 0x05U | (std::uint32_t(msi_enabled_) << 16) : 0;
++      case 0x34: return msi_ ? RWGPU_PCI_MSI_CAP : PcieEndpoint::capability_offset;
++      case RWGPU_PCI_MSI_CAP: return msi_ ? 0x05U | (PcieEndpoint::capability_offset << 8) |
++          (std::uint32_t(msi_enabled_) << 16) : 0;
+       case RWGPU_PCI_MSI_CAP + 4: return msi_address_;
+       case RWGPU_PCI_MSI_CAP + 8: return msi_data_;
+       default: return 0;
+@@ -127,6 +131,7 @@ class GuestGpuC08 {
+   }
+ 
+   bool config_write(unsigned offset, unsigned bytes, std::uint32_t value) noexcept {
++    if (pcie_.config_write(offset, bytes, value)) return false; // No BAR mapping changed.
+     if (msi_ && offset >= RWGPU_PCI_MSI_CAP && offset < RWGPU_PCI_MSI_CAP + 12) {
+       const auto reg = offset & ~3U;
+       const auto shift = (offset & 3U) * 8;
+@@ -261,6 +266,9 @@ class GuestGpuC08 {
+   std::uint64_t vram_journal_bytes() const { return memory_.journal_bytes(); }
+   std::uint64_t resident_download_bytes() const noexcept { return resident_download_bytes_; }
+   QssdDisk::ParallelIoStats parallel_io_stats() const noexcept { return memory_.parallel_io_stats(); }
++  const PcieEndpoint& pcie_endpoint() const noexcept { return pcie_; }
++  void set_vram_bus512_enabled(bool enabled) noexcept { memory_.set_bus512_enabled(enabled); }
++  const vram_bus::Stats& vram_bus_stats() const noexcept { return memory_.bus_stats(); }
+ 
+   void write_json(std::ostream& out) const {
+     out << "{\"pci\":{\"vendor_id\":" << RWGPU_VENDOR_ID << ",\"device_id\":" << RWGPU_DEVICE_ID
+@@ -271,6 +279,16 @@ class GuestGpuC08 {
+         << ",\"memory_enabled\":" << ((pci_command_ & 2) ? "true" : "false")
+         << ",\"bus_master_enabled\":" << ((pci_command_ & 4) ? "true" : "false")
+         << ",\"msi_enabled\":" << (msi_enabled_ ? "true" : "false") << '}';
++    out << ",\"pcie_link\":";
++    pcie_.write_json(out);
++    const auto& bus = memory_.bus_stats();
++    out << ",\"vram_payload_transport\":{\"optional_beat_bits\":512,\"compiled\":"
++        << (GpuVram::bus512_compiled() ? "true" : "false") << ",\"enabled\":"
++        << (memory_.bus512_enabled() ? "true" : "false") << ",\"inline_max_bytes\":" << vram_bus::kInlineBurstBytes
++        << ",\"physical_bus_claimed\":false,\"calls\":" << bus.calls << ",\"bytes\":" << bus.bytes
++        << ",\"beat512_bytes\":" << bus.beat512_bytes << ",\"tail_bytes\":" << bus.tail_bytes
++        << ",\"host_bulk_bytes\":" << bus.bulk_bytes << ",\"overlap_bytes\":" << bus.overlap_bytes
++        << ",\"baseline_bytes\":" << bus.baseline_bytes << '}';
+     const auto parallel = parallel_io_stats();
+     const auto cycles = clock_ ? clock_() : 0;
+     out << ",\"gpu_mmio_writes\":" << mmio_writes_
+@@ -439,6 +457,7 @@ class GuestGpuC08 {
+   }
+   struct Partial { unsigned reg = UINT32_MAX, value = 0, written = 0; };
+   cosmic_pc::PcMachine& pc_;
++  PcieEndpoint pcie_{16};
+   GpuVram memory_;
+   C08Scanout scanout_;
+   std::uint64_t display_acquires_ = 0, display_releases_ = 0, display_write_bytes_ = 0;
+@@ -804,6 +823,19 @@ class GuestGpuC08 {
+            (!cpu.mmio_range_claim_hook || !cpu.mmio_range_claim_hook(address, size));
+   }
+ 
++  void dma_read(std::uint64_t address, std::uint8_t* target, std::size_t bytes) {
++    const auto plan = pcie_.plan_read(address, bytes);
++    if (!plan.valid) throw std::invalid_argument("C08 PCIe read span overflow");
++    pc_.cpu.memory.read_block(address, target, bytes);
++    (void)pcie_.record_read(plan);
++  }
++  void dma_write(std::uint64_t address, const std::uint8_t* source, std::size_t bytes) {
++    const auto plan = pcie_.plan_write(address, bytes);
++    if (!plan.valid) throw std::invalid_argument("C08 PCIe write span overflow");
++    pc_.cpu.memory.write_block(address, source, bytes);
++    (void)pcie_.record_write(plan);
++  }
++
+   unsigned direct_transfer(unsigned op, std::uint64_t source, std::uint64_t destination,
+                            std::uint64_t count) {
+     if (op != RWGPU_COPY && !(pci_command_ & 4U)) return RWGPU_UNAVAILABLE;
+@@ -817,7 +849,7 @@ class GuestGpuC08 {
+     if (!bytes) return RWGPU_OK;
+     if (to_ram) {
+       if (const auto* data = memory_.resident_read(source, bytes)) {
+-        pc_.cpu.memory.write_block(destination, data, bytes);
++        dma_write(destination, data, bytes);
+         resident_download_bytes_ += count;
+         result_ = count;
+         return RWGPU_OK;
+@@ -825,13 +857,13 @@ class GuestGpuC08 {
+     }
+     transfer_.resize(bytes);
+     if (from_ram) {
+-      pc_.cpu.memory.read_block(source, transfer_.data(), bytes);
++      dma_read(source, transfer_.data(), bytes);
+     } else if (const auto result = memory_.read(source, transfer_.data(), bytes);
+                result != GpuVram::Result::Complete) {
+       return result_status(result);
+     }
+     if (to_ram) {
+-      pc_.cpu.memory.write_block(destination, transfer_.data(), bytes);
++      dma_write(destination, transfer_.data(), bytes);
+     } else if (const auto result = memory_.write(destination, transfer_.data(), bytes);
+                result != GpuVram::Result::Complete) {
+       return result_status(result);
+@@ -874,7 +906,7 @@ class GuestGpuC08 {
+         (bytes && !ordinary_ram(address, std::size_t(bytes)))) return RWGPU_INVALID;
+     if (!bytes) return RWGPU_OK; // Scheduler signal packets have no GPU work.
+     dma_commands_.resize(std::size_t(bytes));
+-    pc_.cpu.memory.read_block(address, dma_commands_.data(), dma_commands_.size());
++    dma_read(address, dma_commands_.data(), dma_commands_.size());
+     for (std::size_t at = 0; at < dma_commands_.size();) {
+       const auto* record = dma_commands_.data() + at;
+       const auto header = dma_field<RwGpuDmaHeader>(record);
+@@ -945,7 +977,7 @@ class GuestGpuC08 {
+       std::size_t at = 0;
+       for (unsigned i = 0; i < job.ranges; ++i) {
+         const auto part = range(i);
+-        pc_.cpu.memory.read_block(part.ram, transfer_.data() + at, part.bytes);
++        dma_read(part.ram, transfer_.data() + at, part.bytes);
+         at += part.bytes;
+       }
+       const auto result = memory_.write(job.vram, transfer_.data(), bytes);
+@@ -969,7 +1001,7 @@ class GuestGpuC08 {
+     std::size_t at = 0;
+     for (unsigned i = 0; i < job.ranges; ++i) {
+       const auto part = range(i);
+-      ram.write_block(part.ram, source + at, part.bytes);
++      dma_write(part.ram, source + at, part.bytes);
+       at += part.bytes;
+     }
+     paging_download_bytes_ += bytes;
+@@ -1016,7 +1048,7 @@ class GuestGpuC08 {
+       invalidate_renderer(error.what());
+       throw;
+     }
+-    if (present) pc_.cpu.memory.write_block(display.physical_address, bgrx_.data(), bgrx_.size());
++    if (present) dma_write(display.physical_address, bgrx_.data(), bgrx_.size());
+     bgrx_.swap(color_);
+     previous_plan_.reset(); // The color attachment now belongs to the effect field.
+     ++backend_frames_;
+@@ -1063,7 +1095,7 @@ class GuestGpuC08 {
+     if (!count || count > GpuVram::kTransferBytes || offset > color_.size() ||
+         count > color_.size() - offset || !ordinary_ram(destination, std::size_t(count)))
+       return RWGPU_INVALID;
+-    pc_.cpu.memory.write_block(destination, color_.data() + offset, std::size_t(count));
++    dma_write(destination, color_.data() + offset, std::size_t(count));
+     result_ = count;
+     return RWGPU_OK;
+ #else
+@@ -1103,7 +1135,7 @@ class GuestGpuC08 {
+       vertices_.resize(triangles * 3);
+       auto* vertex_data = reinterpret_cast<std::uint8_t*>(vertices_.data());
+       if (op == RWGPU_DRAW_RAM) {
+-        pc_.cpu.memory.read_block(offset, vertex_data, bytes);
++        dma_read(offset, vertex_data, bytes);
+       } else if (op == RWGPU_DRAW_VRAM) {
+         const auto read = memory_.read_draw(offset, vertex_data, bytes);
+         if (read != GpuVram::Result::Complete) return result_status(read);
+@@ -1203,13 +1235,13 @@ class GuestGpuC08 {
+       uploaded_vertex_bytes_ += receipt->vertex_bytes;
+     }
+     const auto& image = replay ? color_ : bgrx_;
+-    if (present) pc_.cpu.memory.write_block(pc_.video_info().physical_address, image.data(), pixels);
++    if (present) dma_write(pc_.video_info().physical_address, image.data(), pixels);
+     if (vram_out) {
+       const auto result = memory_.write(*vram_out, image.data(), pixels);
+       if (result != GpuVram::Result::Complete) return result_status(result);
+     }
+     work_.publish(plan, plan->revision, plan->revision);
+-    if (dma_out) pc_.cpu.memory.write_block(*dma_out, image.data(), pixels);
++    if (dma_out) dma_write(*dma_out, image.data(), pixels);
+     if (replay) {
+       ++replayed_frames_;
+       avoided_readback_bytes_ += pixels;
+diff --git a/src/graphics_memory.hpp b/src/graphics_memory.hpp
+index ef07c2c010122ca5d8d4b442f146d51754747986..c380d8c7f753b3b7f4dd0075d72878c254aa00e2 100644
+--- a/src/graphics_memory.hpp
++++ b/src/graphics_memory.hpp
+@@ -3,6 +3,7 @@
+ #include "c08_gpu_protocol.h"
+ #include "graphics_page_residency.hpp"
+ #include "qssd_disk.hpp"
++#include "vram_bus512.hpp"
+ #include <algorithm>
+ #include <array>
+ #include <bitset>
+@@ -17,6 +18,10 @@
+ #include <utility>
+ #include <vector>
+ 
++#ifndef REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512
++#define REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512 0
++#endif
++
+ namespace reverse_windows {
+ 
+ class GpuVram {
+@@ -61,7 +66,7 @@ class GpuVram {
+     try {
+       if (const auto* data = resident_read(offset, size)) {
+         ++read_hits_;
+-        std::memcpy(target, data, size);
++        copy_payload(target, data, size);
+         return Result::Complete;
+       }
+       ++backend_reads_;
+@@ -96,7 +101,7 @@ class GpuVram {
+         auto* page = cache.bytes.data() + upload.slot * kPageBytes;
+         const auto address = upload.page.page * kPageBytes;
+         if (const auto* bytes = resident_read(address, kPageBytes)) {
+-          std::memcpy(page, bytes, kPageBytes);
++          copy_payload(page, bytes, kPageBytes);
+         } else if (!disk.read_bytes(address, page, kPageBytes)) {
+           for (const auto& pending : frame->uploads) cache.valid.reset(pending.slot);
+           cache.residency.discard_frame(false);
+@@ -107,7 +112,7 @@ class GpuVram {
+         const auto address = binding.page.page * kPageBytes;
+         const auto start = std::max(offset, address);
+         const auto end = std::min(offset + size, address + kPageBytes);
+-        std::memcpy(target + (start - offset),
++        copy_payload(target + (start - offset),
+                     cache.bytes.data() + binding.slot * kPageBytes + (start - address), end - start);
+       }
+       const auto uploaded = frame->uploads.size();
+@@ -137,6 +142,9 @@ class GpuVram {
+   }
+ 
+   void reset() noexcept {
++#if REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512
++    bus_stats_ = {};
++#endif
+     resident_.reset();
+     resident_pages_ = 0;
+     cached_bytes_ = read_hits_ = backend_reads_ = 0;
+@@ -153,6 +161,32 @@ class GpuVram {
+     }
+   }
+ 
++  static constexpr bool bus512_compiled() noexcept {
++    return REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512 != 0;
++  }
++  void set_bus512_enabled(bool enabled) noexcept {
++#if REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512
++    bus512_enabled_ = enabled;
++#else
++    (void)enabled;
++#endif
++  }
++  bool bus512_enabled() const noexcept {
++#if REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512
++    return bus512_enabled_;
++#else
++    return false;
++#endif
++  }
++  const vram_bus::Stats& bus_stats() const noexcept {
++#if REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512
++    return bus_stats_;
++#else
++    static constexpr vram_bus::Stats disabled{};
++    return disabled;
++#endif
++  }
++
+   std::size_t resident_bytes() const noexcept { return resident_pages_ * kPageBytes + draw_resident_bytes(); }
+   std::size_t draw_resident_bytes() const noexcept { return draw_ ? draw_->valid.count() * kPageBytes : 0; }
+   std::size_t cached_payload_bytes() const noexcept { return cached_bytes_; }
+@@ -194,6 +228,25 @@ class GpuVram {
+   std::unique_ptr<DrawCache> draw_;
+   std::uint64_t draw_page_uploads_ = 0, draw_page_reuses_ = 0;
+   bool cache_enabled_ = true;
++#if REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512
++  // The experiment needs both a build opt-in and a runtime opt-in. Host
++  // controls showed no resident-read benefit, including a cost when disabled.
++  bool bus512_enabled_ = false;
++  vram_bus::Stats bus_stats_;
++#endif
++
++  void copy_payload(std::uint8_t* target, const std::uint8_t* source, std::size_t bytes) noexcept {
++#if REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512
++    if (bus512_enabled_) {
++      vram_bus::transfer(target, source, bytes, bus_stats_);
++      return;
++    }
++#endif
++    // The default build retains exactly the original copy: no transport
++    // selector, experimental object state or counters on the payload path.
++    // PCIe DMA accounting remains independent of this optional experiment.
++    std::memcpy(target, source, bytes);
++  }
+ 
+   QssdDisk& volume() {
+     if (!disk_) {
+@@ -256,7 +309,7 @@ class GpuVram {
+         tag = {page, std::uint16_t(inside), end};
+       }
+       cached_bytes_ += tag.end - tag.begin;
+-      std::memcpy(resident_.get() + index + inside, source, count);
++      copy_payload(resident_.get() + index + inside, source, count);
+       offset += count;
+       source += count;
+       size -= count;
+diff --git a/src/pcie_endpoint.hpp b/src/pcie_endpoint.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1acc3a959fce24d4900ce4bcff8dab6af9d74c6
+--- /dev/null
++++ b/src/pcie_endpoint.hpp
+@@ -0,0 +1,191 @@
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <ostream>
++#include <stdexcept>
++
++namespace reverse_windows {
++
++// PCI Express capability v2 for a virtual endpoint. Register encodings follow
++// Linux UAPI pci_regs.h; MPS/MRRS and the 4-KiB boundary constrain the observable
++// transaction plan. The link is fixed by the virtual platform, not a model of
++// physical lanes, LTSSM, credits, or host GPU/storage bandwidth. In particular
++// a reported Gen5 link does not add time credit or delay a durable disk commit.
++// Sources: https://github.com/torvalds/linux/blob/master/include/uapi/linux/pci_regs.h
++// https://docs.amd.com/r/en-US/pg344-pcie-dma-versal/Max-Payload-Size-for-PCIe-Max-Read-Request-Size-or-4K-Page-Violated
++class PcieEndpoint {
++ public:
++  static constexpr unsigned capability_offset = 0x80;
++  static constexpr unsigned capability_bytes = 0x34;
++  static constexpr unsigned generation = 5;
++  static constexpr unsigned maximum_payload_encoding = 2; // 512 bytes
++  enum class Direction { Read, Write };
++
++  struct TransferPlan {
++    bool valid = false;
++    Direction direction = Direction::Read;
++    std::uint64_t address = 0, bytes = 0, requests = 0, completions = 0;
++    std::uint64_t revision = 0;
++  };
++  struct Stats {
++    std::uint64_t read_operations = 0, read_bytes = 0, read_requests = 0, read_completions = 0;
++    std::uint64_t write_operations = 0, write_bytes = 0, write_requests = 0;
++    std::uint64_t config_updates = 0, rejected_config_fields = 0, fixed_link_writes = 0;
++    std::uint64_t rejected_plans = 0;
++    bool counter_overflow = false;
++  };
++
++  explicit PcieEndpoint(unsigned width = 16) : width_(width) {
++    if (width != 1 && width != 2 && width != 4 && width != 8 && width != 12 && width != 16 && width != 32)
++      throw std::invalid_argument("Unsupported virtual PCIe link width");
++  }
++  void reset() noexcept { control_ = 0x2000; ++revision_; stats_ = {}; }
++  static bool handles(unsigned offset, unsigned bytes) noexcept {
++    return (bytes == 1 || bytes == 2 || bytes == 4) && offset >= capability_offset &&
++        offset - capability_offset <= capability_bytes - bytes && bytes <= 4 - (offset & 3U);
++  }
++  unsigned link_width() const noexcept { return width_; }
++  unsigned mps_bytes() const noexcept { return 128U << ((control_ >> 5) & 7U); }
++  unsigned mrrs_bytes() const noexcept { return 128U << ((control_ >> 12) & 7U); }
++  const Stats& stats() const noexcept { return stats_; }
++
++  std::uint32_t config_read(unsigned offset, unsigned bytes) const noexcept {
++    if (!handles(offset, bytes)) return UINT32_MAX;
++    const auto relative = offset - capability_offset;
++    const auto value = word(relative & ~3U) >> ((relative & 3U) * 8);
++    return bytes == 4 ? value : value & ((1U << (bytes * 8)) - 1);
++  }
++  bool config_write(unsigned offset, unsigned bytes, std::uint32_t value) noexcept {
++    if (!handles(offset, bytes)) return false;
++    const auto relative = offset - capability_offset;
++    const auto reg = relative & ~3U;
++    const auto shift = (relative & 3U) * 8;
++    const auto mask = (bytes == 4 ? UINT32_MAX : (1U << (bytes * 8)) - 1) << shift;
++    if (reg == 8) {
++      // Merge the actual byte enables before validating each independent field.
++      // Invalid/reserved encodings preserve that field, including byte writes.
++      const auto merged = (word(reg) & ~mask) | ((value << shift) & mask);
++      auto next = control_;
++      if (mask & 0x00e0U) {
++        if (((merged >> 5) & 7U) <= maximum_payload_encoding)
++          next = std::uint16_t((next & ~0x00e0U) | (merged & 0x00e0U));
++        else add(stats_.rejected_config_fields, 1);
++      }
++      if (mask & 0x7000U) {
++        if (((merged >> 12) & 7U) <= 5)
++          next = std::uint16_t((next & ~0x7000U) | (merged & 0x7000U));
++        else add(stats_.rejected_config_fields, 1);
++      }
++      if (next != control_) { control_ = next; ++revision_; add(stats_.config_updates, 1); }
++    } else if (reg == 0x30 && (mask & 0x0fU) && (value & 0x0fU) != generation) {
++      // Target speed is a fixed platform property. No pretend retraining.
++      add(stats_.fixed_link_writes, 1);
++    }
++    return true; // Read-only, reserved and unsupported feature bits stay fixed.
++  }
++
++  TransferPlan plan_read(std::uint64_t address, std::uint64_t bytes) const noexcept {
++    return plan(Direction::Read, address, bytes);
++  }
++  TransferPlan plan_write(std::uint64_t address, std::uint64_t bytes) const noexcept {
++    return plan(Direction::Write, address, bytes);
++  }
++  // Call only after the corresponding real DMA callback succeeds. These count
++  // completed byte movement and its modeled packets, not successful commands:
++  // a source read still occurred if a later disk/render operation fails.
++  bool record_read(const TransferPlan& p) noexcept { return record(p, Direction::Read); }
++  bool record_write(const TransferPlan& p) noexcept { return record(p, Direction::Write); }
++
++  // Enumerate the same legal spans used by the O(1) accounting. Consumers may
++  // use this for a transport with real packets; C08/NVMe keep their atomic
++  // payload operations intact. Limits are aligned powers of two <= 4096, so
++  // no request crosses a 4-KiB boundary or exceeds the configured limit.
++  template<class Visitor>
++  bool visit_requests(const TransferPlan& p, Visitor&& visit) const {
++    if (!current(p)) return false;
++    const auto limit = p.direction == Direction::Read ? mrrs_bytes() : mps_bytes();
++    auto address = p.address, remaining = p.bytes;
++    while (remaining) {
++      const auto n = std::min<std::uint64_t>(remaining, limit - (address & (limit - 1U)));
++      if (!visit(address, std::size_t(n))) return false;
++      remaining -= n;
++      if (remaining) address += n;
++    }
++    return true;
++  }
++
++  void write_json(std::ostream& out) const {
++    out << "{\"model\":\"fixed-virtual-link-packet-accounting\",\"generation\":" << generation
++        << ",\"lanes\":" << width_ << ",\"physical_bandwidth_claimed\":false,\"rate_limited\":false"
++        << ",\"max_payload_bytes\":" << mps_bytes() << ",\"max_read_request_bytes\":" << mrrs_bytes()
++        << ",\"dma_read_operations\":" << stats_.read_operations << ",\"dma_read_bytes\":" << stats_.read_bytes
++        << ",\"modeled_read_requests\":" << stats_.read_requests
++        << ",\"modeled_read_completions\":" << stats_.read_completions
++        << ",\"dma_write_operations\":" << stats_.write_operations << ",\"dma_write_bytes\":" << stats_.write_bytes
++        << ",\"modeled_write_requests\":" << stats_.write_requests
++        << ",\"config_updates\":" << stats_.config_updates
++        << ",\"rejected_config_fields\":" << stats_.rejected_config_fields
++        << ",\"fixed_link_writes\":" << stats_.fixed_link_writes
++        << ",\"rejected_plans\":" << stats_.rejected_plans
++        << ",\"counter_overflow\":" << (stats_.counter_overflow ? "true" : "false") << '}';
++  }
++
++ private:
++  unsigned width_;
++  std::uint16_t control_ = 0x2000; // MPS 128 B, MRRS 512 B, no optional controls.
++  std::uint64_t revision_ = 0;
++  Stats stats_;
++  std::uint32_t word(unsigned offset) const noexcept {
++    switch (offset) {
++      case 0: return 0x00020010U; // ID PCI Express, next=0, version 2, endpoint.
++      case 4: return maximum_payload_encoding;
++      case 8: return control_;
++      case 0x0c: return generation | (width_ << 4);
++      case 0x10: return (generation | (width_ << 4)) << 16; // Fixed Link Status.
++      case 0x2c: return 0x3eU; // Gen1..5 supported speeds, no extra features.
++      case 0x30: return generation;
++      default: return 0;
++    }
++  }
++  static std::uint64_t packets(std::uint64_t address, std::uint64_t bytes, unsigned limit) noexcept {
++    if (!bytes) return 0;
++    // Inclusive end is already overflow-checked, and every packet carries >=1 B.
++    return ((address + (bytes - 1)) / limit) - (address / limit) + 1;
++  }
++  TransferPlan plan(Direction direction, std::uint64_t address, std::uint64_t bytes) const noexcept {
++    TransferPlan p{false, direction, address, bytes, 0, 0, revision_};
++    if (bytes && address > UINT64_MAX - (bytes - 1)) return p;
++    p.valid = true;
++    const auto limit = direction == Direction::Read ? mrrs_bytes() : mps_bytes();
++    p.requests = packets(address, bytes, limit);
++    // Splitting at min(MPS, MRRS) prevents a completion from spanning requests;
++    // every internal split is also on the mandatory 128/64-B completion boundary.
++    if (direction == Direction::Read) p.completions = packets(address, bytes, std::min(mps_bytes(), mrrs_bytes()));
++    return p;
++  }
++  bool current(const TransferPlan& p) const noexcept {
++    if (!p.valid || p.revision != revision_) return false;
++    const auto expected = plan(p.direction, p.address, p.bytes);
++    return expected.valid && p.requests == expected.requests && p.completions == expected.completions;
++  }
++  bool record(const TransferPlan& p, Direction direction) noexcept {
++    if (p.direction != direction || !current(p)) { add(stats_.rejected_plans, 1); return false; }
++    if (!p.bytes) return true;
++    if (direction == Direction::Read) {
++      add(stats_.read_operations, 1); add(stats_.read_bytes, p.bytes);
++      add(stats_.read_requests, p.requests); add(stats_.read_completions, p.completions);
++    } else {
++      add(stats_.write_operations, 1); add(stats_.write_bytes, p.bytes); add(stats_.write_requests, p.requests);
++    }
++    return true;
++  }
++  void add(std::uint64_t& counter, std::uint64_t amount) noexcept {
++    if (counter > UINT64_MAX - amount) { counter = UINT64_MAX; stats_.counter_overflow = true; }
++    else counter += amount;
++  }
++};
++
++} // namespace reverse_windows
+diff --git a/src/qssd_nvme_installer.hpp b/src/qssd_nvme_installer.hpp
+index 57fddc33a6af3c0dab8cf097248a12f36e5cad26..9bd2c0e1f108c87d6fd232502791883dc177a76d 100644
+--- a/src/qssd_nvme_installer.hpp
++++ b/src/qssd_nvme_installer.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "pci_memory_bar.hpp"
++#include "pcie_endpoint.hpp"
+ #include "block_disk.hpp"
+ #include "seeded_dma.hpp"
+ #include "prime_boot_trace.hpp"
+@@ -27,12 +28,15 @@ public:
+     using WriteRam = std::function<bool(std::uint64_t, const std::uint8_t*, std::size_t)>;
+     using Interrupt = std::function<bool(std::uint64_t, std::uint16_t)>;
+     using DmaReference = std::function<void(std::uint64_t,std::uint64_t,const std::uint8_t*,std::size_t)>;
++    using DmaRange = std::function<bool(std::uint64_t,std::size_t)>;
+     static constexpr unsigned pci_device = 5, bar_bytes = 16 * 1024;
+     static constexpr unsigned pci_class = 0x010802;
+     static constexpr std::uint32_t initial_bar = 0xe1000000;
+-    static constexpr unsigned page = 4096, max_entries = 64, max_transfer = 64 * page;
++    static constexpr unsigned page = 4096, max_entries = 64, mdts = 8, max_transfer = page << mdts;
+     static_assert(QssdNvmeMsix::pba_offset + sizeof(std::uint64_t) <= bar_bytes);
+     static constexpr unsigned max_io_queues = 16, io_service_quantum = 4;
++    // Preserve the previous worst-case payload per cooperative slice (4 x 256 KiB).
++    static constexpr unsigned io_service_byte_budget = 1024 * 1024;
+ 
+     struct Evidence {
+         std::uint64_t commands = 0, reads = 0, bytes = 0, errors = 0;
+@@ -41,6 +45,10 @@ public:
+         std::uint64_t mmio_reads = 0, mmio_writes = 0, status_reads = 0, doorbell_writes = 0;
+         std::uint64_t enable_attempts = 0, enable_rejections = 0, admin_received = 0, io_received = 0;
+         std::uint64_t io_completed = 0, io_service_slices = 0, io_service_max_commands = 0;
++        // Requested payload reserved before execution; a failed command can consume this budget.
++        std::uint64_t io_service_requested_bytes = 0, io_service_max_bytes = 0;
++        std::uint64_t dma_read_calls = 0, dma_write_calls = 0, dma_read_bytes = 0, dma_write_bytes = 0;
++        std::uint64_t reference_dma_merged_spans = 0, reference_dma_merged_pages = 0, reference_dma_fallbacks = 0;
+         unsigned io_queue_depth = 0, io_queue_depth_peak = 0, io_sq_count = 0, io_cq_count = 0;
+         std::uint64_t windows_polling_requests = 0, windows_polling_successes = 0;
+         std::optional<unsigned> windows_polling_last_status;
+@@ -72,9 +80,11 @@ public:
+     }
+ 
+     QssdNvme(BlockDisk& disk,ReadRam read,WriteRam write,Interrupt irq = {},DmaReference reference = {},
+-             Access access = Access::ReadOnly,BlockDisk* secondary = nullptr,ReadSeedPage seed_page = {})
++             Access access = Access::ReadOnly,BlockDisk* secondary = nullptr,ReadSeedPage seed_page = {},
++             DmaRange dma_range = {})
+         : disks_{&disk,secondary}, access_(access), read_ram_(std::move(read)), write_ram_(std::move(write)),
+-          interrupt_(std::move(irq)), reference_(std::move(reference)), seed_page_(std::move(seed_page)), buffer_(max_transfer) {
++          interrupt_(std::move(irq)), reference_(std::move(reference)), seed_page_(std::move(seed_page)),
++          dma_range_(std::move(dma_range)), buffer_(max_transfer) {
+         const auto valid = [](const BlockDisk& ns) {
+             return ns.sectors() && !(ns.bytes() % 512) && ns.bytes() / 512 == ns.sectors();
+         };
+@@ -102,6 +112,7 @@ public:
+     }
+     void set_storage_trace(PrimeStorageTrace trace) { storage_trace_ = std::move(trace); }
+     QssdNvmeMsix::Evidence msix_evidence() const noexcept { return msix_.evidence(); }
++    const PcieEndpoint& pcie() const noexcept { return pcie_; }
+     bool owns(std::uint64_t addr) const noexcept {
+         return claims(addr,1);
+     }
+@@ -112,6 +123,7 @@ public:
+     std::uint32_t config(std::uint8_t offset, unsigned width) const noexcept {
+         if ((width != 1 && width != 2 && width != 4) || (offset & 3U) + width > 4) return UINT32_MAX;
+         ++evidence_.pci_config_reads;
++        if (PcieEndpoint::handles(offset,width)) return pcie_.config_read(offset,width);
+         std::uint32_t word = 0;
+         switch (offset & ~3U) {
+         case 0x00: ++evidence_.pci_id_reads; word = 0x00015257; break;
+@@ -129,6 +141,7 @@ public:
+         case QssdNvmeMsix::capability + 4:
+         case QssdNvmeMsix::capability + 8:
+             word = msix_.capability_word(offset & ~3U);
++            if ((offset & ~3U) == QssdNvmeMsix::capability) word |= PcieEndpoint::capability_offset << 8;
+             break;
+         }
+         return extract(word, offset, width);
+@@ -137,6 +150,7 @@ public:
+     void set_config(std::uint8_t offset, unsigned width, std::uint32_t value) {
+         if ((width != 1 && width != 2 && width != 4) || (offset & 3U) + width > 4) return;
+         ++evidence_.pci_config_writes;
++        if (PcieEndpoint::handles(offset,width)) { pcie_.config_write(offset,width,value); return; }
+         switch (offset & ~3U) {
+         case 0x04: {
+             const auto before = pci_command_;
+@@ -240,21 +254,30 @@ public:
+     bool has_pending_io() const noexcept { return dma_ready() && work_.any(); }
+     unsigned service_pending_io() {
+         if (!has_pending_io()) return 0;
+-        unsigned commands = 0;
+-        while (commands < io_service_quantum && has_pending_io()) {
+-            for (unsigned tried = 0; tried < max_io_queues; ++tried) {
+-                const auto id = next_completion_;
+-                next_completion_ = id == max_io_queues ? 1 : id + 1;
+-                if (!work_.test(id)) continue;
+-                commands += service(id,1);
+-                work_.set(id,has_cq_work(id));
++        unsigned commands = 0, remaining = io_service_byte_budget, idle = 0;
++        while (commands < io_service_quantum && remaining && has_pending_io() && idle < max_io_queues) {
++            const auto id = next_completion_;
++            next_completion_ = id == max_io_queues ? 1 : id + 1;
++            if (!work_.test(id)) { ++idle; continue; }
++            bool byte_blocked = false;
++            const auto serviced = service(id,1,&remaining,&byte_blocked);
++            commands += serviced;
++            work_.set(id,has_cq_work(id));
++            if (byte_blocked) {
++                // Do not let smaller requests repeatedly bypass this head.
++                // Resume its CQ/SQ first with the full next-slice budget.
++                next_completion_ = id;
+                 break;
+             }
++            idle = serviced ? 0 : idle + 1;
+         }
+         if (commands) {
+             ++evidence_.io_service_slices;
+             evidence_.io_service_max_commands =
+                 std::max(evidence_.io_service_max_commands,std::uint64_t(commands));
++            const auto bytes = io_service_byte_budget - remaining;
++            evidence_.io_service_requested_bytes += bytes;
++            evidence_.io_service_max_bytes = std::max(evidence_.io_service_max_bytes,std::uint64_t(bytes));
+             signal_interrupt();
+         }
+         return commands;
+@@ -270,6 +293,7 @@ public:
+         bar_ = PciMemoryBar<bar_bytes>(initial_bar);
+         msi_enabled_ = false;
+         msix_ = {};
++        pcie_.reset();
+         evidence_ = {};
+         feature_history_ = {};
+     }
+@@ -296,6 +320,7 @@ private:
+     Interrupt interrupt_;
+     DmaReference reference_;
+     ReadSeedPage seed_page_;
++    DmaRange dma_range_;
+     PrimeStorageTrace storage_trace_;
+     std::vector<std::uint8_t> buffer_;
+     std::array<SubmissionQueue,max_io_queues + 1> submissions_{};
+@@ -310,6 +335,7 @@ private:
+     std::uint32_t aqa_ = 0, cc_ = 0, mask_ = 0;
+     std::uint32_t pci_command_ = 0, msi_address_low_ = 0, msi_address_high_ = 0, msi_data_ = 0;
+     QssdNvmeMsix msix_;
++    PcieEndpoint pcie_{4};
+     std::optional<std::uint16_t> async_request_, aborted_request_;
+     std::uint8_t power_workload_hint_ = 0;
+     static constexpr unsigned composite_kelvin = 300, default_over_kelvin = 0x157;
+@@ -367,6 +393,23 @@ private:
+         for (unsigned i = 0; i < n; ++i) p[i] = std::uint8_t(value >> (8 * i));
+     }
+ 
++    bool read_dma(std::uint64_t address,std::uint8_t* target,std::size_t bytes) {
++        const auto plan = pcie_.plan_read(address,bytes);
++        if (!plan.valid || !read_ram_(address,target,bytes)) return false;
++        pcie_.record_read(plan);
++        ++evidence_.dma_read_calls;
++        evidence_.dma_read_bytes += bytes;
++        return true;
++    }
++    bool write_dma(std::uint64_t address,const std::uint8_t* source,std::size_t bytes) {
++        const auto plan = pcie_.plan_write(address,bytes);
++        if (!plan.valid || !write_ram_(address,source,bytes)) return false;
++        pcie_.record_write(plan);
++        ++evidence_.dma_write_calls;
++        evidence_.dma_write_bytes += bytes;
++        return true;
++    }
++
+     std::uint32_t reg(std::uint64_t offset) const noexcept {
+         switch (offset) {
+         case 0x00: return (1U << 24) | (1U << 16) | (max_entries - 1);
+@@ -472,13 +515,13 @@ private:
+         if (!address || (address & 7U) || address > UINT64_MAX - page) return false;
+         const auto available = (page - (address & (page - 1))) / 8;
+         const auto here = entries <= available ? entries : available - 1;
+-        if (here && !read_ram_(address,data,here * 8)) return false;
++        if (here && !read_dma(address,data,here * 8)) return false;
+         if (here == entries) return true;
+         std::array<std::uint8_t,8> link{};
+-        if (!read_ram_(address + here * 8,link.data(),link.size())) return false;
++        if (!read_dma(address + here * 8,link.data(),link.size())) return false;
+         const auto next = get(link.data(),8);
+         // Even the largest transfer fits within one aligned list page.
+-        return page_pointer(next) && read_ram_(next,data + here * 8,(entries - here) * 8);
++        return page_pointer(next) && read_dma(next,data + here * 8,(entries - here) * 8);
+     }
+ 
+     template <class Visit>
+@@ -512,13 +555,30 @@ private:
+     }
+     bool copy_to_prps(std::uint64_t first,std::uint64_t next,const std::uint8_t* source,std::size_t size,
+                       std::optional<std::uint64_t> disk_offset = std::nullopt) {
+-        // ISO provenance can change at a page boundary even in a contiguous
+-        // DMA target. Keep those individual references when one is present.
+-        return visit_prps(first,next,size,!reference_ || !disk_offset,
++        return visit_prps(first,next,size,true,
+                           [&](std::uint64_t address,std::size_t count,std::size_t at) {
+             const auto* data = source + at;
+-            if (!write_ram_(address,data,count)) return false;
+-            if (reference_ && disk_offset) reference_(address,*disk_offset + at,data,count);
++            if (!reference_ || !disk_offset) return write_dma(address,data,count);
++            // Provenance stays page-bounded even when the byte copy is coalesced.
++            // A full-span RAM check is required; otherwise retain the original
++            // page-copy/reference order, including the first failing fragment.
++            const auto first_bytes = std::min<std::size_t>(count,page - (address & (page - 1)));
++            const bool multiple = count > first_bytes;
++            const bool combined = multiple && dma_range_ && dma_range_(address,count);
++            if (combined) {
++                if (!write_dma(address,data,count)) return false;
++                ++evidence_.reference_dma_merged_spans;
++            } else if (multiple) {
++                ++evidence_.reference_dma_fallbacks;
++            }
++            for (std::size_t done = 0; done < count;) {
++                const auto here = address + done;
++                const auto bytes = std::min<std::size_t>(count - done,page - (here & (page - 1)));
++                if (!combined && !write_dma(here,data + done,bytes)) return false;
++                reference_(here,*disk_offset + at + done,data + done,bytes);
++                if (combined) ++evidence_.reference_dma_merged_pages;
++                done += bytes;
++            }
+             return true;
+         });
+     }
+@@ -538,7 +598,7 @@ private:
+             std::memcpy(data + 4,serial,sizeof(serial) - 1);
+             std::memcpy(data + 24,model,sizeof(model) - 1);
+             std::copy(firmware_revision.begin(),firmware_revision.end(),data + 64);
+-            data[77] = 6;
++            data[77] = mdts;
+             put(data + 78, 1, 2);
+             put(data + 80, 0x00010300, 4);
+             data[256] = 1; // Security Send and Receive admin commands.
+@@ -632,7 +692,7 @@ private:
+         auto& sq = submissions_[id];
+         for (auto slot = sq.head; slot != sq.tail; slot = (slot + 1) % sq.size) {
+             std::array<std::uint8_t,4> header{};
+-            if (!read_ram_(sq.address + slot * submission_bytes,header.data(),header.size())) return false;
++            if (!read_dma(sq.address + slot * submission_bytes,header.data(),header.size())) return false;
+             if (get(header.data() + 2,2) != cid) continue;
+             sq.aborted.set(slot);
+             return true;
+@@ -809,7 +869,7 @@ private:
+             BlockDisk::SeedHints hints;
+             const bool collect = disk.accepts_seed_hints() && seed_page_ && !(lba % (page/512)) && !(length % page);
+             if (!visit_prps(prp1,prp2,length,true,[&](auto address,auto size,auto offset) {
+-                if (!read_ram_(address,buffer_.data() + offset,size)) return false;
++                if (!read_dma(address,buffer_.data() + offset,size)) return false;
+                 if (collect) collect_seed_hints(seed_page_,evidence_.seed_hints,address,buffer_.data()+offset,size,
+                                                lba*512+offset,offset,hints);
+                 return true;
+@@ -889,7 +949,7 @@ private:
+         put(entry.data() + 10,id,2);
+         put(entry.data() + 12,cid,2);
+         put(entry.data() + 14,(status << 1) | unsigned(cq.phase),2);
+-        if (!write_ram_(cq.address + cq.tail * entry.size(),entry.data(),entry.size())) {
++        if (!write_dma(cq.address + cq.tail * entry.size(),entry.data(),entry.size())) {
+             fail("completion_queue_dma");
+             return false;
+         }
+@@ -903,7 +963,8 @@ private:
+         return true;
+     }
+ 
+-    bool service_submission(unsigned id,CompletionQueue& cq) {
++    bool service_submission(unsigned id,CompletionQueue& cq,unsigned* remaining_bytes = nullptr,
++                            bool* byte_blocked = nullptr) {
+         auto& sq = submissions_[id];
+         const bool is_admin = id == 0;
+         if (is_admin && aborted_request_) {
+@@ -928,7 +989,7 @@ private:
+         }
+         if (sq.head == sq.tail) return false;
+         std::array<std::uint8_t,submission_bytes> cmd{};
+-        if (!read_ram_(sq.address + sq.head * cmd.size(),cmd.data(),cmd.size())) {
++        if (!read_dma(sq.address + sq.head * cmd.size(),cmd.data(),cmd.size())) {
+             fail("submission_queue_dma");
+             emit_prime_storage_trace(storage_trace_,{"nvme","submission-queue-dma",id,UINT32_MAX,{}, {},true});
+             return false;
+@@ -947,6 +1008,17 @@ private:
+         std::uint32_t result = 0;
+         const bool windows_polling = is_admin && cmd[0] == 0x0a && cmd[40] == 0xd0;
+         const bool aborted = !is_admin && sq.aborted.test(slot);
++        if (remaining_bytes && !is_admin && !aborted && format_valid && (cmd[0] == 1 || cmd[0] == 2)) {
++            const auto requested = (get(cmd.data() + 48,2) + 1) * 512;
++            // Oversized commands fail validation without moving a payload.
++            if (requested <= max_transfer) {
++                if (requested > *remaining_bytes) {
++                    if (byte_blocked) *byte_blocked = true;
++                    return false;
++                }
++                *remaining_bytes -= static_cast<unsigned>(requested);
++            }
++        }
+         unsigned status = 2;
+         if (aborted) status = 0x07;
+         else if (format_valid) status = is_admin ? admin(cmd.data(),result) : io(cmd.data());
+@@ -1004,7 +1076,8 @@ private:
+         return false;
+     }
+ 
+-    unsigned service(unsigned completion_id,unsigned budget) {
++    unsigned service(unsigned completion_id,unsigned budget,unsigned* remaining_bytes = nullptr,
++                     bool* byte_blocked = nullptr) {
+         auto& cq = completions_[completion_id];
+         unsigned serviced = 0;
+         if (!completion_id) {
+@@ -1014,7 +1087,12 @@ private:
+         unsigned id = cq.next_submission;
+         unsigned idle = 0;
+         while (serviced < budget && has_cq_space(cq) && idle < io_submission_limit_) {
+-            const bool worked = submissions_[id].completion_id == completion_id && service_submission(id,cq);
++            const bool worked = submissions_[id].completion_id == completion_id &&
++                service_submission(id,cq,remaining_bytes,byte_blocked);
++            if (byte_blocked && *byte_blocked) {
++                cq.next_submission = id;
++                break;
++            }
+             id = id == io_submission_limit_ ? 1 : id + 1;
+             if (worked) {
+                 cq.next_submission = id;
+diff --git a/src/ram_bus_probe.hpp b/src/ram_bus_probe.hpp
+index 3f79b2b5219210f979ed85485c79810abe7947c5..e6b61e35468edf30ab1a34ec9d4d6dacfbbab615 100644
+--- a/src/ram_bus_probe.hpp
++++ b/src/ram_bus_probe.hpp
+@@ -15,7 +15,7 @@ namespace reverse_windows {
+ enum class RamRuleMode { Packed = 0, Seeded = 1 };
+ 
+ inline constexpr bool kRamReadSpansEnabled = MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS != 0;
+-inline constexpr std::size_t kRamReadSpansMaxBytes = 256;
++inline constexpr std::size_t kRamReadSpansMaxBytes = cosmic_pc::EtherStateRam::kReadSpanMaxBytes;
+ inline constexpr std::uint64_t kRamSeedZeroPrefixBytes = 1ULL << 20;
+ 
+ inline std::string ram_seed_hex(std::uint64_t seed) {
+diff --git a/src/vram_bus512.hpp b/src/vram_bus512.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3428029da74a76bc906ee8106a1a77ba739d8ba4
+--- /dev/null
++++ b/src/vram_bus512.hpp
+@@ -0,0 +1,62 @@
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++#if defined(__aarch64__) && defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
++
++namespace reverse_windows::vram_bus {
++
++// Logical payload transport, not GDDR channels or physical host bandwidth.
++// One complete operand snapshots 64 bytes before storing. On ARM64 this is four
++// 128-bit NEON vectors. Keep long copies on the tuned host bulk mover: forcing
++// every multi-MiB DMA through a scalar packet loop would add avoidable overhead.
++inline constexpr std::size_t kBeatBytes = 64;
++// Multi-beat and tail dispatch regressed in the integrated host control. Keep
++// only the exact 64-B operand; every other size retains the host bulk mover.
++inline constexpr std::size_t kInlineBurstBytes = 64;
++
++struct Stats {
++  std::uint64_t calls = 0, bytes = 0, beat512_bytes = 0, tail_bytes = 0;
++  std::uint64_t bulk_bytes = 0, overlap_bytes = 0, baseline_bytes = 0;
++};
++
++namespace detail {
++#if defined(__aarch64__) && defined(__ARM_NEON)
++using Beat = uint8x16x4_t;
++inline Beat load(const std::uint8_t* source) noexcept { return vld1q_u8_x4(source); }
++inline void store(std::uint8_t* target, const Beat& value) noexcept { vst1q_u8_x4(target, value); }
++#else
++using Beat = std::array<std::uint64_t, 8>;
++inline Beat load(const std::uint8_t* source) noexcept {
++  Beat value; std::memcpy(value.data(), source, kBeatBytes); return value;
++}
++inline void store(std::uint8_t* target, const Beat& value) noexcept {
++  std::memcpy(target, value.data(), kBeatBytes);
++}
++#endif
++static_assert(sizeof(Beat) == kBeatBytes);
++}
++
++inline void transfer(std::uint8_t* target, const std::uint8_t* source, std::size_t count,
++                     Stats& stats, bool enabled = true) noexcept {
++  if (!count || target == source) return;
++  ++stats.calls; stats.bytes += count;
++  if (enabled && count == kBeatBytes) {
++    // All 64 source bytes are loaded before the first store, including for
++    // overlapping ranges. No speculative overread or extra alias branch.
++    const auto value = detail::load(source);
++    detail::store(target, value);
++    stats.beat512_bytes += kBeatBytes;
++    return;
++  }
++  std::memmove(target, source, count);
++  if (enabled) stats.bulk_bytes += count;
++  else stats.baseline_bytes += count;
++}
++
++} // namespace reverse_windows::vram_bus
+diff --git a/tests/bus_board_integration_test.cpp b/tests/bus_board_integration_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1053cdc44e1da75e8bc26bb512f3185978ce0dc
+--- /dev/null
++++ b/tests/bus_board_integration_test.cpp
+@@ -0,0 +1,152 @@
++#include "c06_motherboard.hpp"
++#include "pcie_endpoint.hpp"
++#include "ram_bus_probe.hpp"
++
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <filesystem>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace {
++using cosmic_pc::Cpu;
++using cosmic_pc::PcMachine;
++using reverse_windows::PcMotherboardC06;
++using reverse_windows::PcieEndpoint;
++using reverse_windows::PrimePciEcam;
++using reverse_windows::QssdNvme;
++unsigned checks = 0;
++void require(bool ok, const char* message) {
++  ++checks;
++  if (!ok) throw std::runtime_error(message);
++}
++struct Scratch {
++  std::filesystem::path path = std::filesystem::temp_directory_path() /
++      ("prime-bus-board-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
++  Scratch() { std::filesystem::create_directories(path); }
++  ~Scratch() { std::error_code error; std::filesystem::remove_all(path, error); }
++};
++struct Disk final : reverse_windows::BlockDisk {
++  std::uint64_t bytes() const noexcept override { return 8ULL << 20; }
++  std::uint64_t sectors() const noexcept override { return bytes() / 512; }
++  bool read_bytes(std::uint64_t offset, std::uint8_t* output, std::size_t count) override {
++    if (offset > bytes() || count > bytes() - offset) return false;
++    for (std::size_t i = 0; i < count; ++i) output[i] = std::uint8_t((offset + i) * 37U);
++    return true;
++  }
++  bool read(std::uint64_t lba, std::uint16_t count, std::uint8_t* output) override {
++    return lba < sectors() && read_bytes(lba * 512, output, std::size_t(count) * 512);
++  }
++  bool write(std::uint64_t, std::uint16_t, const std::uint8_t*) override { return false; }
++  bool flush() override { return true; }
++};
++
++void run() {
++  Scratch scratch;
++  Disk disk;
++  PcMachine pc(16U << 20);
++  pc.boot_long_mode_demo();
++  bool protected_mode = false;
++  for (unsigned i = 0; i < 10000; ++i) {
++    if (pc.cpu.step() == cosmic_pc::StepResult::Faulted)
++      throw std::runtime_error(pc.cpu.fault->describe());
++    if (std::string(pc.cpu.mode_name()) == "protected32" && pc.cpu.segments[Cpu::SS] == 0x10) {
++      protected_mode = true;
++      break;
++    }
++  }
++  require(protected_mode, "Guest did not reach flat protected mode");
++  PcMotherboardC06 board(pc, &disk, {}, 0, scratch.path / "vram.rqvd", nullptr, {}, false, {},
++      PcMotherboardC06::CpuClock::Standard, nullptr, {}, false, PcMotherboardC06::QssdBus::Nvme);
++  auto& cpu = pc.cpu;
++  require(board.attached_gpu() && board.attached_qssd_nvme(), "Board did not attach both endpoints");
++  const auto pio_read = [&](unsigned slot, unsigned offset, unsigned width = 4) {
++    require(cpu.out_hook(0xcf8, 4, 0x80000000U | (slot << 11) | (offset & ~3U)), "PCI selector write");
++    const auto value = cpu.in_hook(std::uint16_t(0xcfc + (offset & 3U)), width);
++    require(bool(value), "PCI configuration read was not handled");
++    return *value;
++  };
++  const auto pio_write = [&](unsigned slot, unsigned offset, unsigned width, std::uint32_t value) {
++    require(cpu.out_hook(0xcf8, 4, 0x80000000U | (slot << 11) | (offset & ~3U)), "PCI selector write");
++    require(cpu.out_hook(std::uint16_t(0xcfc + (offset & 3U)), width, value), "PCI configuration write");
++  };
++  for (const auto slot : {3U, QssdNvme::pci_device}) {
++    require((pio_read(slot, 4) & 0x00100000U) != 0, "Capabilities bit is absent");
++    unsigned at = pio_read(slot, 0x34, 1), count = 0;
++    bool pcie_found = false, msi_found = false, msix_found = false;
++    std::array<bool, 256> visited{};
++    while (at) {
++      require(at >= 0x40 && !(at & 3U) && !visited[at], "Invalid or cyclic capability chain");
++      visited[at] = true;
++      const auto capability = pio_read(slot, at, 2);
++      const auto id = capability & 255U;
++      msi_found |= id == 0x05;
++      msix_found |= id == 0x11;
++      pcie_found |= id == 0x10;
++      if (id == 0x10) require(at == PcieEndpoint::capability_offset, "Unexpected PCIe capability address");
++      at = (capability >> 8) & 255U;
++      require(++count <= 8, "Capability list exceeds expected bound");
++    }
++    require(pcie_found && msi_found, "PCIe addition lost MSI or capability enumeration");
++    require(msix_found == (slot == QssdNvme::pci_device), "MSI-X capability changed endpoint");
++    const auto ecam = PrimePciEcam::base + (std::uint64_t(slot) << 15);
++    for (unsigned offset : {0x00U, 0x04U, 0x34U, 0x50U, 0x80U, 0x84U, 0x88U, 0x8cU, 0x90U, 0xacU, 0xb0U})
++      require(cpu.read32(ecam + offset) == pio_read(slot, offset), "ECAM and CF8/CFC disagree");
++    const unsigned lanes = slot == 3 ? 16 : 4;
++    const auto link = pio_read(slot, 0x8c);
++    require((link & 15U) == 5 && ((link >> 4) & 63U) == lanes, "Endpoint link identity is wrong");
++    // Program MPS512/MRRS4096 via ECAM. Read back through configuration ports.
++    cpu.write16(ecam + 0x88, 0x5040);
++    require(pio_read(slot, 0x88, 2) == 0x5040, "ECAM Device Control did not reach endpoint");
++    pio_write(slot, 0x88, 1, 0xe0); // Reserved MPS encoding must retain valid MPS.
++    require(pio_read(slot, 0x88, 2) == 0x5040, "Reserved MPS changed configured payload");
++    pio_write(slot, 0x89, 1, 0x60); // Reserved MRRS encoding must retain valid MRRS.
++    require(pio_read(slot, 0x88, 2) == 0x5040, "Reserved MRRS changed configured request size");
++    pio_write(slot, 0x88, 2, 0x2020); // MPS256/MRRS512 for the DMA check below.
++    require(cpu.read16(ecam + 0x88) == 0x2020, "PCI port Device Control did not reach ECAM view");
++  }
++  pio_write(3, 4, 2, 6);
++  constexpr std::uint64_t source = 0x20000, destination = 0x24000;
++  std::array<std::uint8_t, 1093> payload{}, observed{};
++  for (unsigned i = 0; i < payload.size(); ++i) payload[i] = std::uint8_t(i * 73 + 19);
++  cpu.memory.write_block(source, payload.data(), payload.size());
++  const auto put = [&](unsigned offset, std::uint32_t value) { cpu.write32(RWGPU_BAR_DEFAULT + offset, value); };
++  const auto get = [&](unsigned offset) { return cpu.read32(RWGPU_BAR_DEFAULT + offset); };
++  const auto command = [&](unsigned op, std::uint64_t from, std::uint64_t into, unsigned ticket) {
++    put(RWGPU_REG_OFFSET_LO, std::uint32_t(from)); put(RWGPU_REG_OFFSET_HI, std::uint32_t(from >> 32));
++    put(RWGPU_REG_AUX_LO, std::uint32_t(into)); put(RWGPU_REG_AUX_HI, std::uint32_t(into >> 32));
++    put(RWGPU_REG_LENGTH, payload.size()); put(RWGPU_REG_LENGTH_HI, 0);
++    put(RWGPU_REG_TICKET, ticket); put(RWGPU_REG_DOORBELL, op);
++    require(get(RWGPU_REG_COMPLETED) == ticket, "DMA completion ticket changed");
++    return get(RWGPU_REG_STATUS);
++  };
++  require(command(RWGPU_UPLOAD, source, 0, 1) == RWGPU_OK, "Board GPU upload failed");
++  require(command(RWGPU_DOWNLOAD, 0, destination, 2) == RWGPU_OK, "Board GPU download failed");
++  cpu.memory.read_block(destination, observed.data(), observed.size());
++  require(observed == payload, "PCIe additions changed GPU DMA payload");
++  const auto before = board.attached_gpu()->pcie_endpoint().stats();
++  require(before.read_bytes == payload.size() && before.write_bytes == payload.size(), "DMA byte telemetry is not tied to actual movement");
++  pio_write(3, 4, 2, 2);
++  require(command(RWGPU_UPLOAD, source, 0, 3) == RWGPU_UNAVAILABLE, "Disabled Bus Master accepted DMA");
++  const auto after = board.attached_gpu()->pcie_endpoint().stats();
++  require(before.read_bytes == after.read_bytes && before.write_bytes == after.write_bytes,
++      "Rejected DMA was counted as successful byte movement");
++  require(reverse_windows::kRamReadSpansMaxBytes == cosmic_pc::EtherStateRam::kReadSpanMaxBytes,
++      "Diagnostic span bound diverges from implementation");
++  require(!cpu.fault, "PCI/MMIO accesses faulted in the real guest CPU");
++}
++}
++
++int main() {
++  try {
++    run();
++    std::cout << "BUS_BOARD_INTEGRATION_PASS checks=" << checks << " endpoints=2 config_paths=2 gpu_dma=1\n";
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "BUS_BOARD_INTEGRATION_FAIL " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/tests/diagnostic_session_snapshot_test.cpp b/tests/diagnostic_session_snapshot_test.cpp
+index 84aa7e73c6a50df7a4e4e353800eaacb2f7b4c34..9eba098f419a8aaa1178b89d35a0080e55dbe4de 100644
+--- a/tests/diagnostic_session_snapshot_test.cpp
++++ b/tests/diagnostic_session_snapshot_test.cpp
+@@ -20,7 +20,7 @@ using Memory = cosmic_pc::MemoryFabric;
+ unsigned checks = 0;
+ std::filesystem::path reports;
+ 
+-static_assert(Memory::kUsesStateRam && Memory::kRamBusBits == 256 && Memory::kRamBusBytes == 32);
++static_assert(Memory::kUsesStateRam && Memory::kRamBusBits == MUNDO_X_RAM_BUS_BITS && Memory::kRamBusBytes == MUNDO_X_RAM_BUS_BITS / 8);
+ static_assert(reverse_windows::kQramPackedBuild && reverse_windows::kQramIsoReferences);
+ static_assert(reverse_windows::kRamReadSpansEnabled);
+ static_assert(cosmic_pc::ether_arm64::kTranslationCacheSets *
+@@ -141,7 +141,7 @@ void session_contract(Session::BootSource source, Session::RamRuleMode mode) {
+     require(capacity == (cosmic_pc::Cpu::ether_arm64_host() ? 32768U : 0U),
+             "snapshot did not preserve the real host's translated capacity");
+     const auto ram = object(encoded, "ram_profile");
+-    require(number(ram, "usable_bytes") == (64ULL << 30) && number(ram, "ram_bus_width_bits") == 256,
++    require(number(ram, "usable_bytes") == (64ULL << 30) && number(ram, "ram_bus_width_bits") == Memory::kRamBusBits,
+             "snapshot changed RAM identity");
+     require(number(ram, "pattern_delta_pages") == number(object(direct, "ram_profile"), "pattern_delta_pages") &&
+             number(ram, "pattern_delta_bytes") == number(object(direct, "ram_profile"), "pattern_delta_bytes"),
+diff --git a/tests/gpu_pcie_dma_test.cpp b/tests/gpu_pcie_dma_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..181d1aae6983d3af4284a5a3a09239069f2f6781
+--- /dev/null
++++ b/tests/gpu_pcie_dma_test.cpp
+@@ -0,0 +1,113 @@
++#include "c08_guest_gpu.hpp"
++#include <algorithm>
++#include <array>
++#include <filesystem>
++#include <iostream>
++#include <sstream>
++#include <stdexcept>
++#include <unistd.h>
++
++using reverse_windows::GuestGpuC08;
++using reverse_windows::PcieEndpoint;
++namespace {
++std::uint64_t checks=0;
++void require(bool ok,const char* why){++checks;if(!ok)throw std::runtime_error(why);}
++struct Temporary {
++  std::filesystem::path path;
++  Temporary(){auto name=(std::filesystem::temp_directory_path()/"prime-v88-gpu-XXXXXX").string();require(mkdtemp(name.data()),"temporary directory");path=name;}
++  ~Temporary(){std::error_code ignored;std::filesystem::remove_all(path,ignored);}
++};
++unsigned send(GuestGpuC08& gpu,unsigned op,std::uint64_t source,std::uint64_t dest,std::uint64_t bytes){
++  const auto write=[&](unsigned offset,unsigned value){require(gpu.write32(RWGPU_BAR_DEFAULT+offset,value),"MMIO write");};
++  write(RWGPU_REG_OFFSET_LO,std::uint32_t(source));write(RWGPU_REG_OFFSET_HI,std::uint32_t(source>>32));
++  write(RWGPU_REG_AUX_LO,std::uint32_t(dest));write(RWGPU_REG_AUX_HI,std::uint32_t(dest>>32));
++  write(RWGPU_REG_LENGTH,std::uint32_t(bytes));write(RWGPU_REG_LENGTH_HI,std::uint32_t(bytes>>32));
++  write(RWGPU_REG_TICKET,gpu.read32(RWGPU_BAR_DEFAULT+RWGPU_REG_COMPLETED)+1);
++  write(RWGPU_REG_DOORBELL,op);return gpu.read32(RWGPU_BAR_DEFAULT+RWGPU_REG_STATUS);
++}
++void exercise(){
++  Temporary tmp;const auto volume=tmp.path/"vram.rqvd";
++  cosmic_pc::PcMachine pc(16U*1024U*1024U);
++  constexpr std::uint64_t source=0x200ffd,destination=0x300fff,commands=0x400000,vram=0x10000;
++  constexpr std::size_t bytes=4099;
++  std::vector<std::uint8_t> expected(bytes),actual(bytes);
++  for(std::size_t i=0;i<bytes;++i)expected[i]=std::uint8_t((i*113U)^(i>>4));
++  pc.cpu.memory.write_block(source,expected.data(),bytes);
++  unsigned interrupts=0;bool irq_order=true,expect_download=false;
++  GuestGpuC08* active=nullptr;
++  {
++    GuestGpuC08 gpu(pc,volume,[&](std::uint32_t address,std::uint16_t data){
++      ++interrupts;irq_order&=address==0xfee00000&&data==0x55&&active&&
++        active->read32(RWGPU_BAR_DEFAULT+RWGPU_REG_COMPLETED)>0;
++      if(expect_download){
++        pc.cpu.memory.read_block(destination,actual.data(),bytes);
++        irq_order&=actual==expected&&active->read32(RWGPU_BAR_DEFAULT+RWGPU_REG_FENCE_LAST)==2;
++      }
++      return true;
++    });active=&gpu;gpu.reset();
++    require(gpu.config_read(0x34,1)==RWGPU_PCI_MSI_CAP,"MSI capability head");
++    require(gpu.config_read(RWGPU_PCI_MSI_CAP+1,1)==PcieEndpoint::capability_offset,"MSI to PCIe chain");
++    require(gpu.config_read(0x80,4)==0x00020010,"C08 endpoint v2");
++    require(gpu.config_read(0x92,2)==0x105,"C08 fixed Gen5 x16");
++    gpu.config_write(4,2,6);
++    gpu.config_write(RWGPU_PCI_MSI_CAP+4,4,0xfee00000);
++    gpu.config_write(RWGPU_PCI_MSI_CAP+8,2,0x55);
++    gpu.config_write(RWGPU_PCI_MSI_CAP+2,2,1);
++    require(send(gpu,RWGPU_UPLOAD,source,vram,bytes)==RWGPU_OK,"upload");
++    require(gpu.pcie_endpoint().stats().read_bytes==bytes,"DMA source bytes not accounted");
++    const auto old_packets=gpu.pcie_endpoint().stats().write_requests;
++    require(send(gpu,RWGPU_DOWNLOAD,vram,destination,bytes)==RWGPU_OK,"download");
++    pc.cpu.memory.read_block(destination,actual.data(),bytes);require(actual==expected,"direct DMA exact bytes");
++    const auto packets128=gpu.pcie_endpoint().stats().write_requests-old_packets;
++    gpu.config_write(0x88,1,0x40); // MPS 512, preserve MRRS.
++    const auto packets_before=gpu.pcie_endpoint().stats().write_requests;
++    require(send(gpu,RWGPU_DOWNLOAD,vram,destination,bytes)==RWGPU_OK,"download MPS512");
++    require(gpu.pcie_endpoint().stats().write_requests-packets_before<packets128,"MPS has no observable DMA effect");
++    const auto before_invalid=gpu.pcie_endpoint().stats();
++    require(send(gpu,RWGPU_UPLOAD,0x9ffff,vram,2)==RWGPU_INVALID,"reserved RAM accepted");
++    require(gpu.pcie_endpoint().stats().read_bytes==before_invalid.read_bytes,"invalid DMA counted successful data");
++    struct Packet { RwGpuDmaTransfer transfer; std::array<RwGpuDmaRange,2> ranges; } packet{};
++    packet.transfer={{RWGPU_DMA_UPLOAD,sizeof(Packet)},vram,std::uint32_t(bytes),2};
++    packet.ranges={RwGpuDmaRange{source,127,0},RwGpuDmaRange{source+127,std::uint32_t(bytes-127),0}};
++    pc.cpu.memory.write_block(commands,reinterpret_cast<const std::uint8_t*>(&packet),sizeof(packet));
++    const auto before_upload=gpu.pcie_endpoint().stats().read_bytes;
++    require(send(gpu,RWGPU_SUBMIT_DMA,commands,1,sizeof(packet))==RWGPU_OK,"scatter upload");
++    require(gpu.pcie_endpoint().stats().read_bytes-before_upload==sizeof(packet)+bytes,"command and payload accounting");
++    require(interrupts==1&&irq_order,"upload fence/MSI order");
++    gpu.write32(RWGPU_BAR_DEFAULT+RWGPU_REG_IRQ_ACK,UINT32_MAX);
++    packet.transfer.header.opcode=RWGPU_DMA_DOWNLOAD;
++    packet.ranges={RwGpuDmaRange{destination,127,0},RwGpuDmaRange{destination+127,std::uint32_t(bytes-127),0}};
++    pc.cpu.memory.write_block(commands,reinterpret_cast<const std::uint8_t*>(&packet),sizeof(packet));
++    expect_download=true;
++    require(send(gpu,RWGPU_SUBMIT_DMA,commands,2,sizeof(packet))==RWGPU_OK,"scatter download");
++    expect_download=false;
++    require(interrupts==2&&irq_order,"DMA bytes/fence must precede MSI");
++    gpu.write32(RWGPU_BAR_DEFAULT+RWGPU_REG_IRQ_ACK,UINT32_MAX);
++    packet.transfer.header.opcode=RWGPU_DMA_UPLOAD;packet.ranges[1].ram=pc.cpu.memory.size();
++    pc.cpu.memory.write_block(commands,reinterpret_cast<const std::uint8_t*>(&packet),sizeof(packet));
++    const auto before_bad=gpu.pcie_endpoint().stats();
++    require(send(gpu,RWGPU_SUBMIT_DMA,commands,3,sizeof(packet))==RWGPU_INVALID,"bad later scatter span accepted");
++    require(gpu.pcie_endpoint().stats().read_bytes-before_bad.read_bytes==sizeof(packet),"scatter validation read payload early");
++    require(gpu.pcie_endpoint().stats().write_bytes==before_bad.write_bytes,"invalid scatter wrote RAM");
++    require(gpu.read32(RWGPU_BAR_DEFAULT+RWGPU_REG_FENCE_FAULT)==3&&interrupts==3,"fault fence/MSI");
++    gpu.write32(RWGPU_BAR_DEFAULT+RWGPU_REG_ENGINE_RESET,1);
++    require(send(gpu,RWGPU_DOWNLOAD,vram,destination,bytes)==RWGPU_OK,"VRAM after rejected scatter");
++    pc.cpu.memory.read_block(destination,actual.data(),bytes);require(actual==expected,"rejected scatter changed bytes");
++    gpu.config_write(4,2,2);const auto disabled=gpu.pcie_endpoint().stats().read_bytes;
++    require(send(gpu,RWGPU_UPLOAD,source,vram,64)==RWGPU_UNAVAILABLE,"bus master required");
++    require(gpu.pcie_endpoint().stats().read_bytes==disabled,"disabled DMA accounted");
++    gpu.config_write(4,2,6);
++    gpu.set_vram_bus512_enabled(true);
++    require(send(gpu,RWGPU_UPLOAD,source,vram+8192,64)==RWGPU_OK,"short512 upload");
++    require(gpu.vram_bus_stats().beat512_bytes>=64,"real VRAM cache payload missed512 transport");
++    std::ostringstream json;gpu.write_json(json);require(json.str().find("\"modeled_write_requests\"")!=std::string::npos,"C08 JSON missing bus counters");
++  }
++  reverse_windows::QssdDisk disk(volume,reverse_windows::QssdDisk::Access::ReadOnly);
++  require(disk.read_bytes(vram,actual.data(),bytes)&&actual==expected,"durable VRAM reopen");
++  require(disk.stats().commits==3,"PCIe planning fragmented commits or persisted rejected payload");
++  GuestGpuC08 no_msi(pc,tmp.path/"without-msi.rqvd");
++  require(no_msi.config_read(0x34,1)==0x80&&(no_msi.config_read(4,4)&0x00100000),"PCIe head without MSI");
++}
++}
++int main(){try{exercise();std::cout<<"GPU_PCIE_DMA_PASS checks="<<checks<<'\n';return 0;}
++catch(const std::exception& e){std::cerr<<"GPU_PCIE_DMA_FAIL "<<e.what()<<'\n';return 1;}}
+diff --git a/tests/gpu_vram_bus512_benchmark.cpp b/tests/gpu_vram_bus512_benchmark.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b499b361b7dca59d71c0e79b1cc96f48c3048bc
+--- /dev/null
++++ b/tests/gpu_vram_bus512_benchmark.cpp
+@@ -0,0 +1,74 @@
++#include "graphics_memory.hpp"
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <filesystem>
++#include <iomanip>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++#include <unistd.h>
++
++using reverse_windows::GpuVram;
++namespace {
++#ifdef PRIME_VRAM_BASELINE_7406
++constexpr bool compiled = false;
++constexpr const char* implementation = "prime7406";
++constexpr const char* variant = "baseline";
++std::array<std::uint64_t,2> counters(const GpuVram&){return {};}
++void select_transport(GpuVram&,bool){}
++#else
++constexpr bool compiled = GpuVram::bus512_compiled();
++constexpr const char* implementation = "candidate";
++constexpr const char* variant = compiled ? "experimental" : "default";
++std::array<std::uint64_t,2> counters(const GpuVram& vram){const auto& s=vram.bus_stats();return {s.beat512_bytes,s.bulk_bytes};}
++void select_transport(GpuVram& vram,bool enabled){vram.set_bus512_enabled(enabled);}
++#endif
++struct Temporary {
++  std::filesystem::path path;
++  Temporary(){auto n=(std::filesystem::temp_directory_path()/"prime-vram-bus-bench-XXXXXX").string();if(!mkdtemp(n.data()))throw std::runtime_error("mkdtemp");path=n;}
++  ~Temporary(){std::error_code ignored;std::filesystem::remove_all(path,ignored);}
++};
++}
++int main(){try{
++  using Clock=std::chrono::steady_clock;
++  Temporary tmp;GpuVram vram(tmp.path/"data.rqvd");
++#ifndef PRIME_VRAM_BASELINE_7406
++  // A default build must reject the runtime opt-in and keep zero counters.
++  select_transport(vram,true);
++  if(vram.bus512_enabled()!=compiled)throw std::runtime_error("compiled transport selection");
++  select_transport(vram,false);
++#endif
++  std::vector<std::uint8_t> input(1024U*1024U),output(65536);
++  std::uint64_t rng=0xd91f2783ac5b602eULL;
++  for(auto& b:input){rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;b=std::uint8_t(rng);}
++  if(vram.write(0,input.data(),input.size())!=GpuVram::Result::Complete)throw std::runtime_error("initial durable write");
++  const auto journal=vram.journal_bytes(),commits=vram.commits();
++  std::cout<<std::setprecision(10);
++  for(const auto size:{64U,65U,96U,127U,128U,256U,4096U,65536U}){
++    const auto iterations=std::max(2000U,16000000U/size);
++    for(unsigned trial=0;trial<5;++trial)for(unsigned phase=0;phase<(compiled?2U:1U);++phase){
++      const bool enabled=compiled&&((trial+phase)%2);select_transport(vram,enabled);
++      const auto before=counters(vram);std::size_t at=0;
++      const auto started=Clock::now();
++      for(unsigned i=0;i<iterations;++i){
++        at=(std::size_t(i)*193+1)%(input.size()-size+1);
++        if(vram.read(at,output.data(),size)!=GpuVram::Result::Complete)throw std::runtime_error("resident read");
++      }
++      const auto ns=std::chrono::duration<double,std::nano>(Clock::now()-started).count();
++      if(!std::equal(input.begin()+at,input.begin()+at+size,output.begin()))throw std::runtime_error("read bytes differ");
++      if(vram.journal_bytes()!=journal||vram.commits()!=commits)throw std::runtime_error("read changed durable data");
++      const auto after=counters(vram);
++      if(!compiled&&(after[0]||after[1]))throw std::runtime_error("uncompiled transport counters");
++      std::cout<<"{\"schema\":\"gpu-vram-resident-bus512-v1\",\"host_only\":true,\"implementation\":\""<<implementation
++        <<"\",\"variant\":\""<<variant<<"\",\"compiled\":"<<(compiled?"true":"false")<<",\"trial\":"<<trial
++        <<",\"bytes_per_read\":"<<size<<",\"iterations\":"<<iterations<<",\"enabled\":"<<(enabled?"true":"false")
++        <<",\"ns_total\":"<<ns<<",\"ns_per_read\":"<<ns/iterations
++        <<",\"beat512_bytes\":"<<after[0]-before[0]
++        <<",\"host_copy_bytes\":"<<after[1]-before[1]
++        <<",\"journal_bytes\":"<<journal<<",\"initial_durable_commits\":"<<commits
++        <<",\"timed_write_commits\":0,\"exact\":true}\n";
++    }
++  }
++  return 0;
++}catch(const std::exception& e){std::cerr<<"GPU_VRAM_BUS512_BENCHMARK_FAIL "<<e.what()<<'\n';return 1;}}
+diff --git a/tests/pcie_endpoint_test.cpp b/tests/pcie_endpoint_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..980e9ee3d7fd23f8c3c1b59b61577e3cb9bfb0f2
+--- /dev/null
++++ b/tests/pcie_endpoint_test.cpp
+@@ -0,0 +1,79 @@
++#include "pcie_endpoint.hpp"
++#include <array>
++#include <iostream>
++#include <sstream>
++#include <stdexcept>
++
++using reverse_windows::PcieEndpoint;
++namespace {
++std::uint64_t checks = 0;
++void require(bool ok, const char* why) { ++checks; if (!ok) throw std::runtime_error(why); }
++void exercise(unsigned width) {
++  PcieEndpoint endpoint(width);
++  constexpr auto cap = PcieEndpoint::capability_offset;
++  require(endpoint.config_read(cap, 4) == 0x00020010, "endpoint v2 header");
++  require(endpoint.config_read(cap + 0x0c, 4) == (5U | width << 4), "Gen5 link capability");
++  require(endpoint.config_read(cap + 0x12, 2) == (5U | width << 4), "fixed negotiated link");
++  require(endpoint.config_read(cap + 0x2c, 4) == 0x3e, "supported speeds");
++  require(endpoint.config_read(cap + 0x30, 2) == 5, "fixed target speed");
++  require(!endpoint.handles(0x7f, 1) && !endpoint.handles(0xb4, 1) && !endpoint.handles(0x83, 2), "bounds");
++  for (unsigned mps = 0; mps <= 2; ++mps) for (unsigned mrrs = 0; mrrs <= 5; ++mrrs) {
++    require(endpoint.config_write(cap + 8, 1, mps << 5), "MPS byte write");
++    require(endpoint.config_write(cap + 9, 1, mrrs << 4), "MRRS byte write");
++    require(endpoint.mps_bytes() == (128U << mps) && endpoint.mrrs_bytes() == (128U << mrrs), "control value");
++    for (const auto address : std::array<std::uint64_t, 8>{0,1,63,127,511,4095,4096,UINT64_MAX-8191}) {
++      for (const auto bytes : std::array<std::uint64_t, 10>{0,1,3,63,64,127,128,511,4096,8192}) {
++        for (auto direction : {PcieEndpoint::Direction::Read, PcieEndpoint::Direction::Write}) {
++          const auto p = direction == PcieEndpoint::Direction::Read ? endpoint.plan_read(address,bytes) : endpoint.plan_write(address,bytes);
++          require(p.valid, "representable plan rejected");
++          std::uint64_t seen=0, packets=0, completions=0, expected=address;
++          const auto limit = direction == PcieEndpoint::Direction::Read ? endpoint.mrrs_bytes() : endpoint.mps_bytes();
++          require(endpoint.visit_requests(p,[&](std::uint64_t at,std::size_t count){
++            require(at==expected && count && count<=limit,"packet byte order and size");
++            require((at&4095)+count<=4096,"packet crosses 4KiB");
++            require(((at&3)+count+3)/4*4<=limit,"unaligned TLP DWORD length exceeds limit");
++            if(direction==PcieEndpoint::Direction::Read){
++              auto cursor=at;auto left=count;
++              while(left){const auto n=std::min<std::size_t>(left,endpoint.mps_bytes()-(cursor%endpoint.mps_bytes()));
++                ++completions;left-=n;if(left)cursor+=n;}
++            }
++            seen+=count; ++packets; if(seen<bytes)expected+=count;return true;
++          }),"visit valid plan");
++          require(seen==bytes && packets==p.requests,"O(1) and enumerated plan disagree");
++          if (direction==PcieEndpoint::Direction::Read) {
++            require(p.completions==completions,"completions differ from per-request reference");
++            require(endpoint.record_read(p),"successful read accounting");
++          } else require(endpoint.record_write(p),"successful write accounting");
++        }
++      }
++    }
++  }
++  const auto old = endpoint.config_read(cap+8,2);
++  endpoint.config_write(cap+8,2,0x70e0);
++  require(endpoint.config_read(cap+8,2)==old,"reserved MPS/MRRS changed state");
++  endpoint.config_write(cap+8,4,0xffff00e0);
++  require((endpoint.config_read(cap+8,2)&0xe0)==(old&0xe0),"invalid MPS was accepted");
++  require(endpoint.config_read(cap+0x0a,2)==0,"unsupported status bits became writable");
++  const auto stale = endpoint.plan_read(1,4096);
++  endpoint.config_write(cap+8,2,0x20);
++  require(!endpoint.record_read(stale),"stale plan counted");
++  const auto p = endpoint.plan_read(1,4096);
++  auto forged=p; ++forged.requests;
++  require(!endpoint.record_read(forged)&&!endpoint.record_write(p),"malformed plan counted");
++  require(!endpoint.plan_read(UINT64_MAX,2).valid,"overflow read plan");
++  require(endpoint.plan_write(UINT64_MAX,1).valid,"last byte rejected");
++  endpoint.config_write(cap+0x30,1,1);
++  require(endpoint.config_read(cap+0x30,1)==5 && endpoint.stats().fixed_link_writes==1,"fake link retraining");
++  for (const auto reg : {0U,4U,0x0cU,0x10U,0x14U,0x18U,0x20U,0x24U,0x28U,0x2cU}) {
++    const auto before=endpoint.config_read(cap+reg,4);
++    endpoint.config_write(cap+reg,4,UINT32_MAX);
++    require(endpoint.config_read(cap+reg,4)==before,"read-only capability changed");
++  }
++  std::ostringstream json; endpoint.write_json(json);
++  require(json.str().find("\"physical_bandwidth_claimed\":false")!=std::string::npos,"missing model boundary");
++  endpoint.reset();
++  require(endpoint.mps_bytes()==128&&endpoint.mrrs_bytes()==512&&endpoint.stats().read_bytes==0,"fundamental reset");
++}
++}
++int main(){try{exercise(4);exercise(16);std::cout<<"PCIE_ENDPOINT_PASS checks="<<checks<<'\n';return 0;}
++catch(const std::exception& e){std::cerr<<"PCIE_ENDPOINT_FAIL "<<e.what()<<'\n';return 1;}}
+diff --git a/tests/qrambus_two_cpu_test.cpp b/tests/qrambus_two_cpu_test.cpp
+index 459c26330fdc46033d8c94dcafce66c399b3996a..35cbe7bbe4e993a6a08c9ad83e1be810510d94c5 100644
+--- a/tests/qrambus_two_cpu_test.cpp
++++ b/tests/qrambus_two_cpu_test.cpp
+@@ -117,7 +117,7 @@ void run_profile(bool seeded) {
+ }
+ }
+ int main()try{
+-  static_assert(MemoryFabric::kUsesStateRam&&MemoryFabric::kRamBusBits==256);
++  static_assert(MemoryFabric::kUsesStateRam&&MemoryFabric::kRamBusBits==MUNDO_X_RAM_BUS_BITS);
+   run_profile(false);run_profile(true);
+   std::cout<<"QRAM_TWO_CPU_PASS checks="<<checks<<" profiles=2 cases=126 shared_transactions=8000"
+     <<" owner_mutex=1 actual_guest_instructions=0 android_executed=0\n";
+diff --git a/tests/qssd_nvme_dma_bench.cpp b/tests/qssd_nvme_dma_bench.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b44a0de36cda4765694f8c8a50170e057a4abd6
+--- /dev/null
++++ b/tests/qssd_nvme_dma_bench.cpp
+@@ -0,0 +1,79 @@
++#include "qssd_nvme_dma_fixture.hpp"
++#include "memory_fabric.hpp"
++#include <chrono>
++#include <iostream>
++#include <string_view>
++
++namespace {
++using H=nvme_dma_fixture::Harness<>;
++using N=reverse_windows::QssdNvme;
++using nvme_dma_fixture::require;
++constexpr unsigned total_bytes=32U<<20,wave_commands=4;
++void run(unsigned repetition,bool provenance,bool fixed,bool canonical) {
++    const unsigned transfer=fixed?256U<<10:N::max_transfer;
++    H h(provenance);h.trace=false;h.verify_references=false;h.create(1);h.device->enable_cooperative_io();h.clear_log();
++    std::vector<H::Span> spans[wave_commands];
++    for(unsigned i=0;i<wave_commands;++i)
++        spans[i]=h.prps(H::data_base+i*(2U<<20)+512,transfer,true,true,H::list_base+i*2*H::page);
++    std::unique_ptr<cosmic_pc::MemoryFabric> memory;
++    if(canonical) {
++        memory=std::make_unique<cosmic_pc::MemoryFabric>(h.ram.size(),h.ram.size());
++        memory->configure_seeded_field(0,1U<<20,true);
++        memory->write_block(0,h.ram.data(),H::data_base);
++        h.backend_read=[&](auto at,auto* out,auto n){memory->read_block(at,out,n);};
++        h.backend_write=[&](auto at,const auto* in,auto n){memory->write_block(at,in,n);};
++    }
++    std::uint64_t host_ns=0,checksum=1469598103934665603ULL,slices=0;
++    for(unsigned offset=0;offset<total_bytes;offset+=wave_commands*transfer) {
++        unsigned ids[wave_commands]{};
++        for(unsigned i=0;i<wave_commands;++i)
++            ids[i]=h.enqueue(1,2,spans[i][0].address,H::second(spans[i],true,H::list_base+i*2*H::page),
++                             (offset+i*transfer)/512,transfer);
++        if(memory)memory->write_block(H::sq(1),h.ram.data()+H::sq(1),H::depth*64);
++        const auto start=std::chrono::steady_clock::now();
++        h.ring(1);unsigned completed=0;
++        while(completed<wave_commands) {
++            const auto n=h.device->service_pending_io();
++            require(n&&n<=wave_commands-completed,"Benchmark stalled or exceeded command count");++slices;
++            for(unsigned i=0;i<n;++i){
++                if(memory){const auto at=H::cq(1)+(ids[completed+i]%H::depth)*16;memory->read_block(at,h.ram.data()+at,16);}
++                require(h.completion(1,ids[completed+i])==0,"Benchmark CQ error");
++            }
++            completed+=n;h.consume(1,ids[completed-1]);
++        }
++        host_ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-start).count();
++        // Oracle and checksum remain outside the measured controller run loop.
++        for(unsigned i=0;i<wave_commands;++i) {
++            if(memory)for(const auto& s:spans[i])memory->read_block(s.address,h.ram.data()+s.address,s.bytes);
++            h.verify(spans[i],offset+i*transfer);
++            for(const auto& s:spans[i])for(std::size_t j=0;j<s.bytes;++j){checksum^=h.ram[s.address+j];checksum*=1099511628211ULL;}
++        }
++    }
++    require(h.disk.read_bytes_total==total_bytes&&h.disk.read_calls==total_bytes/transfer&&
++            !h.disk.write_calls&&!h.disk.flush_calls,"Benchmark performed unequal storage work");
++    require(h.reference_bytes==(provenance?total_bytes:0),"Benchmark provenance bytes mismatch");
++    std::cout<<"{\"schema\":\"prime-nvme-dma-v88-v1\",\"repetition\":"<<repetition
++        <<",\"scenario\":\""<<(fixed?"fixed-256k":"advertised-max")<<(provenance?"-reference":"-plain")<<"\""
++        <<",\"ram_backend\":\""<<(canonical?"MemoryFabric-Seeded":"memcpy")<<"\""
++        <<",\"controller_max_bytes\":"<<N::max_transfer<<",\"command_bytes\":"<<transfer
++        <<",\"logical_bytes\":"<<total_bytes<<",\"host_ns\":"<<host_ns<<",\"checksum\":"<<checksum
++        <<",\"disk_reads\":"<<h.disk.read_calls<<",\"dma_read_calls\":"<<h.read_calls
++        <<",\"dma_write_calls\":"<<h.write_calls<<",\"dma_read_bytes\":"<<h.read_bytes
++        <<",\"dma_write_bytes\":"<<h.write_bytes<<",\"reference_calls\":"<<h.reference_calls
++        <<",\"reference_bytes\":"<<h.reference_bytes<<",\"range_checks\":"<<h.range_checks
++        <<",\"service_slices\":"<<slices<<",\"interrupts\":"<<h.irqs<<"}\n";
++}
++}
++int main(int argc,char** argv) {
++    unsigned repetitions=5;
++    bool canonical=false;
++    for(int i=1;i<argc;++i){
++        const std::string_view arg=argv[i];
++        if(arg=="--benchmark"&&i+1<argc)repetitions=unsigned(std::stoul(argv[++i]));
++        else if(arg=="--canonical-ram")canonical=true;
++        else return 2;
++    }
++    if(!repetitions||repetitions>25)return 2;
++    try {for(unsigned r=0;r<repetitions;++r)for(bool fixed:{true,false})for(bool provenance:{false,true})run(r,provenance,fixed,canonical);}
++    catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
++}
+diff --git a/tests/qssd_nvme_dma_fixture.hpp b/tests/qssd_nvme_dma_fixture.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..886d9307f3629dee0cc4580aa9ec88bba3e8ee4c
+--- /dev/null
++++ b/tests/qssd_nvme_dma_fixture.hpp
+@@ -0,0 +1,187 @@
++#pragma once
++#include "qssd_nvme_installer.hpp"
++
++#include <algorithm>
++#include <cstring>
++#include <memory>
++#include <stdexcept>
++#include <type_traits>
++#include <vector>
++
++namespace nvme_dma_fixture {
++inline void require(bool ok,const char* text) { if (!ok) throw std::runtime_error(text); }
++inline std::uint64_t get(const std::uint8_t* p,unsigned n) {
++    std::uint64_t v=0; for(unsigned i=0;i<n;++i) v|=std::uint64_t(p[i])<<(8*i); return v;
++}
++inline void put(std::uint8_t* p,std::uint64_t v,unsigned n) {
++    for(unsigned i=0;i<n;++i)p[i]=std::uint8_t(v>>(8*i));
++}
++struct Disk final : reverse_windows::BlockDisk {
++    std::vector<std::uint8_t> data;
++    std::uint64_t read_calls=0,write_calls=0,read_bytes_total=0,write_bytes_total=0,flush_calls=0;
++    bool reject_reads=false,reject_writes=false;
++    explicit Disk(std::size_t bytes=32U<<20):data(bytes) {
++        for(std::size_t i=0;i<data.size();++i)data[i]=std::uint8_t((i*19)^(i>>9)^(i>>17));
++    }
++    std::uint64_t bytes()const noexcept override{return data.size();}
++    std::uint64_t sectors()const noexcept override{return data.size()/512;}
++    bool read_bytes(std::uint64_t offset,std::uint8_t* out,std::size_t n)override {
++        if(reject_reads||offset>data.size()||n>data.size()-offset)return false;
++        std::memcpy(out,data.data()+offset,n);++read_calls;read_bytes_total+=n;return true;
++    }
++    bool read(std::uint64_t lba,std::uint16_t n,std::uint8_t* out)override{return read_bytes(lba*512,out,n*512U);}
++    bool write_bytes(std::uint64_t offset,std::size_t n,const std::uint8_t* in)override {
++        if(reject_writes||offset>data.size()||n>data.size()-offset)return false;
++        std::memcpy(data.data()+offset,in,n);++write_calls;write_bytes_total+=n;return true;
++    }
++    bool write(std::uint64_t lba,std::uint16_t n,const std::uint8_t* in)override{return write_bytes(lba*512,n*512U,in);}
++    bool flush()override{++flush_calls;return true;}
++};
++
++template<class Controller=reverse_windows::QssdNvme>
++struct Harness {
++    static constexpr unsigned page=4096,depth=32,asq=0x1000,acq=0x2000,identify=0x9000;
++    static constexpr unsigned list_base=0x10000,data_base=0x200000;
++    struct Call { char kind;std::uint64_t address,bytes,offset; };
++    struct Hole {std::uint64_t first=0,bytes=0;bool read=false,write=false;};
++    Disk disk;
++    std::vector<std::uint8_t> ram;
++    std::unique_ptr<Controller> device;
++    std::vector<Call> calls;
++    std::function<void(std::uint64_t,std::uint8_t*,std::size_t)> backend_read;
++    std::function<void(std::uint64_t,const std::uint8_t*,std::size_t)> backend_write;
++    Hole hole;
++    bool trace=true,force_write_failure=false,verify_references=true;
++    std::uint64_t read_calls=0,write_calls=0,read_bytes=0,write_bytes=0,reference_calls=0,reference_bytes=0;
++    std::uint64_t range_checks=0,rejected_reads=0,rejected_writes=0,irqs=0;
++    unsigned tails[4]{},heads[4]{};
++
++    explicit Harness(bool provenance=false,bool range=true,
++                     typename Controller::Access access=Controller::Access::ReadOnly,
++                     std::size_t disk_bytes=32U<<20)
++        :disk(disk_bytes),ram(16U<<20,0xa5) {
++        std::fill(ram.begin(),ram.begin()+data_base,0);
++        typename Controller::ReadRam read=[this](auto at,auto* out,auto n) {
++            if(!valid(at,n,false)){++rejected_reads;return false;}
++            if(backend_read)backend_read(at,out,n);else std::memcpy(out,ram.data()+at,n);
++            ++read_calls;read_bytes+=n;
++            log('r',at,n);return true;
++        };
++        typename Controller::WriteRam write=[this](auto at,const auto* in,auto n) {
++            if(!valid(at,n,true)||force_write_failure){++rejected_writes;return false;}
++            if(backend_write)backend_write(at,in,n);else std::memcpy(ram.data()+at,in,n);
++            ++write_calls;write_bytes+=n;
++            log('w',at,n);return true;
++        };
++        typename Controller::Interrupt irq=[this](auto address,auto data) {
++            require(address==0xfee00000&&data>=0x50&&data<=0x52,"MSI target mismatch");
++            ++irqs;log('i',address,data);return true;
++        };
++        typename Controller::DmaReference reference;
++        if(provenance)reference=[this](auto at,auto offset,const auto* bytes,auto n) {
++            require(n&&n<=page-(at&(page-1)),"Provenance crossed a RAM page");
++            if(verify_references){
++                std::array<std::uint8_t,page> observed;
++                if(backend_read)backend_read(at,observed.data(),n);
++                require(at<=ram.size()&&n<=ram.size()-at&&
++                        !std::memcmp(backend_read?observed.data():ram.data()+at,bytes,n),
++                        "Provenance published before matching RAM bytes");
++            }
++            ++reference_calls;reference_bytes+=n;log('p',at,n,offset);
++        };
++        using Range=std::function<bool(std::uint64_t,std::size_t)>;
++        Range check;
++        if(range)check=[this](auto at,auto n){++range_checks;return valid(at,n,true);};
++        if constexpr(std::is_constructible_v<Controller,reverse_windows::BlockDisk&,
++                typename Controller::ReadRam,typename Controller::WriteRam,typename Controller::Interrupt,
++                typename Controller::DmaReference,typename Controller::Access,reverse_windows::BlockDisk*,
++                reverse_windows::ReadSeedPage,Range>) {
++            device=std::make_unique<Controller>(disk,read,write,irq,reference,access,nullptr,
++                                                reverse_windows::ReadSeedPage{},check);
++        }else{
++            device=std::make_unique<Controller>(disk,read,write,irq,reference,access);
++        }
++        device->set_config(4,2,6);
++        device->set_config(0x54,4,0xfee00000);
++        device->set_config(0x5c,2,0x50);
++        device->set_config(0x52,2,1);
++        mmio(0x24,(depth-1)<<16|(depth-1));
++        device->write_mmio(Controller::initial_bar+0x28,8,asq);
++        device->write_mmio(Controller::initial_bar+0x30,8,acq);
++        mmio(0x14,0x00460001);
++        require(device->evidence().ready,"NVMe did not enable");
++        admin(9,0,0,7,0x00010001); // Two submission/completion queues.
++    }
++    void log(char kind,std::uint64_t at,std::uint64_t n,std::uint64_t off=0){if(trace)calls.push_back({kind,at,n,off});}
++    bool valid(std::uint64_t at,std::size_t n,bool write)const {
++        if(at>ram.size()||n>ram.size()-at)return false;
++        return !(hole.bytes&&(write?hole.write:hole.read)&&at<hole.first+hole.bytes&&hole.first<at+n);
++    }
++    static unsigned sq(unsigned q){return q?0x4000+(q-1)*0x2000:asq;}
++    static unsigned cq(unsigned q){return q?sq(q)+page:acq;}
++    void set(std::uint64_t at,std::uint64_t value,unsigned n){put(ram.data()+at,value,n);}
++    std::uint64_t read(std::uint64_t at,unsigned n)const{return get(ram.data()+at,n);}
++    void mmio(unsigned off,unsigned value){device->write_mmio(Controller::initial_bar+off,4,value);}
++    void clear_log(){calls.clear();read_calls=write_calls=read_bytes=write_bytes=reference_calls=reference_bytes=0;
++        range_checks=rejected_reads=rejected_writes=irqs=0;}
++    unsigned enqueue(unsigned q,unsigned op,std::uint64_t first,std::uint64_t second,
++                     std::uint64_t lba,unsigned bytes,unsigned ns=1,unsigned flags=0) {
++        const auto number=tails[q]++,slot=number%depth,at=sq(q)+64*slot;
++        std::fill_n(ram.data()+at,64,0);ram[at]=std::uint8_t(op);ram[at+1]=std::uint8_t(flags);
++        set(at+2,number+1,2);set(at+4,ns,4);set(at+24,first,8);set(at+32,second,8);
++        set(at+40,lba,8);set(at+48,bytes?bytes/512-1:0,2);return number;
++    }
++    void ring(unsigned q){mmio(0x1000+q*8,tails[q]%depth);}
++    unsigned completion(unsigned q,unsigned number)const {
++        const auto at=cq(q)+16*(number%depth),raw=read(at+14,2);
++        require((raw&1)==(1U^((number/depth)&1))&&read(at+8,2)==(number+1)%depth&&
++                read(at+10,2)==q&&read(at+12,2)==number+1,"Completion identity/order/phase mismatch");
++        return unsigned(raw>>1);
++    }
++    void consume(unsigned q,unsigned number){heads[q]=number+1;mmio(0x1004+q*8,heads[q]%depth);}
++    void admin(unsigned op,unsigned ns,std::uint64_t first,std::uint32_t dw10,std::uint32_t dw11,
++               unsigned expected=0) {
++        const auto number=enqueue(0,op,first,0,0,0,ns),at=sq(0)+(number%depth)*64;
++        set(at+40,dw10,4);set(at+44,dw11,4);ring(0);
++        require(completion(0,number)==expected,"Admin command status mismatch");consume(0,number);
++    }
++    void create(unsigned q,bool msix=false) {
++        admin(5,0,cq(q),(depth-1)<<16|q,(msix?q:0)<<16|3);
++        admin(1,0,sq(q),(depth-1)<<16|q,q<<16|1);
++    }
++    void enable_msix() {
++        using M=reverse_windows::QssdNvmeMsix;
++        for(unsigned i=0;i<3;++i){
++            mmio(M::table_offset+i*16,0xfee00000);mmio(M::table_offset+i*16+4,0);
++            mmio(M::table_offset+i*16+8,0x50+i);mmio(M::table_offset+i*16+12,0);
++        }
++        device->set_config(M::capability+2,2,0x8000);
++    }
++    struct Span {std::uint64_t address;std::size_t bytes,offset;};
++    std::vector<Span> prps(std::uint64_t first,unsigned bytes,bool contiguous=true,bool linked=false,
++                          unsigned list=list_base) {
++        std::vector<Span> result;
++        const auto initial=std::min<std::size_t>(bytes,page-(first&(page-1)));
++        result.push_back({first,initial,0});
++        std::size_t done=initial;
++        while(done<bytes){
++            const auto i=result.size();
++            const auto address=(first&~std::uint64_t(page-1))+page*i*(contiguous?1:2);
++            const auto n=std::min<std::size_t>(page,bytes-done);
++            result.push_back({address,n,done});done+=n;
++        }
++        const auto table=linked?list+page:list;
++        if(linked)set(list+page-8,table,8);
++        for(std::size_t i=1;i<result.size();++i)set(table+(i-1)*8,result[i].address,8);
++        return result;
++    }
++    static std::uint64_t second(const std::vector<Span>& spans,bool linked=false,unsigned list=list_base) {
++        if(spans.size()<2)return 0;
++        return spans.size()==2?spans[1].address:(linked?list+page-8:list);
++    }
++    void verify(const std::vector<Span>& spans,std::uint64_t disk_offset=0)const {
++        for(const auto& s:spans)require(!std::memcmp(ram.data()+s.address,disk.data.data()+disk_offset+s.offset,s.bytes),
++                                     "RAM payload differs from backing bytes");
++    }
++};
++} // namespace nvme_dma_fixture
+diff --git a/tests/qssd_nvme_dma_test.cpp b/tests/qssd_nvme_dma_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..933416408efc445c9140b9c86e42000640bb333a
+--- /dev/null
++++ b/tests/qssd_nvme_dma_test.cpp
+@@ -0,0 +1,166 @@
++#include "qssd_nvme_dma_fixture.hpp"
++#include <iostream>
++
++namespace {
++using nvme_dma_fixture::require;
++using H=nvme_dma_fixture::Harness<>;
++using N=reverse_windows::QssdNvme;
++constexpr unsigned mib=1024*1024;
++unsigned checks=0;
++void check(bool ok,const char* text){++checks;require(ok,text);}
++
++void identity_and_limits() {
++    H h;h.create(1);
++    h.admin(6,0,H::identify,1,0);
++    check(h.ram[H::identify+77]==N::mdts&&N::max_transfer==(H::page<<h.ram[H::identify+77])&&
++          N::max_transfer==mib,"MDTS and accepted maximum disagree");
++    check(N::max_entries==64&&N::max_io_queues==16&&N::io_service_quantum==4&&
++          N::io_service_byte_budget==mib,"Queue or scheduler bounds changed");
++    check(((h.device->config(0x60,4)>>8)&255)==reverse_windows::PcieEndpoint::capability_offset&&
++          (h.device->config(0x80,4)&255)==0x10&&h.device->pcie().link_width()==4,
++          "NVMe PCI capability chain or endpoint width mismatch");
++    h.device->set_config(0x88,2,0x5040);
++    check(h.device->pcie().mps_bytes()==512&&h.device->pcie().mrrs_bytes()==4096,
++          "NVMe did not route PCIe control writes");
++    auto id=h.enqueue(1,2,H::data_base,0,0,mib+512);h.ring(1);
++    check(h.completion(1,id)==0x80&&h.disk.read_calls==0,"Oversized read performed payload I/O");h.consume(1,id);
++    id=h.enqueue(1,2,H::data_base,0,0,512,1,0x40);h.ring(1);
++    check(h.completion(1,id)==2&&h.disk.read_calls==0,"SGL was accepted without support");
++    h.device->reset();
++    check(h.device->evidence().dma_read_calls==0&&h.device->evidence().dma_write_bytes==0&&
++          h.device->pcie().mps_bytes()==128&&h.device->pcie().mrrs_bytes()==512,"Reset did not clear DMA state");
++}
++
++void reads() {
++    for(bool contiguous:{false,true})for(bool linked:{false,true})for(bool provenance:{false,true}) {
++        H h(provenance);h.create(1);h.enable_msix();h.device->enable_cooperative_io();h.clear_log();
++        const auto spans=h.prps(H::data_base+(linked?512:0),mib,contiguous,linked);
++        const auto before=h.ram[spans.front().address-1],after=h.ram[spans.back().address+spans.back().bytes];
++        const auto id=h.enqueue(1,2,spans.front().address,H::second(spans,linked),0,mib);h.ring(1);
++        check(!h.disk.read_calls&&h.device->has_pending_io(),"Doorbell performed cooperative payload work");
++        check(h.device->service_pending_io()==1&&h.completion(1,id)==0,"One MiB read failed");h.verify(spans);
++        check(h.ram[spans.front().address-1]==before&&
++              h.ram[spans.back().address+spans.back().bytes]==after,"DMA overran payload boundary");
++        if(!contiguous)for(std::size_t i=1;i<spans.size();++i)
++            check(h.ram[spans[i].address-H::page]==0xa5,"Discontiguous PRP gap was written");
++        const auto e=h.device->evidence();
++        check(e.io_service_max_bytes==mib&&e.io_service_requested_bytes==mib,
++              "One MiB command exceeded or omitted the slice byte budget");
++        check(h.reference_calls==(provenance?spans.size():0)&&h.reference_bytes==(provenance?mib:0),
++              "Provenance count or coverage changed");
++        check(e.reference_dma_merged_spans==(provenance&&contiguous?1U:0U)&&
++              e.reference_dma_merged_pages==(provenance&&contiguous?spans.size():0),
++              "Merged provenance telemetry disagrees with actual callbacks");
++        std::uint64_t copied=0,fragments=0,expected_offset=0;bool cq_written=false;
++        for(const auto& call:h.calls){
++            if(call.kind=='w'&&call.address>=H::data_base){copied+=call.bytes;++fragments;}
++            if(call.kind=='p'){check(call.offset==expected_offset,"Provenance order changed");expected_offset+=call.bytes;}
++            if(call.kind=='w'&&call.address==H::cq(1)){check(copied==mib,"CQ published before all DMA data");cq_written=true;}
++            if(call.kind=='i')check(cq_written,"MSI-X preceded completion DMA");
++        }
++        check(copied==mib&&fragments==(contiguous?1:spans.size()),"Payload DMA coalescence count mismatch");
++        check(h.device->msix_evidence().delivered==1&&h.irqs==1,"MSI-X completion notification missing");
++    }
++}
++
++void writes_and_failures() {
++    {
++        H h(false,true,N::Access::ReadWrite);h.create(1);
++        const auto spans=h.prps(H::data_base+512,mib,false,true);
++        for(const auto& s:spans)std::memcpy(h.ram.data()+s.address,h.disk.data.data()+s.offset,s.bytes);
++        const auto id=h.enqueue(1,1,spans.front().address,H::second(spans,true),4*mib/512,mib);h.ring(1);
++        check(h.completion(1,id)==0&&h.disk.write_calls==1&&h.disk.write_bytes_total==mib,
++              "One MiB write did not commit exactly one command");
++        check(!std::memcmp(h.disk.data.data(),h.disk.data.data()+4*mib,mib),"One MiB write changed bytes");
++    }
++    for(bool range:{false,true}) {
++        H h(true,range);h.create(1);h.enable_msix();h.clear_log();
++        const auto spans=h.prps(H::data_base+512,4*H::page,true);
++        h.hole={spans[1].address,H::page,false,true};
++        const auto id=h.enqueue(1,2,spans.front().address,H::second(spans),0,4*H::page);h.ring(1);
++        check(h.completion(1,id)==4&&h.reference_calls==1&&h.rejected_writes==1,
++              "Invalid merged range lost scalar DMA/reference failure order");
++        check(!std::memcmp(h.ram.data()+spans.front().address,h.disk.data.data(),spans.front().bytes)&&
++              h.ram[spans[1].address]==0xa5&&h.ram[spans.back().address]==0xa5,
++              "Invalid range touched the blocked page or a later fragment");
++        check(h.device->evidence().reference_dma_fallbacks==1&&
++              h.device->evidence().reference_dma_merged_spans==0,"Invalid range incorrectly reported fusion");
++        for(const auto& call:h.calls)if(call.kind=='w'&&call.address>=H::data_base)
++            check(call.bytes==spans.front().bytes,"Invalid range issued a combined DMA write");
++    }
++    {
++        H h;h.create(1);h.clear_log();const auto spans=h.prps(H::data_base,mib);
++        h.hole={H::list_base,H::page,true,false};
++        const auto id=h.enqueue(1,2,spans[0].address,H::second(spans),0,mib);h.ring(1);
++        check(h.completion(1,id)==4&&h.rejected_reads==1&&h.ram[H::data_base]==0xa5,
++              "Unreadable PRP list changed payload RAM");
++    }
++    {
++        H h;h.create(1);h.enable_msix();h.clear_log();const auto spans=h.prps(H::data_base,mib);
++        h.hole={H::cq(1),H::page,false,true};
++        h.enqueue(1,2,spans[0].address,H::second(spans),0,mib);h.ring(1);h.verify(spans);
++        check(!h.device->evidence().ready&&std::string_view(h.device->evidence().last_fault)=="completion_queue_dma"&&
++              h.irqs==0,"Failed CQ DMA produced a successful interrupt");
++    }
++}
++
++void scheduling() {
++    H h;h.enable_msix();h.create(1,true);h.create(2,true);h.device->enable_cooperative_io();h.clear_log();
++    const auto a=h.prps(H::data_base,768*1024,true,false,H::list_base);
++    const auto b=h.prps(H::data_base+2*mib,mib,true,false,H::list_base+2*H::page);
++    const auto c=h.prps(H::data_base+4*mib,256*1024,true,false,H::list_base+4*H::page);
++    const auto a_id=h.enqueue(1,2,a[0].address,H::second(a,false,H::list_base),0,768*1024);
++    const auto c_id=h.enqueue(1,2,c[0].address,H::second(c,false,H::list_base+4*H::page),4*mib/512,256*1024);
++    const auto b_id=h.enqueue(2,2,b[0].address,H::second(b,false,H::list_base+2*H::page),2*mib/512,mib);
++    h.ring(1);h.ring(2);
++    check(h.device->service_pending_io()==1&&h.disk.read_bytes_total==768*1024,
++          "Mixed queues did not yield at the first request exceeding the byte budget");
++    check(h.completion(1,a_id)==0&&h.read(H::cq(1)+16+14,2)==0&&h.read(H::cq(2)+14,2)==0,
++          "A deferred queue advanced before the next slice");
++    check(h.device->has_pending_io()&&h.device->service_pending_io()==1&&h.completion(2,b_id)==0,
++          "A large deferred command starved");
++    check(h.device->service_pending_io()==1&&h.completion(1,c_id)==0,"Smaller queued request did not resume");
++    h.verify(a);h.verify(b,2*mib);h.verify(c,4*mib);
++    check(h.device->evidence().io_service_max_bytes==mib&&h.device->evidence().io_service_requested_bytes==2*mib,
++          "Mixed queue byte budget telemetry mismatch");
++    H small;small.create(1);small.device->enable_cooperative_io();small.clear_log();
++    for(unsigned i=0;i<5;++i)small.enqueue(1,2,H::data_base+i*H::page,0,i,512);
++    small.ring(1);
++    check(small.device->service_pending_io()==4&&small.device->service_pending_io()==1,
++          "Small commands lost the four-command grant limit");
++
++    // Three SQs share one CQ. With continuous small work, skipping a large
++    // head that does not fit could starve SQ2 forever: SQ1 512K, SQ2 1M, SQ3 512K.
++    H fair;fair.admin(9,0,0,7,0x00000002);fair.create(1);
++    fair.admin(1,0,H::sq(2),(H::depth-1)<<16|2,1U<<16|1);
++    fair.admin(1,0,H::sq(3),(H::depth-1)<<16|3,1U<<16|1);
++    fair.device->enable_cooperative_io();fair.clear_log();
++    auto fa=fair.prps(H::data_base,512*1024,true,false,H::list_base);
++    auto fb=fair.prps(H::data_base+2*mib,mib,true,false,H::list_base+2*H::page);
++    auto fc=fair.prps(H::data_base+4*mib,512*1024,true,false,H::list_base+4*H::page);
++    for(unsigned i=0;i<8;++i){
++        fair.enqueue(1,2,fa[0].address,H::second(fa,false,H::list_base),0,512*1024);
++        fair.enqueue(2,2,fb[0].address,H::second(fb,false,H::list_base+2*H::page),0,mib);
++        fair.enqueue(3,2,fc[0].address,H::second(fc,false,H::list_base+4*H::page),0,512*1024);
++    }
++    fair.ring(1);fair.ring(2);fair.ring(3);
++    unsigned completed=0,large=0,seen[4]{};
++    for(unsigned slice=0;slice<17&&completed<24;++slice){
++        const auto count=fair.device->service_pending_io();check(count>0,"Fairness fixture made no progress");
++        for(unsigned i=0;i<count;++i){
++            const auto cqe=H::cq(1)+16*(completed%H::depth);
++            const auto q=unsigned(fair.read(cqe+10,2));
++            check(q>=1&&q<=3&&fair.read(cqe+12,2)==seen[q]+1&&
++                  fair.read(cqe+8,2)==seen[q]+1&&(fair.read(cqe+14,2)>>1)==0,
++                  "Shared CQ reordered or duplicated a submission");
++            ++seen[q];large+=q==2;++completed;
++        }
++        fair.mmio(0x100c,completed%H::depth);
++        if(slice==1)check(large==1,"Large request was bypassed on the next slice");
++    }
++    check(completed==24&&large==8&&seen[1]==8&&seen[3]==8,"Continuous small requests starved a large SQ");
++}
++}
++int main(){try{identity_and_limits();reads();writes_and_failures();scheduling();
++    std::cout<<"NVME_DMA_V88_PASS checks="<<checks<<" mdts=8 max_transfer=1048576 slice_bytes=1048576 queues=16 entries=64\n";
++}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+diff --git a/tests/qssd_nvme_msix_guest_test.cpp b/tests/qssd_nvme_msix_guest_test.cpp
+index 9d0683ee19927d5bf0069bc0f03af5451c31daf6..1c81fec1388980f24a76e2465efcac351e053df6 100644
+--- a/tests/qssd_nvme_msix_guest_test.cpp
++++ b/tests/qssd_nvme_msix_guest_test.cpp
+@@ -193,7 +193,8 @@ void verify_msix(bool arena_pressure) {
+     run();
+     require(cpu.read32(snapshot) == 0x50 &&
+             (cpu.read32(snapshot+4) & 0xff00U) == QssdNvmeMsix::capability << 8 &&
+-            cpu.read32(snapshot+8) == ((QssdNvmeMsix::vectors-1) << 16 | 0x11U) &&
++            cpu.read32(snapshot+8) == ((QssdNvmeMsix::vectors-1) << 16 |
++                (reverse_windows::PcieEndpoint::capability_offset << 8) | 0x11U) &&
+             cpu.read32(snapshot+12) == QssdNvmeMsix::table_offset &&
+             cpu.read32(snapshot+16) == QssdNvmeMsix::pba_offset,
+             "Guest ECAM did not discover the MSI-X capability and BAR0 offsets");
+diff --git a/tests/qssd_uefi_nvme_guest_test.cpp b/tests/qssd_uefi_nvme_guest_test.cpp
+index 4ee1c51a27b61ca800c1d9a47182918354f9cf2e..7ba357c4c95f4cb1ce335a2916cadafb85cbd725 100644
+--- a/tests/qssd_uefi_nvme_guest_test.cpp
++++ b/tests/qssd_uefi_nvme_guest_test.cpp
+@@ -16,6 +16,9 @@ using reverse_windows::QssdUefiServices;
+ using cosmic_pc::PcMachine;
+ using Bytes = std::vector<std::uint8_t>;
+ constexpr auto large_iso_offset = 1ULL << 32;
++// Preserve the original low-RAM/63-page fixtures; the 1 MiB limit and page
++// crossings are covered independently by qssd_nvme_dma_test.
++constexpr unsigned fixture_nvme_transfer = 256U << 10;
+ constexpr std::array<std::uint8_t,16> storage_security_guid{
+     0x6d,0x0b,0x8b,0xc8,0xfc,0x0d,0xa7,0x49,0x9c,0xb4,0x49,0x07,0x4b,0x4c,0x3a,0x78
+ };
+@@ -304,7 +307,7 @@ void read_via_nvme(PcMachine& pc,PcMotherboardC06& board,QssdInstallerMedia& med
+     std::array<std::uint8_t,16> io{};
+     fetch(0x22000,io);
+     need(get(io.data() + 12,2) == 77 && get(io.data() + 14,2) == 1,"I/O completion");
+-    std::array<std::uint8_t,QssdNvmeInstaller::max_transfer> data{};
++    std::array<std::uint8_t,fixture_nvme_transfer> data{};
+     cpu.memory.read_block(0x30200,data.data(),3584);
+     for (std::size_t offset = 3584, i = 0; offset < data.size(); ++i) {
+         const auto size = std::min<std::size_t>(4096,data.size() - offset);
+@@ -625,7 +628,7 @@ void check_installer_chain() {
+         if (const auto original = media.source_offset(offset,count))
+             pc.defer_media_reference(address,*original,bytes,count);
+     });
+-    constexpr auto transfer = QssdNvmeInstaller::max_transfer;
++    constexpr auto transfer = fixture_nvme_transfer;
+     constexpr auto wim_guest_read = (5ULL << 30) - transfer;
+     std::array<std::uint8_t,transfer> expected_guest{};
+     need(source.read(source.wim_start + wim_guest_read,expected_guest.data(),expected_guest.size()),
+@@ -2387,7 +2390,7 @@ void check_writable_nvme_and_gop() {
+     QssdInstallerMedia installer(fixture.iso_size,[&](auto offset,auto* out,auto size) {
+         return fixture.read(offset,out,size);
+     });
+-    Bytes payload(QssdNvme::max_transfer);
++    Bytes payload(fixture_nvme_transfer);
+     for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = UdfInstaller::pattern(i + 4096);
+     std::fill_n(payload.begin()+QssdNvme::page*16,QssdNvme::page*8,0x5a);
+     const std::uint64_t lba = 0x80000200;
+@@ -2694,7 +2697,7 @@ void check_writable_nvme_and_gop() {
+         need(cpu.read8(ns) == 1 && cpu.read64(ns + 8) == revision && !cpu.read64(ns + 16),
+              "The active firmware slot and revision match Identify Controller");
+         for (unsigned i=0;i<63;++i) cpu.write64(prp+i*8,buffer+(i+1)*QssdNvme::page);
+-        constexpr auto log_bytes = QssdNvme::max_transfer;
++        constexpr auto log_bytes = fixture_nvme_transfer;
+         constexpr unsigned firmware_log_id = 3, revision_offset = 8;
+         const auto log_dword10 = ((log_bytes / 4 - 1) << 16) | firmware_log_id;
+         cpu.memory.fill(buffer,0xa5,log_bytes);
+@@ -2703,7 +2706,7 @@ void check_writable_nvme_and_gop() {
+         cpu.memory.read_block(buffer,firmware_log.data(),firmware_log.size());
+         put(expected_firmware_log.data(),revision,8);
+         need(firmware_log == expected_firmware_log,
+-             "Get Log Page reads a valid offset and pads a request up to MDTS across multiple PRPs");
++             "Get Log Page reads a valid offset and pads the original 256 KiB request across multiple PRPs");
+         need(traced.back().nvme_log && traced.back().nvme_log->lid == firmware_log_id &&
+              traced.back().nvme_log->bytes == log_bytes && traced.back().nvme_log->offset == revision_offset,
+              "The trace identifies the log page, requested bytes and offset");
+diff --git a/tests/ram_bus_android_integration_test.cpp b/tests/ram_bus_android_integration_test.cpp
+index c67f80400047514c36a3f5b33d663c01d042b25b..727bf07e9d0e3ad7bd8a8cd08dafb7342c921d5d 100644
+--- a/tests/ram_bus_android_integration_test.cpp
++++ b/tests/ram_bus_android_integration_test.cpp
+@@ -27,7 +27,7 @@ std::filesystem::path reports;
+ 
+ // This executable tests the selected APK profile. Compile-time failures keep a
+ // host build with different switches from being presented as APK integration.
+-static_assert(Memory::kUsesStateRam && Memory::kRamBusBits == 256 && Memory::kRamBusBytes == 32);
++static_assert(Memory::kUsesStateRam && Memory::kRamBusBits == MUNDO_X_RAM_BUS_BITS && Memory::kRamBusBytes == MUNDO_X_RAM_BUS_BITS / 8);
+ static_assert(reverse_windows::kQramPackedBuild && reverse_windows::kQramIsoReferences);
+ static_assert(reverse_windows::kRamReadSpansEnabled);
+ 
+@@ -97,8 +97,8 @@ void check_transport_profile(const std::string& json, bool full,
+   field_is(ram, "ram_rule_mode", seeded ? "\"seeded\"" : "\"packed\"");
+   field_is(ram, "ram_seed_hex", seeded ? '"' + reverse_windows::ram_seed_hex(seed) + '"' : "null");
+   require(number(ram, "usable_bytes") == logical_bytes, "Guest must retain 64 GiB usable RAM");
+-  field_is(ram, "ram_bus_width_bits", "256");
+-  field_is(ram, "ram_bus_transfer_bytes", "32");
++  field_is(ram, "ram_bus_width_bits", std::to_string(Memory::kRamBusBits));
++  field_is(ram, "ram_bus_transfer_bytes", std::to_string(Memory::kRamBusBytes));
+   field_is(ram, "ram_read32_enabled", "true");
+   field_is(ram, "ram_read32_scope", "\"aligned-compact-rules\"");
+   field_is(ram, "ram_read_spans_enabled", "true");
+@@ -128,8 +128,8 @@ void check_probe_json(const std::string& probe) {
+                            "no_backing", "reads_preserved_state", "ram_read_spans_enabled"})
+     field_is(probe, name, "true");
+   field_is(probe, "scope", "\"isolated-memory-fabric\"");
+-  field_is(probe, "ram_bus_width_bits", "256");
+-  field_is(probe, "ram_bus_transfer_bytes", "32");
++  field_is(probe, "ram_bus_width_bits", std::to_string(Memory::kRamBusBits));
++  field_is(probe, "ram_bus_transfer_bytes", std::to_string(Memory::kRamBusBytes));
+   require(number(probe, "logical_bytes") == logical_bytes, "Probe must cover the 64 GiB logical range");
+   field_is(probe, "packed_read32_cases", "4");
+   field_is(probe, "generated_read_cases", "12");
+diff --git a/tests/smp_guest_test.cpp b/tests/smp_guest_test.cpp
+index 4e11fbefbbcc308a2c567631e81542bf7bdc1875..b580c5f9d1c36f3898e0043728e6e9eb8c3f5337 100644
+--- a/tests/smp_guest_test.cpp
++++ b/tests/smp_guest_test.cpp
+@@ -123,7 +123,7 @@ void test_sixteen_processors_seven_workers_guest_ipi(unsigned worker_limit = 7,
+     std::array<std::uint8_t, 32> seed_before{};
+     if (seeded) {
+         require(pc.cpu.memory.seeded_field() && pc.cpu.memory.field_writes() &&
+-                pc.usable_ram_bytes() == 64ULL << 30 && cosmic_pc::MemoryFabric::kRamBusBytes == 32,
++                pc.usable_ram_bytes() == 64ULL << 30 && cosmic_pc::MemoryFabric::kRamBusBytes == MUNDO_X_RAM_BUS_BITS / 8,
+                 "seeded 64 GiB QRAM with 256-bit transport must remain enabled");
+         pc.cpu.memory.read_block(high_page, seed_before.data(), seed_before.size());
+     }
+diff --git a/tests/vram_bus512_benchmark.cpp b/tests/vram_bus512_benchmark.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..98dd55f0c7f130028caca00213aa9f40bce29076
+--- /dev/null
++++ b/tests/vram_bus512_benchmark.cpp
+@@ -0,0 +1,36 @@
++#include "vram_bus512.hpp"
++#include <algorithm>
++#include <chrono>
++#include <iomanip>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++
++namespace bus=reverse_windows::vram_bus;
++#if defined(__GNUC__) || defined(__clang__)
++__attribute__((noinline))
++#endif
++void copy_one(std::uint8_t* target,const std::uint8_t* source,std::size_t bytes,bus::Stats& stats,bool enabled){
++  bus::transfer(target,source,bytes,stats,enabled);
++}
++int main(){
++  using Clock=std::chrono::steady_clock;
++  std::cout<<std::setprecision(10);
++  for(auto size:{32U,63U,64U,65U,96U,127U,128U,192U,256U,257U,4096U,65536U}){
++    std::vector<std::uint8_t> source(size+64),target(size+64);
++    for(std::size_t i=0;i<source.size();++i)source[i]=std::uint8_t(i*73+11);
++    const auto iterations=std::max(2000U,16000000U/size);
++    for(unsigned trial=0;trial<5;++trial) for(unsigned phase=0;phase<2;++phase){
++      const bool enabled=(trial+phase)%2;
++      bus::Stats stats;
++      const auto start=Clock::now();
++      for(unsigned i=0;i<iterations;++i){source[7]=std::uint8_t(i);copy_one(target.data()+3,source.data()+1,size,stats,enabled);}
++      const auto ns=std::chrono::duration<double,std::nano>(Clock::now()-start).count();
++      if(!std::equal(source.begin()+1,source.begin()+1+size,target.begin()+3))throw std::runtime_error("benchmark bytes differ");
++      std::cout<<"{\"schema\":\"vram-bus512-copy-v1\",\"host_only\":true,\"trial\":"<<trial
++        <<",\"bytes_per_copy\":"<<size<<",\"iterations\":"<<iterations<<",\"enabled\":"<<(enabled?"true":"false")
++        <<",\"ns_total\":"<<ns<<",\"ns_per_copy\":"<<ns/iterations<<",\"beat512_bytes\":"<<stats.beat512_bytes
++        <<",\"bulk_bytes\":"<<stats.bulk_bytes<<",\"tail_bytes\":"<<stats.tail_bytes<<",\"exact\":true}\n";
++    }
++  }
++}
+diff --git a/tests/vram_bus512_test.cpp b/tests/vram_bus512_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..0451a07ceec68de7e6d8875030b18f06bba53d5c
+--- /dev/null
++++ b/tests/vram_bus512_test.cpp
+@@ -0,0 +1,50 @@
++#include "vram_bus512.hpp"
++#include <algorithm>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++#include <sys/mman.h>
++#include <unistd.h>
++
++namespace bus=reverse_windows::vram_bus;
++namespace {
++std::uint64_t checks=0;
++void require(bool ok,const char* why){++checks;if(!ok)throw std::runtime_error(why);}
++void test(){
++  bus::Stats stats;
++  for(std::size_t n=0;n<=544;++n) for(std::size_t from=0;from<67;from+=7) for(std::size_t to=0;to<67;to+=5){
++    std::vector<std::uint8_t> source(768),got(768,0x5a),expected=got;
++    for(std::size_t i=0;i<source.size();++i)source[i]=std::uint8_t(i*73+17);
++    std::memmove(expected.data()+to,source.data()+from,n);
++    bus::transfer(got.data()+to,source.data()+from,n,stats);
++    require(got==expected,"unaligned/tail copy changed bytes or guards");
++  }
++  for(std::size_t n : {1U,63U,64U,65U,127U,128U,129U,255U,256U,257U,4096U}) {
++    for(std::size_t delta=0;delta<=70;++delta) for(bool forward : {false,true}) {
++      std::vector<std::uint8_t> expected(n+256),got;
++      for(std::size_t i=0;i<expected.size();++i)expected[i]=std::uint8_t(i*31+11);
++      got=expected;const auto from=forward?0:delta,to=forward?delta:0;
++      std::memmove(expected.data()+to,expected.data()+from,n);
++      bus::transfer(got.data()+to,got.data()+from,n,stats);
++      require(got==expected,"overlap semantics differ from memmove");
++    }
++  }
++  // Put operands immediately before inaccessible pages: a wide beat must never
++  // read a byte beyond the requested tail or write past the destination.
++  const auto page=std::size_t(sysconf(_SC_PAGESIZE));
++  auto* area=static_cast<std::uint8_t*>(mmap(nullptr,page*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
++  require(area!=MAP_FAILED,"mmap");
++  require(mprotect(area+page,page,PROT_NONE)==0&&mprotect(area+page*3,page,PROT_NONE)==0,"guard pages");
++  for(std::size_t n=1;n<=257;++n){
++    auto* source=area+page-n;auto* target=area+page*3-n;
++    std::fill(source,source+n,0x91);std::fill(target,target+n,0);
++    bus::transfer(target,source,n,stats);
++    require(std::equal(source,source+n,target),"guarded tail");
++  }
++  munmap(area,page*4);
++  require(stats.beat512_bytes&&stats.bulk_bytes,"transport paths unexercised");
++  require(stats.bytes==stats.beat512_bytes+stats.tail_bytes+stats.bulk_bytes+stats.overlap_bytes+stats.baseline_bytes,"byte conservation");
++}
++}
++int main(){try{test();std::cout<<"VRAM_BUS512_PASS checks="<<checks<<'\n';return 0;}
++catch(const std::exception& e){std::cerr<<"VRAM_BUS512_FAIL "<<e.what()<<'\n';return 1;}}
