@@ -1,26 +1,26 @@
-name: Windows Reverse alpha v1 Laplace ARM64 APK
-# Reconstruye los cinco repositorios exactos desde laplace-v1-source.parts
-# (alpha v1 + Laplace en cada vCPU), compila la APK con
-# scripts/construir-apk.sh y ejecuta la batería de pruebas en un anfitrión
-# ARM64 real, con la medición de Laplace en ese anfitrión.
+name: Windows Reverse alpha v1 Laplace 2 ARM64 APK
+# Reconstruye los cinco repositorios exactos desde laplace-v2-source.parts
+# (alpha v1 + lecturas, 512 y rendimiento de ChatGPT/Codex + Laplace),
+# compila la APK con el perfil de rendimiento elegido y ejecuta la batería
+# completa en ARM64 real con RAM de 256 y de 512 bits.
 on:
   push:
-    branches: [ci/alpha-v1-laplace]
-    paths: ['laplace-v1-source.parts/**', '.github/workflows/laplace-v1.yml']
+    branches: [ci/alpha-v1-laplace2]
+    paths: ['laplace-v2-source.parts/**', '.github/workflows/laplace-v2.yml']
 permissions:
   contents: write
 env:
-  SOURCE_ZIP_SHA256: '1a1a88785a80895997a1efbe5fe9bc0132574efa9022db3bb7a3f84e475a0296'
-  SOURCE_PARTS: '26'
-  PRIME_SHA: '3ea19b3718c075e62ded75121dd1291b1ba09e78'
-  MUNDO_X_SHA: '57a2a5eacee70652af83399fe4a19159e049f187'
+  SOURCE_ZIP_SHA256: '829add9fdc638e2ea2492d5cdbcbf0283d730d12de00b91aa8a438b515ab281d'
+  SOURCE_PARTS: '27'
+  PRIME_SHA: 'c0fa2cab309a5718a41103e45603fbca0dbd347d'
+  MUNDO_X_SHA: '83a9a303244448288c94434e60bcc976f95567e9'
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      APK: Windows-Reverse-alpha-v1-Laplace-arm64-v8a.apk
-      APK_BRANCH: apk/alpha-v1-laplace
+      APK: Windows-Reverse-alpha-v1-Laplace-2-arm64-v8a.apk
+      APK_BRANCH: apk/alpha-v1-laplace2
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,12 +47,12 @@ jobs:
       - name: Verify and restore exact sources
         shell: bash
         run: |
-          test "$(find laplace-v1-source.parts -maxdepth 1 -name '*.bin' -type f | wc -l)" -eq "$SOURCE_PARTS"
-          LC_ALL=C cat laplace-v1-source.parts/*.bin > "$RUNNER_TEMP/laplace-v1-source.zip"
-          echo "$SOURCE_ZIP_SHA256  laplace-v1-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
-          root="$RUNNER_TEMP/laplace-v1"
+          test "$(find laplace-v2-source.parts -maxdepth 1 -name '*.bin' -type f | wc -l)" -eq "$SOURCE_PARTS"
+          LC_ALL=C cat laplace-v2-source.parts/*.bin > "$RUNNER_TEMP/laplace-v2-source.zip"
+          echo "$SOURCE_ZIP_SHA256  laplace-v2-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          root="$RUNNER_TEMP/laplace-v2"
           mkdir -p "$root"
-          unzip -q "$RUNNER_TEMP/laplace-v1-source.zip" -d "$root"
+          unzip -q "$RUNNER_TEMP/laplace-v2-source.zip" -d "$root"
           cd "$root"
           for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
             git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
@@ -71,7 +71,9 @@ jobs:
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
           export QRAM_CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
-          export QRAM_RAM_BUS_BITS=256 QRAM_EXPERIMENTAL_RAM_READ_SPANS=ON QRAM_EXPERIMENTAL_VRAM_BUS512=OFF QRAM_BUILD_JOBS=4
+          export QRAM_RAM_BUS_BITS=256 QRAM_EXPERIMENTAL_RAM_READ_SPANS=OFF QRAM_EXPERIMENTAL_VRAM_BUS512=OFF QRAM_BUILD_JOBS=4
+          export QRAM_ETHER_BULK_RULE_READ=ON QRAM_ETHER_DENSE_WRITE_REUSE=ON QRAM_QSSD_READ_EXTENTS=ON QRAM_QSSD_REPEAT_HASH=OFF
+          export QRAM_NVME_PRP_SCRATCH=ON QRAM_GPU_CONTIGUOUS_COPY=OFF QRAM_GPU_RESIDENT_PRESENT=ON
           export QRAM_WORK_CLOCK_STEPS_PER_SECOND=32000000 QRAM_CI_MULSUB32_HOOK=ON QRAM_JIT_CACHE_BUDGET_MIB=512
           export QRAM_ZERO_FILL_BURST_PAGES=64 QRAM_WORK_CLOCK_TURN_STEPS=512
           export QRAM_BUILD_DIR="$RUNNER_TEMP/salida-android"
@@ -83,9 +85,9 @@ jobs:
           QRAM_SIGNING_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
           export QRAM_SIGNING_PASSWORD
           keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$QRAM_KEYSTORE" -alias "$QRAM_KEY_ALIAS" \
-            -dname 'CN=Windows Reverse alpha v1 Laplace' -keyalg RSA -keysize 3072 \
+            -dname 'CN=Windows Reverse alpha v1 Laplace 2' -keyalg RSA -keysize 3072 \
             -validity 3650 -storepass:env QRAM_SIGNING_PASSWORD -keypass:env QRAM_SIGNING_PASSWORD
-          prime="$RUNNER_TEMP/laplace-v1/Fuentes/Prime"
+          prime="$RUNNER_TEMP/laplace-v2/Fuentes/Prime"
           bash "$prime/scripts/construir-apk.sh" "$prime"
           apk="$QRAM_APK_OUTPUT"
           test -s "$apk"
@@ -93,13 +95,15 @@ jobs:
           "$tools/apksigner" verify --verbose --print-certs "$apk"
           "$tools/zipalign" -c -P 16 4 "$apk"
           "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/badging.txt"
-          grep -F "package: name='com.reversewindows.android.eter.alpha1.laplace' versionCode='90' versionName='1.0.0-alpha.1-laplace.1'" "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='com.reversewindows.android.eter.alpha1.laplace' versionCode='91' versionName='1.0.0-alpha.1-laplace.2'" "$RUNNER_TEMP/badging.txt"
           grep -F "application-label:'Windows Reverse alpha v1 Laplace'" "$RUNNER_TEMP/badging.txt"
           unzip -l "$apk" | grep -F 'lib/arm64-v8a/libreverse_windows_android.so'
           unzip -l "$apk" | grep -F 'res/mipmap-xxxhdpi'
           evidence=$(find "$QRAM_BUILD_DIR/evidence" -mindepth 1 -maxdepth 1 -type d | head -1)
           grep -F 'REVERSE_WINDOWS_RAM_BUS_BITS:STRING=256' "$evidence/CMakeCache.txt"
-          grep -F 'REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS:BOOL=ON' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS:BOOL=OFF' "$evidence/CMakeCache.txt"
+          for on in ETHER_BULK_RULE_READ ETHER_DENSE_WRITE_REUSE QSSD_READ_EXTENTS NVME_PRP_SCRATCH GPU_RESIDENT_PRESENT ETHER_UNIFIED_READ_PROBE; do grep -F "REVERSE_WINDOWS_$on:BOOL=ON" "$evidence/CMakeCache.txt"; done
+          for off in QSSD_REPEAT_HASH GPU_CONTIGUOUS_COPY RAM_BUS512_BULK; do grep -F "REVERSE_WINDOWS_$off:BOOL=OFF" "$evidence/CMakeCache.txt"; done
           grep -F 'REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512:BOOL=OFF' "$evidence/CMakeCache.txt"
           grep -F 'REVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND:STRING=32000000' "$evidence/CMakeCache.txt"
           grep -F 'REVERSE_WINDOWS_CI_MULSUB32_HOOK:BOOL=ON' "$evidence/CMakeCache.txt"
@@ -115,7 +119,7 @@ jobs:
           cat SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: Windows-Reverse-alpha-v1-Laplace-arm64
+          name: Windows-Reverse-alpha-v1-Laplace-2-arm64
           path: ${{ runner.temp }}/entrega/
           if-no-files-found: error
           retention-days: 30
@@ -128,20 +132,26 @@ jobs:
           cd "$RUNNER_TEMP/entrega"
           cp *.apk SHA256SUMS.txt badging.txt "$RUNNER_TEMP/rama/"
           cd "$RUNNER_TEMP/rama"
-          printf '%s\n' "Windows Reverse alpha v1 Laplace. Prime $PRIME_SHA, Mundo X $MUNDO_X_SHA." \
-            "Compilada por la corrida $GITHUB_RUN_ID de ci/alpha-v1-laplace (commit $GITHUB_SHA)." \
+          printf '%s\n' "Windows Reverse alpha v1 Laplace 2. Prime $PRIME_SHA, Mundo X $MUNDO_X_SHA." \
+            "Compilada por la corrida $GITHUB_RUN_ID de ci/alpha-v1-laplace2 (commit $GITHUB_SHA)." \
             'No validada con un arranque de Windows.' > LEEME.md
           git init -q -b "$APK_BRANCH"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
-          git commit -q -m "Windows Reverse alpha v1 Laplace (corrida $GITHUB_RUN_ID)"
+          git commit -q -m "Windows Reverse alpha v1 Laplace 2 (corrida $GITHUB_RUN_ID)"
           git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$APK_BRANCH"
   arm64-tests:
     # Las mismas fuentes compiladas y ejecutadas en ARM64, con los bloques
-    # traducidos realmente en uso. Linux, no Android.
+    # traducidos realmente en uso. Linux, no Android. Una corrida por ancho de
+    # RAM: 256 es el de la APK; 512 es la alternativa medida.
+    name: ARM64 suite RAM${{ matrix.ram_bits }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        ram_bits: [256, 512]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -154,11 +164,11 @@ jobs:
       - name: Restore exact sources
         shell: bash
         run: |
-          LC_ALL=C cat laplace-v1-source.parts/*.bin > "$RUNNER_TEMP/laplace-v1-source.zip"
-          echo "$SOURCE_ZIP_SHA256  laplace-v1-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
-          root="$RUNNER_TEMP/laplace-v1"
+          LC_ALL=C cat laplace-v2-source.parts/*.bin > "$RUNNER_TEMP/laplace-v2-source.zip"
+          echo "$SOURCE_ZIP_SHA256  laplace-v2-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          root="$RUNNER_TEMP/laplace-v2"
           mkdir -p "$root"
-          unzip -q "$RUNNER_TEMP/laplace-v1-source.zip" -d "$root"
+          unzip -q "$RUNNER_TEMP/laplace-v2-source.zip" -d "$root"
           cd "$root"
           for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
             git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
@@ -168,14 +178,14 @@ jobs:
       - name: Build every test on ARM64
         shell: bash
         run: |
-          prime="$RUNNER_TEMP/laplace-v1/Fuentes/Prime"
+          prime="$RUNNER_TEMP/laplace-v2/Fuentes/Prime"
           build="$RUNNER_TEMP/arm64-build"
           logs="$RUNNER_TEMP/arm64-logs"
           mkdir -p "$logs"
           lscpu > "$logs/host.txt"; g++ --version >> "$logs/host.txt"
           cmake -S "$prime" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
-            -DREVERSE_WINDOWS_GLES_GUEST=OFF -DREVERSE_WINDOWS_RAM_BUS_BITS=256 \
-            -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=ON -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON \
+            -DREVERSE_WINDOWS_GLES_GUEST=OFF -DREVERSE_WINDOWS_RAM_BUS_BITS=${{ matrix.ram_bits }} \
+            -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=OFF -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON \
             -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 \
             -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512 \
             2>&1 | tee "$logs/configure.log"
@@ -191,7 +201,7 @@ jobs:
           logs="$RUNNER_TEMP/arm64-logs"
           ctest --test-dir "$build" --timeout 900 -j 4 --output-junit "$logs/tests.xml" > "$logs/ctest.log" 2>&1 || true
           tail -40 "$logs/ctest.log"
-          python3 - "$logs/tests.xml" "$GITHUB_WORKSPACE/laplace-v1-source.parts/arm64-gate.txt" <<'PY'
+          python3 - "$logs/tests.xml" "$GITHUB_WORKSPACE/laplace-v2-source.parts/arm64-gate.txt" <<'PY'
           import re, sys, xml.etree.ElementTree as ET
           cases = {c.get('name'): c for c in ET.parse(sys.argv[1]).getroot().findall('.//testcase')}
           gate = [line.strip() for line in open(sys.argv[2]) if line.strip() and not line.startswith('#')]
@@ -233,7 +243,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Windows-Reverse-alpha-v1-Laplace-arm64-tests
+          name: Windows-Reverse-alpha-v1-Laplace-2-arm64-tests-${{ matrix.ram_bits }}
           path: ${{ runner.temp }}/arm64-logs/
           if-no-files-found: warn
           retention-days: 30
