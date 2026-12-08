@@ -643,3 +643,33 @@ index b5f76dee85652c1b88c62fa9d6481c8ef687e5a5..29fb8dbb089da0a1683e543ee01ef7b4
    constexpr auto burst = 2 * beat + 7;
    constexpr std::uint8_t sentinel = 0xa5;
  
+diff --git a/pc-android/native/x86_movntdq_store_batch.inc b/pc-android/native/x86_movntdq_store_batch.inc
+index d25733115fb84875e2167c09c1f65a814c11b90a..f107026c446937745eb6dae772d7c070106b424c 100644
+--- a/pc-android/native/x86_movntdq_store_batch.inc
++++ b/pc-android/native/x86_movntdq_store_batch.inc
+@@ -1,10 +1,12 @@
+ inline unsigned Cpu::try_movntdq_store_batch(unsigned budget) {
+   constexpr unsigned vector_bytes = 16, max_stores = 8, max_instruction_bytes = 9;
+-  constexpr unsigned stores_per_beat = MemoryFabric::kRamBusBytes / vector_bytes;
+-  static_assert(stores_per_beat * vector_bytes == MemoryFabric::kRamBusBytes &&
+-                stores_per_beat <= max_stores);
++  // Batching amortizes instruction work even when the device grants less than
++  // one transport beat. Keep two/three stores eligible at 512 bits; the RAM
++  // transport handles their exact 32/48 bytes without widening the guest write.
++  constexpr unsigned min_stores = 2;
++  static_assert(MemoryFabric::kRamBusBytes <= max_stores * vector_bytes);
+   constexpr unsigned page_bytes = MemoryFabric::kPageSize;
+-  if (budget < stores_per_beat || !movntdq_store_batch_candidate() || !can_cache_translations() ||
++  if (budget < min_stores || !movntdq_store_batch_candidate() || !can_cache_translations() ||
+       !(cr0 & 0x80000000U) || fault || halted || transaction_ || interrupt_shadow_ ||
+       (eflags & (TF | 0x20000U)) || (cpl() != 0 && cpl() != 3)) return 0;
+ 
+@@ -51,7 +53,7 @@ inline unsigned Cpu::try_movntdq_store_batch(unsigned budget) {
+ 
+     const auto linear = regs[base] + std::uint64_t(first_displacement);
+     const auto bytes = stores * vector_bytes;
+-    if (stores < stores_per_beat || linear % vector_bytes) return 0;
++    if (stores < min_stores || linear % vector_bytes) return 0;
+     const auto target = counted_loop_ram_address((base & 7U) == EBP ? SS : DS, linear, bytes, Access::Write);
+     if (!target || memory.may_touch_page_tables(*target, bytes) ||
+         (*target < *code + pos && *code < *target + bytes)) return 0;
