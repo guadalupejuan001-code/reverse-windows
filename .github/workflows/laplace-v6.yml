@@ -1,30 +1,30 @@
-name: Windows Reverse alpha v1 Laplace 5 ARM64 APK
-# Reconstruye los cinco repositorios exactos desde laplace-v5-source.parts
-# (Laplace 5 + caché JIT que conserva los bloques calientes: cuando el gobernador
-# pasa del presupuesto, primero descarta solo los bloques que una vCPU no usó
-# desde la revisión anterior y vacía cachés enteras solo si eso no alcanza),
-# compila la APK con el perfil de rendimiento elegido, ejecuta la batería
-# completa en ARM64 real con RAM de 256 y de 512 bits y en Linux x86-64, corre
-# los oráculos a lo largo y mide en ARM64 la vista de lectura VRAM y el
-# gobernador de la caché JIT.
+name: Windows Reverse alpha v1 Laplace 6 ARM64 APK
+# Reconstruye los cinco repositorios exactos desde laplace-v6-source.parts
+# (Laplace 6 + bloques JIT que terminan antes de la primera instrucción que el
+# traductor no conoce, en vez de descartarse enteros; la app elige por medición
+# si el bus compartido lo ejecutan los carriles o el hilo de la VM, y cuenta en
+# qué núcleos y a qué frecuencia corrió), compila la APK con el perfil de
+# rendimiento elegido, prueba las políticas Java, ejecuta la batería completa
+# en ARM64 real con RAM de 256 y de 512 bits y en Linux x86-64, y corre los
+# oráculos a lo largo.
 on:
   push:
-    branches: [ci/alpha-v1-laplace5]
-    paths: ['laplace-v5-source.parts/**', '.github/workflows/laplace-v5.yml']
+    branches: [ci/alpha-v1-laplace6]
+    paths: ['laplace-v6-source.parts/**', '.github/workflows/laplace-v6.yml']
 permissions:
   contents: write
 env:
-  SOURCE_ZIP_SHA256: '148b2dae0f5a73a592d135a7d6fb96b8432f24e980cd959b2ac9e20e69f830aa'
+  SOURCE_ZIP_SHA256: '39135aff6747aa37060c21e3fe70d002b70328a9d254080039ff0948d421ea26'
   SOURCE_PARTS: '28'
-  PRIME_SHA: '9769a9c8b4fb65b141fc44777f089020ae562c3f'
-  MUNDO_X_SHA: 'e717cc0807e4d81ad986941aaef4e9f43ba25b2e'
+  PRIME_SHA: 'ad22fc6e3827c63725c9052af00b5c1be02cbe46'
+  MUNDO_X_SHA: '7439180326645b0a46d3a2544c0746a2b355e280'
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      APK: Windows-Reverse-alpha-v1-Laplace-5-arm64-v8a.apk
-      APK_BRANCH: apk/alpha-v1-laplace5
+      APK: Windows-Reverse-alpha-v1-Laplace-6-arm64-v8a.apk
+      APK_BRANCH: apk/alpha-v1-laplace6
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,12 +51,12 @@ jobs:
       - name: Verify and restore exact sources
         shell: bash
         run: |
-          test "$(find laplace-v5-source.parts -maxdepth 1 -name '*.bin' -type f | wc -l)" -eq "$SOURCE_PARTS"
-          LC_ALL=C cat laplace-v5-source.parts/*.bin > "$RUNNER_TEMP/laplace-v5-source.zip"
-          echo "$SOURCE_ZIP_SHA256  laplace-v5-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
-          root="$RUNNER_TEMP/laplace-v5"
+          test "$(find laplace-v6-source.parts -maxdepth 1 -name '*.bin' -type f | wc -l)" -eq "$SOURCE_PARTS"
+          LC_ALL=C cat laplace-v6-source.parts/*.bin > "$RUNNER_TEMP/laplace-v6-source.zip"
+          echo "$SOURCE_ZIP_SHA256  laplace-v6-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          root="$RUNNER_TEMP/laplace-v6"
           mkdir -p "$root"
-          unzip -q "$RUNNER_TEMP/laplace-v5-source.zip" -d "$root"
+          unzip -q "$RUNNER_TEMP/laplace-v6-source.zip" -d "$root"
           cd "$root"
           for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
             git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
@@ -69,8 +69,22 @@ jobs:
           test "$(git -C Fuentes/Prime/deps/Virtual-qSSD- rev-parse HEAD)" = de67569bf1cbb37bff3eb283a417c09f61e1a854
           test "$(git -C Fuentes/Prime/deps/REVERSE-PC rev-parse HEAD)" = d1f510eaa8d1122f5374c9a7cbbce2e62d5dbcb7
           python3 Fuentes/Prime/scripts/verify_deps.py
+      - name: Java policies of the VM worker
+        shell: bash
+        run: |
+          prime="$RUNNER_TEMP/laplace-v6/Fuentes/Prime"
+          sources="$prime/android/app/src/main/java/com/reversewindows/android"
+          mkdir -p "$RUNNER_TEMP/worker-tests"
+          javac -d "$RUNNER_TEMP/worker-tests" "$sources"/{VmHostPacing,VmBusPolicy,VmHostCores}.java \
+            "$prime"/tests/{VmHostPacingTest,VmBusPolicyTest,VmHostCoresTest}.java
+          for test in VmHostPacingTest VmBusPolicyTest VmHostCoresTest; do
+            java -cp "$RUNNER_TEMP/worker-tests" "com.reversewindows.android.$test"
+          done
       - name: Build and verify signed APK
         shell: bash
+        env:
+          ALPHA_KEYSTORE_B64: ${{ secrets.ALPHA_KEYSTORE_B64 }}
+          ALPHA_KEYSTORE_PASSWORD: ${{ secrets.ALPHA_KEYSTORE_PASSWORD }}
         run: |
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
@@ -84,15 +98,26 @@ jobs:
           export QRAM_BUILD_DIR="$RUNNER_TEMP/salida-android"
           export QRAM_APK_OUTPUT="$QRAM_BUILD_DIR/$APK"
           mkdir -p "$QRAM_BUILD_DIR" "$RUNNER_TEMP/firma"
-          # Clave desechable del runner. El paquete es propio de esta alpha y se
-          # instala junto a las APK anteriores sin tocarlas.
+          # Sin secretos, clave desechable del runner: Android no deja actualizar
+          # sobre una APK firmada con otra clave y hay que desinstalar la anterior.
           export QRAM_KEYSTORE="$RUNNER_TEMP/firma/alpha.p12" QRAM_KEY_ALIAS=alpha
-          QRAM_SIGNING_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+          if [ -n "${ALPHA_KEYSTORE_B64:-}" ] && [ -n "${ALPHA_KEYSTORE_PASSWORD:-}" ]; then
+            # Clave fija guardada como secretos del repositorio (alias "alpha"):
+            # las APK firmadas con ella se actualizan una sobre otra sin
+            # desinstalar, y el disco virtual se conserva.
+            printf '%s' "$ALPHA_KEYSTORE_B64" | base64 -d > "$QRAM_KEYSTORE"
+            QRAM_SIGNING_PASSWORD="$ALPHA_KEYSTORE_PASSWORD"
+            echo "SIGNING_KEY fixed"
+          else
+            QRAM_SIGNING_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+            export QRAM_SIGNING_PASSWORD
+            keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$QRAM_KEYSTORE" -alias "$QRAM_KEY_ALIAS" \
+              -dname 'CN=Windows Reverse alpha v1 Laplace 6' -keyalg RSA -keysize 3072 \
+              -validity 3650 -storepass:env QRAM_SIGNING_PASSWORD -keypass:env QRAM_SIGNING_PASSWORD
+            echo "SIGNING_KEY disposable"
+          fi
           export QRAM_SIGNING_PASSWORD
-          keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$QRAM_KEYSTORE" -alias "$QRAM_KEY_ALIAS" \
-            -dname 'CN=Windows Reverse alpha v1 Laplace 5' -keyalg RSA -keysize 3072 \
-            -validity 3650 -storepass:env QRAM_SIGNING_PASSWORD -keypass:env QRAM_SIGNING_PASSWORD
-          prime="$RUNNER_TEMP/laplace-v5/Fuentes/Prime"
+          prime="$RUNNER_TEMP/laplace-v6/Fuentes/Prime"
           bash "$prime/scripts/construir-apk.sh" "$prime"
           apk="$QRAM_APK_OUTPUT"
           test -s "$apk"
@@ -100,7 +125,7 @@ jobs:
           "$tools/apksigner" verify --verbose --print-certs "$apk"
           "$tools/zipalign" -c -P 16 4 "$apk"
           "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/badging.txt"
-          grep -F "package: name='com.reversewindows.android.eter.alpha1.laplace' versionCode='94' versionName='1.0.0-alpha.1-laplace.5'" "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='com.reversewindows.android.eter.alpha1.laplace' versionCode='95' versionName='1.0.0-alpha.1-laplace.6'" "$RUNNER_TEMP/badging.txt"
           grep -F "application-label:'Windows Reverse alpha v1 Laplace'" "$RUNNER_TEMP/badging.txt"
           unzip -l "$apk" | grep -F 'lib/arm64-v8a/libreverse_windows_android.so'
           unzip -l "$apk" | grep -F 'res/mipmap-xxxhdpi'
@@ -124,7 +149,7 @@ jobs:
           cat SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: Windows-Reverse-alpha-v1-Laplace-5-arm64
+          name: Windows-Reverse-alpha-v1-Laplace-6-arm64
           path: ${{ runner.temp }}/entrega/
           if-no-files-found: error
           retention-days: 30
@@ -137,14 +162,14 @@ jobs:
           cd "$RUNNER_TEMP/entrega"
           cp *.apk SHA256SUMS.txt badging.txt "$RUNNER_TEMP/rama/"
           cd "$RUNNER_TEMP/rama"
-          printf '%s\n' "Windows Reverse alpha v1 Laplace 5. Prime $PRIME_SHA, Mundo X $MUNDO_X_SHA." \
-            "Compilada por la corrida $GITHUB_RUN_ID de ci/alpha-v1-laplace5 (commit $GITHUB_SHA)." \
+          printf '%s\n' "Windows Reverse alpha v1 Laplace 6. Prime $PRIME_SHA, Mundo X $MUNDO_X_SHA." \
+            "Compilada por la corrida $GITHUB_RUN_ID de ci/alpha-v1-laplace6 (commit $GITHUB_SHA)." \
             'No validada con un arranque de Windows.' > LEEME.md
           git init -q -b "$APK_BRANCH"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
-          git commit -q -m "Windows Reverse alpha v1 Laplace 5 (corrida $GITHUB_RUN_ID)"
+          git commit -q -m "Windows Reverse alpha v1 Laplace 6 (corrida $GITHUB_RUN_ID)"
           git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$APK_BRANCH"
   arm64-tests:
     # Las mismas fuentes compiladas y ejecutadas en ARM64, con los bloques
@@ -169,11 +194,11 @@ jobs:
       - name: Restore exact sources
         shell: bash
         run: |
-          LC_ALL=C cat laplace-v5-source.parts/*.bin > "$RUNNER_TEMP/laplace-v5-source.zip"
-          echo "$SOURCE_ZIP_SHA256  laplace-v5-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
-          root="$RUNNER_TEMP/laplace-v5"
+          LC_ALL=C cat laplace-v6-source.parts/*.bin > "$RUNNER_TEMP/laplace-v6-source.zip"
+          echo "$SOURCE_ZIP_SHA256  laplace-v6-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          root="$RUNNER_TEMP/laplace-v6"
           mkdir -p "$root"
-          unzip -q "$RUNNER_TEMP/laplace-v5-source.zip" -d "$root"
+          unzip -q "$RUNNER_TEMP/laplace-v6-source.zip" -d "$root"
           cd "$root"
           for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
             git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
@@ -183,7 +208,7 @@ jobs:
       - name: Build every test on ARM64
         shell: bash
         run: |
-          prime="$RUNNER_TEMP/laplace-v5/Fuentes/Prime"
+          prime="$RUNNER_TEMP/laplace-v6/Fuentes/Prime"
           build="$RUNNER_TEMP/arm64-build"
           logs="$RUNNER_TEMP/arm64-logs"
           mkdir -p "$logs"
@@ -206,7 +231,7 @@ jobs:
           logs="$RUNNER_TEMP/arm64-logs"
           ctest --test-dir "$build" --timeout 900 -j 4 --output-junit "$logs/tests.xml" > "$logs/ctest.log" 2>&1 || true
           tail -40 "$logs/ctest.log"
-          python3 - "$logs/tests.xml" "$GITHUB_WORKSPACE/laplace-v5-source.parts/arm64-gate.txt" <<'PY'
+          python3 - "$logs/tests.xml" "$GITHUB_WORKSPACE/laplace-v6-source.parts/arm64-gate.txt" <<'PY'
           import re, sys, xml.etree.ElementTree as ET
           cases = {c.get('name'): c for c in ET.parse(sys.argv[1]).getroot().findall('.//testcase')}
           gate = [line.strip() for line in open(sys.argv[2]) if line.strip() and not line.startswith('#')]
@@ -252,7 +277,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          prime="$RUNNER_TEMP/laplace-v5/Fuentes/Prime"
+          prime="$RUNNER_TEMP/laplace-v6/Fuentes/Prime"
           build="$RUNNER_TEMP/arm64-build"
           off="$RUNNER_TEMP/arm64-view-off"
           logs="$RUNNER_TEMP/arm64-logs"
@@ -318,7 +343,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Windows-Reverse-alpha-v1-Laplace-5-arm64-tests-${{ matrix.ram_bits }}
+          name: Windows-Reverse-alpha-v1-Laplace-6-arm64-tests-${{ matrix.ram_bits }}
           path: ${{ runner.temp }}/arm64-logs/
           if-no-files-found: warn
           retention-days: 30
@@ -340,11 +365,11 @@ jobs:
       - name: Restore exact sources
         shell: bash
         run: |
-          LC_ALL=C cat laplace-v5-source.parts/*.bin > "$RUNNER_TEMP/laplace-v5-source.zip"
-          echo "$SOURCE_ZIP_SHA256  laplace-v5-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
-          root="$RUNNER_TEMP/laplace-v5"
+          LC_ALL=C cat laplace-v6-source.parts/*.bin > "$RUNNER_TEMP/laplace-v6-source.zip"
+          echo "$SOURCE_ZIP_SHA256  laplace-v6-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          root="$RUNNER_TEMP/laplace-v6"
           mkdir -p "$root"
-          unzip -q "$RUNNER_TEMP/laplace-v5-source.zip" -d "$root"
+          unzip -q "$RUNNER_TEMP/laplace-v6-source.zip" -d "$root"
           cd "$root"
           for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
             git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
@@ -354,7 +379,7 @@ jobs:
       - name: Build every test on x86-64
         shell: bash
         run: |
-          prime="$RUNNER_TEMP/laplace-v5/Fuentes/Prime"
+          prime="$RUNNER_TEMP/laplace-v6/Fuentes/Prime"
           build="$RUNNER_TEMP/x86-build"
           logs="$RUNNER_TEMP/x86-logs"
           mkdir -p "$logs"
@@ -376,7 +401,7 @@ jobs:
           logs="$RUNNER_TEMP/x86-logs"
           ctest --test-dir "$build" --timeout 900 -j 4 --output-junit "$logs/tests.xml" > "$logs/ctest.log" 2>&1 || true
           tail -40 "$logs/ctest.log"
-          python3 - "$logs/tests.xml" "$GITHUB_WORKSPACE/laplace-v5-source.parts/x86-gate.txt" <<'PY'
+          python3 - "$logs/tests.xml" "$GITHUB_WORKSPACE/laplace-v6-source.parts/x86-gate.txt" <<'PY'
           import sys, xml.etree.ElementTree as ET
           cases = {c.get('name'): c for c in ET.parse(sys.argv[1]).getroot().findall('.//testcase')}
           lines = [line.strip() for line in open(sys.argv[2]) if line.strip() and not line.startswith('#')]
@@ -431,7 +456,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Windows-Reverse-alpha-v1-Laplace-5-x86-tests
+          name: Windows-Reverse-alpha-v1-Laplace-6-x86-tests
           path: ${{ runner.temp }}/x86-logs/
           if-no-files-found: warn
           retention-days: 30
