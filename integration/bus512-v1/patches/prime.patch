@@ -1,0 +1,1374 @@
+diff --git a/cmake/AlphaReadFixTests.cmake b/cmake/AlphaReadFixTests.cmake
+index 7b20c0d4231c07612b754fd3d01eab59ac397e4c..7482b2c44932699f970aabb45cd04be05cc6c61c 100644
+--- a/cmake/AlphaReadFixTests.cmake
++++ b/cmake/AlphaReadFixTests.cmake
+@@ -1,6 +1,6 @@
+ # Alpha v1 read-path corrections: preserve every original test and add direct
+ # contracts for compact resolution, emitted ARM64 reads and transport bounds.
+-foreach(read_contract IN ITEMS ether_read_resolution x86_ether_compact_reads)
++foreach(read_contract IN ITEMS ether_read_resolution x86_ether_compact_reads ether_read_fast_contract)
+   add_executable(reverse_windows_${read_contract}_test
+     "${REVERSE_MUNDO_X_ROOT}/pc-android/native/tests/${read_contract}_test.cpp")
+   target_link_libraries(reverse_windows_${read_contract}_test PRIVATE
+diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
+index e972ef78bf1248dc798379c01c80de808c31ea63..05b65cb15533f1a9045ee71e52ca9b561aa2b62c 100644
+--- a/config/dependencies.lock.json
++++ b/config/dependencies.lock.json
+@@ -6,10 +6,10 @@
+     {
+       "key": "mundo_x",
+       "repository": "guadalupejuan001-code/mundo-X",
+-      "commit": "e717cc0807e4d81ad986941aaef4e9f43ba25b2e",
++      "commit": "7390d171aec0867811396c67ac962bdd0abae9c2",
+       "checkout": "deps/mundo-X",
+       "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
+-      "status": "candidate-alpha-v1-laplace-jit-cold-trim",
++      "status": "candidate-alpha-v1-laplace-bus512-fast-paths",
+       "required_paths": [
+         "pc-android/native/pc_machine.hpp",
+         "pc-android/native/x86_aes.inc",
+diff --git a/scripts/bench_bus512.py b/scripts/bench_bus512.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac629bad31f19f955c2b658ed9fe8b4941a60ae5
+--- /dev/null
++++ b/scripts/bench_bus512.py
+@@ -0,0 +1,348 @@
++#!/usr/bin/env python3
++"""Compare two source trees at 256/512 bits with one focused, exact harness.
++
++All four binaries use candidate/tests/bus512_workload_benchmark.cpp. Calibration
++is recorded separately and produces one common per-case pass plan. Every timed
++batch must last at least 100 us; the default calibration target is 1 ms. Cases
++start from fresh fixtures, read destinations are poisoned independently, and
++all produced bytes are verified outside the measured interval.
++
++Results describe native MemoryFabric workloads, including a specified synthetic
++producer/consumer flow. They do not measure Windows startup, Android, cold DRAM,
++or the host's physical bus. --smoke permits a reduced harness check on another
++architecture; performance evidence always requires a native ARM64 host.
++"""
++from __future__ import annotations
++
++import argparse
++from collections import defaultdict
++from datetime import datetime, timezone
++import hashlib
++import json
++import math
++import os
++from pathlib import Path
++import platform
++import statistics
++import subprocess
++import time
++
++
++VARIANTS = ('baseline256', 'baseline512', 'candidate256', 'candidate512')
++COMMON_DEFINES = {
++    'MUNDO_X_PC_STATE_RAM': 1,
++    'MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS': 0,
++    'MUNDO_X_ETHER_UNIFIED_READ_PROBE': 1,
++    'MUNDO_X_ETHER_BULK_RULE_READ': 1,
++    'MUNDO_X_ETHER_DENSE_WRITE_REUSE': 1,
++    'MUNDO_X_RAM_BUS512_REFINEMENT': 1,
++    'MUNDO_X_RAM_BUS512_BULK': 0,
++}
++WORK_FIELDS = (
++    'case_id', 'storage', 'operation', 'count', 'offset', 'logical_span_bytes',
++    'passes', 'iterations', 'read_bytes', 'write_bytes', 'requested_bytes',
++    'output_buffer_bytes', 'checksum', 'expected_checksum', 'exact',
++    'fresh_fixture', 'all_read_destinations_poisoned', 'writes_alternate_bytes',
++    'materialized_pages_before', 'materialized_pages_after',
++    'consumer_pages_before', 'consumer_pages_after',
++    'window_block_callbacks', 'window_byte_callbacks', 'window_requested_bytes',
++    'backing_reads', 'backing_writes', 'spilled_pages',
++)
++
++
++def utc_now():
++    return datetime.now(timezone.utc).isoformat()
++
++
++def sha256(path):
++    hasher = hashlib.sha256()
++    with Path(path).open('rb') as stream:
++        for block in iter(lambda: stream.read(1 << 20), b''):
++            hasher.update(block)
++    return hasher.hexdigest()
++
++
++def save_json(path, value):
++    Path(path).write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
++
++
++def git_state(path):
++    def git(*args):
++        return subprocess.check_output(['git', '-C', str(path), *args], stderr=subprocess.PIPE)
++    try:
++        return {
++            'commit': git('rev-parse', 'HEAD').decode().strip(),
++            'tree': git('rev-parse', 'HEAD^{tree}').decode().strip(),
++            'status': git('status', '--porcelain', '--untracked-files=normal').decode().splitlines(),
++            'tracked_diff_sha256': hashlib.sha256(git('diff', '--binary', 'HEAD')).hexdigest(),
++        }
++    except subprocess.CalledProcessError:
++        return {'git_available': False}
++
++
++def source_snapshot(tree):
++    roots = ('src', 'deps/mundo-X/pc-android/native', 'deps/mundo-X/native/include',
++             'deps/Virtual-qSSD-/include', 'deps/GPU-VIRTUAL/include')
++    files = {}
++    for relative in roots:
++        root = tree / relative
++        if root.is_dir():
++            for path in sorted(root.rglob('*')):
++                if path.is_file() and path.suffix in ('.h', '.hpp', '.hxx', '.inc', '.inl', '.cpp'):
++                    files[str(path.relative_to(tree))] = sha256(path)
++    return {'prime': git_state(tree), 'mundo_x': git_state(tree / 'deps/mundo-X'),
++            'compiled_include_roots': roots, 'source_files_sha256': files}
++
++
++def validate_row(row, *, measured, expected_width, minimum_ns):
++    if any(field not in row for field in WORK_FIELDS):
++        raise RuntimeError('Missing payload/work observable: ' + str(row.get('case_id')))
++    if (row['exact'] is not True or row['checksum'] != row['expected_checksum'] or
++            row['ram_bus_bits'] != expected_width or row['iterations'] <= 0 or
++            row['passes'] <= 0 or row['requested_bytes'] <= 0 or
++            row['requested_bytes'] != row['read_bytes'] + row['write_bytes'] or
++            not math.isfinite(row['elapsed_ns']) or row['elapsed_ns'] <= 0 or
++            any(row[name] != 0 for name in ('backing_reads', 'backing_writes', 'spilled_pages'))):
++        raise RuntimeError('Invalid payload, width, timing or spill: ' + str(row['case_id']))
++    if measured and (row['phase'] != 'measurement' or not row['duration_ok'] or
++                     row['minimum_ns'] != minimum_ns or row['elapsed_ns'] < minimum_ns):
++        raise RuntimeError('Measured batch fell below the duration gate; rerun with a higher '
++                           '--target-us, retaining these rejected raw results: ' + row['case_id'])
++    if not measured and row['phase'] != 'calibration':
++        raise RuntimeError('Calibration log contains measured results')
++
++
++def compare(records, repetitions):
++    grouped = defaultdict(dict)
++    for entry in records:
++        key = (entry['repetition'], entry['result']['case_id'])
++        if key in grouped[entry['variant']]:
++            raise RuntimeError('Duplicate case/repetition')
++        grouped[entry['variant']][key] = entry['result']
++    inventory = set(grouped[VARIANTS[0]])
++    if any(set(grouped[name]) != inventory for name in VARIANTS):
++        raise RuntimeError('Unequal four-variant inventories')
++    pairs = (
++        ('baseline256', 'baseline512', 'baseline-width-only', True),
++        ('baseline256', 'candidate256', 'changes-at-256', True),
++        ('baseline512', 'candidate512', 'changes-at-512', True),
++        ('candidate256', 'candidate512', 'candidate-width-only', True),
++        ('baseline256', 'candidate512', 'changes-and-width', False),
++    )
++    result = []
++    for before, after, label, one_factor in pairs:
++        cases = defaultdict(list)
++        for key in sorted(inventory):
++            old, new = grouped[before][key], grouped[after][key]
++            if any(old[field] != new[field] for field in WORK_FIELDS):
++                raise RuntimeError('Unequal work, payload or representation: ' + label + '/' + key[1])
++            cases[key[1]].append((old, new))
++        for case_id, samples in cases.items():
++            if len(samples) != repetitions:
++                raise RuntimeError('Missing paired repetitions: ' + case_id)
++            left = [old['elapsed_ns'] for old, _ in samples]
++            right = [new['elapsed_ns'] for _, new in samples]
++            old_median, new_median = statistics.median(left), statistics.median(right)
++            ratios = [new / old for old, new in zip(left, right)]
++            row = samples[0][0]
++            result.append({
++                'comparison': label, 'before': before, 'after': after, 'case_id': case_id,
++                'single_changed_factor': one_factor, 'equal_work_and_payload': True,
++                'samples': repetitions, 'before_elapsed_ns': left, 'after_elapsed_ns': right,
++                'before_median_ns': old_median, 'after_median_ns': new_median,
++                'before_ns_per_operation': old_median / row['iterations'],
++                'after_ns_per_operation': new_median / row['iterations'],
++                'time_change_percent': 100 * (new_median / old_median - 1),
++                'throughput_change_percent': 100 * (old_median / new_median - 1),
++                'pair_time_change_percent': [100 * (ratio - 1) for ratio in ratios],
++                'median_paired_time_change_percent': 100 * (statistics.median(ratios) - 1),
++                'faster_pairs': sum(new < old for old, new in zip(left, right)),
++                'before_mib_per_second': row['requested_bytes'] * 1e9 / old_median / (1 << 20),
++                'after_mib_per_second': row['requested_bytes'] * 1e9 / new_median / (1 << 20),
++                'work': {field: row[field] for field in WORK_FIELDS},
++            })
++    return result
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--baseline', type=Path, required=True)
++    parser.add_argument('--candidate', type=Path, required=True)
++    parser.add_argument('--output', type=Path, required=True)
++    parser.add_argument('--cxx', default='g++')
++    parser.add_argument('--extra-flag', action='append', default=[])
++    parser.add_argument('--repetitions', type=int, default=6)
++    parser.add_argument('--minimum-us', type=int, default=100)
++    parser.add_argument('--target-us', type=int, default=1000)
++    parser.add_argument('--filter', default='', help='Run only case IDs containing this literal substring')
++    parser.add_argument('--cpu', type=int)
++    parser.add_argument('--smoke', action='store_true')
++    parser.add_argument('--require-aarch64', action='store_true')
++    parser.add_argument('--compile-only', action='store_true')
++    args = parser.parse_args()
++    native_arm64 = platform.machine().lower() in ('aarch64', 'arm64')
++    if (args.require_aarch64 or (not args.smoke and not args.compile_only)) and not native_arm64:
++        parser.error('Performance evidence requires native ARM64; use --smoke only for a local harness check')
++    if not (1 if args.smoke else 3) <= args.repetitions <= 20:
++        parser.error('Use 3..20 rounds, or 1..20 for --smoke')
++    if args.minimum_us < 100 or args.target_us < 4 * args.minimum_us:
++        parser.error('--minimum-us must be >=100; --target-us must be at least four times that')
++    if any(flag.startswith(('-D', '-U')) for flag in args.extra_flag):
++        parser.error('Extra flags must not override the recorded configuration macros')
++    baseline, candidate, out = (path.resolve() for path in (args.baseline, args.candidate, args.output))
++    source = candidate / 'tests/bus512_workload_benchmark.cpp'
++    if baseline == candidate or not source.is_file() or out.exists():
++        parser.error('Two different source trees, the candidate harness, and a new output directory are required')
++    for tree in (baseline, candidate):
++        if not (tree / 'deps/mundo-X/pc-android/native/memory_fabric.hpp').is_file():
++            parser.error('Missing MemoryFabric source in ' + str(tree))
++    affinity = sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else []
++    selected_cpu = args.cpu if args.cpu is not None else affinity[0] if affinity else None
++    if args.cpu is not None and args.cpu not in affinity:
++        parser.error('--cpu is outside the available affinity set')
++    if not args.smoke and not args.compile_only and not affinity:
++        parser.error('Native evidence requires sched_getaffinity/sched_setaffinity support')
++    out.mkdir(parents=True)
++    (out / 'binaries').mkdir()
++    manifest = {
++        'schema': 'bus512-focused-measurements-v1', 'status': 'running', 'started_utc': utc_now(),
++        'native_arm64': native_arm64, 'smoke_only': args.smoke, 'compile_only': args.compile_only,
++        'architecture': platform.machine(), 'platform': platform.platform(),
++        'scope': 'Native MemoryFabric synthetic workloads; not Windows, Android or physical DRAM bandwidth',
++        'minimum_batch_ns': args.minimum_us * 1000, 'calibration_target_ns': args.target_us * 1000,
++        'repetitions': args.repetitions, 'available_cpus': affinity, 'measurement_cpu': selected_cpu,
++        'compiler': subprocess.check_output([args.cxx, '--version'], text=True),
++        'harness': {'path': str(source), 'sha256': sha256(source)},
++        'sources': {'baseline': source_snapshot(baseline), 'candidate': source_snapshot(candidate)},
++        'variants': {}, 'commands': [],
++    }
++    try:
++        (out / 'host.txt').write_text(subprocess.check_output(['lscpu'], text=True))
++    except (OSError, subprocess.CalledProcessError):
++        (out / 'host.txt').write_text(platform.platform() + '\n')
++
++    def run(name, argv, *, measured=False):
++        log = out / (name + '.log')
++        def pin():
++            os.sched_setaffinity(0, {selected_cpu})
++        started = time.monotonic()
++        with log.open('wb') as stream:
++            process = subprocess.run([str(item) for item in argv], stdout=stream,
++                                     stderr=subprocess.STDOUT, timeout=1800,
++                                     preexec_fn=pin if measured and selected_cpu is not None else None)
++        manifest['commands'].append({
++            'name': name, 'argv': [str(item) for item in argv], 'returncode': process.returncode,
++            'elapsed_seconds': time.monotonic() - started, 'log': log.name,
++            'log_sha256': sha256(log), 'cpu_affinity': [selected_cpu] if measured else affinity,
++        })
++        save_json(out / 'manifest.json', manifest)
++        if process.returncode:
++            raise RuntimeError(name + ' failed; see ' + str(log))
++        return log
++
++    def invocation(binary, *, calibration=False):
++        argv = [binary, '--minimum-us', args.minimum_us, '--target-us', args.target_us]
++        if args.smoke:
++            argv.append('--smoke')
++        if args.filter:
++            argv.extend(('--filter', args.filter))
++        if calibration:
++            argv.append('--calibrate')
++        else:
++            argv.extend(('--plan', out / 'passes.tsv'))
++        return argv
++
++    records = []
++    try:
++        # Compilation is intentionally serial as well: no background compiler
++        # may remain running when the first calibration batch starts.
++        for variant in VARIANTS:
++            tree = baseline if variant.startswith('baseline') else candidate
++            bits = int(variant[-3:])
++            defines = dict(COMMON_DEFINES, MUNDO_X_RAM_BUS_BITS=bits)
++            binary = out / 'binaries' / variant
++            argv = [args.cxx, '-std=c++17', '-O3', '-DNDEBUG', '-pthread', '-frounding-math', *args.extra_flag]
++            argv.extend('-D' + key + '=' + str(value) for key, value in defines.items())
++            argv.extend('-I' + str(tree / relative) for relative in
++                        ('src', 'deps/mundo-X/pc-android/native', 'deps/mundo-X/native/include',
++                         'deps/Virtual-qSSD-/include', 'deps/GPU-VIRTUAL/include'))
++            argv.extend((source, '-pthread', '-lz', '-o', binary))
++            run('compile-' + variant, argv)
++            manifest['variants'][variant] = {
++                'source_tree': str(tree), 'defines': defines, 'binary': str(binary.relative_to(out)),
++                'binary_sha256': sha256(binary),
++            }
++            print('Compiled ' + variant, flush=True)
++        after_compile = {'baseline': source_snapshot(baseline), 'candidate': source_snapshot(candidate)}
++        if after_compile != manifest['sources'] or sha256(source) != manifest['harness']['sha256']:
++            raise RuntimeError('Sources changed while the four variants were being compiled')
++        if args.compile_only:
++            manifest['status'] = 'compiled-only'
++            return
++
++        calibrations = {}
++        with (out / 'calibration.jsonl').open('w') as raw:
++            for variant in VARIANTS:
++                log = run('calibrate-' + variant,
++                          invocation(out / 'binaries' / variant, calibration=True), measured=True)
++                final = {}
++                for line in log.read_text().splitlines():
++                    if not line.strip():
++                        continue
++                    row = json.loads(line)
++                    validate_row(row, measured=False, expected_width=int(variant[-3:]),
++                                 minimum_ns=args.minimum_us * 1000)
++                    raw.write(json.dumps({'variant': variant, 'result': row}, sort_keys=True) + '\n')
++                    final[row['case_id']] = row
++                raw.flush()
++                if not final or any(row['elapsed_ns'] < args.target_us * 1000 for row in final.values()):
++                    raise RuntimeError('Incomplete calibration: ' + variant)
++                calibrations[variant] = final
++                print('Calibrated ' + variant + ': ' + str(len(final)) + ' cases', flush=True)
++        inventory = set(calibrations[VARIANTS[0]])
++        if any(set(calibrations[name]) != inventory for name in VARIANTS):
++            raise RuntimeError('Calibration inventories differ')
++        plan = {case: max(calibrations[name][case]['passes'] for name in VARIANTS)
++                for case in sorted(inventory)}
++        save_json(out / 'passes.json', plan)
++        (out / 'passes.tsv').write_text(''.join(case + '\t' + str(passes) + '\n' for case, passes in plan.items()))
++        manifest['case_count'] = len(plan)
++        manifest['common_calibrated_plan_sha256'] = sha256(out / 'passes.tsv')
++        with (out / 'measurements.jsonl').open('w') as raw:
++            for repetition in range(1, args.repetitions + 1):
++                order = VARIANTS if repetition % 2 else tuple(reversed(VARIANTS))
++                for variant in order:
++                    log = run('run-' + str(repetition) + '-' + variant,
++                              invocation(out / 'binaries' / variant), measured=True)
++                    rows = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
++                    if len(rows) != len(plan) or {row['case_id'] for row in rows} != inventory:
++                        raise RuntimeError('Measured case inventory differs from calibration')
++                    for row in rows:
++                        entry = {'variant': variant, 'repetition': repetition, 'result': row}
++                        records.append(entry)
++                        raw.write(json.dumps(entry, sort_keys=True) + '\n')
++                        # Retain even a failed duration/oracle row before rejecting it.
++                        raw.flush()
++                        validate_row(row, measured=True, expected_width=int(variant[-3:]),
++                                     minimum_ns=args.minimum_us * 1000)
++                        if row['passes'] != plan[row['case_id']]:
++                            raise RuntimeError('Variant did not follow the common pass plan')
++                    print(f'Round {repetition}/{args.repetitions}: {variant}, {len(rows)} exact cases', flush=True)
++        save_json(out / 'comparisons.json', compare(records, args.repetitions))
++        manifest['rows'] = len(records)
++        manifest['status'] = 'pass-smoke-only' if args.smoke else 'pass-native-arm64'
++    except Exception as error:
++        manifest['status'] = 'failed'
++        manifest['error'] = str(error)
++        raise
++    finally:
++        manifest['finished_utc'] = utc_now()
++        manifest['outputs_sha256'] = {str(path.relative_to(out)): sha256(path)
++                                      for path in sorted(out.rglob('*'))
++                                      if path.is_file() and path.name != 'manifest.json'}
++        save_json(out / 'manifest.json', manifest)
++    print('BUS512_MEASUREMENTS_PASS ' + str(out), flush=True)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/scripts/bench_bus512_jit.py b/scripts/bench_bus512_jit.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..29341db5f30fec1c652fec8839ecb62dcdbd3472
+--- /dev/null
++++ b/scripts/bench_bus512_jit.py
+@@ -0,0 +1,279 @@
++#!/usr/bin/env python3
++"""Measure three real x86 guest read loops on the native ARM64 JIT.
++
++The identical C++ harness is compiled against baseline/candidate at 256/512 bits.
++JIT compilation, scalar-interpreter reference and byte/state checks are outside
++all measured intervals. The harness rejects missing native loads, data fallback,
++compilation during timing, incorrect retirement or altered memory. This is a
++small VM workload, not Windows startup or a physical bandwidth measurement.
++"""
++from __future__ import annotations
++import argparse
++from collections import defaultdict
++from datetime import datetime, timezone
++import hashlib
++import json
++import math
++import os
++from pathlib import Path
++import platform
++import statistics
++import subprocess
++import time
++
++VARIANTS = ('baseline256', 'baseline512', 'candidate256', 'candidate512')
++CASES = ('seeded_plain', 'seeded_patched', 'dense_seeded')
++DEFINES = {
++    'MUNDO_X_PC_STATE_RAM': 1,
++    'MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS': 0,
++    'MUNDO_X_ETHER_UNIFIED_READ_PROBE': 1,
++    'MUNDO_X_ETHER_BULK_RULE_READ': 1,
++    'MUNDO_X_ETHER_DENSE_WRITE_REUSE': 1,
++    'MUNDO_X_RAM_BUS512_REFINEMENT': 1,
++    'MUNDO_X_RAM_BUS512_BULK': 0,
++}
++ROOTS = ('src', 'deps/mundo-X/pc-android/native', 'deps/mundo-X/native/include',
++         'deps/Virtual-qSSD-/include', 'deps/GPU-VIRTUAL/include')
++WORK_FIELDS = ('case_id', 'iterations', 'widths', 'offset', 'total_loads', 'requested_load_bytes',
++               'retired', 'native_steps', 'native_blocks', 'run_grants', 'max_run_grant',
++               'hits', 'misses', 'callbacks', 'translated', 'compile_ns', 'data_fallbacks',
++               'unsupported_fallbacks', 'state_digest', 'data_digest', 'exact',
++               'interpreter_oracle', 'all_loads_native', 'new_retained_pages',
++               'backing_reads', 'backing_writes', 'spilled_pages', 'jit_warmed_before_timing')
++
++def now():
++    return datetime.now(timezone.utc).isoformat()
++
++def sha(path):
++    digest = hashlib.sha256()
++    with Path(path).open('rb') as stream:
++        for block in iter(lambda: stream.read(1 << 20), b''):
++            digest.update(block)
++    return digest.hexdigest()
++
++def save(path, value):
++    Path(path).write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
++
++def snapshot(tree):
++    def git(root, *args):
++        return subprocess.check_output(['git', '-C', str(root), *args], stderr=subprocess.PIPE)
++    states = {}
++    for name, root in (('prime', tree), ('mundo_x', tree / 'deps/mundo-X')):
++        states[name] = {'commit': git(root, 'rev-parse', 'HEAD').decode().strip(),
++                        'tree': git(root, 'rev-parse', 'HEAD^{tree}').decode().strip(),
++                        'status': git(root, 'status', '--porcelain').decode().splitlines(),
++                        'diff_sha256': hashlib.sha256(git(root, 'diff', '--binary', 'HEAD')).hexdigest()}
++    states['source_files_sha256'] = {str(path.relative_to(tree)): sha(path)
++        for relative in ROOTS for path in sorted((tree / relative).rglob('*'))
++        if path.is_file() and path.suffix in ('.h', '.hpp', '.hxx', '.inc', '.inl', '.cpp')}
++    return states
++
++def validate(row, bits, minimum_ns, measured):
++    if any(field not in row for field in WORK_FIELDS):
++        raise RuntimeError('Missing observable in JIT row: ' + str(row))
++    iterations = row['iterations']
++    if (row['status'] != 'pass' or row['native_arm64'] is not True or
++        row['ram_bus_bits'] != bits or row['case_id'] not in CASES or iterations <= 0 or
++        row['native_steps'] != 6 * iterations or row['retired'] != 6 * iterations + 1 or
++        row['hits'] + row['callbacks'] != 4 * iterations or row['total_loads'] != 4 * iterations or
++        row['requested_load_bytes'] != 15 * iterations or row['widths'] != [8, 4, 2, 1] or
++        any(row[field] is not True for field in ('exact', 'interpreter_oracle', 'all_loads_native',
++                                                'jit_warmed_before_timing')) or
++        any(row[field] != 0 for field in ('translated', 'compile_ns', 'data_fallbacks',
++                                          'new_retained_pages', 'backing_reads', 'backing_writes',
++                                          'spilled_pages')) or
++        not math.isfinite(row['elapsed_ns']) or row['elapsed_ns'] <= 0):
++        raise RuntimeError('JIT workload/oracle/native execution gate failed: ' + str(row))
++    if row['minimum_ns'] != minimum_ns or row['phase'] != ('measurement' if measured else 'calibration'):
++        raise RuntimeError('Incorrect timing phase/minimum')
++    if measured and (not row['duration_ok'] or row['elapsed_ns'] < minimum_ns):
++        raise RuntimeError('Measured JIT batch too short; retain output and rerun with higher --target-us')
++
++def comparisons(records, repetitions):
++    grouped = defaultdict(dict)
++    for entry in records:
++        key = (entry['repetition'], entry['result']['case_id'])
++        if key in grouped[entry['variant']]:
++            raise RuntimeError('Duplicate JIT measurement')
++        grouped[entry['variant']][key] = entry['result']
++    inventory = {(repeat, case) for repeat in range(1, repetitions + 1) for case in CASES}
++    if any(set(grouped[variant]) != inventory for variant in VARIANTS):
++        raise RuntimeError('Incomplete four-variant JIT inventory')
++    result = []
++    pairs = (('baseline256', 'baseline512', 'baseline-width-only', True),
++             ('baseline256', 'candidate256', 'changes-at-256', True),
++             ('baseline512', 'candidate512', 'changes-at-512', True),
++             ('candidate256', 'candidate512', 'candidate-width-only', True),
++             ('baseline256', 'candidate512', 'changes-and-width', False))
++    for before, after, label, single in pairs:
++        for case in CASES:
++            rows = [(grouped[before][(r, case)], grouped[after][(r, case)])
++                    for r in range(1, repetitions + 1)]
++            if any(a[field] != b[field] for a, b in rows for field in WORK_FIELDS):
++                raise RuntimeError('Unequal work, guest state or JIT execution path: ' + label + '/' + case)
++            left, right = [[row[index]['elapsed_ns'] for row in rows] for index in (0, 1)]
++            old, new = statistics.median(left), statistics.median(right)
++            ratios = [b / a for a, b in zip(left, right)]
++            result.append({'comparison': label, 'before': before, 'after': after, 'case_id': case,
++                'single_changed_factor': single, 'equal_work_and_payload': True, 'samples': repetitions,
++                'before_elapsed_ns': left, 'after_elapsed_ns': right,
++                'before_median_ns': old, 'after_median_ns': new,
++                'time_change_percent': 100 * (new / old - 1),
++                'throughput_change_percent': 100 * (old / new - 1),
++                'pair_time_change_percent': [100 * (ratio - 1) for ratio in ratios],
++                'median_paired_time_change_percent': 100 * (statistics.median(ratios) - 1),
++                'faster_pairs': sum(b < a for a, b in zip(left, right)),
++                'before_ns_per_guest_load': old / rows[0][0]['total_loads'],
++                'after_ns_per_guest_load': new / rows[0][0]['total_loads'],
++                'work': {field: rows[0][0][field] for field in WORK_FIELDS}})
++    return result
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--baseline', type=Path, required=True)
++    parser.add_argument('--candidate', type=Path, required=True)
++    parser.add_argument('--output', type=Path, required=True)
++    parser.add_argument('--cxx', default='g++')
++    parser.add_argument('--repetitions', type=int, default=9)
++    parser.add_argument('--minimum-us', type=int, default=100)
++    parser.add_argument('--target-us', type=int, default=1000)
++    parser.add_argument('--cpu', type=int)
++    parser.add_argument('--require-aarch64', action='store_true')
++    parser.add_argument('--compile-only', action='store_true')
++    parser.add_argument('--smoke', action='store_true')
++    args = parser.parse_args()
++    arm = platform.machine().lower() in ('aarch64', 'arm64')
++    if (args.require_aarch64 or not (args.smoke or args.compile_only)) and not arm:
++        parser.error('Performance evidence requires native ARM64; --smoke on another host only checks SKIP77')
++    if not 1 <= args.repetitions <= 20 or (not args.smoke and args.repetitions < 7):
++        parser.error('Use 7..20 measurement rounds, or 1..20 with --smoke')
++    if args.minimum_us < 100 or args.target_us < 4 * args.minimum_us:
++        parser.error('minimum-us >=100 and target-us >=4*minimum-us are required')
++    baseline, candidate, out = (p.resolve() for p in (args.baseline, args.candidate, args.output))
++    source = candidate / 'tests/bus512_jit_read_benchmark.cpp'
++    if baseline == candidate or out.exists() or not source.is_file():
++        parser.error('Two distinct source trees, candidate harness and a new output directory are required')
++    affinity = sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else []
++    cpu = args.cpu if args.cpu is not None else affinity[0] if affinity else None
++    if args.cpu is not None and args.cpu not in affinity:
++        parser.error('--cpu is outside the available affinity set')
++    if not args.compile_only and not args.smoke and not affinity:
++        parser.error('Native measurement requires CPU affinity support')
++    out.mkdir(parents=True)
++    (out / 'binaries').mkdir()
++    manifest = {'schema': 'bus512-jit-measurements-v1', 'status': 'running', 'started_utc': now(),
++        'native_arm64': arm, 'smoke_only': args.smoke, 'compile_only': args.compile_only,
++        'architecture': platform.machine(), 'platform': platform.platform(), 'available_cpus': affinity,
++        'measurement_cpu': cpu, 'repetitions': args.repetitions, 'case_count': len(CASES),
++        'minimum_batch_ns': args.minimum_us * 1000, 'calibration_target_ns': args.target_us * 1000,
++        'scope': 'Real emitted ARM64 x86 guest read loops in PcMachine; not Windows startup or Android',
++        'compiler': subprocess.check_output([args.cxx, '--version'], text=True),
++        'harness': {'path': str(source), 'sha256': sha(source)},
++        'sources': {'baseline': snapshot(baseline), 'candidate': snapshot(candidate)},
++        'variants': {}, 'commands': []}
++    try:
++        (out / 'host.txt').write_text(subprocess.check_output(['lscpu'], text=True))
++    except (OSError, subprocess.CalledProcessError):
++        (out / 'host.txt').write_text(platform.platform() + '\n')
++    def invoke(name, argv, pinned=False, allow_skip=False):
++        log = out / (name + '.log')
++        def pin():
++            os.sched_setaffinity(0, {cpu})
++        started = time.monotonic()
++        with log.open('wb') as stream:
++            completed = subprocess.run([str(x) for x in argv], stdout=stream, stderr=subprocess.STDOUT,
++                timeout=900, preexec_fn=pin if pinned and cpu is not None else None)
++        manifest['commands'].append({'name': name, 'argv': [str(x) for x in argv],
++            'returncode': completed.returncode, 'elapsed_seconds': time.monotonic() - started,
++            'log': log.name, 'log_sha256': sha(log), 'cpu_affinity': [cpu] if pinned else affinity})
++        save(out / 'manifest.json', manifest)
++        if completed.returncode not in ((0, 77) if allow_skip else (0,)):
++            raise RuntimeError(name + ' failed; see ' + str(log))
++        return log, completed.returncode
++    def run_case(variant, case, iterations, phase, name):
++        log, _ = invoke(name, [out / 'binaries' / variant, '--case', case, '--iterations', iterations,
++            '--phase', phase, '--minimum-us', args.minimum_us], pinned=True)
++        rows = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
++        if len(rows) != 1 or rows[0]['case_id'] != case or rows[0]['iterations'] != iterations:
++            raise RuntimeError('Unexpected JIT result inventory: ' + str(log))
++        return rows[0]
++    records = []
++    try:
++        for variant in VARIANTS:
++            tree = baseline if variant.startswith('baseline') else candidate
++            defines = dict(DEFINES, MUNDO_X_RAM_BUS_BITS=int(variant[-3:]))
++            binary = out / 'binaries' / variant
++            command = [args.cxx, '-std=c++17', '-O3', '-DNDEBUG', '-pthread', '-frounding-math']
++            command += ['-D' + name + '=' + str(value) for name, value in defines.items()]
++            command += ['-I' + str(tree / relative) for relative in ROOTS]
++            command += [source, '-pthread', '-lz', '-o', binary]
++            invoke('compile-' + variant, command)
++            manifest['variants'][variant] = {'source_tree': str(tree), 'defines': defines,
++                'binary': str(binary.relative_to(out)), 'binary_sha256': sha(binary)}
++            print('Compiled ' + variant, flush=True)
++        if snapshot(baseline) != manifest['sources']['baseline'] or snapshot(candidate) != manifest['sources']['candidate'] or sha(source) != manifest['harness']['sha256']:
++            raise RuntimeError('Sources changed during compilation')
++        if args.compile_only:
++            manifest['status'] = 'compiled-only'
++            return
++        if not arm:
++            for variant in VARIANTS:
++                log, code = invoke('skip-' + variant, [out / 'binaries' / variant], allow_skip=True)
++                if code != 77 or json.loads(log.read_text())['status'] != 'skip':
++                    raise RuntimeError('Non-ARM64 executable failed to reject native timing')
++            manifest['status'] = 'pass-smoke-skip-only'
++            manifest['rows'] = 0
++            return
++        plans = defaultdict(list)
++        with (out / 'calibration.jsonl').open('w') as raw:
++            for variant in VARIANTS:
++                for case in CASES:
++                    iterations = 4096
++                    for attempt in range(12):
++                        row = run_case(variant, case, iterations, 'calibration',
++                                       f'calibrate-{variant}-{case}-{attempt}')
++                        raw.write(json.dumps({'variant': variant, 'attempt': attempt, 'result': row}, sort_keys=True) + '\n')
++                        raw.flush()
++                        validate(row, int(variant[-3:]), args.minimum_us * 1000, False)
++                        if row['elapsed_ns'] >= args.target_us * 1000:
++                            plans[case].append(iterations)
++                            break
++                        iterations = max(iterations + 1, math.ceil(iterations * min(8, args.target_us * 1250 / row['elapsed_ns'])))
++                        if iterations > 10000000:
++                            raise RuntimeError('Calibration exceeds bounded guest iterations')
++                    else:
++                        raise RuntimeError('Calibration did not converge')
++        if set(plans) != set(CASES) or any(len(values) != 4 for values in plans.values()):
++            raise RuntimeError('Incomplete calibration inventory')
++        plan = {case: max(plans[case]) for case in CASES}
++        save(out / 'iterations.json', plan)
++        manifest['common_iteration_plan_sha256'] = sha(out / 'iterations.json')
++        with (out / 'measurements.jsonl').open('w') as raw:
++            for repetition in range(1, args.repetitions + 1):
++                order = VARIANTS if repetition % 2 else tuple(reversed(VARIANTS))
++                for case in CASES:
++                    for variant in order:
++                        row = run_case(variant, case, plan[case], 'measurement',
++                                       f'run-{repetition}-{variant}-{case}')
++                        entry = {'variant': variant, 'repetition': repetition, 'result': row}
++                        records.append(entry)
++                        raw.write(json.dumps(entry, sort_keys=True) + '\n')
++                        raw.flush()
++                        validate(row, int(variant[-3:]), args.minimum_us * 1000, True)
++                print(f'Completed JIT round {repetition}/{args.repetitions}', flush=True)
++        save(out / 'comparisons.json', comparisons(records, args.repetitions))
++        manifest['rows'] = len(records)
++        manifest['status'] = 'pass-native-arm64'
++    except Exception as error:
++        manifest['status'] = 'failed'
++        manifest['error'] = str(error)
++        raise
++    finally:
++        manifest['finished_utc'] = now()
++        manifest['outputs_sha256'] = {str(path.relative_to(out)): sha(path)
++            for path in sorted(out.rglob('*')) if path.is_file() and path.name != 'manifest.json'}
++        save(out / 'manifest.json', manifest)
++    print('BUS512_JIT_MEASUREMENTS_PASS ' + str(out), flush=True)
++
++if __name__ == '__main__':
++    main()
+diff --git a/tests/bus512_jit_read_benchmark.cpp b/tests/bus512_jit_read_benchmark.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..096cc72ede1323ae47d8467275b7e73b435bbd3a
+--- /dev/null
++++ b/tests/bus512_jit_read_benchmark.cpp
+@@ -0,0 +1,321 @@
++// Real guest-level read workload derived from x86_ether_compact_reads_test.
++// Compile this exact source against every measured tree. The public PcMachine
++// executes emitted ARM64 blocks; preparation, compilation and byte/state oracles
++// are outside the measured interval. This is not a Windows startup benchmark.
++#include "pc_machine.hpp"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <memory>
++#include <random>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace {
++using cosmic_pc::Cpu;
++using cosmic_pc::MemoryFabric;
++using cosmic_pc::PcMachine;
++using cosmic_pc::StepResult;
++constexpr auto page = MemoryFabric::kPageSize;
++constexpr std::uint64_t code = 0xa000, linear = 0x200000, table = 0x4000;
++constexpr std::uint64_t first = 0x400000, second = first + page, remapped = 0x500000;
++constexpr std::uint64_t ready = 0x63, seed = 0x9732504ab21f98ULL;
++constexpr unsigned per_round = 6, loads_per_round = 4;
++constexpr std::array<std::uint8_t, 22> plain_loop{{
++    0x48,0x8b,0x06,             // MOV RAX,[RSI]
++    0x8b,0x56,0x08,             // MOV EDX,[RSI+8]
++    0x44,0x0f,0xb7,0x46,0x0c,  // MOVZX R8D,word [RSI+12]
++    0x44,0x0f,0xb6,0x4e,0x0f,  // MOVZX R9D,byte [RSI+15]
++    0x83,0xe9,0x01,0x75,0xeb,  // SUB ECX,1; JNZ
++    0xf4}};
++constexpr auto mixed_loop = [] {
++  auto value = plain_loop;
++  value[4] = 0x57;  // EDX uses RDI, a compact page following the dense page.
++  value[14] = 0x4f; // R9D uses RDI; compact reads must clear the old dense grant.
++  return value;
++}();
++using Page = std::array<std::uint8_t, page>;
++unsigned checks = 0;
++void require(bool condition, const char* message) {
++  ++checks;
++  if (!condition) throw std::runtime_error(message);
++}
++struct Hash {
++  std::uint64_t value = 1469598103934665603ULL;
++  void word(std::uint64_t input) {
++    for (unsigned i = 0; i < 8; ++i) { value ^= std::uint8_t(input >> (8 * i)); value *= 1099511628211ULL; }
++  }
++};
++std::uint64_t architectural_state(const Cpu& cpu) {
++  Hash hash;
++  for (auto value : cpu.regs) hash.word(value);
++  for (auto value : cpu.segments) hash.word(value);
++  for (auto value : {cpu.eip, cpu.cr2, cpu.cr3, cpu.efer, cpu.fs_base, cpu.gs_base}) hash.word(value);
++  hash.word(cpu.eflags); hash.word(cpu.cr0); hash.word(cpu.cr4);
++  hash.word(cpu.halted); hash.word(cpu.a20_enabled); hash.word(bool(cpu.fault));
++  hash.word(cpu.mxcsr);
++  for (const auto& reg : cpu.xmm) for (auto byte : reg) hash.word(byte);
++  for (const auto& reg : cpu.x87) for (auto byte : reg) hash.word(byte);
++  for (auto value : {cpu.fpu_control, cpu.fpu_status, cpu.fpu_tags, cpu.fpu_opcode,
++                    cpu.fpu_cs, cpu.fpu_ds}) hash.word(value);
++  hash.word(cpu.fpu_ip); hash.word(cpu.fpu_dp);
++  hash.word(cpu.gdtr.base); hash.word(cpu.gdtr.limit);
++  hash.word(cpu.idtr.base); hash.word(cpu.idtr.limit);
++  for (const auto* reg : {&cpu.ldtr, &cpu.tr}) {
++    hash.word(reg->selector); hash.word(reg->base); hash.word(reg->limit);
++    hash.word(reg->valid); hash.word(reg->tss16);
++  }
++  return hash.value;
++}
++std::uint64_t memory_state(const MemoryFabric& memory) {
++  Hash hash;
++  for (const auto base : {first, second, remapped}) {
++    Page bytes;
++    memory.read_block(base, bytes.data(), bytes.size());
++    for (auto byte : bytes) hash.word(byte);
++  }
++  return hash.value;
++}
++std::uint64_t scalar_word(const MemoryFabric& memory, std::uint64_t address, unsigned count) {
++  std::uint64_t value = 0;
++  for (unsigned i = 0; i < count; ++i) value |= std::uint64_t(memory.read_byte(address + i)) << (8 * i);
++  return value;
++}
++void dense_page(MemoryFabric& memory, std::uint64_t at) {
++  std::mt19937 random(911);
++  Page bytes;
++  for (auto& byte : bytes) byte = static_cast<std::uint8_t>(random());
++  memory.write_block(at, bytes.data(), bytes.size());
++  require(memory.resident_read_view(at, page).bytes != nullptr, "dense fixture is not resident");
++}
++struct Fixture {
++  PcMachine machine{64ULL << 30};
++  std::string kind;
++  bool mixed, native;
++  explicit Fixture(std::string representation, bool translated = true)
++      : kind(std::move(representation)), mixed(kind == "mixed"), native(translated) {
++    auto& cpu = machine.cpu;
++    cpu.memory.configure_seeded_field(seed, kind == "zero_patched" ? 64ULL << 30 : 1ULL << 20, true);
++    machine.boot_long_mode_demo();
++    machine.run(4000);
++    require(cpu.is_long_mode() && cpu.halted && !cpu.fault, "long-mode fixture failed");
++    cpu.enable_page_translation_cache();
++    cpu.enable_ether_arm64_blocks(translated);
++    cpu.enable_ether_arm64_resident_reads(true);
++    machine.enable_boot_acceleration();
++    const auto& program = mixed ? mixed_loop : plain_loop;
++    cpu.memory.write_block(code, program.data(), program.size());
++    cpu.write64(0x3008, table | ready);
++    cpu.write64(table, first | ready);
++    cpu.write64(table + 8, second | ready);
++    if (kind == "seeded_patched" || kind == "zero_patched" || mixed) {
++      for (const auto base : {first, second, remapped})
++        for (unsigned offset : {3U, 9U, 15U, 31U, 127U, 255U, 511U, 4095U})
++          cpu.memory.write_byte(base + offset, cpu.memory.read_byte(base + offset) ^ 0xa9);
++    }
++    if (kind == "dense_seeded" || mixed) dense_page(cpu.memory, first);
++    else require(!cpu.memory.resident_read_view(first, page).bytes,
++                 "compact fixture accidentally materialized its data page");
++  }
++  void reset(unsigned offset, unsigned rounds) {
++    auto& cpu = machine.cpu;
++    for (unsigned reg = 0; reg < cpu.regs.size(); ++reg) cpu.regs[reg] = 0x71429f0800000000ULL + reg;
++    cpu.regs[Cpu::ESI] = linear + offset;
++    cpu.regs[Cpu::EDI] = linear + page + offset;
++    cpu.regs[Cpu::ESP] = 0x90000;
++    cpu.regs[Cpu::ECX] = rounds;
++    cpu.eip = code;
++    cpu.eflags = 2 | Cpu::IF | Cpu::DF | Cpu::CF | Cpu::OF | Cpu::AF;
++    cpu.halted = false;
++    cpu.fault.reset();
++  }
++};
++struct Measurement {
++  std::uint64_t elapsed, retired, native_steps, hits, misses, callbacks, state_digest, data_digest;
++  unsigned run_grants, max_run_grant;
++  std::uint64_t translated = 0, compile_ns = 0, data_fallbacks = 0, unsupported_fallbacks = 0, native_blocks = 0;
++};
++Measurement run(Fixture& fixture, unsigned offset, unsigned rounds, bool require_native) {
++  auto& cpu = fixture.machine.cpu;
++  const auto from_a = (cpu.read64(table) & ~0xfffULL) + offset;
++  const auto from_b = fixture.mixed ? second + offset : from_a;
++  const std::array<std::uint64_t, 4> values{{scalar_word(cpu.memory, from_a, 8),
++      scalar_word(cpu.memory, from_b + 8, 4), scalar_word(cpu.memory, from_a + 12, 2),
++      scalar_word(cpu.memory, from_b + 15, 1)}};
++  fixture.reset(offset, rounds);
++  auto expected = cpu.regs;
++  expected[Cpu::EAX] = values[0]; expected[Cpu::EDX] = values[1];
++  expected[Cpu::R8] = values[2]; expected[Cpu::R9] = values[3]; expected[Cpu::ECX] = 0;
++  const auto data_before = memory_state(cpu.memory);
++  const auto allocation_before = cpu.memory.metrics();
++  const auto instructions_before = cpu.instructions;
++  const auto before = cpu.ether_arm64_stats();
++  const auto expected_retired = std::uint64_t(per_round) * rounds + 1;
++  // Untimed PcMachine::run caps each call at kDefaultRunSteps. Keep each
++  // nonfinal grant at a whole loop boundary so every requested data load
++  // can still run through the JIT; reserve one step for the final HLT.
++  constexpr auto rounds_per_grant = (PcMachine::kDefaultRunSteps - 1) / per_round;
++  static_assert(rounds_per_grant != 0, "PcMachine grant must fit a whole guest loop");
++  unsigned remaining = rounds, run_grants = 0, max_run_grant = 0;
++  struct Grant { std::uint64_t retired, rip, rcx; unsigned expected, remaining; bool halted, fault; };
++  std::vector<Grant> grants((rounds + rounds_per_grant - 1) / rounds_per_grant);
++  const auto start = std::chrono::steady_clock::now();
++  while (remaining) {
++    const auto batch = std::min(remaining, rounds_per_grant);
++    const auto next_remaining = remaining - batch;
++    const auto grant = per_round * batch + (next_remaining == 0);
++    const auto grant_before = cpu.instructions;
++    fixture.machine.run(grant);
++    ++run_grants;
++    max_run_grant = std::max(max_run_grant, grant);
++    grants[run_grants - 1] = {cpu.instructions - grant_before, cpu.eip, cpu.regs[Cpu::ECX],
++        grant, next_remaining, cpu.halted, bool(cpu.fault)};
++    remaining = next_remaining;
++  }
++  const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
++      std::chrono::steady_clock::now() - start).count();
++  for (const auto& grant : grants) {
++    require(grant.retired == grant.expected && !grant.fault &&
++        (!grant.remaining || (!grant.halted && grant.rip == code && grant.rcx == grant.remaining)),
++        "guest run grant diverged or silently hit the PcMachine step cap");
++  }
++  const auto after = cpu.ether_arm64_stats();
++  const auto data_after = memory_state(cpu.memory);
++  const auto allocation_after = cpu.memory.metrics();
++  constexpr auto expected_flags = 2 | Cpu::IF | Cpu::DF | Cpu::ZF | Cpu::PF;
++  ++checks;
++  if (!(cpu.halted && !cpu.fault && cpu.regs == expected && cpu.eip == code + plain_loop.size() &&
++      cpu.eflags == expected_flags && cpu.instructions - instructions_before == expected_retired)) {
++    std::ostringstream why;
++    why << "guest architectural state or exact retirement diverged fixture=" << fixture.kind
++        << " expected_retired=" << expected_retired << " observed_retired=" << cpu.instructions - instructions_before
++        << " expected_halted=1 observed_halted=" << cpu.halted << " expected_fault=0 observed_fault=" << bool(cpu.fault)
++        << " expected_rip=0x" << std::hex << code + plain_loop.size() << " observed_rip=0x" << cpu.eip
++        << " expected_flags=0x" << expected_flags << " observed_flags=0x" << cpu.eflags;
++    for (unsigned reg = 0; reg < expected.size(); ++reg)
++      if (cpu.regs[reg] != expected[reg])
++        why << " reg[" << std::dec << reg << "] expected=0x" << std::hex << expected[reg]
++            << " observed=0x" << cpu.regs[reg];
++    if (cpu.fault) why << " fault_detail=" << cpu.fault->describe();
++    throw std::runtime_error(why.str());
++  }
++  require(data_before == data_after && allocation_before.allocated_pages == allocation_after.allocated_pages &&
++      allocation_before.allocated_bytes == allocation_after.allocated_bytes &&
++      allocation_before.backing_reads == allocation_after.backing_reads &&
++      allocation_before.backing_writes == allocation_after.backing_writes &&
++      allocation_before.spilled_pages == allocation_after.spilled_pages,
++      "read-only guest changed data, materialized pages or consulted backing");
++  Measurement m{std::uint64_t(elapsed), cpu.instructions - instructions_before,
++      after.steps - before.steps, after.resident_read_hits - before.resident_read_hits,
++      after.resident_read_misses - before.resident_read_misses,
++      after.ram_read_callbacks - before.ram_read_callbacks, architectural_state(cpu), data_after,
++      run_grants, max_run_grant};
++  m.translated = after.translated - before.translated;
++  m.compile_ns = after.native_compile_ns - before.native_compile_ns;
++  m.data_fallbacks = after.data_fallbacks - before.data_fallbacks;
++  m.unsupported_fallbacks = after.unsupported_block_fallbacks - before.unsupported_block_fallbacks;
++  m.native_blocks = after.blocks - before.blocks;
++  if (require_native) {
++    ++checks;
++    if (m.native_steps != std::uint64_t(per_round) * rounds ||
++        m.hits + m.callbacks != std::uint64_t(loads_per_round) * rounds) {
++      std::ostringstream why;
++      why << "benchmark did not execute every requested load through the native JIT fixture=" << fixture.kind
++          << " expected_native_steps=" << std::uint64_t(per_round) * rounds << " observed_native_steps=" << m.native_steps
++          << " expected_loads=" << std::uint64_t(loads_per_round) * rounds
++          << " observed_hits=" << m.hits << " observed_callbacks=" << m.callbacks << " observed_misses=" << m.misses;
++      throw std::runtime_error(why.str());
++    }
++  }
++  return m;
++}
++unsigned warm(Fixture& fixture, unsigned offset = 13) {
++  auto& cpu = fixture.machine.cpu;
++  for (unsigned attempt = 0; attempt < 8; ++attempt) {
++    fixture.reset(offset, 8);
++    const auto before = architectural_state(cpu), retired = cpu.instructions;
++    const auto count = cpu.try_ether_arm64_block(48);
++    if (count) return count;
++    require(before == architectural_state(cpu) && retired == cpu.instructions,
++            "zero-step compilation/fallback changed guest state");
++  }
++  throw std::runtime_error("native fixture did not compile");
++}
++struct Options {
++  std::string kind = "seeded_plain", phase = "measurement";
++  unsigned iterations = 4096;
++  std::uint64_t minimum_ns = 100000;
++};
++Options options(int argc, char** argv) {
++  Options result;
++  for (int i = 1; i < argc; i += 2) {
++    if (i + 1 == argc) throw std::invalid_argument("missing option value");
++    const std::string key = argv[i], value = argv[i + 1];
++    if (key == "--case") result.kind = value;
++    else if (key == "--phase") result.phase = value;
++    else if (key == "--iterations") result.iterations = static_cast<unsigned>(std::stoul(value));
++    else if (key == "--minimum-us") result.minimum_ns = std::stoull(value) * 1000;
++    else throw std::invalid_argument("unknown option: " + key);
++  }
++  require(result.kind == "seeded_plain" || result.kind == "seeded_patched" || result.kind == "dense_seeded",
++          "unknown workload case");
++  require(result.phase == "calibration" || result.phase == "measurement", "unknown phase");
++  require(result.iterations && result.iterations <= 10000000 && result.minimum_ns >= 100000,
++          "invalid iteration or duration bounds");
++  return result;
++}
++void measure(const Options& option) {
++  Fixture fixture(option.kind), interpreter(option.kind, false);
++  warm(fixture);
++  const auto scalar = run(interpreter, 13, 8, false);
++  const auto native = run(fixture, 13, 8, true);
++  require(scalar.state_digest == native.state_digest && scalar.data_digest == native.data_digest &&
++      scalar.retired == native.retired, "warm native/interpreter state mismatch");
++  // Exercise the final HLT and the public machine loop before taking counters.
++  run(fixture, 13, 32, true);
++  const auto m = run(fixture, 13, option.iterations, true);
++  require(m.translated == 0 && m.compile_ns == 0 && m.data_fallbacks == 0,
++          "timed hot workload compiled code or fell back from a data read");
++  require(m.state_digest == scalar.state_digest && m.data_digest == scalar.data_digest,
++          "measured final state differs from the independent interpreter oracle");
++  const auto duration_ok = m.elapsed >= option.minimum_ns;
++  std::cout << "{\"status\":\"pass\",\"family\":\"jit-guest-reads\",\"case_id\":\"" << option.kind
++      << "\",\"phase\":\"" << option.phase << "\",\"native_arm64\":true,\"ram_bus_bits\":" << MemoryFabric::kRamBusBits
++      << ",\"iterations\":" << option.iterations << ",\"widths\":[8,4,2,1],\"offset\":13"
++      << ",\"total_loads\":" << std::uint64_t(loads_per_round) * option.iterations
++      << ",\"requested_load_bytes\":" << std::uint64_t(15) * option.iterations
++      << ",\"retired\":" << m.retired << ",\"native_steps\":" << m.native_steps
++      << ",\"native_blocks\":" << m.native_blocks << ",\"run_grants\":" << m.run_grants
++      << ",\"max_run_grant\":" << m.max_run_grant << ",\"hits\":" << m.hits
++      << ",\"misses\":" << m.misses << ",\"callbacks\":" << m.callbacks
++      << ",\"translated\":" << m.translated << ",\"compile_ns\":" << m.compile_ns
++      << ",\"data_fallbacks\":" << m.data_fallbacks << ",\"unsupported_fallbacks\":" << m.unsupported_fallbacks
++      << ",\"elapsed_ns\":" << m.elapsed << ",\"minimum_ns\":" << option.minimum_ns
++      << ",\"duration_ok\":" << (duration_ok ? "true" : "false")
++      << ",\"state_digest\":\"" << std::hex << m.state_digest << "\",\"data_digest\":\"" << m.data_digest << std::dec
++      << "\",\"exact\":true,\"interpreter_oracle\":true,\"all_loads_native\":true,\"new_retained_pages\":0,"
++         "\"backing_reads\":0,\"backing_writes\":0,\"spilled_pages\":0,\"jit_warmed_before_timing\":true}\n";
++}
++} // namespace
++
++int main(int argc, char** argv) {
++  try {
++    const auto option = options(argc, argv);
++    if (!Cpu::ether_arm64_host()) {
++      std::cout << "{\"status\":\"skip\",\"reason\":\"native ARM64 JIT required\"}\n";
++      return 77;
++    }
++    measure(option);
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "BUS512_JIT_BENCHMARK_FAIL " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/tests/bus512_workload_benchmark.cpp b/tests/bus512_workload_benchmark.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d34d09d15ea272b72e220886caf5ef7f591091b0
+--- /dev/null
++++ b/tests/bus512_workload_benchmark.cpp
+@@ -0,0 +1,373 @@
++// Focused native workload comparison. The runner compiles this exact source
++// against both trees and both widths. Setup, poisoning, calibration, metrics,
++// and byte-for-byte verification are outside every measured interval.
++#include "memory_fabric.hpp"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <limits>
++#include <map>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace {
++using Memory = cosmic_pc::MemoryFabric;
++using Clock = std::chrono::steady_clock;
++constexpr std::size_t kPage = Memory::kPageSize;
++constexpr std::uint64_t kBase = 4 * kPage;
++constexpr std::uint64_t kSeed = UINT64_C(0xb715a3d459e6f821);
++constexpr std::uint8_t kGuard = 0xd3;
++constexpr std::size_t kGuardBytes = 8;
++constexpr std::size_t kOutputLimit = 256ULL << 20;
++constexpr std::uint64_t kHashStart = UINT64_C(1469598103934665603);
++
++void need(bool ok, const char* why) {
++  if (!ok) throw std::runtime_error(why);
++}
++std::uint64_t mix(std::uint64_t value) {
++  value = (value ^ (value >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
++  value = (value ^ (value >> 27)) * UINT64_C(0x94d049bb133111eb);
++  return value ^ (value >> 31);
++}
++std::uint8_t seeded_byte(std::uint64_t address) {
++  return static_cast<std::uint8_t>(mix(kSeed + (address / 8 + 1) *
++      UINT64_C(0x9e3779b97f4a7c15)) >> ((address % 8) * 8));
++}
++std::uint64_t digest(const std::uint8_t* bytes, std::size_t count,
++                     std::uint64_t hash = kHashStart) {
++  for (std::size_t i = 0; i < count; ++i)
++    hash = (hash ^ bytes[i]) * UINT64_C(1099511628211);
++  return hash;
++}
++std::uint8_t pass_mask(std::size_t pass) { return pass % 2 ? 0xa6 : 0x5b; }
++
++struct Case {
++  std::string storage, operation;
++  std::size_t count, offset, extent;
++  std::string id() const {
++    return storage + '/' + operation + '/' + std::to_string(count) + '/' +
++        std::to_string(offset) + '/' + std::to_string(extent);
++  }
++};
++std::vector<Case> cases(bool smoke) {
++  std::vector<Case> result;
++  for (const auto* storage : {"compact_seed", "compact_patched", "dense_packed", "dense_seeded"}) {
++    for (std::size_t count : {1U, 8U, 32U, 63U, 64U, 4096U, 1048576U}) {
++      for (std::size_t offset : {0U, 7U}) {
++        const auto extent = count == 1048576 ? (smoke ? 2ULL : 8ULL) << 20 : 256ULL << 10;
++        result.push_back({storage, "read", count, offset, static_cast<std::size_t>(extent)});
++      }
++    }
++  }
++  for (const auto* storage : {"dense_packed", "dense_seeded"})
++    for (std::size_t count : {8U, 64U}) result.push_back({storage, "write", count, 7, 256U << 10});
++  result.push_back({"compact_patched", "write", 32, 7, 256U << 10});
++  for (const auto* storage : {"compact_seed", "compact_patched", "dense_packed"})
++    result.push_back({storage, "producer_consumer", kPage, 7, 256U << 10});
++  result.push_back({"device_window", "read", 63, 7, 256U << 10});
++  if (smoke) {
++    result.erase(std::remove_if(result.begin(), result.end(), [](const Case& c) {
++      if (c.storage == "compact_seed" && c.operation == "read")
++        return c.offset != (c.count == 1 || c.count == 32 ? 0U : 7U);
++      return !((c.storage == "dense_packed" && c.operation == "read" && c.count == 32 && c.offset == 7) ||
++               (c.storage == "dense_seeded" && c.operation == "read" && c.count == 8 && c.offset == 7) ||
++               (c.storage == "dense_packed" && c.operation == "write" && c.count == 64) ||
++               (c.storage == "compact_patched" && c.operation == "write") ||
++               (c.storage == "compact_seed" && c.operation == "producer_consumer") ||
++               c.storage == "device_window");
++    }), result.end());
++  }
++  return result;
++}
++
++struct Fixture {
++  Case spec;
++  Memory memory;
++  std::unique_ptr<Memory> consumer;
++  std::vector<std::uint8_t> expected, consumer_initial;
++  std::array<std::vector<std::uint8_t>, 2> sources;
++  std::vector<std::size_t> positions;
++  std::uint64_t window_block_calls = 0, window_byte_calls = 0, window_bytes = 0;
++  explicit Fixture(const Case& c)
++      : spec(c), memory(64ULL << 30, 4 * c.extent + (8ULL << 20)),
++        expected(c.extent + 2 * kPage) {
++    const bool dense = c.storage == "dense_packed" || c.storage == "dense_seeded";
++    if (c.storage == "dense_packed" || c.storage == "device_window") memory.configure_qram_packed();
++    else memory.configure_seeded_field(kSeed, 0, true);
++    for (std::size_t i = 0; i < expected.size(); ++i) {
++      if (dense || c.storage == "device_window")
++        expected[i] = static_cast<std::uint8_t>(mix(UINT64_C(0x4617ab48352ca69e) + i / 8) >> ((i % 8) * 8));
++      else expected[i] = seeded_byte(kBase + i);
++    }
++    if (dense) {
++      memory.write_block(kBase, expected.data(), expected.size());
++      need(memory.allocated_pages() >= expected.size() / kPage, "dense fixture is not resident");
++    } else if (c.storage == "compact_patched") {
++      for (std::size_t i = 0; i < expected.size(); i += kPage)
++        for (auto at : {0U, 33U, 127U, 2047U, 4095U}) {
++          expected[i + at] ^= 0xad;
++          memory.write_byte(kBase + i + at, expected[i + at]);
++        }
++    } else if (c.storage == "device_window") {
++      memory.attach_window(kBase, expected.size(),
++          [this](std::uint64_t at) {
++            need(at < expected.size(), "window byte read exceeds device payload");
++            ++window_byte_calls; ++window_bytes;
++            return expected[at];
++          },
++          [](std::uint64_t, std::uint8_t) { throw std::runtime_error("unexpected device write"); },
++          [this](std::uint64_t at, std::uint8_t* out, std::size_t count) {
++            need(at <= expected.size() && count <= expected.size() - at, "window block read exceeds device payload");
++            ++window_block_calls; window_bytes += count;
++            std::memcpy(out, expected.data() + at, count);
++          },
++          [](std::uint64_t, const std::uint8_t*, std::size_t) { throw std::runtime_error("unexpected device write"); });
++    }
++    if (!dense) need(memory.allocated_pages() == 0, "compact/device fixture materialized RAM");
++    auto stride = c.count <= 64 ? std::size_t{64} : c.count;
++    if (c.operation == "producer_consumer" || (c.operation == "write" && c.storage == "compact_patched"))
++      stride = kPage;
++    for (std::size_t at = 0; at < c.extent; at += stride)
++      positions.push_back(kPage + at + c.offset);
++    if (c.operation == "write") {
++      for (std::size_t side = 0; side < sources.size(); ++side) {
++        sources[side] = expected;
++        for (auto& value : sources[side]) value ^= pass_mask(side);
++      }
++    }
++    if (c.operation == "producer_consumer") {
++      consumer = std::make_unique<Memory>(64ULL << 30, 4 * c.extent + (8ULL << 20));
++      consumer->configure_qram_packed();
++      consumer_initial = expected;
++      for (auto& value : consumer_initial) value ^= 0x3c;
++      consumer->write_block(kBase, consumer_initial.data(), consumer_initial.size());
++    }
++  }
++};
++
++struct Observed {
++  std::uint64_t elapsed_ns = 0, checksum = kHashStart, expected_checksum = kHashStart;
++  std::uint64_t operations = 0, read_bytes = 0, write_bytes = 0, output_bytes = 0;
++  std::uint64_t pages_before = 0, pages_after = 0, consumer_pages_before = 0, consumer_pages_after = 0;
++  std::uint64_t payload_before = 0, payload_after = 0;
++  std::uint64_t window_block_calls = 0, window_byte_calls = 0, window_bytes = 0;
++};
++
++void check_equal_and_hash(Observed& result, const std::uint8_t* actual,
++                          const std::uint8_t* expected, std::size_t count) {
++  need(std::memcmp(actual, expected, count) == 0, "complete byte oracle differs");
++  result.checksum = digest(actual, count, result.checksum);
++  result.expected_checksum = digest(expected, count, result.expected_checksum);
++}
++void check_guard(const std::uint8_t* record, std::size_t count) {
++  need(std::all_of(record, record + kGuardBytes, [](auto value) { return value == kGuard; }), "read changed prefix guard");
++  need(std::all_of(record + kGuardBytes + count, record + 2 * kGuardBytes + count,
++                   [](auto value) { return value == kGuard; }), "read changed suffix guard");
++}
++
++Observed batch(const Case& c, std::size_t passes) {
++  // No fixture is shared across cases, calibration attempts, or measured
++  // batches. In particular, calibration cannot turn a write into a no-op.
++  Fixture f(c);
++  Observed result;
++  result.pages_before = f.memory.allocated_pages();
++  result.payload_before = f.memory.allocated_bytes();
++  result.consumer_pages_before = f.consumer ? f.consumer->allocated_pages() : 0;
++  const auto calls = f.positions.size();
++  const auto records = passes * calls;
++  const bool mixed = c.operation == "producer_consumer";
++  const auto record_payload = mixed ? 8 + 32 + 63 + 2 * kPage : c.count;
++  const auto record_stride = record_payload + 2 * kGuardBytes;
++  need(passes && records / calls == passes, "invalid pass count");
++  need(c.operation == "write" || records <= kOutputLimit / record_stride, "output guard buffer limit exceeded during calibration");
++  std::vector<std::uint8_t> output;
++  if (c.operation != "write") {
++    output.assign(records * record_stride, kGuard);
++    // Each read gets its own poisoned destination, even on later passes.
++    // A successful earlier read cannot conceal a skipped later operation.
++    for (std::size_t pass = 0; pass < passes; ++pass)
++      for (std::size_t i = 0; i < calls; ++i) {
++        auto* out = output.data() + (pass * calls + i) * record_stride + kGuardBytes;
++        const auto pos = f.positions[i];
++        if (mixed) {
++          for (std::size_t j = 0; j < 8; ++j) out[j] = f.expected[pos + j] ^ 0xa5;
++          for (std::size_t j = 0; j < 32; ++j) out[8 + j] = f.expected[pos + 64 + j] ^ 0xa5;
++          for (std::size_t j = 0; j < 63; ++j) out[40 + j] = f.expected[pos + 129 + j] ^ 0xa5;
++          for (std::size_t j = 0; j < kPage; ++j) {
++            out[103 + j] = f.expected[pos + j] ^ 0xa5;
++            out[103 + kPage + j] = f.expected[pos + j] ^ pass_mask(pass) ^ 0xa5;
++          }
++        } else {
++          for (std::size_t j = 0; j < c.count; ++j) out[j] = f.expected[pos + j] ^ 0xa5;
++        }
++      }
++  }
++  std::array<std::uint8_t, kPage> staging;
++  const auto started = Clock::now();
++  if (c.operation == "read") {
++    for (std::size_t pass = 0; pass < passes; ++pass)
++      for (std::size_t i = 0; i < calls; ++i)
++        f.memory.read_block(kBase + f.positions[i],
++            output.data() + (pass * calls + i) * record_stride + kGuardBytes, c.count);
++  } else if (c.operation == "write") {
++    for (std::size_t pass = 0; pass < passes; ++pass)
++      for (const auto pos : f.positions)
++        f.memory.write_block(kBase + pos, f.sources[pass % 2].data() + pos, c.count);
++  } else {
++    // A small, specified flow: three exact scalar/vector reads, one page
++    // producer, a byte transformation, a page consumer, and its readback.
++    // This is synthetic MemoryFabric work, not a Windows boot/FPS benchmark.
++    for (std::size_t pass = 0; pass < passes; ++pass)
++      for (std::size_t i = 0; i < calls; ++i) {
++        const auto pos = f.positions[i];
++        auto* out = output.data() + (pass * calls + i) * record_stride + kGuardBytes;
++        f.memory.read_block(kBase + pos, out, 8);
++        f.memory.read_block(kBase + pos + 64, out + 8, 32);
++        f.memory.read_block(kBase + pos + 129, out + 40, 63);
++        auto* produced = out + 103;
++        f.memory.read_block(kBase + pos, produced, kPage);
++        for (std::size_t j = 0; j < kPage; ++j) produced[j] ^= pass_mask(pass);
++        f.consumer->write_block(kBase + pos, produced, kPage);
++        f.consumer->read_block(kBase + pos, out + 103 + kPage, kPage);
++      }
++  }
++  result.elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count();
++  result.pages_after = f.memory.allocated_pages();
++  result.payload_after = f.memory.allocated_bytes();
++  result.consumer_pages_after = f.consumer ? f.consumer->allocated_pages() : 0;
++  result.window_block_calls = f.window_block_calls;
++  result.window_byte_calls = f.window_byte_calls;
++  result.window_bytes = f.window_bytes;
++  result.output_bytes = output.size();
++  result.operations = records * (mixed ? 6 : 1);
++  result.read_bytes = records * (mixed ? 103 + 2 * kPage : c.operation == "read" ? c.count : 0);
++  result.write_bytes = records * (mixed ? kPage : c.operation == "write" ? c.count : 0);
++  if (c.operation != "write") {
++    need(result.pages_before == result.pages_after, "reader materialized a page");
++    for (std::size_t pass = 0; pass < passes; ++pass)
++      for (std::size_t i = 0; i < calls; ++i) {
++        const auto* record = output.data() + (pass * calls + i) * record_stride;
++        const auto* out = record + kGuardBytes;
++        const auto pos = f.positions[i];
++        check_guard(record, record_payload);
++        if (mixed) {
++          check_equal_and_hash(result, out, f.expected.data() + pos, 8);
++          check_equal_and_hash(result, out + 8, f.expected.data() + pos + 64, 32);
++          check_equal_and_hash(result, out + 40, f.expected.data() + pos + 129, 63);
++          for (std::size_t j = 0; j < kPage; ++j) staging[j] = f.expected[pos + j] ^ pass_mask(pass);
++          check_equal_and_hash(result, out + 103, staging.data(), kPage);
++          check_equal_and_hash(result, out + 103 + kPage, staging.data(), kPage);
++        } else check_equal_and_hash(result, out, f.expected.data() + pos, c.count);
++      }
++  }
++  if (c.operation == "write" || mixed) {
++    auto expected = mixed ? f.consumer_initial : f.expected;
++    for (const auto pos : f.positions)
++      for (std::size_t j = 0; j < c.count; ++j)
++        expected[pos + j] = f.expected[pos + j] ^ pass_mask(passes - 1);
++    auto actual = expected;
++    for (auto& value : actual) value ^= 0xa5;
++    auto& target = mixed ? *f.consumer : f.memory;
++    target.read_block(kBase, actual.data(), actual.size());
++    // Whole range, including both guard pages and every untouched byte.
++    check_equal_and_hash(result, actual.data(), expected.data(), actual.size());
++  }
++  need(c.storage != "compact_patched" || result.pages_after == 0, "compact patches became dense");
++  need(!mixed || result.consumer_pages_before == result.consumer_pages_after, "consumer unexpectedly allocated pages");
++  const auto metrics = f.memory.metrics();
++  need(!metrics.backing_reads && !metrics.backing_writes && !metrics.spilled_pages, "source used backing/spill");
++  if (f.consumer) {
++    const auto consumer_metrics = f.consumer->metrics();
++    need(!consumer_metrics.backing_reads && !consumer_metrics.backing_writes && !consumer_metrics.spilled_pages, "consumer used backing/spill");
++  }
++  if (c.storage == "device_window")
++    need(result.window_block_calls == records && !result.window_byte_calls && result.window_bytes == records * c.count,
++         "device callback count or requested byte width changed");
++  need(result.checksum == result.expected_checksum, "checksum oracle differs");
++  return result;
++}
++
++void emit(const Case& c, std::size_t passes, const Observed& r, const char* phase,
++          std::uint64_t minimum_ns) {
++  std::cout << "{\"schema\":\"bus512-workload-v1\",\"phase\":\"" << phase
++      << "\",\"case_id\":\"" << c.id() << "\",\"storage\":\"" << c.storage
++      << "\",\"operation\":\"" << c.operation << "\",\"ram_bus_bits\":" << Memory::kRamBusBits
++      << ",\"count\":" << c.count << ",\"offset\":" << c.offset << ",\"logical_span_bytes\":" << c.extent
++      << ",\"passes\":" << passes << ",\"iterations\":" << r.operations
++      << ",\"read_bytes\":" << r.read_bytes << ",\"write_bytes\":" << r.write_bytes
++      << ",\"requested_bytes\":" << r.read_bytes + r.write_bytes << ",\"output_buffer_bytes\":" << r.output_bytes
++      << ",\"elapsed_ns\":" << r.elapsed_ns << ",\"minimum_ns\":" << minimum_ns
++      << ",\"duration_ok\":" << (r.elapsed_ns >= minimum_ns ? "true" : "false")
++      << ",\"checksum\":\"" << r.checksum << "\",\"expected_checksum\":\"" << r.expected_checksum
++      << "\",\"exact\":true,\"fresh_fixture\":true,\"all_read_destinations_poisoned\":true"
++      << ",\"writes_alternate_bytes\":" << (c.operation == "read" ? "false" : "true")
++      << ",\"materialized_pages_before\":" << r.pages_before
++      << ",\"materialized_pages_after\":" << r.pages_after << ",\"retained_ram_bytes_before\":" << r.payload_before
++      << ",\"retained_ram_bytes_after\":" << r.payload_after << ",\"consumer_pages_before\":" << r.consumer_pages_before
++      << ",\"consumer_pages_after\":" << r.consumer_pages_after << ",\"window_block_callbacks\":" << r.window_block_calls
++      << ",\"window_byte_callbacks\":" << r.window_byte_calls << ",\"window_requested_bytes\":" << r.window_bytes
++      << ",\"backing_reads\":0,\"backing_writes\":0,\"spilled_pages\":0}\n";
++}
++} // namespace
++
++int main(int argc, char** argv) {
++  try {
++    bool smoke = false, calibrate = false;
++    std::uint64_t minimum_ns = 100000, target_ns = 1000000;
++    std::string plan_path, filter;
++    for (int i = 1; i < argc; ++i) {
++      const std::string arg = argv[i];
++      const auto value = [&]() -> std::string {
++        if (++i == argc) throw std::runtime_error("missing option value");
++        return argv[i];
++      };
++      if (arg == "--smoke") smoke = true;
++      else if (arg == "--calibrate") calibrate = true;
++      else if (arg == "--plan") plan_path = value();
++      else if (arg == "--filter") filter = value();
++      else if (arg == "--minimum-us") minimum_ns = std::stoull(value()) * 1000;
++      else if (arg == "--target-us") target_ns = std::stoull(value()) * 1000;
++      else throw std::runtime_error("unknown option: " + arg);
++    }
++    need(minimum_ns >= 100000 && target_ns >= 4 * minimum_ns, "minimum must be >=100us and target >=4x minimum");
++    need(calibrate != !plan_path.empty(), "select exactly one of --calibrate or --plan");
++    std::map<std::string, std::size_t> plan;
++    if (!calibrate) {
++      std::ifstream input(plan_path);
++      need(bool(input), "cannot open pass plan");
++      std::string id;
++      std::size_t passes;
++      while (input >> id >> passes) need(plan.emplace(id, passes).second && passes, "duplicate or zero plan entry");
++      need(input.eof(), "invalid plan entry");
++    }
++    std::size_t visited = 0;
++    for (const auto& c : cases(smoke)) {
++      if (!filter.empty() && c.id().find(filter) == std::string::npos) continue;
++      ++visited;
++      if (calibrate) {
++        for (std::size_t passes = 1;; passes *= 2) {
++          need(passes <= 4096, "calibration failed to reach its duration within pass limit");
++          const auto result = batch(c, passes);
++          emit(c, passes, result, "calibration", minimum_ns);
++          if (result.elapsed_ns >= target_ns) break;
++        }
++      } else {
++        const auto found = plan.find(c.id());
++        need(found != plan.end(), "case missing from pass plan");
++        emit(c, found->second, batch(c, found->second), "measurement", minimum_ns);
++      }
++    }
++    need(visited && (calibrate || visited == plan.size()), "empty filter or unused pass plan entries");
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "FAIL bus512 workload: " << error.what() << '\n';
++    return 1;
++  }
++}

@@ -1,0 +1,498 @@
+diff --git a/pc-android/native/ether_coordinate_field.hpp b/pc-android/native/ether_coordinate_field.hpp
+index c95152a71b5f2cb2a4dbd5a74c8a66718a0f3afa..880c86f6a81aa28388f21ef43fb59e829a536872 100644
+--- a/pc-android/native/ether_coordinate_field.hpp
++++ b/pc-android/native/ether_coordinate_field.hpp
+@@ -40,6 +40,49 @@ struct EtherCoordinateRule {
+     return static_cast<std::uint8_t>(word(offset / 8) >> ((offset % 8) * 8));
+   }
+   void read(std::size_t offset, std::uint8_t* output, std::size_t count) const noexcept {
++#if MUNDO_X_ETHER_BULK_RULE_READ
++    // A scalar guest read needs at most two seed words, independently of the
++    // selected transport width. Keep its producer out of the bulk stack frame
++    // and never compute an unrequested 32/64-byte beat.
++    if (count <= 8) {
++      if (!count) return;
++      const auto skip = offset % 8;
++      auto bits = word(offset / 8) >> (skip * 8);
++      if (count > 8 - skip)
++        bits |= word((offset + (8 - skip)) / 8) << (64 - skip * 8);
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++      // Fixed-size scalar stores avoid the variable-copy dispatcher for the
++      // common operand widths. The irregular tails still touch exactly count.
++      if (count == 8) { std::memcpy(output, &bits, 8); return; }
++      if (count == 1) { *output = static_cast<std::uint8_t>(bits); return; }
++      if (count >= 4) {
++        const auto low = static_cast<std::uint32_t>(bits);
++        std::memcpy(output, &low, 4);
++        output += 4; bits >>= 32; count -= 4;
++      }
++      if (count >= 2) {
++        const auto low = static_cast<std::uint16_t>(bits);
++        std::memcpy(output, &low, 2);
++        output += 2; bits >>= 16; count -= 2;
++      }
++      if (count) *output = static_cast<std::uint8_t>(bits);
++#else
++      for (std::size_t i = 0; i < count; ++i)
++        output[i] = static_cast<std::uint8_t>(bits >> (i * 8));
++#endif
++      return;
++    }
++#endif
++    read_bulk(offset, output, count);
++  }
++
++ private:
++#if defined(_MSC_VER)
++  __declspec(noinline)
++#elif defined(__GNUC__) || defined(__clang__)
++  __attribute__((noinline))
++#endif
++  void read_bulk(std::size_t offset, std::uint8_t* output, std::size_t count) const noexcept {
+     if (!count) return;
+     const auto low = static_cast<std::uint8_t>(value);
+     if (!generated() && value == 0x0101010101010101ull * low) {
+diff --git a/pc-android/native/ether_state_ram.hpp b/pc-android/native/ether_state_ram.hpp
+index 24c99efa0a0cde3751080b3c29141ff316aa3512..54aecece4e4e7dcca33bba76488c78596cdc7549 100644
+--- a/pc-android/native/ether_state_ram.hpp
++++ b/pc-android/native/ether_state_ram.hpp
+@@ -725,20 +725,14 @@ class EtherStateRam {
+   void read_block(std::uint64_t address, std::uint8_t* destination, std::size_t count) const {
+     check_range(address, count);
+     if (count && !destination) throw std::invalid_argument("EtherStateRam null read destination");
+-    const auto cells = quantum_values(address, count); // Reject before exposing a partial operand.
+-    const auto first = address;
+-    auto* const output = destination;
+-    while (count) {
+-      const auto inside = static_cast<std::size_t>(address % kPageSize);
+-      const auto chunk = std::min(count, kPageSize - inside);
+-      const auto index = address / kPageSize;
+-      const auto* page = find_page(index);
+-      if (page && page->packed) transfer_basis(inside, page->packed->data() + inside, destination, chunk);
+-      else if (page && page->spilled) read_backing<Synchronized>(index, inside, destination, chunk);
+-      else copy_rule<Synchronized>(index, page, inside, destination, chunk);
+-      address += chunk; destination += chunk; count -= chunk;
++    // Ordinary reads need no binding vectors or their exception-cleanup frame.
++    // Keep the authority check even when it currently has no bound cells: the
++    // owner may bind cells between read grants. No pointer or result is cached.
++    if (quantum_intersects(address, count)) {
++      read_block_with_quantum<Synchronized>(address, destination, count);
++      return;
+     }
+-    for (const auto& cell : cells) output[cell.first - first] = cell.second;
++    read_block_unbound<Synchronized>(address, destination, count);
+   }
+ 
+   // The caller owns the VM/RAM for the duration of acquisition, as for a DMA
+@@ -1979,8 +1973,11 @@ class EtherStateRam {
+   bool quantum_intersects(std::uint64_t address, std::size_t count) const noexcept {
+     return count && state().quantum && state().quantum->intersects(address, count);
+   }
++  template <bool IntersectionChecked = false>
+   std::vector<std::uint64_t> quantum_addresses(std::uint64_t address, std::size_t count) const {
+-    if (!quantum_intersects(address, count)) return {};
++    if constexpr (!IntersectionChecked) {
++      if (!quantum_intersects(address, count)) return {};
++    }
+     auto result = state().quantum->bound_addresses(address, count);
+     auto previous = address;
+     bool first = true;
+@@ -1991,14 +1988,47 @@ class EtherStateRam {
+     }
+     return result;
+   }
++  template <bool IntersectionChecked = false>
+   std::vector<std::pair<std::uint64_t, std::uint8_t>> quantum_values(
+       std::uint64_t address, std::size_t count) const {
+     std::vector<std::pair<std::uint64_t, std::uint8_t>> result;
+-    const auto bindings = quantum_addresses(address, count);
++    const auto bindings = quantum_addresses<IntersectionChecked>(address, count);
+     result.reserve(bindings.size());
+     for (auto cell : bindings) result.emplace_back(cell, state().quantum->read(cell));
+     return result;
+   }
++
++  template <bool Synchronized>
++  void read_block_unbound(std::uint64_t address, std::uint8_t* destination,
++                          std::size_t count) const {
++    while (count) {
++      const auto inside = static_cast<std::size_t>(address % kPageSize);
++      const auto chunk = std::min(count, kPageSize - inside);
++      const auto index = address / kPageSize;
++      const auto* page = find_page(index);
++      if (page && page->packed) transfer_basis(inside, page->packed->data() + inside, destination, chunk);
++      else if (page && page->spilled) read_backing<Synchronized>(index, inside, destination, chunk);
++      else copy_rule<Synchronized>(index, page, inside, destination, chunk);
++      address += chunk; destination += chunk; count -= chunk;
++    }
++  }
++
++  // Called only after the public reader has checked intersection. Capture and
++  // validate every bound value before touching the destination, exactly as in
++  // the general reader. The helper keeps vector storage and cleanup off the
++  // ordinary RAM path, including an installed but non-intersecting authority.
++  template <bool Synchronized>
++#if defined(_MSC_VER)
++  __declspec(noinline)
++#elif defined(__GNUC__) || defined(__clang__)
++  __attribute__((noinline))
++#endif
++  void read_block_with_quantum(std::uint64_t address, std::uint8_t* destination,
++                               std::size_t count) const {
++    const auto cells = quantum_values<true>(address, count);
++    read_block_unbound<Synchronized>(address, destination, count);
++    for (const auto& cell : cells) destination[cell.first - address] = cell.second;
++  }
+   template <class Patches>
+   static auto find_rule_word(Patches& patches, std::uint16_t word) noexcept -> decltype(patches.begin()) {
+     return std::lower_bound(patches.begin(), patches.end(), word,
+diff --git a/pc-android/native/ram_bus.hpp b/pc-android/native/ram_bus.hpp
+index 7af6ad9da183dd478f78c02433b6ea5259cbedb3..67a532acb5dd77807ecb6800bd536e8a1d6f1928 100644
+--- a/pc-android/native/ram_bus.hpp
++++ b/pc-android/native/ram_bus.hpp
+@@ -157,6 +157,50 @@ inline void transfer512_short(std::uint8_t* destination, const std::uint8_t* sou
+   else *destination = *source;
+ }
+ 
++// Irregular bursts need the complete edge dispatcher. Keep it outside the
++// callers that mostly read scalar operands; inlining this decision tree into
++// every QRAM read also expands the code and register requirements of reads
++// that only request one or eight bytes.
++#if defined(_MSC_VER)
++__declspec(noinline)
++#elif defined(__GNUC__) || defined(__clang__)
++__attribute__((noinline))
++#endif
++inline void transfer512_irregular(std::uint8_t* destination, const std::uint8_t* source,
++                                 std::size_t count) noexcept {
++  transfer512_short(destination, source, count);
++}
++
++// Precondition: count >= 64, basis does not alias destination, and source is
++// identical to destination or disjoint. Only the caller's exact byte interval
++// is accessed. Full beats still contain four 128-bit NEON vectors on ARM64.
++#if defined(_MSC_VER)
++__declspec(noinline)
++#elif defined(__GNUC__) || defined(__clang__)
++__attribute__((noinline))
++#endif
++inline void transfer512_basis_bulk(std::uint8_t* destination, const std::uint8_t* source,
++                                   const std::uint8_t* basis, std::size_t count) noexcept {
++  do {
++    store<64>(destination, apply_basis<64>(load<64>(source), load<64>(basis)));
++    source += 64; destination += 64; basis += 64; count -= 64;
++  } while (count >= 64);
++  if (count >= 32) {
++    store<32>(destination, apply_basis<32>(load<32>(source), load<32>(basis)));
++    source += 32; destination += 32; basis += 32; count -= 32;
++  }
++  if (count >= 16) {
++    store<16>(destination, apply_basis<16>(load<16>(source), load<16>(basis)));
++    source += 16; destination += 16; basis += 16; count -= 16;
++  }
++  if (count >= 8) {
++    store<8>(destination, apply_basis<8>(load<8>(source), load<8>(basis)));
++    source += 8; destination += 8; basis += 8; count -= 8;
++  }
++  for (std::size_t byte = 0; byte < count; ++byte)
++    destination[byte] = source[byte] ^ basis[byte];
++}
++
+ // Experimental bulk path. Each 64-byte chunk is loaded before it is stored;
+ // direction protects the chunks not loaded yet, including overlap by one byte.
+ inline void transfer512_bulk(std::uint8_t* destination, const std::uint8_t* source,
+@@ -205,7 +249,11 @@ inline void transfer_width(std::uint8_t* destination, const std::uint8_t* source
+     return;
+   }
+   if constexpr (Bytes == 64 && kRefined512) {
+-    if (count <= kInlineBurstBytes) detail::transfer512_short(destination, source, count);
++    // Match the existing narrow transport for scalar operands. The host mover
++    // handles their exact size; they never enter the 64/32/16/8 edge ladder.
++    if (count < 32) std::memmove(destination, source, count);
++    else if (count == 64) detail::store<64>(destination, detail::load<64>(source));
++    else if (count <= kInlineBurstBytes) detail::transfer512_irregular(destination, source, count);
+     else if constexpr (kBulk512) detail::transfer512_bulk(destination, source, count);
+     else std::memmove(destination, source, count);
+     return;
+@@ -241,24 +289,11 @@ inline void transfer_with_basis_width(std::uint8_t* destination, const std::uint
+                                      const std::uint8_t* basis, std::size_t count) noexcept {
+   static_assert(Bytes == 8 || Bytes == 16 || Bytes == 32 || Bytes == 64);
+   if constexpr (Bytes == 64 && kRefined512) {
+-    // Scalar guest operands must not pay the64/32/16/8 remainder dispatch.
+-    // Each load remains bounded by count, including a guard-page tail.
+-    if (count < 8) {
+-      if (count >= 4) {
+-        std::uint32_t data, mask;
+-        std::memcpy(&data, source, 4); std::memcpy(&mask, basis, 4);
+-        data ^= mask; std::memcpy(destination, &data, 4);
+-        source += 4; basis += 4; destination += 4; count -= 4;
+-      }
+-      if (count >= 2) {
+-        std::uint16_t data, mask;
+-        std::memcpy(&data, source, 2); std::memcpy(&mask, basis, 2);
+-        data ^= mask; std::memcpy(destination, &data, 2);
+-        source += 2; basis += 2; destination += 2; count -= 2;
+-      }
+-      if (count) *destination = *source ^ *basis;
+-      return;
+-    }
++    // Small operands use the same implementation as the narrower transport.
++    // Keep the wide loop and its remainder handling out of every small read.
++    if (count >= 64) detail::transfer512_basis_bulk(destination, source, basis, count);
++    else transfer_with_basis_width<32>(destination, source, basis, count);
++    return;
+   }
+   while (count >= Bytes) {
+     detail::store<Bytes>(destination,
+@@ -268,25 +303,6 @@ inline void transfer_with_basis_width(std::uint8_t* destination, const std::uint
+     basis += Bytes;
+     count -= Bytes;
+   }
+-  if constexpr (Bytes == 64 && kRefined512) {
+-    // A 32..63-byte remainder still has a real 32-byte vector operation. The
+-    // alpha 512 policy fell directly into scalar uint64_t operations here.
+-    if (count >= 32) {
+-      const auto value = detail::apply_basis<32>(detail::load<32>(source), detail::load<32>(basis));
+-      detail::store<32>(destination, value);
+-      source += 32; destination += 32; basis += 32; count -= 32;
+-    }
+-    if (count >= 16) {
+-      const auto value = detail::apply_basis<16>(detail::load<16>(source), detail::load<16>(basis));
+-      detail::store<16>(destination, value);
+-      source += 16; destination += 16; basis += 16; count -= 16;
+-    }
+-    if (count >= 8) {
+-      const auto value = detail::apply_basis<8>(detail::load<8>(source), detail::load<8>(basis));
+-      detail::store<8>(destination, value);
+-      source += 8; destination += 8; basis += 8; count -= 8;
+-    }
+-  }
+   while (count >= sizeof(std::uint64_t)) {
+     std::uint64_t word, coefficient;
+     std::memcpy(&word, source, sizeof(word));
+diff --git a/pc-android/native/tests/ether_read_fast_contract_test.cpp b/pc-android/native/tests/ether_read_fast_contract_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2ddf7cc9f4f0769c78a1d80cf6164e46e63d0492
+--- /dev/null
++++ b/pc-android/native/tests/ether_read_fast_contract_test.cpp
+@@ -0,0 +1,188 @@
++#define MUNDO_X_PC_STATE_RAM 1
++#include "../memory_fabric.hpp"
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <iostream>
++#include <map>
++#include <memory>
++#include <stdexcept>
++#include <vector>
++
++namespace {
++using Ram = cosmic_pc::EtherStateRam;
++using Memory = cosmic_pc::MemoryFabric;
++constexpr std::size_t page = Ram::kPageSize;
++unsigned checks = 0;
++void need(bool value, const char* why) {
++  ++checks;
++  if (!value) throw std::runtime_error(why);
++}
++
++// A separately owned authority can acquire bindings between two read grants.
++// It also models malformed binding lists and unresolved cells: neither may
++// leak any prefix of a mixed ordinary/quantum operand into the destination.
++struct Authority final : Ram::QuantumAuthority {
++  enum class List { Valid, Duplicate, Unsorted, Outside } list = List::Valid;
++  std::map<std::uint64_t, std::uint8_t> values;
++  std::uint64_t unresolved = UINT64_MAX;
++  mutable unsigned queries = 0, enumerations = 0, reads = 0;
++  std::uint64_t generation = 1;
++
++  bool contains(std::uint64_t at) const noexcept override { return values.count(at) != 0; }
++  bool intersects(std::uint64_t first, std::size_t count) const noexcept override {
++    ++queries;
++    const auto it = values.lower_bound(first);
++    return it != values.end() && it->first - first < count;
++  }
++  std::vector<std::uint64_t> bound_addresses(std::uint64_t first,
++                                            std::size_t count) const override {
++    ++enumerations;
++    std::vector<std::uint64_t> result;
++    for (auto it = values.lower_bound(first); it != values.end() && it->first - first < count; ++it)
++      result.push_back(it->first);
++    if (!result.empty()) {
++      if (list == List::Duplicate) result.push_back(result.back());
++      if (list == List::Unsorted) std::reverse(result.begin(), result.end());
++      if (list == List::Outside) result.push_back(first + count);
++    }
++    return result;
++  }
++  std::uint8_t read(std::uint64_t at) const override {
++    ++reads;
++    if (at == unresolved) throw std::runtime_error("unresolved authority cell");
++    return values.at(at);
++  }
++  void write(const std::vector<std::pair<std::uint64_t, std::uint8_t>>& bytes) override {
++    for (const auto& cell : bytes) values.at(cell.first) = cell.second;
++    ++generation;
++  }
++  std::uint64_t revision() const noexcept override { return generation; }
++  std::size_t state_bytes() const noexcept override { return values.size(); }
++  void reset() noexcept override { values.clear(); ++generation; }
++  void clear_counts() const { queries = enumerations = reads = 0; }
++};
++
++template <class Read>
++void authority_reads(Memory& memory, Authority& cells,
++                     const std::vector<std::uint8_t>& reference, Read&& read) {
++  constexpr std::uint64_t first = page - 8;
++  constexpr std::size_t count = 32;
++  std::array<std::uint8_t, count + 2> output;
++  const auto verify = [&] {
++    output.fill(0xa7);
++    cells.clear_counts();
++    read(first, output.data() + 1, count);
++    need(cells.queries == 1, "operand repeated its authority intersection query");
++    for (std::size_t i = 0; i < count; ++i) {
++      const auto it = cells.values.find(first + i);
++      const auto expected = it == cells.values.end() ? reference[first + i] : it->second;
++      need(output[i + 1] == expected, "mixed operand differs from independent byte oracle");
++    }
++    need(output.front() == 0xa7 && output.back() == 0xa7, "read widened its destination");
++  };
++  verify();
++  need(cells.enumerations == 0 && cells.reads == 0,
++       "unbound operand consulted quantum values");
++
++  for (const auto address : {page - 4, page + 3}) {
++    memory.bind_quantum_byte(address, [&](std::uint8_t value) {
++      cells.values.emplace(address, value);
++      ++cells.generation;
++    });
++    cells.values.at(address) ^= 0x5b;
++    ++cells.generation;
++  }
++  verify();
++  need(cells.enumerations == 1 && cells.reads == 2,
++       "bound operand did not capture exactly its authoritative values");
++
++  const auto rejects_without_output = [&] {
++    output.fill(0xa7);
++    cells.clear_counts();
++    bool failed = false;
++    try { read(first, output.data() + 1, count); }
++    catch (const std::exception&) { failed = true; }
++    need(failed, "invalid authority operand succeeded");
++    need(std::all_of(output.begin(), output.end(), [](auto x) { return x == 0xa7; }),
++         "failed authority operand exposed a partial result");
++    need(cells.queries == 1 && cells.enumerations == 1,
++         "failed operand repeated or omitted its authority query");
++  };
++  cells.unresolved = page + 3;
++  rejects_without_output();
++  need(cells.reads == 2, "unresolved second cell was not reached before output");
++  cells.unresolved = UINT64_MAX;
++  for (const auto kind : {Authority::List::Duplicate, Authority::List::Unsorted,
++                          Authority::List::Outside}) {
++    cells.list = kind;
++    rejects_without_output();
++    need(cells.reads == 0, "malformed binding list exposed an authority value");
++  }
++  cells.list = Authority::List::Valid;
++  verify();
++
++  // A read outside the bound range remains ordinary after earlier bound reads.
++  cells.clear_counts();
++  std::array<std::uint8_t, 8> ordinary{};
++  read(31, ordinary.data(), ordinary.size());
++  need(std::equal(ordinary.begin(), ordinary.end(), reference.begin() + 31),
++       "ordinary read after binding changed data");
++  need(cells.queries == 1 && !cells.enumerations && !cells.reads,
++       "non-intersecting read enumerated unrelated bindings");
++}
++
++void run(bool exclusive) {
++  Memory memory(3 * page + 7, 8 * page);
++  memory.configure_qram_packed();
++  std::vector<std::uint8_t> expected(memory.size());
++  std::uint32_t state = 0x7129ab5d;
++  for (auto& byte : expected) {
++    state ^= state << 13; state ^= state >> 17; state ^= state << 5;
++    byte = static_cast<std::uint8_t>(state);
++  }
++  memory.write_block(0, expected.data(), expected.size());
++  auto authority = std::make_shared<Authority>();
++  memory.attach_quantum_authority(authority);
++  auto read = [&](std::uint64_t address, std::uint8_t* output, std::size_t count) {
++    memory.read_block(address, output, count);
++  };
++  if (exclusive) {
++    const Memory::ExclusiveRamReads owner(memory);
++    authority_reads(memory, *authority, expected, read);
++  } else {
++    authority_reads(memory, *authority, expected, read);
++  }
++
++  authority->clear_counts();
++  memory.read_block(memory.size(), nullptr, 0);
++  need(!authority->queries && !authority->enumerations && !authority->reads,
++       "empty read observed authority");
++  for (const auto address : {memory.size() - 4, UINT64_MAX - 3}) {
++    std::array<std::uint8_t, 8> out;
++    out.fill(0x3c);
++    bool failed = false;
++    try { read(address, out.data(), out.size()); }
++    catch (const std::out_of_range&) { failed = true; }
++    need(failed, "out-of-range read succeeded");
++    need(std::all_of(out.begin(), out.end(), [](auto x) { return x == 0x3c; }),
++         "out-of-range read exposed data");
++  }
++  need(!authority->queries, "invalid range consulted authority");
++  need(!memory.metrics().backing_reads && !memory.metrics().backing_writes,
++       "reader introduced backing traffic");
++}
++} // namespace
++
++int main() {
++  try {
++    run(false);
++    run(true);
++    std::cout << "PASS ether read fast-path contracts checks=" << checks << '\n';
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "FAIL ether read fast-path: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/pc-android/native/tests/ether_throughput_test.cpp b/pc-android/native/tests/ether_throughput_test.cpp
+index 464a08411ce31112465a41977c6abd691d369f71..2518aa57f0da0eae922c4540f06e6b6c0e9a604e 100644
+--- a/pc-android/native/tests/ether_throughput_test.cpp
++++ b/pc-android/native/tests/ether_throughput_test.cpp
+@@ -46,7 +46,7 @@ std::vector<std::uint8_t> random_bytes(std::size_t bytes) {
+   return result;
+ }
+ void coordinate_bounds() {
+-  constexpr std::array<std::size_t, 31> sizes{{0,1,2,3,4,7,8,9,15,16,17,31,32,33,
++  constexpr std::array<std::size_t, 33> sizes{{0,1,2,3,4,5,6,7,8,9,15,16,17,31,32,33,
+       63,64,65,127,128,129,255,256,257,511,512,513,1023,2048,4095,4096,8193}};
+   for (const mundo_x::EtherCoordinateRule rule : {
+       mundo_x::EtherCoordinateRule{seed, 0}, {seed, UINT64_MAX - 32},
+@@ -60,6 +60,18 @@ void coordinate_bounds() {
+           std::all_of(actual.end() - 9, actual.end(), [](auto v) { return v == 0xa7; }),
+           "coordinate burst wrote beyond count");
+     }
++    // Scalar requests retain the original size_t coordinate wrap, including
++    // the second seed word when the byte offset crosses its maximum value.
++    for (std::size_t tail = 0; tail < 8; ++tail) for (std::size_t count = 0; count <= 8; ++count) {
++      const auto offset = std::numeric_limits<std::size_t>::max() - tail;
++      std::array<std::uint8_t, 10> actual;
++      actual.fill(0xa7);
++      rule.read(offset, actual.data() + 1, count);
++      for (std::size_t i = 0; i < count; ++i)
++        need(actual[i + 1] == rule.byte(offset + i), "scalar coordinate wrap differs");
++      need(actual.front() == 0xa7 && actual[count + 1] == 0xa7,
++           "scalar coordinate wrap wrote beyond count");
++    }
+   }
+ #if defined(__unix__) || defined(__APPLE__)
+   const auto host_page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
