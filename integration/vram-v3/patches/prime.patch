@@ -1,8 +1,8 @@
 diff --git a/android/app/build.gradle b/android/app/build.gradle
-index 86afde6b0ffef2da9338189b26fad6346e7d044c..d9764c7340df3a696286f93a3fc8a4470da08324 100644
+index 86afde6b0ffef2da9338189b26fad6346e7d044c..b3af701f7be2bf4fc2254c1b64bac078c011d242 100644
 --- a/android/app/build.gradle
 +++ b/android/app/build.gradle
-@@ -54,14 +54,17 @@ def throughputSwitches = [
+@@ -54,9 +54,12 @@ def throughputSwitches = [
      etherDenseWriteReuse: ['REVERSE_WINDOWS_ETHER_DENSE_WRITE_REUSE', 'MUNDO_X_ETHER_DENSE_WRITE_REUSE'],
      qssdReadExtents: ['REVERSE_WINDOWS_QSSD_READ_EXTENTS', 'REVERSE_WINDOWS_QSSD_READ_EXTENTS'],
      qssdRepeatHash: ['REVERSE_WINDOWS_QSSD_REPEAT_HASH', 'REVERSE_WINDOWS_QSSD_REPEAT_HASH'],
@@ -15,14 +15,8 @@ index 86afde6b0ffef2da9338189b26fad6346e7d044c..d9764c7340df3a696286f93a3fc8a447
  ]
  def nativeThroughputDefinitions = [:]
  def nativeThroughputCmakeFlags = [:]
- throughputSwitches.each { property, names ->
--    def enabledByDefault = !(property in ['qssdRepeatHash', 'gpuContiguousCopy'])
-+    def enabledByDefault = !(property in ['qssdRepeatHash', 'qssdDigest8', 'gpuContiguousCopy'])
-     def value = providers.gradleProperty(property).getOrElse(enabledByDefault ? 'true' : 'false')
-     if (!(value in ['true', 'false'])) {
-         throw new GradleException(property + ' must be true or false')
 diff --git a/cmake/Throughput.cmake b/cmake/Throughput.cmake
-index 002c62e3045639d8707e6124f67c5cfd2884d1fd..cf3a6ecab4530cb6a5fa67aac3a8fabc3912b477 100644
+index 002c62e3045639d8707e6124f67c5cfd2884d1fd..f6205a2994db9e9c8f7b226b6755103b1e469e36 100644
 --- a/cmake/Throughput.cmake
 +++ b/cmake/Throughput.cmake
 @@ -9,17 +9,26 @@ option(REVERSE_WINDOWS_QSSD_READ_EXTENTS
@@ -30,7 +24,7 @@ index 002c62e3045639d8707e6124f67c5cfd2884d1fd..cf3a6ecab4530cb6a5fa67aac3a8fabc
  option(REVERSE_WINDOWS_QSSD_REPEAT_HASH
         "Experiment with verified repeated-page hash and encoding reuse" OFF)
 +option(REVERSE_WINDOWS_QSSD_DIGEST8
-+       "Process eight independent QSSD integrity streams with exact tails" OFF)
++       "Process eight independent QSSD integrity streams with exact tails" ON)
  option(REVERSE_WINDOWS_NVME_PRP_SCRATCH
         "Avoid clearing unused PRP scratch in commands without a PRP list" ON)
  option(REVERSE_WINDOWS_GPU_CONTIGUOUS_COPY
@@ -667,14 +661,14 @@ index 0000000000000000000000000000000000000000..7c666b85a8160ae8743ed719b8bf03ae
 +
 +if __name__=='__main__': main()
 diff --git a/scripts/construir-apk.sh b/scripts/construir-apk.sh
-index 7fa98da443c0c0f4a1464f617832c804edc38129..f7d687ca0e2789ee82d98146cae133e1c68e622e 100755
+index 7fa98da443c0c0f4a1464f617832c804edc38129..fdac9edd2b184fdfd76747adbc2f6243a1ffe2a9 100755
 --- a/scripts/construir-apk.sh
 +++ b/scripts/construir-apk.sh
 @@ -7,6 +7,8 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
      printf '%s\n' 'QRAM_EXPERIMENTAL_VRAM_BUS512=ON|OFF (OFF; transporte VRAM opcional para mediciones).'
      printf '%s\n' 'QRAM_ETHER_BULK_RULE_READ, QRAM_ETHER_DENSE_WRITE_REUSE, QRAM_QSSD_READ_EXTENTS, QRAM_NVME_PRP_SCRATCH y QRAM_GPU_RESIDENT_PRESENT: ON|OFF (ON).'
      printf '%s\n' 'QRAM_QSSD_REPEAT_HASH y QRAM_GPU_CONTIGUOUS_COPY: ON|OFF (OFF). Todas se registran y verifican en la compilación.'
-+    printf '%s\n' 'QRAM_GPU_READ_VIEW y QRAM_GPU_WRITE_VIEW: ON|OFF (ON); QRAM_QSSD_DIGEST8: ON|OFF (OFF).'
++    printf '%s\n' 'QRAM_GPU_READ_VIEW, QRAM_GPU_WRITE_VIEW y QRAM_QSSD_DIGEST8: ON|OFF (ON).'
 +    printf '%s\n' 'QRAM_APK_LABEL cambia sólo la etiqueta visible; QRAM_APK_PACKAGE_SUFFIX permite una APK de validación separada.'
      printf '%s\n' 'QRAM_WORK_CLOCK_STEPS_PER_SECOND=0|3579545..1000000000 (32000000; 0 = reloj de host); QRAM_CI_MULSUB32_HOOK=ON|OFF (ON); QRAM_JIT_CACHE_BUDGET_MIB=0.. (512; 0 = sin tope).'
      printf '%s\n' 'QRAM_WORK_CLOCK_TURN_STEPS=32..4096 (512); QRAM_ZERO_FILL_BURST_PAGES=1..512 (64; 1 = una página por toma del bus).'
@@ -687,7 +681,7 @@ index 7fa98da443c0c0f4a1464f617832c804edc38129..f7d687ca0e2789ee82d98146cae133e1
  : "${version:?Versión QRAM ausente}"
  : "${version_code:?VersionCode QRAM ausente}"
  ram_bus_bits=${QRAM_RAM_BUS_BITS:-256}
-@@ -64,9 +67,10 @@ if [[ ! "$ram_bus_bits" =~ ^(64|128|256|512)$ || ! "$read_spans" =~ ^(ON|OFF)$ |
+@@ -64,7 +67,8 @@ if [[ ! "$ram_bus_bits" =~ ^(64|128|256|512)$ || ! "$read_spans" =~ ^(ON|OFF)$ |
  fi
  throughput_args=()
  for throughput_option in ETHER_BULK_RULE_READ ETHER_DENSE_WRITE_REUSE QSSD_READ_EXTENTS \
@@ -695,11 +689,8 @@ index 7fa98da443c0c0f4a1464f617832c804edc38129..f7d687ca0e2789ee82d98146cae133e1
 +        QSSD_REPEAT_HASH QSSD_DIGEST8 NVME_PRP_SCRATCH GPU_CONTIGUOUS_COPY GPU_RESIDENT_PRESENT \
 +        GPU_READ_VIEW GPU_WRITE_VIEW; do
      throughput_default=ON
--    case "$throughput_option" in QSSD_REPEAT_HASH|GPU_CONTIGUOUS_COPY) throughput_default=OFF ;; esac
-+    case "$throughput_option" in QSSD_REPEAT_HASH|QSSD_DIGEST8|GPU_CONTIGUOUS_COPY) throughput_default=OFF ;; esac
+     case "$throughput_option" in QSSD_REPEAT_HASH|GPU_CONTIGUOUS_COPY) throughput_default=OFF ;; esac
      throughput_env="QRAM_$throughput_option"
-     throughput_value=${!throughput_env:-$throughput_default}
-     if [[ ! "$throughput_value" =~ ^(ON|OFF)$ ]]; then
 @@ -175,8 +179,8 @@ throughput_macros = {
      'REVERSE_WINDOWS_ETHER_BULK_RULE_READ': 'MUNDO_X_ETHER_BULK_RULE_READ',
      'REVERSE_WINDOWS_ETHER_DENSE_WRITE_REUSE': 'MUNDO_X_ETHER_DENSE_WRITE_REUSE',
@@ -712,7 +703,7 @@ index 7fa98da443c0c0f4a1464f617832c804edc38129..f7d687ca0e2789ee82d98146cae133e1
  requested_throughput = dict(argument[2:].split('=', 1) for argument in sys.argv[5:])
  if set(requested_throughput) != set(throughput_macros) or any(
 diff --git a/src/c08_guest_gpu.hpp b/src/c08_guest_gpu.hpp
-index 3a4c5afad681e37ec47c763cb95a17613f0eb921..f3a8c7fe4ad8fb1a69244441ffdc0095ce41f793 100644
+index 3a4c5afad681e37ec47c763cb95a17613f0eb921..99d92e29ca278532d27525e9e17c0b8dcddef050 100644
 --- a/src/c08_guest_gpu.hpp
 +++ b/src/c08_guest_gpu.hpp
 @@ -81,6 +81,7 @@ class GuestGpuC08 {
@@ -742,10 +733,29 @@ index 3a4c5afad681e37ec47c763cb95a17613f0eb921..f3a8c7fe4ad8fb1a69244441ffdc0095
    std::uint64_t frame_dma_completions_ = 0, frame_dma_bytes_ = 0;
    std::uint64_t scheduler_faults_ = 0, msi_messages_ = 0;
    std::uint64_t paging_upload_bytes_ = 0, paging_download_bytes_ = 0;
-@@ -922,7 +928,37 @@ class GuestGpuC08 {
-         result_ = count;
+@@ -923,6 +929,56 @@ class GuestGpuC08 {
          return RWGPU_OK;
        }
+     }
++    return direct_transfer_slow(op, source, destination, count);
++  }
++
++  // Keep the existing resident-download path independent of the cache-fill
++  // and upload snapshots below. Inlining those paths brought their escaping
++  // stack objects, stack-protector prologue and larger frame into every warm
++  // download, even though the early return does not execute their work.
++#if defined(__GNUC__) || defined(__clang__)
++  __attribute__((noinline))
++#elif defined(_MSC_VER)
++  __declspec(noinline)
++#endif
++  unsigned direct_transfer_slow(unsigned op, std::uint64_t source,
++                                std::uint64_t destination, std::uint64_t count) {
++    // direct_transfer validated both complete ranges, bus mastering, request
++    // size and the nonempty operand before entering this helper.
++    const bool from_ram = op == RWGPU_UPLOAD, to_ram = op == RWGPU_DOWNLOAD;
++    const auto bytes = std::size_t(count);
++    if (to_ram) {
 +#if REVERSE_WINDOWS_GPU_READ_VIEW
 +      const std::uint8_t* data = nullptr;
 +      const auto view = memory_.prepare_read_view(source, bytes, data);
@@ -760,7 +770,7 @@ index 3a4c5afad681e37ec47c763cb95a17613f0eb921..f3a8c7fe4ad8fb1a69244441ffdc0095
 +      if (view == GpuVram::ReadViewStatus::InvalidRange) return RWGPU_INVALID;
 +      if (view == GpuVram::ReadViewStatus::Unavailable) return RWGPU_FAILED;
 +#endif
-     }
++    }
 +#if REVERSE_WINDOWS_GPU_WRITE_VIEW
 +    if (from_ram) {
 +      const auto view = memory_.write_from(destination, bytes,
@@ -780,7 +790,7 @@ index 3a4c5afad681e37ec47c763cb95a17613f0eb921..f3a8c7fe4ad8fb1a69244441ffdc0095
      transfer_.resize(bytes);
      if (from_ram) {
        dma_read(source, transfer_.data(), bytes);
-@@ -1041,6 +1077,25 @@ class GuestGpuC08 {
+@@ -1041,6 +1097,25 @@ class GuestGpuC08 {
      }
      if (bytes != job.bytes) return RWGPU_INVALID;
      if (upload) {
@@ -806,7 +816,7 @@ index 3a4c5afad681e37ec47c763cb95a17613f0eb921..f3a8c7fe4ad8fb1a69244441ffdc0095
        transfer_.resize(bytes);
        std::size_t at = 0;
        for (unsigned i = 0; i < job.ranges; ++i) {
-@@ -1054,6 +1109,15 @@ class GuestGpuC08 {
+@@ -1054,6 +1129,15 @@ class GuestGpuC08 {
      }
      const auto* resident = memory_.resident_read(job.vram, bytes);
      const auto* source = resident;
@@ -822,7 +832,7 @@ index 3a4c5afad681e37ec47c763cb95a17613f0eb921..f3a8c7fe4ad8fb1a69244441ffdc0095
      if (!source) {
        transfer_.resize(bytes);
        const auto result = memory_.read(job.vram, transfer_.data(), bytes);
-@@ -1074,6 +1138,7 @@ class GuestGpuC08 {
+@@ -1074,6 +1158,7 @@ class GuestGpuC08 {
      }
      paging_download_bytes_ += bytes;
      if (resident) resident_download_bytes_ += bytes;
@@ -1136,7 +1146,7 @@ index 2d442befbf646f42e278730bbba2f5f2ad63d96c..63dfc5978f1d2ba4eab329c0b3041a7c
  #endif
    }
 diff --git a/src/qssd_disk.hpp b/src/qssd_disk.hpp
-index 231cffe06a9bcaa1eecaf80a505116eb58802d27..cd1f781e102be1e5bc770756e960f6d0e8ac3545 100644
+index 231cffe06a9bcaa1eecaf80a505116eb58802d27..436bc26706153dbb4d00e7dc47b5b0f4809d287a 100644
 --- a/src/qssd_disk.hpp
 +++ b/src/qssd_disk.hpp
 @@ -38,6 +38,9 @@
@@ -1144,7 +1154,7 @@ index 231cffe06a9bcaa1eecaf80a505116eb58802d27..cd1f781e102be1e5bc770756e960f6d0
  #define REVERSE_WINDOWS_QSSD_REPEAT_HASH 0
  #endif
 +#ifndef REVERSE_WINDOWS_QSSD_DIGEST8
-+#define REVERSE_WINDOWS_QSSD_DIGEST8 0
++#define REVERSE_WINDOWS_QSSD_DIGEST8 1
 +#endif
  
  namespace reverse_windows {
@@ -1557,10 +1567,10 @@ index 0000000000000000000000000000000000000000..acc3d5a655992452df57052ba0e6f051
 +}
 diff --git a/tests/vram_transport_contract_test.cpp b/tests/vram_transport_contract_test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..9ee4d64313935bd766f1906115d32e87f0d8a509
+index 0000000000000000000000000000000000000000..75a5e84855d0fb591feed8e5c68d864b625ab625
 --- /dev/null
 +++ b/tests/vram_transport_contract_test.cpp
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,463 @@
 +#include "c08_guest_gpu.hpp"
 +#include <algorithm>
 +#include <array>
@@ -1568,7 +1578,9 @@ index 0000000000000000000000000000000000000000..9ee4d64313935bd766f1906115d32e87
 +#include <filesystem>
 +#include <fstream>
 +#include <iostream>
++#include <sstream>
 +#include <stdexcept>
++#include <string>
 +#include <sys/mman.h>
 +#include <unistd.h>
 +#include <vector>
@@ -1912,6 +1924,62 @@ index 0000000000000000000000000000000000000000..9ee4d64313935bd766f1906115d32e87
 +    return gpu.read32(RWGPU_BAR_DEFAULT + RWGPU_REG_STATUS);
 +  }
 +};
++std::uint64_t device_counter(const Device& d, const char* key) {
++  std::ostringstream out;
++  d.gpu.write_json(out);
++  const auto text = out.str(), token = std::string("\"") + key + "\":";
++  const auto at = text.find(token);
++  require(at != std::string::npos, "GPU route counter missing from diagnostics");
++  return std::stoull(text.substr(at + token.size()));
++}
++void public_view_routing_contract() {
++  Device d;
++  constexpr std::uint64_t source = 0x600003, target = 0x800007, address = 0x1000017;
++  std::vector<std::uint8_t> input(8193);
++  pattern(input.data(), input.size(), 0x2198df);
++  d.pc.cpu.memory.write_block(source, input.data(), input.size());
++  const auto download = [&](std::uint64_t from, std::size_t bytes) {
++    std::vector<std::uint8_t> output(bytes + 32, 0x5a);
++    d.pc.cpu.memory.write_block(target - 16, output.data(), output.size());
++    require(d.command(RWGPU_DOWNLOAD, from, target, bytes) == RWGPU_OK, "routing download failed");
++    d.pc.cpu.memory.read_block(target - 16, output.data(), output.size());
++    require(std::equal(input.begin(), input.begin() + bytes, output.begin() + 16), "routing download payload");
++    require(std::all_of(output.begin(), output.begin() + 16, [](auto b) { return b == 0x5a; }) &&
++            std::all_of(output.end() - 16, output.end(), [](auto b) { return b == 0x5a; }), "routing guards");
++  };
++  require(device_counter(d, "vram_write_view_bytes") == 0 &&
++          device_counter(d, "vram_read_view_bytes") == 0, "fresh device has route bytes");
++  require(d.command(RWGPU_UPLOAD, source, address, input.size()) == RWGPU_OK, "routing upload failed");
++  const auto write_bytes = REVERSE_WINDOWS_GPU_WRITE_VIEW ? input.size() : 0;
++  require(device_counter(d, "vram_write_view_bytes") == write_bytes,
++          "public upload did not use the configured write view route");
++  d.gpu.set_vram_cache_enabled(false);
++  d.gpu.set_vram_cache_enabled(true);
++  download(address, input.size());
++  const auto read_bytes = REVERSE_WINDOWS_GPU_READ_VIEW ? input.size() : 0;
++  require(device_counter(d, "vram_read_view_bytes") == read_bytes,
++          "cold public download did not use the configured read view route");
++  const auto resident_before = d.gpu.resident_download_bytes();
++  download(address, input.size());
++  require(device_counter(d, "vram_read_view_bytes") == read_bytes &&
++          d.gpu.resident_download_bytes() == resident_before + input.size(),
++          "resident download was incorrectly counted as a cache fill view");
++
++  // Neither new path may claim bytes when its cache window is unavailable.
++  d.gpu.set_vram_cache_enabled(false);
++  require(d.command(RWGPU_UPLOAD, source, address, input.size()) == RWGPU_OK, "cache-disabled upload");
++  download(address, input.size());
++  require(device_counter(d, "vram_write_view_bytes") == write_bytes &&
++          device_counter(d, "vram_read_view_bytes") == read_bytes, "disabled cache claimed view bytes");
++  d.gpu.set_vram_cache_enabled(true);
++  constexpr auto wraps = std::uint64_t(GpuVram::kResidentBytes - 7);
++  require(d.command(RWGPU_UPLOAD, source, wraps, 64) == RWGPU_OK, "ring-wrap upload");
++  d.gpu.set_vram_cache_enabled(false);
++  d.gpu.set_vram_cache_enabled(true);
++  download(wraps, 64);
++  require(device_counter(d, "vram_write_view_bytes") == write_bytes &&
++          device_counter(d, "vram_read_view_bytes") == read_bytes, "ring-wrap fallback claimed view bytes");
++}
 +void public_transfer_contract() {
 +  Device d;
 +  constexpr std::uint64_t source = 0x200003, target = 0x400007, address = 0x1000017;
@@ -1957,7 +2025,7 @@ index 0000000000000000000000000000000000000000..9ee4d64313935bd766f1906115d32e87
 +int main() {
 +  try {
 +    bounded_and_durable(); cache_intervals_and_alias(); borrowed_target_alias(); public_transfer_contract();
-+    write_view_contract(); scalar_journal_oracle();
++    public_view_routing_contract(); write_view_contract(); scalar_journal_oracle();
 +#if REVERSE_WINDOWS_GPU_READ_VIEW
 +    read_view_contract();
 +#endif
