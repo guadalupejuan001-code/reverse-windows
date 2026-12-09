@@ -1,0 +1,56 @@
+name: Bus caudal on real ARM64
+# Mide cuántos bytes por segundo lleva cada transporte de carga en ARM64 real:
+# la copia del anfitrión, el bus de 256 bits, el de 512 con operandos de 64
+# bytes en todo el recorrido, y la ruta con base XOR de la QRAM por semilla.
+# Tres compilaciones (256, 512, 512 masivo) con g++ y con clang, alternadas.
+on:
+  push:
+    branches: [ci/bus-caudal]
+    paths: ['bus-caudal/**', '.github/workflows/bus-caudal.yml']
+permissions:
+  contents: read
+jobs:
+  caudal:
+    name: Caudal ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the three bus configurations with both compilers
+        shell: bash
+        run: |
+          uname -m; lscpu | grep -E 'Model name|Vendor ID|^CPU\(s\)|L1d|L2|L3' || true
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang > /dev/null
+          g++ --version | head -1; clang++ --version | head -1
+          mkdir -p out
+          for compiler in g++ clang++; do
+            for variant in "256 0" "512 0" "512 1"; do
+              set -- $variant
+              $compiler -std=c++17 -O2 -pthread -Wall -Wextra -DMUNDO_X_RAM_BUS_BITS=$1 -DMUNDO_X_RAM_BUS512_BULK=$2 \
+                -I bus-caudal bus-caudal/bus_caudal_bench.cpp -o "out/${compiler}_$1_$2"
+            done
+          done
+      - name: Measure, alternating the configurations
+        shell: bash
+        run: |
+          for round in 1 2 3; do
+            for compiler in clang++ g++; do
+              for variant in 256_0 512_0 512_1; do
+                echo "== round=$round compiler=$compiler variant=$variant"
+                "out/${compiler}_$variant" | grep -E 'BUS_CAUDAL( |_LANES|_PASS)'
+              done
+            done
+          done | tee caudal.txt
+          echo "== quick plan, as the device diagnostic runs it"
+          out/clang++_512_1 --quick
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bus-caudal-${{ matrix.runner }}
+          path: caudal.txt
+          retention-days: 30
