@@ -1,0 +1,48 @@
+name: VRAM Windows display validation
+on:
+  push:
+    branches: [perf/alpha-v1-vram-20261209]
+    paths: ['.github/workflows/vram-wdk.yml', 'integration/vram-wdk/**']
+permissions:
+  contents: read
+jobs:
+  windows-display:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      GIT_CONFIG_COUNT: '2'
+      GIT_CONFIG_KEY_0: core.filemode
+      GIT_CONFIG_VALUE_0: 'false'
+      GIT_CONFIG_KEY_1: core.autocrlf
+      GIT_CONFIG_VALUE_1: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore exact source tree
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          python integration/vram-v3/restore.py --output "$env:RUNNER_TEMP\chain"
+          if ($LASTEXITCODE -ne 0) { throw 'Exact source restoration failed' }
+      - name: Compile, compare and sign both display paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio x64 toolchain unavailable' }
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $prime = "$env:RUNNER_TEMP\chain\candidate\Prime"
+          & "$prime\guest\windows\validate-display.ps1" -OutDir "$env:RUNNER_TEMP\display-validation"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vram-v3-windows-display
+          path: |
+            ${{ runner.temp }}/display-validation/display-package/
+            ${{ runner.temp }}/display-validation/display-variants/
+            ${{ runner.temp }}/display-validation/*validation.json
+          if-no-files-found: warn
+          retention-days: 30
+
