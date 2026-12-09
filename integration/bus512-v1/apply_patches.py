@@ -76,9 +76,10 @@ def commit_tree(repo, target, tree, extra_env=None):
 
 
 def preflight_patch(repo, spec, patch):
-    # Check the real checkout without modifying it, then calculate the target
-    # using an isolated index AND object directory (not the user's object DB).
-    git(repo, "apply", "--check", "--index", "--binary", str(patch))
+    # Validate working files and calculate the exact target using an isolated
+    # index AND object directory (not the user's index or object DB). Archive
+    # extraction and mode restoration can leave stale index stat data even
+    # when every file is byte-identical; refresh only our disposable index.
     common = (repo / git(repo, "rev-parse", "--git-common-dir")).resolve()
     with tempfile.TemporaryDirectory(prefix="prime-patch-preflight-") as directory:
         temp = Path(directory)
@@ -87,6 +88,8 @@ def preflight_patch(repo, spec, patch):
                "GIT_OBJECT_DIRECTORY": str(temp / "objects"),
                "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common / "objects")}
         git(repo, "read-tree", spec["base"]["commit"], env=env)
+        git(repo, "update-index", "--refresh", env=env)
+        git(repo, "apply", "--check", "--index", "--binary", str(patch), env=env)
         git(repo, "apply", "--cached", "--binary", str(patch), env=env)
         tree = git(repo, "write-tree", env=env)
         commit_tree(repo, spec["target"], tree, env)
