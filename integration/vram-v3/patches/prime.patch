@@ -1,0 +1,1968 @@
+diff --git a/android/app/build.gradle b/android/app/build.gradle
+index 86afde6b0ffef2da9338189b26fad6346e7d044c..d9764c7340df3a696286f93a3fc8a4470da08324 100644
+--- a/android/app/build.gradle
++++ b/android/app/build.gradle
+@@ -54,14 +54,17 @@ def throughputSwitches = [
+     etherDenseWriteReuse: ['REVERSE_WINDOWS_ETHER_DENSE_WRITE_REUSE', 'MUNDO_X_ETHER_DENSE_WRITE_REUSE'],
+     qssdReadExtents: ['REVERSE_WINDOWS_QSSD_READ_EXTENTS', 'REVERSE_WINDOWS_QSSD_READ_EXTENTS'],
+     qssdRepeatHash: ['REVERSE_WINDOWS_QSSD_REPEAT_HASH', 'REVERSE_WINDOWS_QSSD_REPEAT_HASH'],
++    qssdDigest8: ['REVERSE_WINDOWS_QSSD_DIGEST8', 'REVERSE_WINDOWS_QSSD_DIGEST8'],
+     nvmePrpScratch: ['REVERSE_WINDOWS_NVME_PRP_SCRATCH', 'REVERSE_WINDOWS_NVME_PRP_SCRATCH'],
+     gpuContiguousCopy: ['REVERSE_WINDOWS_GPU_CONTIGUOUS_COPY', 'REVERSE_WINDOWS_GPU_CONTIGUOUS_COPY'],
+     gpuResidentPresent: ['REVERSE_WINDOWS_GPU_RESIDENT_PRESENT', 'REVERSE_WINDOWS_GPU_RESIDENT_PRESENT'],
++    gpuReadView: ['REVERSE_WINDOWS_GPU_READ_VIEW', 'REVERSE_WINDOWS_GPU_READ_VIEW'],
++    gpuWriteView: ['REVERSE_WINDOWS_GPU_WRITE_VIEW', 'REVERSE_WINDOWS_GPU_WRITE_VIEW'],
+ ]
+ def nativeThroughputDefinitions = [:]
+ def nativeThroughputCmakeFlags = [:]
+ throughputSwitches.each { property, names ->
+-    def enabledByDefault = !(property in ['qssdRepeatHash', 'gpuContiguousCopy'])
++    def enabledByDefault = !(property in ['qssdRepeatHash', 'qssdDigest8', 'gpuContiguousCopy'])
+     def value = providers.gradleProperty(property).getOrElse(enabledByDefault ? 'true' : 'false')
+     if (!(value in ['true', 'false'])) {
+         throw new GradleException(property + ' must be true or false')
+diff --git a/cmake/Throughput.cmake b/cmake/Throughput.cmake
+index 002c62e3045639d8707e6124f67c5cfd2884d1fd..cf3a6ecab4530cb6a5fa67aac3a8fabc3912b477 100644
+--- a/cmake/Throughput.cmake
++++ b/cmake/Throughput.cmake
+@@ -9,17 +9,26 @@ option(REVERSE_WINDOWS_QSSD_READ_EXTENTS
+        "Resolve immutable QSSD read extents once per request" ON)
+ option(REVERSE_WINDOWS_QSSD_REPEAT_HASH
+        "Experiment with verified repeated-page hash and encoding reuse" OFF)
++option(REVERSE_WINDOWS_QSSD_DIGEST8
++       "Process eight independent QSSD integrity streams with exact tails" OFF)
+ option(REVERSE_WINDOWS_NVME_PRP_SCRATCH
+        "Avoid clearing unused PRP scratch in commands without a PRP list" ON)
+ option(REVERSE_WINDOWS_GPU_CONTIGUOUS_COPY
+        "Experiment with contiguous resident VRAM cache copies" OFF)
+ option(REVERSE_WINDOWS_GPU_RESIDENT_PRESENT
+        "Present resident VRAM without an intermediate surface copy" ON)
++option(REVERSE_WINDOWS_GPU_READ_VIEW
++       "Fill a bounded VRAM cache view directly before synchronous DMA" ON)
++option(REVERSE_WINDOWS_GPU_WRITE_VIEW
++       "Snapshot guest uploads directly into a bounded VRAM cache view" ON)
+ add_compile_definitions(
+   MUNDO_X_ETHER_BULK_RULE_READ=$<BOOL:${REVERSE_WINDOWS_ETHER_BULK_RULE_READ}>
+   MUNDO_X_ETHER_DENSE_WRITE_REUSE=$<BOOL:${REVERSE_WINDOWS_ETHER_DENSE_WRITE_REUSE}>
+   REVERSE_WINDOWS_QSSD_READ_EXTENTS=$<BOOL:${REVERSE_WINDOWS_QSSD_READ_EXTENTS}>
+   REVERSE_WINDOWS_QSSD_REPEAT_HASH=$<BOOL:${REVERSE_WINDOWS_QSSD_REPEAT_HASH}>
++  REVERSE_WINDOWS_QSSD_DIGEST8=$<BOOL:${REVERSE_WINDOWS_QSSD_DIGEST8}>
+   REVERSE_WINDOWS_NVME_PRP_SCRATCH=$<BOOL:${REVERSE_WINDOWS_NVME_PRP_SCRATCH}>
+   REVERSE_WINDOWS_GPU_CONTIGUOUS_COPY=$<BOOL:${REVERSE_WINDOWS_GPU_CONTIGUOUS_COPY}>
+-  REVERSE_WINDOWS_GPU_RESIDENT_PRESENT=$<BOOL:${REVERSE_WINDOWS_GPU_RESIDENT_PRESENT}>)
++  REVERSE_WINDOWS_GPU_RESIDENT_PRESENT=$<BOOL:${REVERSE_WINDOWS_GPU_RESIDENT_PRESENT}>
++  REVERSE_WINDOWS_GPU_READ_VIEW=$<BOOL:${REVERSE_WINDOWS_GPU_READ_VIEW}>
++  REVERSE_WINDOWS_GPU_WRITE_VIEW=$<BOOL:${REVERSE_WINDOWS_GPU_WRITE_VIEW}>)
+diff --git a/cmake/ThroughputTests.cmake b/cmake/ThroughputTests.cmake
+index 3ec4efb85410a444f0c243111aa13bbb3f1d9b5f..0269a2a8b072cfcbdde50ce5445fc770f389b0ce 100644
+--- a/cmake/ThroughputTests.cmake
++++ b/cmake/ThroughputTests.cmake
+@@ -6,7 +6,7 @@ target_link_libraries(reverse_windows_ether_throughput_test PRIVATE reverse_wind
+ add_test(NAME reverse_windows_ether_throughput COMMAND reverse_windows_ether_throughput_test)
+ set_tests_properties(reverse_windows_ether_throughput PROPERTIES TIMEOUT 180)
+ 
+-foreach(contract IN ITEMS storage_throughput_contract prime_gpu_dma_present)
++foreach(contract IN ITEMS storage_throughput_contract prime_gpu_dma_present vram_transport_contract)
+   add_executable(reverse_windows_${contract}_test "tests/${contract}_test.cpp")
+   target_link_libraries(reverse_windows_${contract}_test PRIVATE reverse_windows_component_headers)
+   add_test(NAME reverse_windows_${contract} COMMAND reverse_windows_${contract}_test)
+@@ -19,3 +19,7 @@ target_link_libraries(reverse_windows_storage_throughput_bench PRIVATE reverse_w
+ add_executable(reverse_windows_gpu_pipeline_throughput_benchmark EXCLUDE_FROM_ALL
+   tests/gpu_pipeline_throughput_benchmark.cpp)
+ target_link_libraries(reverse_windows_gpu_pipeline_throughput_benchmark PRIVATE reverse_windows_component_headers)
++
++add_executable(reverse_windows_vram_transport_benchmark EXCLUDE_FROM_ALL
++  tests/vram_transport_benchmark.cpp)
++target_link_libraries(reverse_windows_vram_transport_benchmark PRIVATE reverse_windows_component_headers)
+diff --git a/guest/windows/PRESENT-RAM.md b/guest/windows/PRESENT-RAM.md
+index 0f81bfc5a090810a05c6c846ec010cfa96aee60f..04aab95ba6d85ceb04be8436ccc9f53e2920f67f 100644
+--- a/guest/windows/PRESENT-RAM.md
++++ b/guest/windows/PRESENT-RAM.md
+@@ -15,6 +15,22 @@ usarla como configuración habitual. Las pruebas C++ del anfitrión verifican
+ el protocolo y el núcleo portable que agrupa los rectángulos; no sustituyen
+ la compilación, instalación, firma y ejecución del controlador en Windows.
+ 
++Para ejecutar la validación de compilación desde una consola de desarrollador
++Visual Studio x64:
++
++```powershell
++.\validate-display.ps1 -OutDir .\out-display-validation
++```
++
++Este comando compila y enlaza las variantes `PRIME_DISPLAY_DMA_PRESENT=0` y `1`
++con la misma función de compilación. Comprueba el formato PE x64/native y que
++solo la variante DMA importe las funciones de MDL y memoria contigua. También
++construye el paquete Display DMA con firma de prueba, comprueba sus hashes y
++registra `display_dma_present=true` en su manifiesto firmado. Los informes
++`display-build-validation.json` y `display-ci-validation.json` distinguen esa
++evidencia de una ejecución del controlador: `guest_runtime_validated` sigue
++siendo `false`. La validación no instala controladores en el equipo anfitrión.
++
+ ## Movimiento de datos
+ 
+ El miniport compone los movimientos y rectángulos sucios en su superficie
+@@ -27,9 +43,11 @@ de la superficie final, manteniendo el resultado exacto y la metadata acotada.
+ El descriptor contiene el modo, el tamaño y desplazamiento inicial de la
+ superficie, una lista de direcciones de páginas físicas del invitado y los
+ rectángulos. La superficie puede ocupar páginas físicas no contiguas. Un MDL
+-construido para esa memoria no paginada proporciona sus PFN. Solo el pequeño
+-buffer de metadata, de 64 KiB y reutilizado durante toda la vida del adaptador,
+-se reserva físicamente contiguo.
++construido para esa memoria no paginada proporciona sus PFN. Solo el buffer de
++metadata se reserva físicamente contiguo. Su tamaño se calcula a partir de los
++PFN de la superficie y la capacidad de 256 rectángulos, con un límite de 64 KiB,
++y se reutiliza durante la vida del adaptador. La validación del modo y del
++tamaño de la superficie precede a la creación de los MDL.
+ 
+ Las direcciones del protocolo son **direcciones físicas del invitado de C08**.
+ No son direcciones virtuales de Windows, direcciones del anfitrión ni un mapeo
+@@ -55,7 +73,9 @@ retiene punteros del invitado para un frame posterior.
+ 
+ El driver comprueba la capacidad nueva y el estado de bus master. Si el
+ anfitrión es anterior, la reserva falla o un comando nuevo falla, mantiene o
+-recupera la presentación por BAR. Las rutas de pantalla del sistema y
++recupera la presentación por BAR. Tras recuperar correctamente la propiedad en
++una transición a D0, vuelve a intentar inicializar DMA si no disponía de sus
++asignaciones; no repite la reserva por cada frame. Las rutas de pantalla del sistema y
+ transferencia POST conservan el comportamiento anterior. La capacidad de
+ presentación no anuncia aceleración Direct3D ni cambia la topología PCIe.
+ 
+diff --git a/guest/windows/README-GPU.md b/guest/windows/README-GPU.md
+index f9628195b0f87056d0b0d9045a049df7d2ed5190..b3e37048407cdd73ad3ce0661b6cf05228b33ba8 100644
+--- a/guest/windows/README-GPU.md
++++ b/guest/windows/README-GPU.md
+@@ -20,6 +20,14 @@ En un Developer PowerShell x64 de Visual Studio, con Windows SDK, NuGet y permis
+ 
+ `-TestSignWddm` sigue aceptado por los flujos anteriores y firma ahora los tres perfiles. Sin una de esas opciones se generan paquetes sin firma de prueba; el instalador los rechaza.
+ 
++La ruta opcional de Display por páginas físicas se construye con
++`-DisplayDmaPresent`. Para compilar las variantes BAR y DMA, verificar sus
++importaciones y producir el paquete Display DMA con firma de prueba, ejecutar
++`.\validate-display.ps1 -OutDir .\out-display-validation`. El manifiesto del
++paquete identifica `display_dma_present`; la compilación de ambas variantes
++no acredita que el dispositivo del invitado haya usado DMA. Las condiciones de
++ejecución y los contadores que lo confirman están en `PRESENT-RAM.md`.
++
+ La compilación usa el WDK fijado en `build.ps1`. Firma los binarios antes de generar cada catálogo de controlador, firma el catálogo y comprueba los miembros con SignTool. Cada directorio contiene el certificado público de esa compilación, un manifiesto SHA-256 y un segundo catálogo SHA-256 firmado que incluye el paquete completo y sus herramientas. No se exporta la clave privada. La salida de CI identifica la huella del certificado y los hashes de los catálogos.
+ 
+ ## Instalar un perfil
+diff --git a/guest/windows/Verify-PrimeGpu.ps1 b/guest/windows/Verify-PrimeGpu.ps1
+index 84ba4ce43ae2e595eacb57e8fe2ecc464ad1ddb3..68781b1a7db3764ed80b7c003414a9fb88a83f32 100644
+--- a/guest/windows/Verify-PrimeGpu.ps1
++++ b/guest/windows/Verify-PrimeGpu.ps1
+@@ -65,6 +65,10 @@ foreach ($member in $manifest.files) {
+     }
+     $installedFiles += [ordered]@{ name = $member.name; sha256 = $actualHash; matches_package = ($actualHash -eq $member.sha256) }
+ }
++$displayDmaRequested = $null
++if ($Profile -eq 'Display' -and $manifest.PSObject.Properties['display_dma_present']) {
++    $displayDmaRequested = [bool]$manifest.display_dma_present
++}
+ $report = [ordered]@{
+     schema = 'reverse-prime-gpu-verification-v1'
+     phase = 'device-inspection'
+@@ -82,6 +86,8 @@ $report = [ordered]@{
+     direct3d_test = 'not_run'
+     transport_test = 'not_run'
+     display_presentation = 'not_measured'
++    display_dma_requested_by_build = $displayDmaRequested
++    display_dma_runtime_verified = $false
+ }
+ # Publish readable device state before any failing assertion or rendering test.
+ $report | ConvertTo-Json -Depth 5 | Write-Output
+diff --git a/guest/windows/build.ps1 b/guest/windows/build.ps1
+index eb5e5798e470dd2dd5df3e0fd3a151e5485e33a0..4c20cea2dfea01e534de12c625c12f33cdef98f9 100644
+--- a/guest/windows/build.ps1
++++ b/guest/windows/build.ps1
+@@ -2,7 +2,8 @@ param(
+     [string]$OutDir = "$PSScriptRoot\out",
+     [switch]$TestSignWddm,
+     [switch]$TestSignDrivers,
+-    [switch]$DisplayDmaPresent
++    [switch]$DisplayDmaPresent,
++    [switch]$ValidateDisplayVariants
+ )
+ 
+ $ErrorActionPreference = "Stop"
+@@ -16,7 +17,7 @@ $include = Join-Path $PSScriptRoot '..\..\src'
+ $out = (New-Item -ItemType Directory -Path $OutDir -Force).FullName
+ $testSign = $TestSignWddm -or $TestSignDrivers
+ 
+-foreach ($name in @('Install-PrimeGpu.ps1', 'Verify-PrimeGpu.ps1')) {
++foreach ($name in @('Install-PrimeGpu.ps1', 'Verify-PrimeGpu.ps1', 'validate-display.ps1')) {
+     $tokens = $null
+     $parseErrors = $null
+     [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $name),
+@@ -95,17 +96,83 @@ Invoke-Checked $linker @('/nologo','/driver','/subsystem:native','/machine:x64',
+     'ntoskrnl.lib','hal.lib','displib.lib','BufferOverflowFastFailK.lib')
+ 
+ $display = Join-Path $PSScriptRoot 'prime_display_kmd.c'
+-$displayObj = Join-Path $out 'prime_display_kmd.obj'
+ $displaySys = Join-Path $out 'ReversePrimeDisplay.sys'
+-$displayDmaDefine = if ($DisplayDmaPresent) { '/DPRIME_DISPLAY_DMA_PRESENT=1' } else { '/DPRIME_DISPLAY_DMA_PRESENT=0' }
+-Invoke-Checked $compiler @('/nologo','/c','/TC','/std:c17','/W4','/O2','/GS','/kernel',
+-    '/D_AMD64_', '/DAMD64', '/D_WIN64', '/DNTDDI_VERSION=0x0A000000', '/D_WIN32_WINNT=0x0A00',
+-    '/DDXGKDDI_INTERFACE_VERSION=DXGKDDI_INTERFACE_VERSION_WDDM1_3', $displayDmaDefine,
+-    "/I$($header.Directory.FullName)", "/I$shared", "/I$include", "/Fo$displayObj", $display)
+-Invoke-Checked $linker @('/nologo','/driver','/subsystem:native','/machine:x64','/entry:GsDriverEntry',
+-    '/nodefaultlib','/incremental:no','/dynamicbase','/nxcompat','/integritycheck',
+-    "/out:$displaySys", "/libpath:$($lib.Directory.FullName)", $displayObj,
+-    'ntoskrnl.lib','hal.lib','displib.lib','BufferOverflowFastFailK.lib')
++function Build-DisplayDriver([bool]$UseDma, [string]$Directory) {
++    $destination = (New-Item -ItemType Directory -Path $Directory -Force).FullName
++    $obj = Join-Path $destination 'prime_display_kmd.obj'
++    $sys = Join-Path $destination 'ReversePrimeDisplay.sys'
++    $define = if ($UseDma) { '/DPRIME_DISPLAY_DMA_PRESENT=1' } else { '/DPRIME_DISPLAY_DMA_PRESENT=0' }
++    # Treat incompatible DDI/argument pointer signatures as errors in either
++    # variant. Both variants use exactly this compile/link invocation.
++    Invoke-Checked $compiler @('/nologo','/c','/TC','/std:c17','/W4','/O2','/GS','/kernel',
++        '/we4028','/we4047','/we4133',
++        '/D_AMD64_', '/DAMD64', '/D_WIN64', '/DNTDDI_VERSION=0x0A000000', '/D_WIN32_WINNT=0x0A00',
++        '/DDXGKDDI_INTERFACE_VERSION=DXGKDDI_INTERFACE_VERSION_WDDM1_3', $define,
++        "/I$($header.Directory.FullName)", "/I$shared", "/I$include", "/Fo$obj", $display)
++    Invoke-Checked $linker @('/nologo','/driver','/subsystem:native','/machine:x64','/entry:GsDriverEntry',
++        '/nodefaultlib','/incremental:no','/dynamicbase','/nxcompat','/integritycheck',
++        "/out:$sys", "/libpath:$($lib.Directory.FullName)", $obj,
++        'ntoskrnl.lib','hal.lib','displib.lib','BufferOverflowFastFailK.lib')
++}
++Build-DisplayDriver ([bool]$DisplayDmaPresent) $out
++
++if ($ValidateDisplayVariants) {
++    $dumpbin = (Get-Command dumpbin.exe -ErrorAction Stop).Source
++    $variants = @()
++    foreach ($dma in @($false, $true)) {
++        $name = if ($dma) { 'dma' } else { 'bar' }
++        $directory = Join-Path (Join-Path $out 'display-variants') $name
++        Build-DisplayDriver $dma $directory
++        $sys = Join-Path $directory 'ReversePrimeDisplay.sys'
++        $pe = [IO.File]::ReadAllBytes($sys)
++        if ($pe.Length -lt 64 -or [BitConverter]::ToUInt16($pe, 0) -ne 0x5A4D) { throw 'Display driver is not PE' }
++        $offset = [BitConverter]::ToUInt32($pe, 0x3C)
++        if ([uint64]$offset + 94 -gt $pe.Length -or [BitConverter]::ToUInt32($pe, $offset) -ne 0x00004550 -or
++            [BitConverter]::ToUInt16($pe, $offset + 4) -ne 0x8664 -or
++            [BitConverter]::ToUInt16($pe, $offset + 24) -ne 0x020B -or
++            [BitConverter]::ToUInt16($pe, $offset + 92) -ne 1) {
++            throw "Display variant $name is not an x64 native PE32+ driver"
++        }
++        $imports = (& $dumpbin '/nologo' '/imports' $sys) -join "`n"
++        if ($LASTEXITCODE -ne 0) { throw "dumpbin imports failed for $name" }
++        $imports | Set-Content -LiteralPath (Join-Path $directory 'imports.txt') -Encoding UTF8
++        $dmaImports = @('IoAllocateMdl', 'MmBuildMdlForNonPagedPool',
++            'MmAllocateContiguousMemorySpecifyCache', 'MmFreeContiguousMemory')
++        foreach ($symbol in $dmaImports) {
++            if (($imports -match "\b$symbol\b") -ne $dma) {
++                throw "Display variant $name has unexpected presence of DMA import $symbol"
++            }
++        }
++        $variants += [ordered]@{
++            variant = $name
++            prime_display_dma_present = [int]$dma
++            path = "display-variants/$name/ReversePrimeDisplay.sys"
++            sha256 = (Get-FileHash -LiteralPath $sys -Algorithm SHA256).Hash
++            machine = 'x64'
++            subsystem = 'native'
++            dma_imports_present = $dma
++            compiled = $true
++            linked = $true
++            guest_runtime_validated = $false
++        }
++    }
++    $sourceFiles = @('prime_display_kmd.c', 'prime_display_modes.h', 'prime_display_blit.h',
++        'prime_display_dma.h', 'gpu_pci_registers.h', '../../src/c08_gpu_protocol.h', '../../src/c08_present_dma.h')
++    $sourceHashes = @($sourceFiles | ForEach-Object {
++        [ordered]@{ path = $_; sha256 = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $_) -Algorithm SHA256).Hash }
++    })
++    [ordered]@{
++        schema = 'reverse-prime-display-build-validation-v1'
++        wdk_version = $version
++        sdk_version = $env:WindowsSDKVersion.TrimEnd('\')
++        compiler_version = (Get-Item $compiler).VersionInfo.FileVersion
++        selected_dma_present = [bool]$DisplayDmaPresent
++        source_files = $sourceHashes
++        variants = $variants
++        guest_runtime_validated = $false
++    } | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $out 'display-build-validation.json') -Encoding UTF8
++    Write-Output 'PRIME_DISPLAY_VARIANTS_COMPILE_PASS dma0=1 dma1=1 x64=1 import_check=1 guest_runtime=0'
++}
+ 
+ $umd = Join-Path $PSScriptRoot 'prime_render_umd.cpp'
+ $umdDll = Join-Path $out 'ReversePrimeRenderUmd.dll'
+@@ -129,7 +196,7 @@ $plans = @(
+     @{ Profile = 'Transport'; Folder = 'wdm-package'; Catalog = 'ReversePrimeGpu.cat';
+        Inf = 'ReversePrimeGpu.inf'; Binaries = @($driver) }
+ )
+-$helpers = @('Install-PrimeGpu.ps1', 'Verify-PrimeGpu.ps1', 'README-GPU.md')
++$helpers = @('Install-PrimeGpu.ps1', 'Verify-PrimeGpu.ps1', 'README-GPU.md', 'PRESENT-RAM.md')
+ function Copy-GuestTools([string]$Folder) {
+     foreach ($name in $helpers) { Copy-Item (Join-Path $PSScriptRoot $name) $Folder -Force }
+     foreach ($name in @('prime_gpu_scene.exe', 'prime_wddm_probe.exe')) {
+@@ -209,6 +276,7 @@ try {
+             test_signed = $true
+             source_commit = $sourceCommit
+             wdk_version = $version
++            display_dma_present = [bool]($plan.Profile -eq 'Display' -and $DisplayDmaPresent)
+             certificate_thumbprint = $thumb
+             certificate_sha256 = (Get-FileHash -LiteralPath $certPath -Algorithm SHA256).Hash
+             files = $fileHashes
+diff --git a/guest/windows/prime_display_kmd.c b/guest/windows/prime_display_kmd.c
+index 2c332c847ac2daae05fcfde2071404792e5c6599..ed03d2d8124540b519eb70d2b222ef55d90a5321 100644
+--- a/guest/windows/prime_display_kmd.c
++++ b/guest/windows/prime_display_kmd.c
+@@ -55,8 +55,14 @@ static VOID prime_display_dma_release(PrimeDisplayAdapter* gpu) {
+     gpu->present_physical = 0;
+ }
+ static VOID prime_display_dma_initialize(PrimeDisplayAdapter* gpu) {
+-    if (!(rwgpu_read(gpu->bar, RWGPU_REG_CAPS) & RWGPU_CAP_PRESENT_RAM) ||
++    if (gpu->present_dma || !gpu->owned || !gpu->bar || !gpu->shadow.pixels ||
++        PAGE_SIZE != RWGPU_PAGE_BYTES || !prime_display_surface_valid(&gpu->shadow) ||
++        gpu->shadow.bytes > RWGPU_SCANOUT_BAR_BYTES ||
++        !(rwgpu_read(gpu->bar, RWGPU_REG_CAPS) & RWGPU_CAP_PRESENT_RAM) ||
+         !rwgpu_read(gpu->bar, RWGPU_REG_BUS_MASTER)) return;
++    const ULONG pages = (ULONG)ADDRESS_AND_SIZE_TO_SPAN_PAGES(gpu->shadow.pixels, gpu->shadow.bytes);
++    const ULONG descriptor_bytes = rwgpu_present_ram_descriptor_bytes(pages, RWGPU_PRESENT_RAM_MAX_RECTS);
++    if (!descriptor_bytes || descriptor_bytes > RWGPU_PRESENT_RAM_DESCRIPTOR_BYTES) return;
+     /* This virtual C08 command accepts guest physical page numbers, not DMA
+      * addresses from an arbitrary PCI/IOMMU adapter. Nonpaged MDLs describe
+      * stable driver-owned shadow/descriptor storage; the shadow is scattered. */
+@@ -65,11 +71,11 @@ static VOID prime_display_dma_initialize(PrimeDisplayAdapter* gpu) {
+     MmBuildMdlForNonPagedPool(gpu->shadow_mdl);
+     PHYSICAL_ADDRESS low = {0}, high, boundary = {0};
+     high.QuadPart = MAXLONGLONG;
+-    gpu->present_dma = MmAllocateContiguousMemorySpecifyCache(RWGPU_PRESENT_RAM_DESCRIPTOR_BYTES,
++    gpu->present_dma = MmAllocateContiguousMemorySpecifyCache(descriptor_bytes,
+         low, high, boundary, MmCached);
+     if (!gpu->present_dma) goto failed;
+-    RtlZeroMemory(gpu->present_dma, RWGPU_PRESENT_RAM_DESCRIPTOR_BYTES);
+-    gpu->present_mdl = IoAllocateMdl(gpu->present_dma, RWGPU_PRESENT_RAM_DESCRIPTOR_BYTES, FALSE, FALSE, NULL);
++    RtlZeroMemory(gpu->present_dma, descriptor_bytes);
++    gpu->present_mdl = IoAllocateMdl(gpu->present_dma, descriptor_bytes, FALSE, FALSE, NULL);
+     if (!gpu->present_mdl) goto failed;
+     MmBuildMdlForNonPagedPool(gpu->present_mdl);
+     gpu->present_physical = ((UINT64)MmGetMdlPfnArray(gpu->present_mdl)[0] << PAGE_SHIFT) +
+@@ -79,9 +85,7 @@ static VOID prime_display_dma_initialize(PrimeDisplayAdapter* gpu) {
+     job->width = gpu->shadow.width; job->height = gpu->shadow.height; job->pitch = gpu->shadow.pitch;
+     job->surface_bytes = (ULONG)gpu->shadow.bytes;
+     job->first_page_offset = MmGetMdlByteOffset(gpu->shadow_mdl);
+-    job->pages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(gpu->shadow.pixels, gpu->shadow.bytes);
+-    if (PAGE_SIZE != RWGPU_PAGE_BYTES || !rwgpu_present_ram_descriptor_bytes(job->pages, RWGPU_PRESENT_RAM_MAX_RECTS))
+-        goto failed;
++    job->pages = pages;
+     UINT64* addresses = (UINT64*)(job + 1);
+     for (ULONG i = 0; i < job->pages; ++i)
+         addresses[i] = (UINT64)MmGetMdlPfnArray(gpu->shadow_mdl)[i] << PAGE_SHIFT;
+@@ -96,6 +100,7 @@ static BOOLEAN prime_display_dma_flush(PrimeDisplayAdapter* gpu) {
+         rects, RWGPU_PRESENT_RAM_MAX_RECTS);
+     if (!job->rects) return TRUE;
+     const ULONG bytes = rwgpu_present_ram_descriptor_bytes(job->pages, job->rects);
++    if (!bytes) return FALSE;
+     /* The ticket's MMIO completion is the lifetime fence. Neither the
+      * descriptor nor shadow may be reused by another present before it. */
+     KeMemoryBarrier();
+@@ -293,6 +298,12 @@ static NTSTATUS prime_display_power(PVOID context, ULONG uid, DEVICE_POWER_STATE
+                 status = STATUS_DEVICE_CONFIGURATION_ERROR;
+             if (NT_SUCCESS(status)) {
+                 gpu->powered = TRUE;
++#if PRIME_DISPLAY_DMA_PRESENT
++                /* A prior allocation failure, disabled bus master or device
++                 * reset may have selected BAR presentation. Retry once when
++                 * ownership has been reacquired, not on every frame. */
++                prime_display_dma_initialize(gpu);
++#endif
+                 /* Acquisition may have initialized a new surface from GOP.
+                  * Do not expose those pixels when the active path is off. */
+                 if (!gpu->monitor_powered || !gpu->path_powered || !gpu->visible || !gpu->committed)
+diff --git a/guest/windows/validate-display.ps1 b/guest/windows/validate-display.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..271c327726dfc16acf281cf05fadc13aa1f05ee7
+--- /dev/null
++++ b/guest/windows/validate-display.ps1
+@@ -0,0 +1,68 @@
++param(
++    [string]$OutDir = "$PSScriptRoot\out-display-validation"
++)
++
++$ErrorActionPreference = 'Stop'
++Set-StrictMode -Version Latest
++
++# Run from an x64 Visual Studio developer shell. The normal build bootstraps
++# its pinned WDK, validates the UMD callbacks and reference rendering, and
++# produces a signed DMA-enabled Display package. Its two additional Display
++# builds use the same compile/link function and independently check PE headers
++# and DMA-specific imports. This never installs a driver on the runner.
++& (Join-Path $PSScriptRoot 'build.ps1') -OutDir $OutDir -TestSignDrivers `
++    -DisplayDmaPresent -ValidateDisplayVariants
++
++$out = [IO.Path]::GetFullPath($OutDir)
++$reportPath = Join-Path $out 'display-build-validation.json'
++$report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
++if ($report.schema -ne 'reverse-prime-display-build-validation-v1' -or
++    !$report.selected_dma_present -or $report.guest_runtime_validated -or
++    @($report.variants).Count -ne 2) {
++    throw 'Display compile validation report does not describe the requested variants'
++}
++foreach ($variant in $report.variants) {
++    $binary = Join-Path $out $variant.path
++    if (!$variant.compiled -or !$variant.linked -or $variant.guest_runtime_validated -or
++        (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ne $variant.sha256) {
++        throw "Invalid display binary evidence: $($variant.variant)"
++    }
++}
++if (@($report.variants | Where-Object { $_.variant -eq 'bar' -and $_.prime_display_dma_present -eq 0 -and !$_.dma_imports_present }).Count -ne 1 -or
++    @($report.variants | Where-Object { $_.variant -eq 'dma' -and $_.prime_display_dma_present -eq 1 -and $_.dma_imports_present }).Count -ne 1) {
++    throw 'Both independent BAR and DMA compile variants are required'
++}
++
++$package = Join-Path $out 'display-package'
++$manifestPath = Join-Path $package 'PrimeGpu-Package.json'
++$manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
++if ($manifest.profile -ne 'Display' -or !$manifest.test_signed -or !$manifest.display_dma_present) {
++    throw 'The signed Display package does not record the DMA-enabled build'
++}
++foreach ($entry in $manifest.files) {
++    $member = Join-Path $package $entry.name
++    if ((Get-FileHash -LiteralPath $member -Algorithm SHA256).Hash -ne $entry.sha256) {
++        throw "Signed Display package hash mismatch: $($entry.name)"
++    }
++}
++$driver = Join-Path $package 'ReversePrimeDisplay.sys'
++$signature = Get-AuthenticodeSignature -LiteralPath $driver
++# build.ps1 already verified trust/catalog membership before removing the
++# ephemeral runner trust anchor. Here confirm the shipped signer identity,
++# without importing that anchor again or accepting a signature as runtime proof.
++if (!$signature.SignerCertificate -or $signature.SignerCertificate.Thumbprint -ne $manifest.certificate_thumbprint) {
++    throw 'The signed Display driver certificate differs from its package manifest'
++}
++[ordered]@{
++    schema = 'reverse-prime-display-ci-validation-v1'
++    source_commit = $manifest.source_commit
++    compile_report_sha256 = (Get-FileHash -LiteralPath $reportPath -Algorithm SHA256).Hash
++    package_manifest_sha256 = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash
++    driver_sha256 = (Get-FileHash -LiteralPath $driver -Algorithm SHA256).Hash
++    display_dma_present = $true
++    bar_and_dma_compiled = $true
++    test_signed = $true
++    installed_on_runner = $false
++    guest_runtime_validated = $false
++} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $out 'display-ci-validation.json') -Encoding UTF8
++Write-Output 'PRIME_DISPLAY_CI_PASS variants=2 signed_dma_package=1 installed=0 guest_runtime=0'
+diff --git a/scripts/bench_vram_transport.py b/scripts/bench_vram_transport.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c666b85a8160ae8743ed719b8bf03ae9c2694ca
+--- /dev/null
++++ b/scripts/bench_vram_transport.py
+@@ -0,0 +1,215 @@
++#!/usr/bin/env python3
++"""Compare exact native VRAM paths and independent optimization switches.
++
++This is a host benchmark, not measured Android/Adreno/physical bus bandwidth.
++The same C++ fixture is compiled against the previous and candidate sources.
++"""
++from __future__ import annotations
++import argparse
++from concurrent.futures import ThreadPoolExecutor
++from datetime import datetime, timezone
++import hashlib
++import json
++import math
++import os
++from pathlib import Path
++import platform
++import statistics
++import subprocess
++import threading
++import time
++
++TOGGLES = {
++    'read': 'REVERSE_WINDOWS_GPU_READ_VIEW',
++    'write': 'REVERSE_WINDOWS_GPU_WRITE_VIEW',
++    'digest': 'REVERSE_WINDOWS_QSSD_DIGEST8',
++}
++OBSERVABLES = ('case_id', 'family', 'operation', 'count', 'offset', 'working_set_bytes',
++               'working_set_kind', 'iterations', 'requested_bytes', 'checksum', 'expected_checksum',
++               'exact', 'verified_every_operation', 'poison_outside_timing', 'changed_write_sources',
++               'durable_commits', 'reopened_logical_checksum', 'journal_checksum', 'journal_bytes', 'stream_exceeds_vram_cache',
++               'cold_vram_cache', 'borrowed_view_consumer')
++
++def sha(path):
++    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
++
++def write_json(path, value):
++    Path(path).write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
++
++def source_state(root):
++    def git(*args):
++        return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
++    return {'commit': git('rev-parse', 'HEAD'), 'tree': git('rev-parse', 'HEAD^{tree}'),
++            'status': git('status', '--porcelain', '--untracked-files=normal').splitlines()}
++
++def macros(enabled, bits):
++    result = {macro: int(key in enabled) for key, macro in TOGGLES.items()}
++    result.update(MUNDO_X_PC_STATE_RAM=1, MUNDO_X_RAM_BUS_BITS=bits,
++                  MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS=0, MUNDO_X_ETHER_UNIFIED_READ_PROBE=1,
++                  MUNDO_X_ETHER_BULK_RULE_READ=1, MUNDO_X_ETHER_DENSE_WRITE_REUSE=1,
++                  MUNDO_X_RAM_BUS512_REFINEMENT=1, MUNDO_X_RAM_BUS512_BULK=0,
++                  REVERSE_WINDOWS_QSSD_READ_EXTENTS=1, REVERSE_WINDOWS_QSSD_REPEAT_HASH=0,
++                  REVERSE_WINDOWS_NVME_PRP_SCRATCH=1, REVERSE_WINDOWS_GPU_CONTIGUOUS_COPY=0,
++                  REVERSE_WINDOWS_GPU_RESIDENT_PRESENT=1, REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=0,
++                  REVERSE_WINDOWS_VRAM_BUS512_REFINEMENT=1, REVERSE_WINDOWS_VRAM_BUS512_BULK=0)
++    return result
++
++def validate(rows):
++    if not rows or len({r['case_id'] for r in rows}) != len(rows):
++        raise RuntimeError('Missing or duplicate cases')
++    for row in rows:
++        missing = set(OBSERVABLES) - row.keys()
++        if missing or row['exact'] is not True or row['verified_every_operation'] is not True:
++            raise RuntimeError('Missing exact-operation oracle: ' + str(missing))
++        if (row['checksum'] != row['expected_checksum'] or row['iterations'] <= 0 or
++                row['requested_bytes'] != row['count'] * row['iterations'] or
++                not math.isfinite(row['elapsed_ns']) or row['elapsed_ns'] <= 0):
++            raise RuntimeError('Invalid work or timing: ' + row['case_id'])
++
++def compare(records, definitions, repetitions):
++    groups = {}
++    for entry in records:
++        group = groups.setdefault(entry['variant'], {})
++        key = (entry['repetition'], entry['result']['case_id'])
++        if key in group:
++            raise RuntimeError('Duplicate sample')
++        group[key] = entry['result']
++    pairs = []
++    names = list(definitions)
++    for i, before in enumerate(names):
++        for after in names[i+1:]:
++            old, new = definitions[before], definitions[after]
++            changed = [k for k in old['defines'] if old['defines'][k] != new['defines'][k]]
++            one = old['source'] == new['source'] and len(changed) == 1
++            if one or (before, after) in [('baseline256','control256'), ('baseline256','all256'),
++                                         ('baseline256','views256')]:
++                pairs.append((before, after, changed, one))
++    comparisons = []
++    for before, after, changed, one in pairs:
++        left, right = groups[before], groups[after]
++        if left.keys() != right.keys():
++            raise RuntimeError('Different work inventories: ' + before + '/' + after)
++        case_ids = sorted({key[1] for key in left})
++        for case in case_ids:
++            samples = [(left[(r,case)], right[(r,case)]) for r in range(1,repetitions+1)]
++            for a,b in samples:
++                if {k:a[k] for k in OBSERVABLES} != {k:b[k] for k in OBSERVABLES}:
++                    raise RuntimeError('Different work, durability, or payload: ' + case)
++            a = statistics.median(x['elapsed_ns'] for x,y in samples)
++            b = statistics.median(y['elapsed_ns'] for x,y in samples)
++            requested = samples[0][0]['requested_bytes']
++            comparisons.append({'case_id':case, 'before':before, 'after':after,
++                'one_variable':one, 'changed_macros':changed, 'samples':repetitions,
++                'before_median_ns':a, 'after_median_ns':b,
++                'time_change_percent':100 * (b/a-1), 'throughput_change_percent':100 * (a/b-1),
++                'before_mib_per_second':requested * 1e9 / a / (1<<20),
++                'after_mib_per_second':requested * 1e9 / b / (1<<20),
++                'faster_pairs':sum(y['elapsed_ns'] < x['elapsed_ns'] for x,y in samples),
++                'pair_time_change_percent':[100*(y['elapsed_ns']/x['elapsed_ns']-1) for x,y in samples],
++                'equal_work_payload_and_commits':True,
++                'work':{k:samples[0][0][k] for k in OBSERVABLES}})
++    return comparisons
++
++def main():
++    p = argparse.ArgumentParser(description=__doc__)
++    p.add_argument('--baseline', type=Path, required=True)
++    p.add_argument('--candidate', type=Path, required=True)
++    p.add_argument('--output', type=Path, required=True)
++    p.add_argument('--repetitions', type=int, default=6)
++    p.add_argument('--cxx', default='g++')
++    p.add_argument('--smoke', action='store_true')
++    p.add_argument('--require-aarch64', action='store_true')
++    p.add_argument('--full-factorial', action='store_true')
++    p.add_argument('--variants', help='Comma-separated subset of configured variants')
++    p.add_argument('--suite', choices=('all','direct','c08'), default='all')
++    a = p.parse_args()
++    native = platform.machine().lower() in ('aarch64','arm64')
++    if (a.require_aarch64 or not a.smoke) and not native:
++        p.error('Use native ARM64 for measurements; --smoke only checks the local fixture')
++    if not (1 if a.smoke else 3) <= a.repetitions <= 20:
++        p.error('Use 3..20 rounds (1..20 for smoke)')
++    base, candidate, out = a.baseline.resolve(), a.candidate.resolve(), a.output.resolve()
++    if base == candidate or not base.is_dir() or not candidate.is_dir() or out.exists():
++        p.error('Supply two source directories and a new output directory')
++    out.mkdir(parents=True); (out/'binaries').mkdir()
++    source = candidate/'tests/vram_transport_benchmark.cpp'
++    manifest = {'schema':'prime-vram-transport-v3', 'status':'running',
++        'started_utc':datetime.now(timezone.utc).isoformat(), 'native_arm64':native,
++        'smoke_only':a.smoke, 'architecture':platform.machine(), 'repetitions':a.repetitions,
++        'scope':'native host payload path; not phone APK, Direct3D, Adreno, or physical bus bandwidth',
++        'harness':{'path':str(source), 'sha256':sha(source)}, 'sources':{}, 'variants':{}, 'commands':[],
++        'compiler':subprocess.check_output([a.cxx,'--version'],text=True)}
++    for label,tree in [('baseline',base),('candidate',candidate)]:
++        manifest['sources'][label] = {key:source_state(tree/relative) for key,relative in
++            [('prime','.'),('mundo_x','deps/mundo-X'),('qssd','deps/Virtual-qSSD-'),
++             ('gpu_virtual','deps/GPU-VIRTUAL'),('reverse_pc','deps/REVERSE-PC')]}
++        if not a.smoke and any(s['status'] for s in manifest['sources'][label].values()):
++            raise RuntimeError('Measured source must be committed and clean: ' + label)
++    affinity = sorted(os.sched_getaffinity(0)) if hasattr(os,'sched_getaffinity') else []
++    manifest.update(available_cpus=affinity, measurement_cpu=affinity[0] if affinity else None)
++    try: (out/'host.txt').write_text(subprocess.check_output(['lscpu'],text=True))
++    except (OSError,subprocess.CalledProcessError): (out/'host.txt').write_text(platform.platform()+'\n')
++    choices = [('baseline256','baseline',[],256), ('control256','candidate',[],256),
++               ('read256','candidate',['read'],256), ('write256','candidate',['write'],256),
++               ('digest256','candidate',['digest'],256),
++               ('views256','candidate',['read','write'],256),
++               ('views512','candidate',['read','write'],512)]
++    if a.full_factorial:
++        choices += [('read-digest256','candidate',['read','digest'],256),
++                    ('write-digest256','candidate',['write','digest'],256)]
++    choices += [('all256','candidate',list(TOGGLES),256), ('all512','candidate',list(TOGGLES),512)]
++    if a.variants:
++        requested = set(a.variants.split(','))
++        if not requested <= {x[0] for x in choices}: p.error('Unknown selected variant')
++        choices = [x for x in choices if x[0] in requested]
++    lock = threading.Lock()
++    def run(name, argv, measured=False):
++        log = out/(name+'.log'); start=time.monotonic()
++        def pin():
++            if affinity and measured: os.sched_setaffinity(0,{affinity[0]})
++        with log.open('wb') as f:
++            r=subprocess.run(argv,stdout=f,stderr=subprocess.STDOUT,
++                             preexec_fn=pin if measured and affinity else None,timeout=1800)
++        item={'name':name,'argv':list(map(str,argv)),'returncode':r.returncode,
++              'elapsed_seconds':time.monotonic()-start,'log':log.name,'sha256':sha(log),
++              'affinity':[affinity[0]] if measured and affinity else affinity}
++        with lock: manifest['commands'].append(item)
++        if r.returncode: raise RuntimeError(name+' failed: '+str(log))
++        return log
++    specs=[]; records=[]
++    try:
++        for name,label,enabled,bits in choices:
++            tree=base if label=='baseline' else candidate; defines=macros(enabled,bits)
++            binary=out/'binaries'/name
++            argv=[a.cxx,'-std=c++17','-O3','-DNDEBUG','-pthread','-frounding-math']
++            argv += ['-D'+key+'='+str(value) for key,value in defines.items()]
++            argv += ['-I'+str(tree/rel) for rel in ('src','deps/mundo-X/pc-android/native',
++                      'deps/mundo-X/native/include','deps/Virtual-qSSD-/include','deps/GPU-VIRTUAL/include')]
++            argv += [str(source),'-lz','-o',str(binary)]
++            manifest['variants'][name]={'source':label,'defines':defines,'binary':str(binary.relative_to(out))}
++            specs.append((name,binary,argv))
++        with ThreadPoolExecutor(max_workers=2) as pool:
++            pending=[pool.submit(run,'compile-'+name,argv) for name,binary,argv in specs]
++            for future in pending: future.result()
++        for name,binary,argv in specs: manifest['variants'][name]['sha256']=sha(binary)
++        with (out/'measurements.jsonl').open('w') as f:
++            for repetition in range(1,a.repetitions+1):
++                order=specs if repetition%2 else list(reversed(specs))
++                for name,binary,_ in order:
++                    argv=[str(binary),'--suite',a.suite] + (['--smoke'] if a.smoke else [])
++                    log=run(f'run-{repetition}-{name}',argv,measured=True)
++                    rows=[json.loads(line) for line in log.read_text().splitlines() if line.strip()]
++                    validate(rows)
++                    for row in rows:
++                        entry={'variant':name,'repetition':repetition,'result':row}; records.append(entry)
++                        f.write(json.dumps(entry,sort_keys=True)+'\n')
++                    f.flush(); print(f'Round {repetition}/{a.repetitions}: {name}, {len(rows)} exact cases',flush=True)
++        write_json(out/'comparisons.json',compare(records,manifest['variants'],a.repetitions))
++        manifest.update(status='pass',rows=len(records))
++    finally:
++        manifest['finished_utc']=datetime.now(timezone.utc).isoformat()
++        manifest['outputs_sha256']={x.name:sha(x) for x in out.iterdir() if x.is_file() and x.name!='manifest.json'}
++        write_json(out/'manifest.json',manifest)
++    print('VRAM_TRANSPORT_MEASUREMENTS_PASS '+str(out),flush=True)
++
++if __name__=='__main__': main()
+diff --git a/scripts/construir-apk.sh b/scripts/construir-apk.sh
+index 7fa98da443c0c0f4a1464f617832c804edc38129..f7d687ca0e2789ee82d98146cae133e1c68e622e 100755
+--- a/scripts/construir-apk.sh
++++ b/scripts/construir-apk.sh
+@@ -7,6 +7,8 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+     printf '%s\n' 'QRAM_EXPERIMENTAL_VRAM_BUS512=ON|OFF (OFF; transporte VRAM opcional para mediciones).'
+     printf '%s\n' 'QRAM_ETHER_BULK_RULE_READ, QRAM_ETHER_DENSE_WRITE_REUSE, QRAM_QSSD_READ_EXTENTS, QRAM_NVME_PRP_SCRATCH y QRAM_GPU_RESIDENT_PRESENT: ON|OFF (ON).'
+     printf '%s\n' 'QRAM_QSSD_REPEAT_HASH y QRAM_GPU_CONTIGUOUS_COPY: ON|OFF (OFF). Todas se registran y verifican en la compilación.'
++    printf '%s\n' 'QRAM_GPU_READ_VIEW y QRAM_GPU_WRITE_VIEW: ON|OFF (ON); QRAM_QSSD_DIGEST8: ON|OFF (OFF).'
++    printf '%s\n' 'QRAM_APK_LABEL cambia sólo la etiqueta visible; QRAM_APK_PACKAGE_SUFFIX permite una APK de validación separada.'
+     printf '%s\n' 'QRAM_WORK_CLOCK_STEPS_PER_SECOND=0|3579545..1000000000 (32000000; 0 = reloj de host); QRAM_CI_MULSUB32_HOOK=ON|OFF (ON); QRAM_JIT_CACHE_BUDGET_MIB=0.. (512; 0 = sin tope).'
+     printf '%s\n' 'QRAM_WORK_CLOCK_TURN_STEPS=32..4096 (512); QRAM_ZERO_FILL_BURST_PAGES=1..512 (64; 1 = una página por toma del bus).'
+     printf '%s\n' 'QRAM_BUILD_DIR debe estar fuera del checkout; conserva configuración, comandos y ELF unstripped en evidence/.'
+@@ -53,6 +55,7 @@ print(release['version_name'], release['version_code'], release['package_suffix'
+ PY
+ )
+ IFS=$'\t' read -r version version_code local_suffix label <<< "$release"
++label=${QRAM_APK_LABEL:-$label}
+ : "${version:?Versión QRAM ausente}"
+ : "${version_code:?VersionCode QRAM ausente}"
+ ram_bus_bits=${QRAM_RAM_BUS_BITS:-256}
+@@ -64,9 +67,10 @@ if [[ ! "$ram_bus_bits" =~ ^(64|128|256|512)$ || ! "$read_spans" =~ ^(ON|OFF)$ |
+ fi
+ throughput_args=()
+ for throughput_option in ETHER_BULK_RULE_READ ETHER_DENSE_WRITE_REUSE QSSD_READ_EXTENTS \
+-        QSSD_REPEAT_HASH NVME_PRP_SCRATCH GPU_CONTIGUOUS_COPY GPU_RESIDENT_PRESENT; do
++        QSSD_REPEAT_HASH QSSD_DIGEST8 NVME_PRP_SCRATCH GPU_CONTIGUOUS_COPY GPU_RESIDENT_PRESENT \
++        GPU_READ_VIEW GPU_WRITE_VIEW; do
+     throughput_default=ON
+-    case "$throughput_option" in QSSD_REPEAT_HASH|GPU_CONTIGUOUS_COPY) throughput_default=OFF ;; esac
++    case "$throughput_option" in QSSD_REPEAT_HASH|QSSD_DIGEST8|GPU_CONTIGUOUS_COPY) throughput_default=OFF ;; esac
+     throughput_env="QRAM_$throughput_option"
+     throughput_value=${!throughput_env:-$throughput_default}
+     if [[ ! "$throughput_value" =~ ^(ON|OFF)$ ]]; then
+@@ -175,8 +179,8 @@ throughput_macros = {
+     'REVERSE_WINDOWS_ETHER_BULK_RULE_READ': 'MUNDO_X_ETHER_BULK_RULE_READ',
+     'REVERSE_WINDOWS_ETHER_DENSE_WRITE_REUSE': 'MUNDO_X_ETHER_DENSE_WRITE_REUSE',
+     **{f'REVERSE_WINDOWS_{name}': f'REVERSE_WINDOWS_{name}' for name in (
+-        'QSSD_READ_EXTENTS', 'QSSD_REPEAT_HASH', 'NVME_PRP_SCRATCH',
+-        'GPU_CONTIGUOUS_COPY', 'GPU_RESIDENT_PRESENT')},
++        'QSSD_READ_EXTENTS', 'QSSD_REPEAT_HASH', 'QSSD_DIGEST8', 'NVME_PRP_SCRATCH',
++        'GPU_CONTIGUOUS_COPY', 'GPU_RESIDENT_PRESENT', 'GPU_READ_VIEW', 'GPU_WRITE_VIEW')},
+ }
+ requested_throughput = dict(argument[2:].split('=', 1) for argument in sys.argv[5:])
+ if set(requested_throughput) != set(throughput_macros) or any(
+diff --git a/src/c08_guest_gpu.hpp b/src/c08_guest_gpu.hpp
+index 3a4c5afad681e37ec47c763cb95a17613f0eb921..f3a8c7fe4ad8fb1a69244441ffdc0095ce41f793 100644
+--- a/src/c08_guest_gpu.hpp
++++ b/src/c08_guest_gpu.hpp
+@@ -81,6 +81,7 @@ class GuestGpuC08 {
+     stage_.clear();
+     memory_.reset();
+     resident_download_bytes_ = 0;
++    read_view_bytes_ = write_view_bytes_ = 0;
+     msi_address_ = msi_data_ = 0;
+     msi_enabled_ = false;
+     reset_engine();
+@@ -334,6 +335,10 @@ class GuestGpuC08 {
+         << ",\"vram_read_cache_hits\":" << memory_.read_hits()
+         << ",\"vram_backend_reads\":" << memory_.backend_reads()
+         << ",\"resident_download_bytes\":" << resident_download_bytes_
++        << ",\"vram_read_view_enabled\":" << (REVERSE_WINDOWS_GPU_READ_VIEW ? "true" : "false")
++        << ",\"vram_write_view_enabled\":" << (REVERSE_WINDOWS_GPU_WRITE_VIEW ? "true" : "false")
++        << ",\"vram_read_view_bytes\":" << read_view_bytes_
++        << ",\"vram_write_view_bytes\":" << write_view_bytes_
+         << ",\"c13_geometry_cache_bytes\":" << memory_.draw_resident_bytes()
+         << ",\"c13_geometry_page_uploads\":" << memory_.draw_page_uploads()
+         << ",\"c13_geometry_page_reuses\":" << memory_.draw_page_reuses()
+@@ -500,6 +505,7 @@ class GuestGpuC08 {
+   std::uint64_t draws_ = 0, source_triangles_ = 0, drawn_triangles_ = 0;
+   std::uint64_t vertex_bytes_ = 0, presented_bytes_ = 0, host_ns_ = 0, backend_ns_ = 0;
+   std::uint64_t result_ = 0, resident_download_bytes_ = 0;
++  std::uint64_t read_view_bytes_ = 0, write_view_bytes_ = 0;
+   std::uint64_t frame_dma_completions_ = 0, frame_dma_bytes_ = 0;
+   std::uint64_t scheduler_faults_ = 0, msi_messages_ = 0;
+   std::uint64_t paging_upload_bytes_ = 0, paging_download_bytes_ = 0;
+@@ -922,7 +928,37 @@ class GuestGpuC08 {
+         result_ = count;
+         return RWGPU_OK;
+       }
++#if REVERSE_WINDOWS_GPU_READ_VIEW
++      const std::uint8_t* data = nullptr;
++      const auto view = memory_.prepare_read_view(source, bytes, data);
++      if (view == GpuVram::ReadViewStatus::Ready) {
++        // All source bytes and their backing checksums are resolved before
++        // MemoryFabric starts its transactional write to guest RAM.
++        dma_write(destination, data, bytes);
++        read_view_bytes_ += count;
++        result_ = count;
++        return RWGPU_OK;
++      }
++      if (view == GpuVram::ReadViewStatus::InvalidRange) return RWGPU_INVALID;
++      if (view == GpuVram::ReadViewStatus::Unavailable) return RWGPU_FAILED;
++#endif
+     }
++#if REVERSE_WINDOWS_GPU_WRITE_VIEW
++    if (from_ram) {
++      const auto view = memory_.write_from(destination, bytes,
++          [&](std::uint8_t* data, std::size_t size) {
++            dma_read(source, data, size);
++            return true;
++          });
++      if (view == GpuVram::WriteViewStatus::Complete) {
++        write_view_bytes_ += count;
++        result_ = count;
++        return RWGPU_OK;
++      }
++      if (view == GpuVram::WriteViewStatus::InvalidRange) return RWGPU_INVALID;
++      if (view == GpuVram::WriteViewStatus::Unavailable) return RWGPU_FAILED;
++    }
++#endif
+     transfer_.resize(bytes);
+     if (from_ram) {
+       dma_read(source, transfer_.data(), bytes);
+@@ -1041,6 +1077,25 @@ class GuestGpuC08 {
+     }
+     if (bytes != job.bytes) return RWGPU_INVALID;
+     if (upload) {
++#if REVERSE_WINDOWS_GPU_WRITE_VIEW
++      const auto view = memory_.write_from(job.vram, bytes,
++          [&](std::uint8_t* data, std::size_t) {
++            std::size_t at = 0;
++            for (unsigned i = 0; i < job.ranges; ++i) {
++              const auto part = range(i);
++              dma_read(part.ram, data + at, part.bytes);
++              at += part.bytes;
++            }
++            return true;
++          });
++      if (view == GpuVram::WriteViewStatus::Complete) {
++        paging_upload_bytes_ += bytes;
++        write_view_bytes_ += bytes;
++        return RWGPU_OK;
++      }
++      if (view == GpuVram::WriteViewStatus::InvalidRange) return RWGPU_INVALID;
++      if (view == GpuVram::WriteViewStatus::Unavailable) return RWGPU_FAILED;
++#endif
+       transfer_.resize(bytes);
+       std::size_t at = 0;
+       for (unsigned i = 0; i < job.ranges; ++i) {
+@@ -1054,6 +1109,15 @@ class GuestGpuC08 {
+     }
+     const auto* resident = memory_.resident_read(job.vram, bytes);
+     const auto* source = resident;
++    bool used_read_view = false;
++#if REVERSE_WINDOWS_GPU_READ_VIEW
++    if (!source) {
++      const auto view = memory_.prepare_read_view(job.vram, bytes, source);
++      if (view == GpuVram::ReadViewStatus::InvalidRange) return RWGPU_INVALID;
++      if (view == GpuVram::ReadViewStatus::Unavailable) return RWGPU_FAILED;
++      used_read_view = view == GpuVram::ReadViewStatus::Ready;
++    }
++#endif
+     if (!source) {
+       transfer_.resize(bytes);
+       const auto result = memory_.read(job.vram, transfer_.data(), bytes);
+@@ -1074,6 +1138,7 @@ class GuestGpuC08 {
+     }
+     paging_download_bytes_ += bytes;
+     if (resident) resident_download_bytes_ += bytes;
++    if (used_read_view) read_view_bytes_ += bytes;
+     return RWGPU_OK;
+   }
+ 
+diff --git a/src/graphics_memory.hpp b/src/graphics_memory.hpp
+index 2d442befbf646f42e278730bbba2f5f2ad63d96c..63dfc5978f1d2ba4eab329c0b3041a7ccd81d9ad 100644
+--- a/src/graphics_memory.hpp
++++ b/src/graphics_memory.hpp
+@@ -22,6 +22,14 @@
+ #define REVERSE_WINDOWS_GPU_CONTIGUOUS_COPY 0
+ #endif
+ 
++#ifndef REVERSE_WINDOWS_GPU_READ_VIEW
++#define REVERSE_WINDOWS_GPU_READ_VIEW 1
++#endif
++
++#ifndef REVERSE_WINDOWS_GPU_WRITE_VIEW
++#define REVERSE_WINDOWS_GPU_WRITE_VIEW 1
++#endif
++
+ #ifndef REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512
+ #define REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512 0
+ #endif
+@@ -42,6 +50,8 @@ class GpuVram {
+                 kPageBytes == RWGPU_PAGE_BYTES && kTransferBytes == RWGPU_DIRECT_TRANSFER_BYTES);
+ 
+   enum class Result { Complete, InvalidRange, Unavailable };
++  enum class ReadViewStatus { Ready, NotCacheable, InvalidRange, Unavailable };
++  enum class WriteViewStatus { Complete, NotCacheable, InvalidRange, Unavailable };
+ 
+   static bool valid_range(std::uint64_t offset, std::uint64_t size) noexcept {
+     return offset <= kBytes && size <= kBytes - offset;
+@@ -64,9 +74,82 @@ class GpuVram {
+     return resident_range(offset, position, size) ? resident_.get() + position : nullptr;
+   }
+ 
++  // Fill a contiguous cache window directly from its durable backing. The
++  // returned view is borrowed until the next cache update/reset, exactly like
++  // resident_read(). A synchronous DMA may consume it without another host
++  // staging buffer. NotCacheable requests retain the ordinary read() path.
++  ReadViewStatus prepare_read_view(std::uint64_t offset, std::size_t size,
++                                   const std::uint8_t*& output) {
++    output = nullptr;
++    if (!valid_range(offset, size)) return ReadViewStatus::InvalidRange;
++#if REVERSE_WINDOWS_GPU_READ_VIEW
++    const auto position = std::size_t(offset % kResidentBytes);
++    if (!size || size > kTransferBytes || !cache_enabled_ ||
++        size > kResidentBytes - position) return ReadViewStatus::NotCacheable;
++    if (const auto* data = resident_read(offset, size)) {
++      ++read_hits_;
++      output = data;
++      return ReadViewStatus::Ready;
++    }
++    if (!ensure_resident()) return ReadViewStatus::NotCacheable;
++    const auto edges = resident_edges(offset, size);
++    // read_bytes may fill a prefix before reporting an I/O or digest failure.
++    // Forget every overwritten slot before that operation and publish exact
++    // valid intervals only after all bytes have been verified successfully.
++    invalidate_resident(offset, size);
++    try {
++      ++backend_reads_;
++      if (!volume().read_bytes(offset, resident_.get() + position, size))
++        return ReadViewStatus::Unavailable;
++      restore_resident_edges(edges);
++      publish_resident(offset, size);
++      output = resident_.get() + position;
++      return ReadViewStatus::Ready;
++    } catch (const std::exception&) {
++      return ReadViewStatus::Unavailable;
++    }
++#else
++    (void)size;
++    return ReadViewStatus::NotCacheable;
++#endif
++  }
++
++  // Snapshot one upload directly into a bounded cache window. The reader must
++  // fill exactly size bytes, return true only after success, and must not call
++  // back into this VRAM object. No cache tag becomes visible until the existing
++  // QSSD transaction (including fsync) commits. Reader/commit failures leave
++  // authoritative backing unchanged and the overwritten cache slots invalid.
++  template<class Reader>
++  WriteViewStatus write_from(std::uint64_t offset, std::size_t size, Reader&& reader) {
++    if (!valid_range(offset, size) || size > kTransferBytes - offset % kPageBytes)
++      return WriteViewStatus::InvalidRange;
++    if (!size) return WriteViewStatus::Complete;
++#if REVERSE_WINDOWS_GPU_WRITE_VIEW
++    const auto position = std::size_t(offset % kResidentBytes);
++    if (!cache_enabled_ || size > kResidentBytes - position || !ensure_resident())
++      return WriteViewStatus::NotCacheable;
++    const auto edges = resident_edges(offset, size);
++    invalidate_resident(offset, size);
++    try {
++      auto* data = resident_.get() + position;
++      if (!reader(data, size)) return WriteViewStatus::Unavailable;
++      if (!volume().write_bytes(offset, size, data)) return WriteViewStatus::Unavailable;
++      restore_resident_edges(edges);
++      publish_resident(offset, size);
++      return WriteViewStatus::Complete;
++    } catch (const std::exception&) {
++      return WriteViewStatus::Unavailable;
++    }
++#else
++    (void)reader;
++    return WriteViewStatus::NotCacheable;
++#endif
++  }
++
+   Result read(std::uint64_t offset, std::uint8_t* target, std::size_t size) {
+     if (!valid_range(offset, size) || (!target && size)) return Result::InvalidRange;
+     if (!size) return Result::Complete;
++    if (overlaps_resident(target, size)) return read_aliased_target(offset, target, size, false);
+     try {
+       if (const auto* data = resident_read(offset, size)) {
+         ++read_hits_;
+@@ -87,6 +170,7 @@ class GpuVram {
+   Result read_draw(std::uint64_t offset, std::uint8_t* target, std::size_t size) {
+     if (!valid_range(offset, size) || (!target && size)) return Result::InvalidRange;
+     if (!size) return Result::Complete;
++    if (overlaps_resident(target, size)) return read_aliased_target(offset, target, size, true);
+     const auto first = offset / kPageBytes;
+     const auto count = (offset + size - 1) / kPageBytes - first + 1;
+     if (!cache_enabled_ || count > kDrawResidentPages) return read(offset, target, size);
+@@ -288,12 +372,130 @@ class GpuVram {
+     return true;
+   }
+ 
++  bool ensure_resident() noexcept {
++    if (resident_) return true;
++    resident_.reset(new (std::nothrow) std::uint8_t[kResidentBytes]);
++    if (!resident_) return false;
++    tags_.fill({});
++    resident_pages_ = cached_bytes_ = 0;
++    return true;
++  }
++
++  struct ResidentEdges {
++    CachedPage first, last;
++  };
++
++  ResidentEdges resident_edges(std::uint64_t offset, std::size_t size) const noexcept {
++    ResidentEdges result;
++    const auto first = offset - offset % kPageBytes;
++    const auto last_byte = offset + size - 1;
++    const auto last = last_byte - last_byte % kPageBytes;
++    if (offset % kPageBytes) {
++      const auto& tag = tags_[std::size_t(first % kResidentBytes) / kPageBytes];
++      if (tag.address == first) result.first = tag;
++    }
++    if ((offset + size) % kPageBytes && (last != first || result.first.address == kBytes)) {
++      const auto& tag = tags_[std::size_t(last % kResidentBytes) / kPageBytes];
++      if (tag.address == last) result.last = tag;
++    }
++    return result;
++  }
++
++  void restore_resident_edges(const ResidentEdges& edges) noexcept {
++    // Successful I/O changes only its exact requested bytes. Known bytes
++    // outside a partial boundary stay valid; restoring these two tags avoids
++    // turning a one-byte upload into a cache miss for the rest of its page.
++    for (const auto& previous : {edges.first, edges.last}) {
++      if (previous.address == kBytes) continue;
++      auto& tag = tags_[std::size_t(previous.address % kResidentBytes) / kPageBytes];
++      tag = previous;
++      ++resident_pages_;
++      cached_bytes_ += tag.end - tag.begin;
++    }
++  }
++
++  bool overlaps_resident(const void* data, std::size_t size) const noexcept {
++    if (!resident_ || !size) return false;
++    const auto address = reinterpret_cast<std::uintptr_t>(data);
++    const auto cache = reinterpret_cast<std::uintptr_t>(resident_.get());
++    return address >= cache ? address - cache < kResidentBytes : cache - address < size;
++  }
++
++  Result read_aliased_target(std::uint64_t offset, std::uint8_t* target,
++                             std::size_t size, bool draw) {
++    const auto address = reinterpret_cast<std::uintptr_t>(target);
++    const auto cache = reinterpret_cast<std::uintptr_t>(resident_.get());
++    if (address < cache || address - cache >= kResidentBytes ||
++        size > kResidentBytes - (address - cache)) return Result::InvalidRange;
++    const auto position = std::size_t(address - cache);
++    try {
++      // Even a cache-hit read can overlap its destination or evict that slot
++      // while obtaining another logical page. Snapshot every requested source
++      // byte before changing the borrowed destination. Containment above
++      // bounds this exceptional allocation to the existing cache capacity.
++      std::vector<std::uint8_t> snapshot(size);
++      const auto result = draw ? read_draw(offset, snapshot.data(), size)
++                               : read(offset, snapshot.data(), size);
++      if (result != Result::Complete) return result;
++      // The caller's physical destination may currently be tagged for an
++      // unrelated logical page. Any such tag is invalid after this raw copy.
++      invalidate_resident(position, size);
++      std::memcpy(target, snapshot.data(), size);
++      return Result::Complete;
++    } catch (const std::exception&) {
++      return Result::Unavailable;
++    }
++  }
++
++  void invalidate_resident(std::uint64_t offset, std::size_t size,
++                           bool matching_address_only = false) noexcept {
++    if (!resident_) return;
++    while (size) {
++      const auto inside = std::size_t(offset % kPageBytes);
++      const auto count = std::min(size, kPageBytes - inside);
++      const auto page = offset - inside;
++      auto& tag = tags_[std::size_t(page % kResidentBytes) / kPageBytes];
++      if (tag.address != kBytes && (!matching_address_only || tag.address == page)) {
++        --resident_pages_;
++        cached_bytes_ -= tag.end - tag.begin;
++        tag = {};
++      }
++      offset += count;
++      size -= count;
++    }
++  }
++
++  void publish_resident(std::uint64_t offset, std::size_t size) noexcept {
++    while (size) {
++      const auto inside = std::size_t(offset % kPageBytes);
++      const auto count = std::min(size, kPageBytes - inside);
++      const auto page = offset - inside;
++      auto& tag = tags_[std::size_t(page % kResidentBytes) / kPageBytes];
++      if (tag.address == kBytes) ++resident_pages_;
++      cached_bytes_ -= tag.end - tag.begin;
++      const auto end = std::uint16_t(inside + count);
++      if (tag.address == page && inside <= tag.end && end >= tag.begin) {
++        tag.begin = std::min(tag.begin, std::uint16_t(inside));
++        tag.end = std::max(tag.end, end);
++      } else {
++        tag = {page, std::uint16_t(inside), end};
++      }
++      cached_bytes_ += tag.end - tag.begin;
++      offset += count;
++      size -= count;
++    }
++  }
++
+   void update_resident(std::uint64_t offset, const std::uint8_t* source, std::size_t size) noexcept {
+     if (!cache_enabled_) return;
+-    if (!resident_) {
+-      resident_.reset(new (std::nothrow) std::uint8_t[kResidentBytes]);
+-      if (!resident_) return;
+-      tags_.fill({});
++    if (!ensure_resident()) return;
++    if (overlaps_resident(source, size)) {
++      // A caller may write a borrowed resident view elsewhere in VRAM. The
++      // durable write consumed the complete source before arriving here.
++      // Avoid in-place/ring-wrapping copies that could destroy a later source
++      // fragment: retain source bytes and invalidate changed logical pages.
++      invalidate_resident(offset, size, true);
++      return;
+     }
+ #if REVERSE_WINDOWS_GPU_CONTIGUOUS_COPY
+     // Metadata remains per page; payload movement follows contiguous host
+@@ -301,10 +503,6 @@ class GpuVram {
+     const auto original_offset = offset;
+     const auto original_size = size;
+     const auto* original_source = source;
+-    const auto source_address = reinterpret_cast<std::uintptr_t>(source);
+-    const auto cache_address = reinterpret_cast<std::uintptr_t>(resident_.get());
+-    const bool source_in_cache = source_address >= cache_address &&
+-        source_address - cache_address < kResidentBytes;
+ #endif
+     while (size) {
+       const auto inside = std::size_t(offset % kPageBytes);
+@@ -324,28 +522,23 @@ class GpuVram {
+         tag = {page, std::uint16_t(inside), end};
+       }
+       cached_bytes_ += tag.end - tag.begin;
+-#if REVERSE_WINDOWS_GPU_CONTIGUOUS_COPY
+-      // Preserve the previous per-page behavior if a caller supplies a view
+-      // into this very cache. Normal external buffers take the batched path.
+-      if (source_in_cache)
++#if !REVERSE_WINDOWS_GPU_CONTIGUOUS_COPY
++      copy_payload(resident_.get() + index + inside, source, count);
+ #endif
+-        copy_payload(resident_.get() + index + inside, source, count);
+       offset += count;
+       source += count;
+       size -= count;
+     }
+ #if REVERSE_WINDOWS_GPU_CONTIGUOUS_COPY
+-    if (!source_in_cache) {
+-      auto position = std::size_t(original_offset % kResidentBytes);
+-      auto remaining = original_size;
+-      auto* input = original_source;
+-      while (remaining) {
+-        const auto count = std::min(remaining, kResidentBytes - position);
+-        copy_payload(resident_.get() + position, input, count);
+-        input += count;
+-        remaining -= count;
+-        position = 0;
+-      }
++    auto position = std::size_t(original_offset % kResidentBytes);
++    auto remaining = original_size;
++    auto* input = original_source;
++    while (remaining) {
++      const auto count = std::min(remaining, kResidentBytes - position);
++      copy_payload(resident_.get() + position, input, count);
++      input += count;
++      remaining -= count;
++      position = 0;
+     }
+ #endif
+   }
+diff --git a/src/qssd_disk.hpp b/src/qssd_disk.hpp
+index 231cffe06a9bcaa1eecaf80a505116eb58802d27..cd1f781e102be1e5bc770756e960f6d0e8ac3545 100644
+--- a/src/qssd_disk.hpp
++++ b/src/qssd_disk.hpp
+@@ -38,6 +38,9 @@
+ #ifndef REVERSE_WINDOWS_QSSD_REPEAT_HASH
+ #define REVERSE_WINDOWS_QSSD_REPEAT_HASH 0
+ #endif
++#ifndef REVERSE_WINDOWS_QSSD_DIGEST8
++#define REVERSE_WINDOWS_QSSD_DIGEST8 0
++#endif
+ 
+ namespace reverse_windows {
+ class QssdDisk final : public BlockDisk {
+@@ -129,7 +132,7 @@ class QssdDisk final : public BlockDisk {
+   static constexpr std::size_t kLegacyIndexHeader=112, kSeedIndexHeader=128, kIndexEntry=16;
+   static constexpr std::uint64_t kFNVStart=14695981039346656037ULL;
+   static constexpr std::uint64_t kFNVPrime=1099511628211ULL;
+-  static constexpr std::size_t kDigestLanes=4;
++  static constexpr std::size_t kDigestLanes=REVERSE_WINDOWS_QSSD_DIGEST8 ? 8 : 4;
+   static constexpr std::size_t kBulkPagesPerWorker=64;
+ 
+   static constexpr std::size_t kDedupWindow=4096;
+@@ -217,16 +220,53 @@ class QssdDisk final : public BlockDisk {
+   }
+   static std::array<std::uint64_t,kDigestLanes> digest_four(
+       const std::array<const std::uint8_t*,kDigestLanes>& data,std::size_t size) noexcept {
+-    // Four independent streams hide the multiplication latency while keeping
+-    // the identical on-disk FNV-1a digest of each record.
++    // Independent streams hide multiplication latency. Every stream still
++    // uses the identical byte order and on-disk FNV-1a initial value.
+     auto a=kFNVStart,b=kFNVStart,c=kFNVStart,d=kFNVStart;
++#if REVERSE_WINDOWS_QSSD_DIGEST8
++    auto e=kFNVStart,f=kFNVStart,g=kFNVStart,h=kFNVStart;
++#endif
+     for(std::size_t i=0;i<size;++i){
+       a=(a^data[0][i])*kFNVPrime;
+       b=(b^data[1][i])*kFNVPrime;
+       c=(c^data[2][i])*kFNVPrime;
+       d=(d^data[3][i])*kFNVPrime;
++#if REVERSE_WINDOWS_QSSD_DIGEST8
++      e=(e^data[4][i])*kFNVPrime;
++      f=(f^data[5][i])*kFNVPrime;
++      g=(g^data[6][i])*kFNVPrime;
++      h=(h^data[7][i])*kFNVPrime;
++#endif
+     }
++#if REVERSE_WINDOWS_QSSD_DIGEST8
++    return {a,b,c,d,e,f,g,h};
++#else
+     return {a,b,c,d};
++#endif
++  }
++  static std::array<std::uint64_t,kDigestLanes> digest_batch(
++      const std::array<const std::uint8_t*,kDigestLanes>& data,
++      std::size_t count,std::size_t size) noexcept {
++    if(count==kDigestLanes)return digest_four(data,size);
++    std::array<std::uint64_t,kDigestLanes> result{};
++    std::size_t lane=0;
++#if REVERSE_WINDOWS_QSSD_DIGEST8
++    // Keep the four-stream path for a 4..7-record tail. A wider batch never
++    // reads a missing record or turns the old four-stream case into scalar IO.
++    if(count>=4){
++      auto a=kFNVStart,b=kFNVStart,c=kFNVStart,d=kFNVStart;
++      for(std::size_t i=0;i<size;++i){
++        a=(a^data[0][i])*kFNVPrime;
++        b=(b^data[1][i])*kFNVPrime;
++        c=(c^data[2][i])*kFNVPrime;
++        d=(d^data[3][i])*kFNVPrime;
++      }
++      result[0]=a;result[1]=b;result[2]=c;result[3]=d;
++      lane=4;
++    }
++#endif
++    for(;lane<count;++lane)result[lane]=digest(data[lane],size);
++    return result;
+   }
+   template<class Address,class Store>
+   static void digest_range(std::size_t first,std::size_t end,std::size_t size,
+@@ -238,7 +278,13 @@ class QssdDisk final : public BlockDisk {
+       const auto values=digest_four(blocks,size);
+       for(std::size_t lane=0;lane<kDigestLanes;++lane)store(index+lane,values[lane]);
+     }
+-    for(;index<end;++index)store(index,digest(address(index),size));
++    if(index<end){
++      std::array<const std::uint8_t*,kDigestLanes> blocks{};
++      const auto count=end-index;
++      for(std::size_t lane=0;lane<count;++lane)blocks[lane]=address(index+lane);
++      const auto values=digest_batch(blocks,count,size);
++      for(std::size_t lane=0;lane<count;++lane)store(index+lane,values[lane]);
++    }
+   }
+   template<class Work>
+   unsigned run_bulk(std::size_t pages,const Work& work) const {
+@@ -663,16 +709,8 @@ class QssdDisk final : public BlockDisk {
+         throw std::runtime_error("QSSD invalid RAW record");
+       payloads[lane]=record+kRecHeader;
+     }
+-    std::array<std::uint64_t,kDigestLanes> encoded{},data{};
+-    if(count==kDigestLanes){
+-      encoded=digest_four(records,digested);
+-      data=digest_four(payloads,kBlockSize);
+-    }else{
+-      for(std::size_t lane=0;lane<count;++lane){
+-        encoded[lane]=digest(records[lane],digested);
+-        data[lane]=digest(payloads[lane],kBlockSize);
+-      }
+-    }
++    const auto encoded=digest_batch(records,count,digested);
++    const auto data=digest_batch(payloads,count,kBlockSize);
+     for(std::size_t lane=0;lane<count;++lane)
+       if(encoded[lane]!=u64(records[lane]+digested+8)||data[lane]!=u64(records[lane]+24))
+         throw std::runtime_error("QSSD RAW record checksum corruption");
+@@ -1321,7 +1359,7 @@ class QssdDisk final : public BlockDisk {
+ #else
+         const auto ref=locate(view->value->root,block);
+ #endif
+-        if(start==0&&ref.kind==Raw&&(size-done)/kBlockSize>=kDigestLanes){
++        if(start==0&&ref.kind==Raw&&(size-done)/kBlockSize>=4){
+           const auto max_blocks=bulk_workers_?kMaxBulkTransactionBlocks:kMaxTransactionBlocks;
+           const auto max_count=std::min(max_blocks,(size-done)/kBlockSize);
+           std::size_t count=1;
+@@ -1333,7 +1371,7 @@ class QssdDisk final : public BlockDisk {
+ #endif
+             if(next.kind!=Raw||next.offset!=ref.offset+count*kRawRecordBytes)break;
+           }
+-          if(count>=kDigestLanes){
++          if(count>=4){
+             read_raw_run(ref.offset,block,count,view->value->end,size<=kVerifiedRunBlocks*kBlockSize,
+                          raw_buffer,target+done);
+             done+=count*kBlockSize;
+@@ -1445,7 +1483,7 @@ class QssdDisk final : public BlockDisk {
+           });
+         });
+       }
+-      std::size_t done=0,digested_lane=kDigestLanes;
++      std::size_t done=0,digested_lane=0,digested_count=0;
+       std::array<std::uint64_t,kDigestLanes> content_digests{};
+       while(done<total){
+         const auto block=(first+done)/kBlockSize;
+@@ -1463,14 +1501,15 @@ class QssdDisk final : public BlockDisk {
+             inspected=&full_pages_info[(done-head)/kBlockSize];
+             hash=inspected->hash;
+           }else{
+-            if(digested_lane==kDigestLanes&&total-done>=kDigestLanes*kBlockSize){
++            if(digested_lane==digested_count&&total-done>=4*kBlockSize){
+               std::array<const std::uint8_t*,kDigestLanes> blocks{};
+-              for(std::size_t lane=0;lane<kDigestLanes;++lane)
++              digested_count=std::min(kDigestLanes,(total-done)/kBlockSize);
++              for(std::size_t lane=0;lane<digested_count;++lane)
+                 blocks[lane]=source+done+lane*kBlockSize;
+-              content_digests=digest_four(blocks,kBlockSize);
++              content_digests=digest_batch(blocks,digested_count,kBlockSize);
+               digested_lane=0;
+             }
+-            hash=digested_lane<kDigestLanes?content_digests[digested_lane++]:digest(data,n);
++            hash=digested_lane<digested_count?content_digests[digested_lane++]:digest(data,n);
+           }
+         }else{
+           const auto ref=locate(old->value->root,block);
+@@ -1518,7 +1557,7 @@ class QssdDisk final : public BlockDisk {
+                 hint_stats.accepted_pages+=blocks;
+                 hint_stats.recipe_bytes+=recipe.size();
+                 hint_stats.record_bytes+=journal.size()-before;
+-                if(blocks>1)digested_lane=kDigestLanes;
++                if(blocks>1)digested_lane=digested_count;
+                 done+=n+(blocks-1)*kBlockSize;
+                 continue;
+               }
+@@ -1560,7 +1599,7 @@ class QssdDisk final : public BlockDisk {
+             if(kind==Zero)next.zeros+=blocks;
+             replacements.insert(replacements.end(),blocks,Ref{offset,word_xor,kind});
+             next.seeds.add(blocks,recipe.size());
+-            if(blocks>1)digested_lane=kDigestLanes;
++            if(blocks>1)digested_lane=digested_count;
+             done+=n+(blocks-1)*kBlockSize;
+             continue;
+           }
+diff --git a/tests/vram_transport_benchmark.cpp b/tests/vram_transport_benchmark.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..acc3d5a655992452df57052ba0e6f0519fefd42a
+--- /dev/null
++++ b/tests/vram_transport_benchmark.cpp
+@@ -0,0 +1,236 @@
++// The same source file is compiled against the previous and candidate trees.
++// Verification, poisoning, source changes and fixture setup are outside every
++// timed interval. Each completed operation, not only the last one, is checked.
++#include "c08_guest_gpu.hpp"
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++using reverse_windows::GpuVram;
++using reverse_windows::GuestGpuC08;
++using reverse_windows::QssdDisk;
++using cosmic_pc::PcMachine;
++using Clock = std::chrono::steady_clock;
++void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
++struct Temporary {
++  std::filesystem::path path;
++  Temporary() {
++    auto name = (std::filesystem::temp_directory_path() / "vram-transport-bench-XXXXXX").string();
++    check(::mkdtemp(name.data()) != nullptr, "temporary directory"); path = name;
++  }
++  ~Temporary() { std::error_code ec; std::filesystem::remove_all(path, ec); }
++};
++struct Sum {
++  std::uint64_t value = 1469598103934665603ULL;
++  void add(const std::uint8_t* p, std::size_t n) {
++    for (std::size_t i = 0; i < n; ++i) { value ^= p[i]; value *= 1099511628211ULL; }
++  }
++};
++void fill(std::vector<std::uint8_t>& p) {
++  // SplitMix64 is bijective on 64-bit inputs. Every complete word in this
++  // buffer differs, so the 64 MiB case is not a short repeated qSSD block.
++  for (std::size_t i = 0; i < p.size(); i += 8) {
++    std::uint64_t x = 0x91e10da5c79e7b1dULL + i / 8;
++    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++    x ^= x >> 31;
++    std::memcpy(p.data() + i, &x, std::min(std::size_t(8), p.size() - i));
++  }
++}
++template<class F> std::uint64_t timed(F&& operation) {
++  const auto begin = Clock::now(); operation();
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count();
++}
++void exact(const std::uint8_t* p, const std::uint8_t* expected, std::size_t n, Sum& actual, Sum& wanted) {
++  check(std::equal(p, p + n, expected), "payload mismatch"); actual.add(p, n); wanted.add(expected, n);
++}
++void guards(const std::vector<std::uint8_t>& p) {
++  check(std::all_of(p.begin(), p.begin() + 16, [](auto b) { return b == 0xa5; }) &&
++        std::all_of(p.end() - 16, p.end(), [](auto b) { return b == 0xa5; }), "destination guard changed");
++}
++std::uint64_t journal_digest(const std::filesystem::path& path) {
++  std::ifstream input(path, std::ios::binary);
++  check(bool(input), "open journal digest");
++  std::array<std::uint8_t,65536> buffer{};
++  Sum digest;
++  while (input.read(reinterpret_cast<char*>(buffer.data()), buffer.size()) || input.gcount())
++    digest.add(buffer.data(), std::size_t(input.gcount()));
++  check(input.eof(), "journal digest read failed");
++  return digest.value;
++}
++void emit(const char* family, const char* operation, std::size_t count, std::size_t offset,
++          std::size_t working, std::size_t iterations, std::uint64_t ns, const Sum& sum,
++          const Sum& expected, std::uint64_t commits, std::uint64_t reopen_hash,
++          bool stream, bool cold, bool consumer_view, std::uint64_t journal_hash,
++          std::uint64_t journal_bytes) {
++  check(ns != 0 && sum.value == expected.value, "invalid timing or checksum");
++  std::cout << "{\"case_id\":\"" << family << '/' << operation << '/' << count << '/' << offset << '/' << working
++      << "\",\"family\":\"" << family << "\",\"operation\":\"" << operation << "\",\"count\":" << count
++      << ",\"offset\":" << offset << ",\"working_set_bytes\":" << working
++      << ",\"working_set_kind\":\"unique_vram_payload\",\"iterations\":" << iterations
++      << ",\"requested_bytes\":" << count * iterations << ",\"elapsed_ns\":" << ns
++      << ",\"checksum\":" << sum.value << ",\"expected_checksum\":" << expected.value
++      << ",\"exact\":true,\"verified_every_operation\":true,\"poison_outside_timing\":true"
++      << ",\"changed_write_sources\":true,\"durable_commits\":" << commits
++      << ",\"reopened_logical_checksum\":" << reopen_hash
++      << ",\"journal_checksum\":" << journal_hash << ",\"journal_bytes\":" << journal_bytes
++      << ",\"stream_exceeds_vram_cache\":" << (stream ? "true" : "false")
++      << ",\"cold_vram_cache\":" << (cold ? "true" : "false")
++      << ",\"borrowed_view_consumer\":" << (consumer_view ? "true" : "false") << "}\n";
++}
++std::uint64_t reopen(const std::filesystem::path& path, std::uint64_t base,
++                     const std::vector<std::uint8_t>& payload, std::size_t offset,
++                     std::size_t working, std::size_t count, std::uint64_t commits) {
++  QssdDisk disk(path, QssdDisk::Access::ReadOnly);
++  check(disk.stats().commits == commits, "durable commit count changed after reopen");
++  std::vector<std::uint8_t> output(count + 32, 0xa5); Sum actual, expected;
++  for (std::size_t at = 0; at < working; at += count) {
++    std::fill(output.begin(), output.end(), 0xa5);
++    check(disk.read_bytes(base + offset + at, output.data() + 16, count), "reopen read failed");
++    guards(output); exact(output.data() + 16, payload.data() + offset + at, count, actual, expected);
++  }
++  return actual.value;
++}
++void direct_case(bool smoke, std::size_t count, std::size_t offset, std::size_t working) {
++  Temporary tmp; const auto path = tmp.path / "direct.rqvd";
++  const auto slots = working / count;
++  check(slots && working == slots * count, "bad working set");
++  const auto iterations = slots * (slots == 1 ? (smoke ? 2U : 16U) : 1U);
++  const bool stream = working > GpuVram::kResidentBytes;
++  constexpr std::uint64_t address = 0x100000000ULL;
++  std::vector<std::uint8_t> payload(working + offset), output(count + 32, 0xa5);
++  fill(payload); std::uint64_t write_ns = 0, read_ns = 0, cold_ns = 0, commits = 0;
++  Sum written, expected_write, read, expected_read, cold_read, expected_cold;
++  {
++    GpuVram vram(path);
++    check(vram.power_on(), "power on failed");
++    for (std::size_t i = 0; i < iterations; ++i) {
++      const auto at = (i % slots) * count + offset;
++      if (i >= slots) for (std::size_t j = 0; j < count; ++j) payload[at + j] ^= 0xa7;
++      write_ns += timed([&] {
++        check(vram.write(address + at, payload.data() + at, count) == GpuVram::Result::Complete, "direct write");
++      });
++      std::fill(output.begin(), output.end(), 0xa5);
++      check(vram.read(address + at, output.data() + 16, count) == GpuVram::Result::Complete, "verify direct write");
++      guards(output); exact(output.data() + 16, payload.data() + at, count, written, expected_write);
++    }
++    for (std::size_t i = 0; i < iterations; ++i) {
++      const auto at = (i % slots) * count + offset;
++      std::fill(output.begin(), output.end(), 0xa5);
++      read_ns += timed([&] {
++        check(vram.read(address + at, output.data() + 16, count) == GpuVram::Result::Complete, "direct read");
++      });
++      guards(output); exact(output.data() + 16, payload.data() + at, count, read, expected_read);
++    }
++    // This distinct control intentionally includes allocation/refill after
++    // resetting only VRAM's cache outside timing. It is not a cold-DRAM claim.
++    vram.reset();
++    for (std::size_t i = 0; i < slots; ++i) {
++      const auto at = i * count + offset;
++      std::fill(output.begin(), output.end(), 0xa5);
++      cold_ns += timed([&] {
++        check(vram.read(address + at, output.data() + 16, count) == GpuVram::Result::Complete, "cold direct read");
++      });
++      guards(output); exact(output.data() + 16, payload.data() + at, count, cold_read, expected_cold);
++    }
++    commits = vram.commits(); check(commits == iterations, "write request stopped committing");
++  }
++  const auto hash = reopen(path, address, payload, offset, working, count, commits);
++  const auto disk_hash = journal_digest(path), disk_bytes = std::filesystem::file_size(path);
++  emit("direct", "write", count, offset, working, iterations, write_ns, written, expected_write, commits, hash, stream, false, false, disk_hash, disk_bytes);
++  emit("direct", "read", count, offset, working, iterations, read_ns, read, expected_read, commits, hash, stream, stream, false, disk_hash, disk_bytes);
++  emit("direct", "read_cold", count, offset, working, slots, cold_ns, cold_read, expected_cold, commits, hash, stream, true, false, disk_hash, disk_bytes);
++}
++struct Device {
++  PcMachine pc{PcMachine::high_ram_address_space(64ULL << 30, true), 192U << 20};
++  GuestGpuC08 gpu;
++  explicit Device(const std::filesystem::path& path) : gpu(pc, path) { gpu.reset(); gpu.config_write(4, 2, 6); }
++  void put(unsigned r, unsigned v) { check(gpu.write32(RWGPU_BAR_DEFAULT + r, v), "MMIO write"); }
++  void command(unsigned op, std::uint64_t source, std::uint64_t target, std::size_t count) {
++    put(RWGPU_REG_OFFSET_LO, unsigned(source)); put(RWGPU_REG_OFFSET_HI, unsigned(source >> 32));
++    put(RWGPU_REG_AUX_LO, unsigned(target)); put(RWGPU_REG_AUX_HI, unsigned(target >> 32));
++    put(RWGPU_REG_LENGTH, unsigned(count)); put(RWGPU_REG_LENGTH_HI, 0);
++    auto ticket = gpu.read32(RWGPU_BAR_DEFAULT + RWGPU_REG_COMPLETED) + 1; if (!ticket) ++ticket;
++    put(RWGPU_REG_TICKET, ticket); put(RWGPU_REG_DOORBELL, op);
++    check(gpu.read32(RWGPU_BAR_DEFAULT + RWGPU_REG_COMPLETED) == ticket &&
++          gpu.read32(RWGPU_BAR_DEFAULT + RWGPU_REG_STATUS) == RWGPU_OK, "public transfer failed");
++  }
++};
++void public_case(bool smoke, std::size_t count, std::size_t offset, std::size_t working) {
++  Temporary tmp; const auto path = tmp.path / "public.rqvd";
++  const auto slots = working / count;
++  const auto iterations = slots * (slots == 1 ? (smoke ? 2U : 16U) : 1U);
++  constexpr std::uint64_t address = 0x100000000ULL, source = 0x200000, target = 0x8000000, verify = 0x20000000;
++  std::vector<std::uint8_t> payload(working + offset), output(count + 32, 0xa5), poison(count + 32, 0xa5);
++  fill(payload); std::uint64_t upload_ns = 0, download_ns = 0, cold_ns = 0;
++  Sum uploaded, expected_upload, downloaded, expected_download, cold_read, expected_cold;
++  {
++    Device d(path);
++    d.pc.cpu.memory.write_block(source, payload.data(), payload.size());
++    for (std::size_t i = 0; i < iterations; ++i) {
++      const auto at = (i % slots) * count + offset;
++      if (i >= slots) {
++        for (std::size_t j = 0; j < count; ++j) payload[at + j] ^= 0xa7;
++        d.pc.cpu.memory.write_block(source + at, payload.data() + at, count);
++      }
++      upload_ns += timed([&] { d.command(RWGPU_UPLOAD, source + at, address + at, count); });
++      d.pc.cpu.memory.write_block(verify - 16, poison.data(), poison.size());
++      d.command(RWGPU_DOWNLOAD, address + at, verify, count);
++      d.pc.cpu.memory.read_block(verify - 16, output.data(), output.size());
++      guards(output); exact(output.data() + 16, payload.data() + at, count, uploaded, expected_upload);
++    }
++    for (std::size_t i = 0; i < iterations; ++i) {
++      const auto at = (i % slots) * count + offset;
++      d.pc.cpu.memory.write_block(target + at - 16, poison.data(), poison.size());
++      download_ns += timed([&] { d.command(RWGPU_DOWNLOAD, address + at, target + at, count); });
++      d.pc.cpu.memory.read_block(target + at - 16, output.data(), output.size());
++      guards(output); exact(output.data() + 16, payload.data() + at, count, downloaded, expected_download);
++    }
++    d.gpu.set_vram_cache_enabled(false); d.gpu.set_vram_cache_enabled(true);
++    for (std::size_t i = 0; i < slots; ++i) {
++      const auto at = i * count + offset;
++      d.pc.cpu.memory.write_block(target + at - 16, poison.data(), poison.size());
++      cold_ns += timed([&] { d.command(RWGPU_DOWNLOAD, address + at, target + at, count); });
++      d.pc.cpu.memory.read_block(target + at - 16, output.data(), output.size());
++      guards(output); exact(output.data() + 16, payload.data() + at, count, cold_read, expected_cold);
++    }
++  }
++  const auto hash = reopen(path, address, payload, offset, working, count, iterations);
++  const auto disk_hash = journal_digest(path), disk_bytes = std::filesystem::file_size(path);
++  const bool stream = working > GpuVram::kResidentBytes;
++  emit("c08", "ram_to_vram", count, offset, working, iterations, upload_ns, uploaded, expected_upload, iterations, hash, stream, false, false, disk_hash, disk_bytes);
++  emit("c08", "vram_to_ram", count, offset, working, iterations, download_ns, downloaded, expected_download, iterations, hash, stream, stream, false, disk_hash, disk_bytes);
++  emit("c08", "vram_to_ram_cold", count, offset, working, slots, cold_ns, cold_read, expected_cold, iterations, hash, stream, true, false, disk_hash, disk_bytes);
++}
++}
++int main(int argc, char** argv) {
++  try {
++    bool smoke = false; std::string suite = "all";
++    for (int i = 1; i < argc; ++i) {
++      const std::string a = argv[i];
++      if (a == "--smoke") smoke = true;
++      else if (a == "--suite" && i + 1 < argc) suite = argv[++i];
++      else throw std::runtime_error("usage: vram_transport_benchmark [--smoke] [--suite direct|c08|all]");
++    }
++    check(suite == "all" || suite == "direct" || suite == "c08", "unknown suite");
++    const auto run = [&](std::size_t count, std::size_t offset, std::size_t working) {
++      if (suite != "c08") direct_case(smoke, count, offset, working);
++      if (suite != "direct") public_case(smoke, count, offset, working);
++    };
++    for (const auto count : {1U,8U,32U,33U,47U,63U,64U,4096U,1U << 20}) {
++      run(count, 0, count); run(count, 7, count);
++    }
++    run(1U << 20, 0, (smoke ? 2U : 64U) << 20);
++  } catch (const std::exception& e) {
++    std::cerr << "VRAM_TRANSPORT_BENCHMARK_FAIL " << e.what() << '\n'; return 1;
++  }
++}
+diff --git a/tests/vram_transport_contract_test.cpp b/tests/vram_transport_contract_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ee4d64313935bd766f1906115d32e87f0d8a509
+--- /dev/null
++++ b/tests/vram_transport_contract_test.cpp
+@@ -0,0 +1,405 @@
++#include "c08_guest_gpu.hpp"
++#include <algorithm>
++#include <array>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <stdexcept>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <vector>
++
++namespace {
++using reverse_windows::GpuVram;
++using reverse_windows::GuestGpuC08;
++using cosmic_pc::PcMachine;
++std::uint64_t checks = 0;
++void require(bool ok, const char* why) {
++  ++checks;
++  if (!ok) throw std::runtime_error(why);
++}
++struct Temporary {
++  std::filesystem::path path;
++  Temporary() {
++    auto s = (std::filesystem::temp_directory_path() / "vram-v3-contract-XXXXXX").string();
++    require(::mkdtemp(s.data()) != nullptr, "temporary directory");
++    path = s;
++  }
++  ~Temporary() { std::error_code ec; std::filesystem::remove_all(path, ec); }
++};
++struct Guarded {
++  void* mapping = MAP_FAILED;
++  std::size_t mapped = 0;
++  std::uint8_t* data = nullptr;
++  explicit Guarded(std::size_t bytes) {
++    const auto page = std::size_t(::sysconf(_SC_PAGESIZE));
++    const auto usable = std::max(page, (bytes + page - 1) / page * page);
++    mapped = usable + 2 * page;
++    mapping = ::mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    require(mapping != MAP_FAILED, "guard mapping");
++    auto* p = static_cast<std::uint8_t*>(mapping);
++    require(::mprotect(p, page, PROT_NONE) == 0 &&
++            ::mprotect(p + page + usable, page, PROT_NONE) == 0, "guard protection");
++    data = p + page + usable - bytes;
++  }
++  ~Guarded() { if (mapping != MAP_FAILED) ::munmap(mapping, mapped); }
++};
++void pattern(std::uint8_t* p, std::size_t n, std::uint64_t seed) {
++  for (std::size_t i = 0; i < n; ++i) {
++    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
++    p[i] = std::uint8_t(seed >> 19);
++  }
++}
++void read_exact(GpuVram& vram, std::uint64_t address, const std::uint8_t* expected,
++                std::size_t count) {
++  Guarded target(count + 19);
++  std::memset(target.data, 0xa6, count + 19);
++  require(vram.read(address, target.data + 19, count) == GpuVram::Result::Complete, "read failed");
++  require(std::equal(target.data + 19, target.data + 19 + count, expected), "VRAM bytes differ");
++  require(std::all_of(target.data, target.data + 19, [](auto b) { return b == 0xa6; }), "prefix overwritten");
++}
++void bounded_and_durable() {
++  Temporary tmp;
++  const auto path = tmp.path / "bounded.rqvd";
++  constexpr std::uint64_t base = 0x100000;
++  std::vector<std::uint8_t> reference((1U << 20) + 16384);
++  std::vector<std::size_t> sizes{0,1,8,16,31,32,64,65,127,128,129,4095,4096,4097,1U << 20};
++  for (std::size_t n = 33; n < 64; ++n) sizes.push_back(n);
++  {
++    GpuVram vram(path);
++    for (const auto n : sizes) for (const auto misalign : {0U,1U,7U,4093U}) {
++      const std::size_t at = 64 + misalign;
++      Guarded source(n);
++      pattern(source.data, n, 0x53f6e197bf1ULL + n * 13 + misalign);
++      const auto before = vram.commits();
++      require(vram.write(base + at, source.data, n) == GpuVram::Result::Complete, "bounded write");
++      require(vram.commits() == before + (n != 0), "write durability changed");
++      std::copy_n(source.data, n, reference.data() + at);
++      read_exact(vram, base + at - 17, reference.data() + at - 17, n + 34);
++      vram.reset();
++      read_exact(vram, base + at - 17, reference.data() + at - 17, n + 34);
++    }
++    std::array<std::uint8_t,64> tail{};
++    pattern(tail.data(), tail.size(), 0xbadc0ffee);
++    require(vram.write(GpuVram::kBytes - tail.size(), tail.data(), tail.size()) == GpuVram::Result::Complete,
++            "logical end write rejected");
++    read_exact(vram, GpuVram::kBytes - tail.size(), tail.data(), tail.size());
++    const auto commits = vram.commits();
++    require(vram.write(GpuVram::kBytes - 31, tail.data(), 32) == GpuVram::Result::InvalidRange,
++            "out-of-range write accepted");
++    require(vram.write(UINT64_MAX - 3, tail.data(), 8) == GpuVram::Result::InvalidRange,
++            "overflow write accepted");
++    require(vram.write(0, nullptr, 1) == GpuVram::Result::InvalidRange, "null write accepted");
++    require(vram.commits() == commits, "rejected write committed");
++    Guarded untouched(64); std::memset(untouched.data, 0x91, 64);
++    require(vram.read(GpuVram::kBytes - 31, untouched.data, 32) == GpuVram::Result::InvalidRange,
++            "out-of-range read accepted");
++    require(std::all_of(untouched.data, untouched.data + 64, [](auto b) { return b == 0x91; }),
++            "rejected read touched output");
++  }
++  GpuVram reopened(path);
++  read_exact(reopened, base, reference.data(), reference.size());
++}
++void cache_intervals_and_alias() {
++  Temporary tmp;
++  GpuVram vram(tmp.path / "cache.rqvd");
++  constexpr std::uint64_t a = 0x20000, b = a + GpuVram::kResidentBytes;
++  std::vector<std::uint8_t> page(GpuVram::kPageBytes), other(page.size());
++  pattern(page.data(), page.size(), 0x91a3); pattern(other.data(), other.size(), 0x71ad);
++  require(vram.write(a, page.data(), page.size()) == GpuVram::Result::Complete, "first cache page");
++  require(vram.write(b, other.data(), other.size()) == GpuVram::Result::Complete, "colliding cache page");
++  require(vram.resident_read(a, 1) == nullptr, "cache slot collision retained stale tag");
++  read_exact(vram, a, page.data(), page.size());
++  read_exact(vram, b, other.data(), other.size());
++  vram.reset();
++  read_exact(vram, a + 17, page.data() + 17, 33);
++  read_exact(vram, a + 101, page.data() + 101, 31);
++  require(vram.resident_read(a + 50, 51) == nullptr, "disjoint cache writes marked the gap valid");
++  read_exact(vram, a, page.data(), page.size());
++  // A public resident view is valid at call entry. The durable source must be
++  // consumed before replacing its aliased cache slot; reopen checks qSSD too.
++  const auto* source = vram.resident_read(a, page.size());
++  require(source != nullptr, "resident source missing");
++  require(vram.write(a + 17, source, page.size() - 17) == GpuVram::Result::Complete,
++          "cache-source overlap write rejected");
++  std::memmove(page.data() + 17, page.data(), page.size() - 17);
++  read_exact(vram, a, page.data(), page.size());
++  vram.reset();
++  read_exact(vram, a, page.data(), page.size());
++}
++
++void borrowed_target_alias() {
++  Temporary tmp;
++  GpuVram vram(tmp.path / "borrowed-target.rqvd");
++  constexpr std::uint64_t a = 0x20000, b = a + GpuVram::kResidentBytes;
++  std::vector<std::uint8_t> first(GpuVram::kPageBytes), second(first.size());
++  pattern(first.data(), first.size(), 0x56ed3); pattern(second.data(), second.size(), 0x149a);
++  require(vram.write(a, first.data(), first.size()) == GpuVram::Result::Complete, "alias first write");
++  require(vram.write(b, second.data(), second.size()) == GpuVram::Result::Complete, "alias second write");
++  for (const bool draw : {false,true}) {
++    read_exact(vram, a, first.data(), first.size());
++    auto* destination = const_cast<std::uint8_t*>(vram.resident_read(a, first.size()));
++    require(destination != nullptr, "borrowed target missing");
++    const auto result = draw ? vram.read_draw(b, destination, second.size())
++                             : vram.read(b, destination, second.size());
++    require(result == GpuVram::Result::Complete && std::equal(second.begin(), second.end(), destination),
++            "borrowed destination read changed bytes");
++    require(vram.resident_read(a, first.size()) == nullptr, "borrowed target kept stale source tag");
++    vram.reset(); read_exact(vram, a, first.data(), first.size());
++  }
++  for (const auto count : {33U,64U}) {
++    read_exact(vram, a, first.data(), first.size());
++    auto* destination = const_cast<std::uint8_t*>(vram.resident_read(a, first.size()));
++    require(vram.read(a, destination + 7, count) == GpuVram::Result::Complete,
++            "resident overlapping read rejected");
++    require(std::equal(first.data(), first.data() + count, destination + 7), "resident read lost overlap snapshot");
++    require(vram.resident_read(a, first.size()) == nullptr, "overlap destination retained stale tag");
++    vram.reset(); read_exact(vram, a, first.data(), first.size());
++  }
++  auto* pointer = const_cast<std::uint8_t*>(vram.resident_read(a, first.size()));
++  auto* end = pointer + GpuVram::kResidentBytes - (a % GpuVram::kResidentBytes);
++  require(vram.read(a, end - 1, 2) == GpuVram::Result::InvalidRange, "borrowed target overrun accepted");
++}
++
++#if REVERSE_WINDOWS_GPU_READ_VIEW
++void read_view_contract() {
++  Temporary tmp;
++  const auto path = tmp.path / "view.rqvd";
++  GpuVram vram(path);
++  using View = GpuVram::ReadViewStatus;
++  constexpr std::uint64_t at = 0x200007;
++  std::vector<std::uint8_t> bytes(8193);
++  pattern(bytes.data(), bytes.size(), 0xbee333);
++  require(vram.write(at, bytes.data(), bytes.size()) == GpuVram::Result::Complete, "view setup");
++  vram.reset();
++  const std::uint8_t* output = reinterpret_cast<const std::uint8_t*>(1);
++  require(vram.prepare_read_view(at, bytes.size(), output) == View::Ready && output,
++          "cold read view not provided");
++  require(std::equal(bytes.begin(), bytes.end(), output), "cold view differs");
++  const auto commits = vram.commits(), backend = vram.backend_reads();
++  const std::uint8_t* again = nullptr;
++  require(vram.prepare_read_view(at, bytes.size(), again) == View::Ready && again == output,
++          "warm view moved");
++  require(vram.backend_reads() == backend && vram.commits() == commits, "warm view accessed backing");
++  require(vram.prepare_read_view(GpuVram::kBytes - 1, 2, output) == View::InvalidRange && !output,
++          "invalid view leaked old pointer");
++  output = again;
++  require(vram.prepare_read_view(at, 0, output) == View::NotCacheable && !output, "empty view pointer");
++  require(vram.prepare_read_view(GpuVram::kResidentBytes - 7, 64, output) == View::NotCacheable && !output,
++          "ring-wrapping view returned contiguous memory");
++  vram.set_cache_enabled(false);
++  require(vram.prepare_read_view(at, 64, output) == View::NotCacheable && !output, "disabled cache view");
++  vram.set_cache_enabled(true);
++  require(vram.prepare_read_view(at, 64, output) == View::Ready && output, "cache re-enable view");
++  // Force real backing failure on an aligned RAW run after filling its
++  // colliding slot and evicting QSSD's decoded-block cache with a 1 MiB write.
++  // Cached immutable data may remain readable after external truncation; the
++  // original run must be absent from both caches to force an actual I/O error.
++  const auto broken_path = tmp.path / "broken-view.rqvd";
++  GpuVram broken(broken_path);
++  constexpr auto failing_at = std::uint64_t(0x400000);
++  const auto alias = failing_at + GpuVram::kResidentBytes;
++  std::vector<std::uint8_t> raw(64U << 10);
++  pattern(raw.data(), raw.size(), 0x18b5dc);
++  require(broken.write(failing_at, raw.data(), raw.size()) == GpuVram::Result::Complete, "failure original setup");
++  std::vector<std::uint8_t> eviction(1U << 20);
++  pattern(eviction.data(), eviction.size(), 0x25b8c1);
++  require(broken.write(alias, eviction.data(), eviction.size()) == GpuVram::Result::Complete, "failure alias setup");
++  require(::truncate(broken_path.c_str(), 0) == 0, "truncate private I/O fixture");
++  output = reinterpret_cast<const std::uint8_t*>(1);
++  require(broken.prepare_read_view(failing_at, raw.size(), output) == View::Unavailable && !output,
++          "failed backing read published cache view");
++  require(broken.resident_read(failing_at, raw.size()) == nullptr && broken.resident_read(alias, raw.size()) == nullptr,
++          "failed fill left damaged slot readable");
++}
++#endif
++
++void write_view_contract() {
++  Temporary tmp;
++  GpuVram vram(tmp.path / "write-view.rqvd");
++  using Status = GpuVram::WriteViewStatus;
++  constexpr std::uint64_t at = 0x300007;
++  std::vector<std::uint8_t> original(8193), changed(original.size());
++  pattern(original.data(), original.size(), 0x456789);
++  pattern(changed.data(), changed.size(), 0x987654);
++  require(vram.write(at, original.data(), original.size()) == GpuVram::Result::Complete, "write view setup");
++  const auto commits = vram.commits(), journal = vram.journal_bytes();
++  unsigned calls = 0;
++  const auto reader = [&](std::uint8_t* p, std::size_t n) {
++    ++calls; require(n == changed.size(), "writer asked for bytes beyond count");
++    std::memcpy(p, changed.data(), n); return true;
++  };
++  require(vram.write_from(at, 0, reader) == Status::Complete && calls == 0, "empty writer called reader");
++  require(vram.write_from(GpuVram::kBytes - 1, 2, reader) == Status::InvalidRange && calls == 0,
++          "invalid writer called reader");
++  require(vram.write_from(GpuVram::kResidentBytes - 7, 64, reader) == Status::NotCacheable && calls == 0,
++          "ring-wrapping writer ran callback");
++#if REVERSE_WINDOWS_GPU_WRITE_VIEW
++  for (const bool throws : {false,true}) {
++    require(vram.write_from(at, changed.size(), [&](std::uint8_t* p, std::size_t n) {
++      std::memcpy(p, changed.data(), n / 2);
++      if (throws) throw std::runtime_error("injected RAM read failure");
++      return false;
++    }) == Status::Unavailable, "reader failure was accepted");
++    require(vram.commits() == commits && vram.journal_bytes() == journal, "reader failure persisted prefix");
++    require(vram.resident_read(at, original.size()) == nullptr, "reader failure published prefix");
++    read_exact(vram, at, original.data(), original.size());
++  }
++  require(vram.write_from(at, changed.size(), reader) == Status::Complete && calls == 1,
++          "write view did not consume exactly one snapshot");
++  require(vram.commits() == commits + 1, "write view changed transaction count");
++  read_exact(vram, at, changed.data(), changed.size());
++  vram.reset(); read_exact(vram, at, changed.data(), changed.size());
++  // Complete cached pages retain their untouched bytes across a short view
++  // upload; exact valid intervals must not turn into holes or fabricated data.
++  constexpr std::uint64_t whole = 0x400000;
++  std::vector<std::uint8_t> page(GpuVram::kPageBytes);
++  pattern(page.data(), page.size(), 0x724ac);
++  require(vram.write(whole, page.data(), page.size()) == GpuVram::Result::Complete, "edge setup");
++  for (const auto n : {1U,33U}) {
++    const auto inside = n == 1 ? 3U : 4090U;
++    if (inside + n > page.size()) {
++      // Seed the following page so both edges start with authoritative data.
++      page.resize(2 * GpuVram::kPageBytes);
++      pattern(page.data() + GpuVram::kPageBytes, GpuVram::kPageBytes, 0x81cda);
++      require(vram.write(whole + GpuVram::kPageBytes, page.data() + GpuVram::kPageBytes,
++                         GpuVram::kPageBytes) == GpuVram::Result::Complete, "second edge setup");
++    }
++    require(vram.write_from(whole + inside, n, [&](std::uint8_t* p, std::size_t count) {
++      require(count == n, "short upload count changed"); std::memset(p, 0x68, count); return true;
++    }) == Status::Complete, "short view upload");
++    std::fill_n(page.data() + inside, n, 0x68);
++    const auto* current = vram.resident_read(whole, page.size());
++    require(current && std::equal(page.begin(), page.end(), current), "partial view lost cached page edges");
++  }
++#else
++  require(vram.write_from(at, changed.size(), reader) == Status::NotCacheable && calls == 0,
++          "disabled write view consumed callback");
++  read_exact(vram, at, original.data(), original.size());
++#endif
++}
++
++// Independent scalar oracle for the persistent format, deliberately avoiding
++// QssdDisk's optimized digest helpers for both encoded and decoded checksums.
++std::uint64_t scalar_fnv(const std::uint8_t* p, std::size_t n) {
++  std::uint64_t h = 14695981039346656037ULL;
++  for (std::size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
++  return h;
++}
++std::uint64_t little(const std::uint8_t* p, std::size_t n) {
++  std::uint64_t value = 0;
++  for (std::size_t i = 0; i < n; ++i) value |= std::uint64_t(p[i]) << (8 * i);
++  return value;
++}
++void scalar_journal_oracle() {
++  Temporary tmp;
++  for (const auto pages : {4U,5U,7U,8U,9U,15U,16U,17U}) {
++    const auto path = tmp.path / (std::to_string(pages) + ".rqvd");
++    std::vector<std::uint8_t> data(pages * GpuVram::kPageBytes);
++    pattern(data.data(), data.size(), 0x432910ULL + pages);
++    {
++      GpuVram vram(path);
++      require(vram.write(0, data.data(), data.size()) == GpuVram::Result::Complete, "digest fixture write");
++    }
++    std::ifstream file(path, std::ios::binary);
++    std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
++    require(bytes.size() >= 64 && std::memcmp(bytes.data(), "RQVD0001", 8) == 0, "journal header");
++    require(little(bytes.data() + 32, 8) == scalar_fnv(bytes.data(), 32), "header hash differs from scalar");
++    std::size_t at = 64, raw = 0, commits = 0;
++    while (at < bytes.size()) {
++      require(bytes.size() - at >= 56, "short record");
++      const auto* header = bytes.data() + at;
++      const auto kind = little(header + 4, 4), len = little(header + 16, 4);
++      require(std::memcmp(header, "QBLK", 4) == 0 && len <= GpuVram::kPageBytes &&
++              len + 56 <= bytes.size() - at, "record bounds");
++      const auto* footer = header + 40 + len;
++      require(std::memcmp(footer, "QEND", 4) == 0 && little(footer + 4, 4) == len + 56,
++              "record footer");
++      require(little(footer + 8, 8) == scalar_fnv(header, 40 + len), "encoded hash differs from scalar");
++      if (kind == 1) {
++        const auto block = little(header + 8, 8);
++        require(len == GpuVram::kPageBytes && block < pages, "RAW bounds");
++        require(little(header + 24, 8) == scalar_fnv(header + 40, len), "payload hash differs from scalar");
++        require(std::equal(header + 40, header + 40 + len, data.data() + block * len), "RAW data changed");
++        ++raw;
++      } else {
++        require(kind == 5 && len == 0, "dense distinct fixture unexpectedly compressed"); ++commits;
++      }
++      at += 56 + len;
++    }
++    require(raw == pages && commits == 1 && at == bytes.size(), "raw/commit record inventory");
++    GpuVram reopened(path); read_exact(reopened, 0, data.data(), data.size());
++  }
++}
++
++struct Device {
++  Temporary tmp;
++  PcMachine pc{PcMachine::high_ram_address_space(64ULL << 30, true), 32U << 20};
++  GuestGpuC08 gpu{pc, tmp.path / "device.rqvd", [](std::uint32_t, std::uint16_t) { return true; }};
++  Device() { gpu.reset(); gpu.config_write(4, 2, 6); }
++  void put(unsigned reg, unsigned value) { require(gpu.write32(RWGPU_BAR_DEFAULT + reg, value), "MMIO write"); }
++  unsigned command(unsigned op, std::uint64_t from, std::uint64_t into, std::size_t count) {
++    put(RWGPU_REG_OFFSET_LO, unsigned(from)); put(RWGPU_REG_OFFSET_HI, unsigned(from >> 32));
++    put(RWGPU_REG_AUX_LO, unsigned(into)); put(RWGPU_REG_AUX_HI, unsigned(into >> 32));
++    put(RWGPU_REG_LENGTH, unsigned(count)); put(RWGPU_REG_LENGTH_HI, 0);
++    auto ticket = gpu.read32(RWGPU_BAR_DEFAULT + RWGPU_REG_COMPLETED) + 1; if (!ticket) ++ticket;
++    put(RWGPU_REG_TICKET, ticket); put(RWGPU_REG_DOORBELL, op);
++    require(gpu.read32(RWGPU_BAR_DEFAULT + RWGPU_REG_COMPLETED) == ticket, "command did not complete");
++    return gpu.read32(RWGPU_BAR_DEFAULT + RWGPU_REG_STATUS);
++  }
++};
++void public_transfer_contract() {
++  Device d;
++  constexpr std::uint64_t source = 0x200003, target = 0x400007, address = 0x1000017;
++  std::vector<std::uint8_t> reference(8192), output(reference.size() + 32, 0x9b);
++  pattern(reference.data(), reference.size(), 0x3a45b66);
++  d.pc.cpu.memory.write_block(source, reference.data(), reference.size());
++  require(d.command(RWGPU_UPLOAD, source, address, reference.size()) == RWGPU_OK, "public upload");
++  for (const bool reverse : {false,true}) {
++    const auto from = reverse ? address + 17 : address;
++    const auto into = reverse ? address : address + 17;
++    require(d.command(RWGPU_COPY, from, into, reference.size() - 17) == RWGPU_OK, "overlapping copy");
++    std::memmove(reference.data() + (reverse ? 0 : 17), reference.data() + (reverse ? 17 : 0),
++                 reference.size() - 17);
++    d.pc.cpu.memory.write_block(target - 16, output.data(), output.size());
++    require(d.command(RWGPU_DOWNLOAD, address, target, reference.size()) == RWGPU_OK, "public download");
++    d.pc.cpu.memory.read_block(target - 16, output.data(), output.size());
++    require(std::equal(reference.begin(), reference.end(), output.begin() + 16), "overlap COPY lost snapshot");
++    require(std::all_of(output.begin(), output.begin() + 16, [](auto b) { return b == 0x9b; }) &&
++            std::all_of(output.end() - 16, output.end(), [](auto b) { return b == 0x9b; }), "DMA guards");
++    std::fill(output.begin(), output.end(), 0x9b);
++  }
++  // The claimed device range intersects only the final byte. Preflight must
++  // reject the complete command before reading a source or writing a prefix.
++  const auto denied = target + reference.size() - 1;
++  d.pc.cpu.mmio_range_claim_hook = [denied](std::uint64_t p, std::size_t n) {
++    return p <= denied && n > denied - p;
++  };
++  const auto stats = d.gpu.pcie_endpoint().stats();
++  const auto journal = d.gpu.vram_journal_bytes();
++  d.pc.cpu.memory.write_block(target - 16, output.data(), output.size());
++  require(d.command(RWGPU_DOWNLOAD, address, target, reference.size()) == RWGPU_INVALID,
++          "claimed tail download accepted");
++  require(d.command(RWGPU_UPLOAD, target, address, reference.size()) == RWGPU_INVALID,
++          "claimed tail upload accepted");
++  d.pc.cpu.memory.read_block(target - 16, output.data(), output.size());
++  require(std::all_of(output.begin(), output.end(), [](auto b) { return b == 0x9b; }),
++          "rejected DMA modified destination prefix");
++  require(d.gpu.pcie_endpoint().stats().read_bytes == stats.read_bytes &&
++          d.gpu.pcie_endpoint().stats().write_bytes == stats.write_bytes &&
++          d.gpu.vram_journal_bytes() == journal, "rejected DMA touched payload or durable data");
++}
++}
++int main() {
++  try {
++    bounded_and_durable(); cache_intervals_and_alias(); borrowed_target_alias(); public_transfer_contract();
++    write_view_contract(); scalar_journal_oracle();
++#if REVERSE_WINDOWS_GPU_READ_VIEW
++    read_view_contract();
++#endif
++    std::cout << "VRAM_TRANSPORT_CONTRACT_PASS checks=" << checks << '\n';
++  } catch (const std::exception& e) {
++    std::cerr << "VRAM_TRANSPORT_CONTRACT_FAIL " << e.what() << '\n'; return 1;
++  }
++}
