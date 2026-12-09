@@ -1323,6 +1323,67 @@ index 231cffe06a9bcaa1eecaf80a505116eb58802d27..436bc26706153dbb4d00e7dc47b5b0f4
              done+=n+(blocks-1)*kBlockSize;
              continue;
            }
+diff --git a/tests/gpu_pcie_dma_test.cpp b/tests/gpu_pcie_dma_test.cpp
+index bb2ff4f396882fb6ce925303de44f4c0efb15647..54a0b77564b5820cb9719642cebac6a714154ebd 100644
+--- a/tests/gpu_pcie_dma_test.cpp
++++ b/tests/gpu_pcie_dma_test.cpp
+@@ -25,6 +25,12 @@ unsigned send(GuestGpuC08& gpu,unsigned op,std::uint64_t source,std::uint64_t de
+   write(RWGPU_REG_TICKET,gpu.read32(RWGPU_BAR_DEFAULT+RWGPU_REG_COMPLETED)+1);
+   write(RWGPU_REG_DOORBELL,op);return gpu.read32(RWGPU_BAR_DEFAULT+RWGPU_REG_STATUS);
+ }
++std::uint64_t counter(const GuestGpuC08& gpu,const char* key){
++  std::ostringstream json;gpu.write_json(json);
++  const auto text=json.str(),token=std::string("\"")+key+"\":";
++  const auto at=text.find(token);require(at!=std::string::npos,"C08 JSON missing route counter");
++  return std::stoull(text.substr(at+token.size()));
++}
+ void exercise(){
+   Temporary tmp;const auto volume=tmp.path/"vram.rqvd";
+   cosmic_pc::PcMachine pc(16U*1024U*1024U);
+@@ -98,13 +104,41 @@ void exercise(){
+     require(gpu.pcie_endpoint().stats().read_bytes==disabled,"disabled DMA accounted");
+     gpu.config_write(4,2,6);
+     gpu.set_vram_bus512_enabled(true);
++    const auto upload_beats=gpu.vram_bus_stats().beat512_bytes;
++    const auto write_view_before=counter(gpu,"vram_write_view_bytes");
+     require(send(gpu,RWGPU_UPLOAD,source,vram+8192,64)==RWGPU_OK,"short512 upload");
+-    require(gpu.vram_bus_stats().beat512_bytes>=64,"real VRAM cache payload missed512 transport");
++#if REVERSE_WINDOWS_GPU_WRITE_VIEW
++    require(counter(gpu,"vram_write_view_bytes")-write_view_before==64,
++            "short upload did not use the enabled write view");
++    require(gpu.vram_bus_stats().beat512_bytes==upload_beats,
++            "direct write view counted an eliminated VRAM cache copy");
++#else
++    require(counter(gpu,"vram_write_view_bytes")==write_view_before,"disabled write view counted bytes");
++    require(gpu.vram_bus_stats().beat512_bytes-upload_beats>=64,"real VRAM cache payload missed512 transport");
++#endif
++    // COPY intentionally retains its full-source snapshot before the write.
++    // Exercise both real 64-byte VRAM copies regardless of the upload policy.
++    const auto before_copy=gpu.pcie_endpoint().stats();
++    const auto copy_beats=gpu.vram_bus_stats().beat512_bytes;
++    require(send(gpu,RWGPU_COPY,vram+8192,vram+12288,64)==RWGPU_OK,"resident512 COPY");
++    require(gpu.vram_bus_stats().beat512_bytes-copy_beats>=128,
++            "VRAM COPY did not transport both the source snapshot and destination payload");
++    require(gpu.pcie_endpoint().stats().read_bytes==before_copy.read_bytes&&
++            gpu.pcie_endpoint().stats().write_bytes==before_copy.write_bytes,
++            "VRAM-only COPY accounted guest PCIe DMA bytes");
++    std::array<std::uint8_t,64> copied{};copied.fill(0x5a);
++    pc.cpu.memory.write_block(destination,copied.data(),copied.size());
++    require(send(gpu,RWGPU_DOWNLOAD,vram+12288,destination,copied.size())==RWGPU_OK,"512 COPY download");
++    pc.cpu.memory.read_block(destination,copied.data(),copied.size());
++    require(std::equal(copied.begin(),copied.end(),expected.begin()),"512 COPY changed payload bytes");
+     std::ostringstream json;gpu.write_json(json);require(json.str().find("\"modeled_write_requests\"")!=std::string::npos,"C08 JSON missing bus counters");
+   }
+   reverse_windows::QssdDisk disk(volume,reverse_windows::QssdDisk::Access::ReadOnly);
+   require(disk.read_bytes(vram,actual.data(),bytes)&&actual==expected,"durable VRAM reopen");
+-  require(disk.stats().commits==3,"PCIe planning fragmented commits or persisted rejected payload");
++  std::array<std::uint8_t,64> persisted_copy{};persisted_copy.fill(0x5a);
++  require(disk.read_bytes(vram+12288,persisted_copy.data(),persisted_copy.size())&&
++          std::equal(persisted_copy.begin(),persisted_copy.end(),expected.begin()),"durable 512 COPY reopen");
++  require(disk.stats().commits==4,"PCIe planning fragmented commits or persisted rejected payload");
+   GuestGpuC08 no_msi(pc,tmp.path/"without-msi.rqvd");
+   require(no_msi.config_read(0x34,1)==0x80&&(no_msi.config_read(4,4)&0x00100000),"PCIe head without MSI");
+ }
 diff --git a/tests/vram_transport_benchmark.cpp b/tests/vram_transport_benchmark.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..acc3d5a655992452df57052ba0e6f0519fefd42a
