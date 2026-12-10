@@ -1,0 +1,66 @@
+name: Laplace 12 RSA2 literal ronda.sh
+on:
+  push:
+    branches: [ci/laplace12-rsa2-ronda-literal]
+    paths: ['.github/workflows/laplace12-ronda-literal.yml', 'laplace-rsa/ronda.sh']
+permissions:
+  contents: read
+env:
+  SOURCE_ZIP_SHA256: '50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab'
+  SOURCE_PARTS: '32'
+  PRIME_SHA: '19a256f27821a5f0f4b6ec710ad6f5b30d13ba74'
+  MUNDO_X_SHA: 'ee797b84ec3f7dcadf3ba0f6af4f32b2c55f0718'
+jobs:
+  ronda:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and restore exact sources
+        shell: bash
+        run: |
+          test "$(find laplace-v11-source.parts -maxdepth 1 -name '*.bin' -type f | wc -l)" -eq "$SOURCE_PARTS"
+          LC_ALL=C cat laplace-v11-source.parts/*.bin > "$RUNNER_TEMP/laplace-v11-source.zip"
+          echo "$SOURCE_ZIP_SHA256  laplace-v11-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          root="$RUNNER_TEMP/laplace-v11"
+          mkdir -p "$root"
+          unzip -q "$RUNNER_TEMP/laplace-v11-source.zip" -d "$root"
+          cd "$root"
+          for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
+            git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
+            git -C "$repo" rev-parse HEAD
+            test -z "$(git -C "$repo" status --porcelain --untracked-files=normal)"
+          done
+          git -C Fuentes/Prime/deps/mundo-X fetch --no-tags "$GITHUB_WORKSPACE/laplace-v12/mundo-x.bundle" refs/heads/compositor/v2-crypto
+          git -C Fuentes/Prime/deps/mundo-X fetch --no-tags "$GITHUB_WORKSPACE/laplace-rsa/mundo-runtime.bundle" refs/heads/compositor/v2-rsa-runtime
+          git -C Fuentes/Prime/deps/mundo-X checkout --detach --quiet "$MUNDO_X_SHA"
+          git -C Fuentes/Prime fetch --no-tags "$GITHUB_WORKSPACE/laplace-v12/prime.bundle" refs/heads/laplace/v12-crypto
+          git -C Fuentes/Prime fetch --no-tags "$GITHUB_WORKSPACE/laplace-rsa/rsa.bundle" refs/heads/laplace/v12-rsa1
+          git -C Fuentes/Prime fetch --no-tags "$GITHUB_WORKSPACE/laplace-rsa/prime-runtime.bundle" refs/heads/laplace/v12-rsa-runtime
+          git -C Fuentes/Prime checkout --detach --quiet "$PRIME_SHA"
+          test "$(git -C Fuentes/Prime rev-parse HEAD)" = "$PRIME_SHA"
+          test "$(git -C Fuentes/Prime/deps/mundo-X rev-parse HEAD)" = "$MUNDO_X_SHA"
+          test "$(git -C Fuentes/Prime/deps/GPU-VIRTUAL rev-parse HEAD)" = d97b64a838113480898bde75b423c0e7ff3916c4
+          test "$(git -C Fuentes/Prime/deps/Virtual-qSSD- rev-parse HEAD)" = de67569bf1cbb37bff3eb283a417c09f61e1a854
+          test "$(git -C Fuentes/Prime/deps/REVERSE-PC rev-parse HEAD)" = d1f510eaa8d1122f5374c9a7cbbce2e62d5dbcb7
+          python3 Fuentes/Prime/scripts/verify_deps.py
+      - name: Configure host build with the release commits
+        run: |
+          echo "df7b6fdefa2fc96754be541805f0ec3004c3a41a10e6d05e95bf49a4a488ca30  laplace-rsa/ronda.sh" | sha256sum -c -
+          cmake -S "$RUNNER_TEMP/laplace-v11/Fuentes/Prime" -B "$RUNNER_TEMP/round-build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DREVERSE_WINDOWS_GLES_GUEST=OFF -DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON -DCMAKE_JOB_POOLS=compile=3 -DCMAKE_JOB_POOL_COMPILE=compile
+      - name: Run original script and retain its stdout verbatim
+        shell: bash
+        run: |
+          B="$RUNNER_TEMP/round-build" bash laplace-rsa/ronda.sh | tee "$RUNNER_TEMP/ronda.stdout"
+          test "$(grep -c ' rc=0 ' "$RUNNER_TEMP/ronda.stdout")" -eq 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ronda-literal-stdout
+          path: |
+            ${{ runner.temp }}/ronda.stdout
+            ${{ runner.temp }}/round-build/run-*.log
+            ${{ runner.temp }}/round-build/build-ronda.log
+          if-no-files-found: error
