@@ -1,0 +1,67 @@
+name: Validate and archive exact x86 evidence for build 112
+on:
+  push:
+    branches: [ci/laplace12-etapa1-112-audit]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  x86-evidence:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: '16467053253'
+          run-id: '48664555598'
+          github-token: ${{github.token}}
+          merge-multiple: true
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: '16467573959,16467231818,16466683947,16465609591'
+          run-id: '48671417581'
+          github-token: ${{github.token}}
+          path: oracles
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: '16467419270'
+          run-id: '48671417581'
+          github-token: ${{github.token}}
+          merge-multiple: true
+          path: extra
+      - name: Check source files, native cases, original test fields and full round
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 etapa1/112/merge-x86.py prior oracles tests.xml
+          python3 etapa1/112/check-floor.py x86-512 tests.xml prior/ronda.stdout | tee check-floor.txt
+          python3 etapa0/gate.py x86 tests.xml | tee gate.txt
+          python3 etapa0/siguiente/verificar-ronda.py prior/ronda.stdout
+          grep -F 'WINLOAD_SHA256_BATCH_PASS cases=30 blocks=910' extra/sha-guest.log
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          j = json.loads(Path('extra/rsa-host.json').read_text())
+          assert j['passed'] == j['total'] == 11
+          rsa = next(c for c in j['cases'] if c['id']=='rsa2048_pkcs1_sha256')
+          assert (rsa['accepted'],rsa['rejected'],rsa['joint_rows']) == (2,6,0)
+          assert rsa['laplace_rows'] > 0 and rsa['laplace_limbs'] > 0
+          assert len([l for l in Path('extra/short-loop-threshold.log').read_text().splitlines() if l.startswith('SHORT_LOOP_BENCH')]) == 24
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x86-112-combined-junit-and-sources
+          path: |
+            tests.xml
+            check-floor.txt
+            gate.txt
+            prior/tests.xml
+            prior/ronda.stdout
+            prior/ronda-completa.tgz
+            prior/lscpu.txt
+            oracles/
+            extra/
+          if-no-files-found: error
