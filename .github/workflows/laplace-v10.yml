@@ -1,0 +1,478 @@
+name: Windows Reverse alpha v1 Laplace 10 ARM64 APK
+# Reconstruye los cinco repositorios exactos desde laplace-v10-source.parts
+# (Laplace 10 + la identidad que el procesador le declara a Windows, elegida
+# al arrancar entre cinco niveles: el Intel de 2008 de siempre; sin fugas
+# entre privilegios y bloques en una instrucción; contador invariante;
+# temporizadores APIC siempre activos; y firma y firmware de hoy; siempre como
+# procesador físico), compila la APK, prueba las políticas Java, ejecuta la
+# batería completa en ARM64 real con el bus de 256 y con el de 512 encendido y
+# en Linux x86-64 con el de 512, y corre los oráculos a lo largo.
+on:
+  push:
+    branches: [ci/alpha-v1-laplace10]
+    paths: ['laplace-v10-source.parts/**', '.github/workflows/laplace-v10.yml']
+permissions:
+  contents: write
+env:
+  SOURCE_ZIP_SHA256: '0dc4833f947748c6d57b1bd48d8c9d521117ec8d1e023bea974f965f76522a4f'
+  SOURCE_PARTS: '31'
+  PRIME_SHA: 'bc6e42e429e891bb31a0994fb5160b5a3c166571'
+  MUNDO_X_SHA: '4bb54d74027ae2d02147ba323bfe8caf3cf647c2'
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      APK: Windows-Reverse-alpha-v1-Laplace-10-arm64-v8a.apk
+      APK_BRANCH: apk/alpha-v1-laplace10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git python3 curl build-essential autoconf automake libtool pkg-config perl unzip zip util-linux
+      - name: Set up Android SDK and pinned native toolchain
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1'
+      - name: Verify Android toolchain
+        run: |
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -x "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+          test -x "$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+      - name: Verify and restore exact sources
+        shell: bash
+        run: |
+          test "$(find laplace-v10-source.parts -maxdepth 1 -name '*.bin' -type f | wc -l)" -eq "$SOURCE_PARTS"
+          LC_ALL=C cat laplace-v10-source.parts/*.bin > "$RUNNER_TEMP/laplace-v10-source.zip"
+          echo "$SOURCE_ZIP_SHA256  laplace-v10-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          root="$RUNNER_TEMP/laplace-v10"
+          mkdir -p "$root"
+          unzip -q "$RUNNER_TEMP/laplace-v10-source.zip" -d "$root"
+          cd "$root"
+          for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
+            git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
+            git -C "$repo" rev-parse HEAD
+            test -z "$(git -C "$repo" status --porcelain --untracked-files=normal)"
+          done
+          test "$(git -C Fuentes/Prime rev-parse HEAD)" = "$PRIME_SHA"
+          test "$(git -C Fuentes/Prime/deps/mundo-X rev-parse HEAD)" = "$MUNDO_X_SHA"
+          test "$(git -C Fuentes/Prime/deps/GPU-VIRTUAL rev-parse HEAD)" = d97b64a838113480898bde75b423c0e7ff3916c4
+          test "$(git -C Fuentes/Prime/deps/Virtual-qSSD- rev-parse HEAD)" = de67569bf1cbb37bff3eb283a417c09f61e1a854
+          test "$(git -C Fuentes/Prime/deps/REVERSE-PC rev-parse HEAD)" = d1f510eaa8d1122f5374c9a7cbbce2e62d5dbcb7
+          python3 Fuentes/Prime/scripts/verify_deps.py
+      - name: Java policies of the VM worker
+        shell: bash
+        run: |
+          prime="$RUNNER_TEMP/laplace-v10/Fuentes/Prime"
+          sources="$prime/android/app/src/main/java/com/reversewindows/android"
+          mkdir -p "$RUNNER_TEMP/worker-tests"
+          javac -d "$RUNNER_TEMP/worker-tests" "$sources"/{VmHostPacing,VmBusPolicy,VmHostCores,VmBootOptions}.java \
+            "$prime"/tests/{VmHostPacingTest,VmBusPolicyTest,VmHostCoresTest,VmBootOptionsTest}.java
+          for test in VmHostPacingTest VmBusPolicyTest VmHostCoresTest VmBootOptionsTest; do
+            java -cp "$RUNNER_TEMP/worker-tests" "com.reversewindows.android.$test"
+          done
+      - name: Build and verify signed APK
+        shell: bash
+        env:
+          ALPHA_KEYSTORE_B64: ${{ secrets.ALPHA_KEYSTORE_B64 }}
+          ALPHA_KEYSTORE_PASSWORD: ${{ secrets.ALPHA_KEYSTORE_PASSWORD }}
+        run: |
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+          export QRAM_CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          export QRAM_RAM_BUS_BITS=512 QRAM_EXPERIMENTAL_RAM_READ_SPANS=OFF QRAM_EXPERIMENTAL_VRAM_BUS512=ON QRAM_BUILD_JOBS=4
+          export QRAM_RAM_BUS512_BULK=ON QRAM_VRAM_BUS512_BULK=ON
+          export QRAM_ETHER_BULK_RULE_READ=ON QRAM_ETHER_DENSE_WRITE_REUSE=ON QRAM_QSSD_READ_EXTENTS=ON QRAM_QSSD_REPEAT_HASH=OFF
+          export QRAM_NVME_PRP_SCRATCH=ON QRAM_GPU_CONTIGUOUS_COPY=OFF QRAM_GPU_RESIDENT_PRESENT=ON
+          export QRAM_QSSD_DIGEST8=ON QRAM_GPU_READ_VIEW=ON QRAM_GPU_WRITE_VIEW=ON
+          export QRAM_WORK_CLOCK_STEPS_PER_SECOND=32000000 QRAM_CI_MULSUB32_HOOK=ON QRAM_JIT_CACHE_BUDGET_MIB=512
+          export QRAM_ZERO_FILL_BURST_PAGES=64 QRAM_WORK_CLOCK_TURN_STEPS=512
+          export QRAM_BUILD_DIR="$RUNNER_TEMP/salida-android"
+          export QRAM_APK_OUTPUT="$QRAM_BUILD_DIR/$APK"
+          mkdir -p "$QRAM_BUILD_DIR" "$RUNNER_TEMP/firma"
+          # Sin secretos, clave desechable del runner: Android no deja actualizar
+          # sobre una APK firmada con otra clave y hay que desinstalar la anterior.
+          export QRAM_KEYSTORE="$RUNNER_TEMP/firma/alpha.p12" QRAM_KEY_ALIAS=alpha
+          if [ -n "${ALPHA_KEYSTORE_B64:-}" ] && [ -n "${ALPHA_KEYSTORE_PASSWORD:-}" ]; then
+            # Clave fija guardada como secretos del repositorio (alias "alpha"):
+            # las APK firmadas con ella se actualizan una sobre otra sin
+            # desinstalar, y el disco virtual se conserva.
+            printf '%s' "$ALPHA_KEYSTORE_B64" | base64 -d > "$QRAM_KEYSTORE"
+            QRAM_SIGNING_PASSWORD="$ALPHA_KEYSTORE_PASSWORD"
+            echo "SIGNING_KEY fixed"
+          else
+            QRAM_SIGNING_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+            export QRAM_SIGNING_PASSWORD
+            keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$QRAM_KEYSTORE" -alias "$QRAM_KEY_ALIAS" \
+              -dname 'CN=Windows Reverse alpha v1 Laplace 10' -keyalg RSA -keysize 3072 \
+              -validity 3650 -storepass:env QRAM_SIGNING_PASSWORD -keypass:env QRAM_SIGNING_PASSWORD
+            echo "SIGNING_KEY disposable"
+          fi
+          export QRAM_SIGNING_PASSWORD
+          prime="$RUNNER_TEMP/laplace-v10/Fuentes/Prime"
+          bash "$prime/scripts/construir-apk.sh" "$prime"
+          apk="$QRAM_APK_OUTPUT"
+          test -s "$apk"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/apksigner" verify --verbose --print-certs "$apk"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='com.reversewindows.android.eter.alpha1.laplace' versionCode='99' versionName='1.0.0-alpha.1-laplace.10'" "$RUNNER_TEMP/badging.txt"
+          grep -F "application-label:'Windows Reverse alpha v1 Laplace'" "$RUNNER_TEMP/badging.txt"
+          unzip -l "$apk" | grep -F 'lib/arm64-v8a/libreverse_windows_android.so'
+          unzip -l "$apk" | grep -F 'res/mipmap-xxxhdpi'
+          evidence=$(find "$QRAM_BUILD_DIR/evidence" -mindepth 1 -maxdepth 1 -type d | head -1)
+          grep -F 'REVERSE_WINDOWS_RAM_BUS_BITS:STRING=512' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS:BOOL=OFF' "$evidence/CMakeCache.txt"
+          for on in ETHER_BULK_RULE_READ ETHER_DENSE_WRITE_REUSE QSSD_READ_EXTENTS NVME_PRP_SCRATCH GPU_RESIDENT_PRESENT ETHER_UNIFIED_READ_PROBE QSSD_DIGEST8 GPU_READ_VIEW GPU_WRITE_VIEW RAM_BUS512_BULK VRAM_BUS512_BULK RAM_BUS512_REFINEMENT VRAM_BUS512_REFINEMENT; do grep -F "REVERSE_WINDOWS_$on:BOOL=ON" "$evidence/CMakeCache.txt"; done
+          for off in QSSD_REPEAT_HASH GPU_CONTIGUOUS_COPY; do grep -F "REVERSE_WINDOWS_$off:BOOL=OFF" "$evidence/CMakeCache.txt"; done
+          grep -F 'REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512:BOOL=ON' "$evidence/CMakeCache.txt"
+          # Every native translation unit carries the same bus.
+          python3 - "$evidence/build-flags.json" <<'PY'
+          import json, sys
+          flags = json.load(open(sys.argv[1]))
+          definitions = flags['compile_definitions']
+          assert definitions['MUNDO_X_RAM_BUS_BITS'] == 512 and definitions['MUNDO_X_RAM_BUS512_BULK'] == 1, definitions
+          assert definitions['REVERSE_WINDOWS_VRAM_BUS512_BULK'] == 1 and flags['vram_bus512_compiled'] is True, flags
+          print('BUS512_BUILD_FLAGS_PASS units=%d' % flags['translation_units_verified'])
+          PY
+          grep -F 'REVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND:STRING=32000000' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_CI_MULSUB32_HOOK:BOOL=ON' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB:STRING=512' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_ZERO_FILL_BURST_PAGES:STRING=64' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS:STRING=512' "$evidence/CMakeCache.txt"
+          delivery="$RUNNER_TEMP/entrega"
+          mkdir -p "$delivery/evidence"
+          cp "$apk" "$RUNNER_TEMP/badging.txt" "$delivery/"
+          cp -r "$evidence"/. "$delivery/evidence/"
+          cd "$delivery"
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-Reverse-alpha-v1-Laplace-10-arm64
+          path: ${{ runner.temp }}/entrega/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish the APK on its own branch
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/rama"
+          cd "$RUNNER_TEMP/entrega"
+          cp *.apk SHA256SUMS.txt badging.txt "$RUNNER_TEMP/rama/"
+          cd "$RUNNER_TEMP/rama"
+          printf '%s\n' "Windows Reverse alpha v1 Laplace 10. Prime $PRIME_SHA, Mundo X $MUNDO_X_SHA." \
+            "Compilada por la corrida $GITHUB_RUN_ID de ci/alpha-v1-laplace10 (commit $GITHUB_SHA)." \
+            'No validada con un arranque de Windows.' > LEEME.md
+          git init -q -b "$APK_BRANCH"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -q -m "Windows Reverse alpha v1 Laplace 10 (corrida $GITHUB_RUN_ID)"
+          git push --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$APK_BRANCH"
+  arm64-tests:
+    # Las mismas fuentes compiladas y ejecutadas en ARM64, con los bloques
+    # traducidos realmente en uso. Linux, no Android. Una corrida por bus:
+    # bus512 es el de la APK (RAM 512 con masivo y VRAM 512); bus256 es el de
+    # Laplace 6, que sigue siendo la referencia.
+    name: ARM64 suite ${{ matrix.bus }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - bus: bus256
+            flags: '-DREVERSE_WINDOWS_RAM_BUS_BITS=256'
+          - bus: bus512
+            flags: '-DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON -DREVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=ON -DREVERSE_WINDOWS_VRAM_BUS512_BULK=ON'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          test "$(uname -m)" = aarch64
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config zlib1g-dev python3 unzip
+      - name: Restore exact sources
+        shell: bash
+        run: |
+          LC_ALL=C cat laplace-v10-source.parts/*.bin > "$RUNNER_TEMP/laplace-v10-source.zip"
+          echo "$SOURCE_ZIP_SHA256  laplace-v10-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          root="$RUNNER_TEMP/laplace-v10"
+          mkdir -p "$root"
+          unzip -q "$RUNNER_TEMP/laplace-v10-source.zip" -d "$root"
+          cd "$root"
+          for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
+            git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
+          done
+          test "$(git -C Fuentes/Prime rev-parse HEAD)" = "$PRIME_SHA"
+          test "$(git -C Fuentes/Prime/deps/mundo-X rev-parse HEAD)" = "$MUNDO_X_SHA"
+      - name: Build every test on ARM64
+        shell: bash
+        run: |
+          prime="$RUNNER_TEMP/laplace-v10/Fuentes/Prime"
+          build="$RUNNER_TEMP/arm64-build"
+          logs="$RUNNER_TEMP/arm64-logs"
+          mkdir -p "$logs"
+          lscpu > "$logs/host.txt"; g++ --version >> "$logs/host.txt"
+          cmake -S "$prime" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            -DREVERSE_WINDOWS_GLES_GUEST=OFF ${{ matrix.flags }} \
+            -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=OFF -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON \
+            -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 \
+            -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512 \
+            2>&1 | tee "$logs/configure.log"
+          # A target that does not build leaves its test not run; the gate below
+          # decides whether that matters.
+          cmake --build "$build" --parallel 4 -- -k 0 > "$logs/build.log" 2>&1 || true
+          grep -E 'FAILED|error:' "$logs/build.log" | head -60 | sed 's/^/::warning::/' || true
+          tail -3 "$logs/build.log"
+      - name: Run the whole suite and require the gated tests
+        shell: bash
+        run: |
+          build="$RUNNER_TEMP/arm64-build"
+          logs="$RUNNER_TEMP/arm64-logs"
+          ctest --test-dir "$build" --timeout 900 -j 4 --output-junit "$logs/tests.xml" > "$logs/ctest.log" 2>&1 || true
+          tail -40 "$logs/ctest.log"
+          python3 - "$logs/tests.xml" "$GITHUB_WORKSPACE/laplace-v10-source.parts/arm64-gate.txt" <<'PY'
+          import re, sys, xml.etree.ElementTree as ET
+          cases = {c.get('name'): c for c in ET.parse(sys.argv[1]).getroot().findall('.//testcase')}
+          gate = [line.strip() for line in open(sys.argv[2]) if line.strip() and not line.startswith('#')]
+          def state(case):
+              if case.find('failure') is not None or case.find('error') is not None or case.get('status') == 'fail':
+                  return 'fail'
+              if case.find('skipped') is not None or case.get('status') in ('notrun', 'disabled'):
+                  return 'skip'
+              return 'pass'
+          states = {name: state(case) for name, case in cases.items()}
+          total = len(states)
+          print('ARM64_SUITE', {s: sum(1 for v in states.values() if v == s) for s in ('pass', 'fail', 'skip')}, 'of', total)
+          for name, value in sorted(states.items()):
+              if value != 'pass':
+                  print(f'::warning::{name}: {value}')
+          missing = [name for name in gate if name not in states]
+          broken = [name for name in gate if states.get(name) != 'pass']
+          print('ARM64_GATE', len(gate) - len(broken), 'of', len(gate))
+          if missing or broken:
+              raise SystemExit(f'gated tests not passing: {broken}; missing: {missing}')
+          PY
+      - name: Measure Laplace on this ARM64 host
+        if: always()
+        shell: bash
+        run: |
+          build="$RUNNER_TEMP/arm64-build"
+          logs="$RUNNER_TEMP/arm64-logs"
+          for run in 1 2 3; do
+            "$build/reverse_windows_x86_laplace_cycle_test" --bench-steps 20000000 | tee -a "$logs/laplace-bench.txt" | grep -E 'LAPLACE_(BENCH|CYCLE_PASS)'
+          done
+          "$build/reverse_windows_laplace_board_test" | tee "$logs/laplace-board.txt"
+      - name: JIT cache governor on this ARM64 host
+        if: always()
+        shell: bash
+        run: |
+          build="$RUNNER_TEMP/arm64-build"
+          logs="$RUNNER_TEMP/arm64-logs"
+          for run in 1 2 3; do
+            "$build/reverse_windows_jit_cache_governor_test" | tee -a "$logs/jit-cache-governor.txt" | grep -E 'PRIME_JIT_CACHE_(PLAN|TRIM|HOT)_PASS'
+          done
+      - name: VRAM read view on this ARM64 host, off and on
+        if: always() && matrix.bus == 'bus256'
+        shell: bash
+        run: |
+          set +e
+          prime="$RUNNER_TEMP/laplace-v10/Fuentes/Prime"
+          build="$RUNNER_TEMP/arm64-build"
+          off="$RUNNER_TEMP/arm64-view-off"
+          logs="$RUNNER_TEMP/arm64-logs"
+          cmake --build "$build" --target reverse_windows_vram_transport_benchmark > "$logs/vram-bench-build.log" 2>&1 || exit 1
+          cmake -S "$prime" -B "$off" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            -DREVERSE_WINDOWS_GLES_GUEST=OFF -DREVERSE_WINDOWS_RAM_BUS_BITS=256 \
+            -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=OFF -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON \
+            -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 \
+            -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512 \
+            -DREVERSE_WINDOWS_GPU_READ_VIEW=OFF > "$logs/vram-view-off-configure.log" 2>&1 || exit 1
+          cmake --build "$off" --target reverse_windows_vram_transport_benchmark >> "$logs/vram-bench-build.log" 2>&1 || exit 1
+          mkdir -p "$logs/vram-bench"
+          for round in $(seq 1 40); do
+            "$off/reverse_windows_vram_transport_benchmark" --suite c08 --smoke > "$logs/vram-bench/off-$round.jsonl" || exit 1
+            "$build/reverse_windows_vram_transport_benchmark" --suite c08 --smoke > "$logs/vram-bench/on-$round.jsonl" || exit 1
+          done
+          python3 - "$logs/vram-bench" <<'PY' | tee "$logs/vram-bench-summary.txt"
+          import glob, json, os, statistics, sys
+          def load(kind):
+              rows = {}
+              for path in glob.glob(os.path.join(sys.argv[1], f'{kind}-*.jsonl')):
+                  for line in open(path):
+                      if line.startswith('{'):
+                          d = json.loads(line)
+                          key = (d['operation'], d['count'], d['offset'], d['working_set_bytes'])
+                          rows.setdefault(key, []).append(d['elapsed_ns'] / d['iterations'])
+              return rows
+          off, on = load('off'), load('on')
+          for key in sorted(off):
+              a, b = statistics.median(off[key]), statistics.median(on[key])
+              faster = sum(1 for x, y in zip(off[key], on[key]) if y < x)
+              print(f'VRAM_VIEW {key[0]} count={key[1]} offset={key[2]} working={key[3]} '
+                    f'off={a:.0f}ns on={b:.0f}ns change={100 * (b - a) / a:+.2f}% faster_pairs={faster}/{len(on[key])}')
+          PY
+      - name: CPU oracles at length on this ARM64 host
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          build="$RUNNER_TEMP/arm64-build"
+          logs="$RUNNER_TEMP/arm64-logs"
+          status=0
+          for seed in 101 202 303; do
+            "$build/reverse_windows_x86_ether_fuzz_test" --programs 1500 --seed $seed > "$logs/ether-fuzz-$seed.txt" 2>&1
+            code=$?
+            tail -8 "$logs/ether-fuzz-$seed.txt"
+            [ "$code" = 0 ] || status=1
+          done
+          for run in 1 2 3; do
+            "$build/reverse_windows_smp_memory_order_test" > "$logs/smp-memory-order-$run.txt" 2>&1
+            code=$?
+            tail -1 "$logs/smp-memory-order-$run.txt"
+            [ "$code" = 0 ] || status=1
+          done
+          exit $status
+      - name: Show the output of every test that did not pass
+        if: always()
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/arm64-build/Testing/Temporary/LastTest.log"
+          test -f "$log" && cp "$log" "$RUNNER_TEMP/arm64-logs/" || true
+          grep -E 'Test +#[0-9]+:.*(Failed|Not Run|Timeout|\*\*\*)' "$RUNNER_TEMP/arm64-logs/ctest.log" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Windows-Reverse-alpha-v1-Laplace-10-arm64-tests-${{ matrix.bus }}
+          path: ${{ runner.temp }}/arm64-logs/
+          if-no-files-found: warn
+          retention-days: 30
+  x86-tests:
+    # La misma batería en Linux x86-64 y el oráculo nativo: cada instrucción
+    # al azar se ejecuta en el procesador del runner y en el intérprete.
+    name: x86-64 suite (bus512) and native oracle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          test "$(uname -m)" = x86_64
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config zlib1g-dev python3 unzip
+      - name: Restore exact sources
+        shell: bash
+        run: |
+          LC_ALL=C cat laplace-v10-source.parts/*.bin > "$RUNNER_TEMP/laplace-v10-source.zip"
+          echo "$SOURCE_ZIP_SHA256  laplace-v10-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          root="$RUNNER_TEMP/laplace-v10"
+          mkdir -p "$root"
+          unzip -q "$RUNNER_TEMP/laplace-v10-source.zip" -d "$root"
+          cd "$root"
+          for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
+            git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
+          done
+          test "$(git -C Fuentes/Prime rev-parse HEAD)" = "$PRIME_SHA"
+          test "$(git -C Fuentes/Prime/deps/mundo-X rev-parse HEAD)" = "$MUNDO_X_SHA"
+      - name: Build every test on x86-64
+        shell: bash
+        run: |
+          prime="$RUNNER_TEMP/laplace-v10/Fuentes/Prime"
+          build="$RUNNER_TEMP/x86-build"
+          logs="$RUNNER_TEMP/x86-logs"
+          mkdir -p "$logs"
+          lscpu > "$logs/host.txt"; g++ --version >> "$logs/host.txt"
+          grep -m1 -E 'Vendor ID|Model name' "$logs/host.txt" || true
+          cmake -S "$prime" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            -DREVERSE_WINDOWS_GLES_GUEST=OFF -DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON \
+            -DREVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=ON -DREVERSE_WINDOWS_VRAM_BUS512_BULK=ON \
+            -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=OFF -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON \
+            -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 \
+            -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512 \
+            2>&1 | tee "$logs/configure.log"
+          cmake --build "$build" --parallel 4 -- -k 0 > "$logs/build.log" 2>&1 || true
+          grep -E 'FAILED|error:' "$logs/build.log" | head -60 | sed 's/^/::warning::/' || true
+          tail -3 "$logs/build.log"
+      - name: Run the whole suite and require the gated tests
+        shell: bash
+        run: |
+          build="$RUNNER_TEMP/x86-build"
+          logs="$RUNNER_TEMP/x86-logs"
+          ctest --test-dir "$build" --timeout 900 -j 4 --output-junit "$logs/tests.xml" > "$logs/ctest.log" 2>&1 || true
+          tail -40 "$logs/ctest.log"
+          python3 - "$logs/tests.xml" "$GITHUB_WORKSPACE/laplace-v10-source.parts/x86-gate.txt" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          cases = {c.get('name'): c for c in ET.parse(sys.argv[1]).getroot().findall('.//testcase')}
+          lines = [line.strip() for line in open(sys.argv[2]) if line.strip() and not line.startswith('#')]
+          def state(case):
+              if case.find('failure') is not None or case.find('error') is not None or case.get('status') == 'fail':
+                  return 'fail'
+              if case.find('skipped') is not None or case.get('status') in ('notrun', 'disabled'):
+                  return 'skip'
+              return 'pass'
+          states = {name: state(case) for name, case in cases.items()}
+          print('X86_SUITE', {s: sum(1 for v in states.values() if v == s) for s in ('pass', 'fail', 'skip')}, 'of', len(states))
+          for name, value in sorted(states.items()):
+              if value != 'pass':
+                  print(f'::warning::{name}: {value}')
+          broken = []
+          for line in lines:
+              optional = line.startswith('?')
+              name = line.lstrip('?')
+              allowed = ('pass', 'skip') if optional else ('pass',)
+              if states.get(name) not in allowed:
+                  broken.append(f'{name}={states.get(name)}')
+          print('X86_GATE', len(lines) - len(broken), 'of', len(lines))
+          if broken:
+              raise SystemExit(f'gated tests not passing: {broken}')
+          PY
+      - name: Native oracle at length
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          build="$RUNNER_TEMP/x86-build"
+          logs="$RUNNER_TEMP/x86-logs"
+          status=0
+          for seed in 11 22 33; do
+            "$build/reverse_windows_x86_native_fuzz_test" --cases 2000000 --seed $seed > "$logs/native-fuzz-$seed.txt" 2>&1
+            code=$?
+            tail -6 "$logs/native-fuzz-$seed.txt"
+            if [ "$code" != 0 ] && [ "$code" != 77 ]; then status=1; fi
+          done
+          "$build/reverse_windows_x86_ether_fuzz_test" --programs 2000 --seed 44 > "$logs/ether-fuzz-44.txt" 2>&1
+          code=$?
+          tail -6 "$logs/ether-fuzz-44.txt"
+          [ "$code" = 0 ] || status=1
+          exit $status
+      - name: Show the output of every test that did not pass
+        if: always()
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/x86-build/Testing/Temporary/LastTest.log"
+          test -f "$log" && cp "$log" "$RUNNER_TEMP/x86-logs/" || true
+          grep -E 'Test +#[0-9]+:.*(Failed|Not Run|Timeout|\*\*\*)' "$RUNNER_TEMP/x86-logs/ctest.log" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Windows-Reverse-alpha-v1-Laplace-10-x86-tests
+          path: ${{ runner.temp }}/x86-logs/
+          if-no-files-found: warn
+          retention-days: 30
