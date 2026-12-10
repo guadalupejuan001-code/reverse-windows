@@ -1,0 +1,75 @@
+name: Laplace 12 RSA2 individual product timing
+on:
+  push:
+    branches: [ci/laplace12-product-timing]
+permissions:
+  contents: read
+env:
+  SOURCE_ZIP_SHA256: '50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab'
+  SOURCE_PARTS: '32'
+  PRIME_SHA: '19a256f27821a5f0f4b6ec710ad6f5b30d13ba74'
+  MUNDO_X_SHA: 'ee797b84ec3f7dcadf3ba0f6af4f32b2c55f0718'
+jobs:
+  gates:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04-arm, arch: arm64, bus: 512}
+          - {runner: ubuntu-24.04, arch: x86, bus: 512}
+    name: ${{ matrix.arch }} bus${{ matrix.bus }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and restore exact sources
+        shell: bash
+        run: |
+          test "$(find laplace-v11-source.parts -maxdepth 1 -name '*.bin' -type f | wc -l)" -eq "$SOURCE_PARTS"
+          LC_ALL=C cat laplace-v11-source.parts/*.bin > "$RUNNER_TEMP/laplace-v11-source.zip"
+          echo "$SOURCE_ZIP_SHA256  laplace-v11-source.zip" | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          root="$RUNNER_TEMP/laplace-v11"
+          mkdir -p "$root"
+          unzip -q "$RUNNER_TEMP/laplace-v11-source.zip" -d "$root"
+          cd "$root"
+          for repo in Fuentes/Prime Fuentes/Prime/deps/mundo-X Fuentes/Prime/deps/GPU-VIRTUAL Fuentes/Prime/deps/Virtual-qSSD- Fuentes/Prime/deps/REVERSE-PC; do
+            git -C "$repo" -c advice.detachedHead=false checkout -q --detach --force HEAD
+            git -C "$repo" rev-parse HEAD
+            test -z "$(git -C "$repo" status --porcelain --untracked-files=normal)"
+          done
+          git -C Fuentes/Prime/deps/mundo-X fetch --no-tags "$GITHUB_WORKSPACE/laplace-v12/mundo-x.bundle" refs/heads/compositor/v2-crypto
+          git -C Fuentes/Prime/deps/mundo-X fetch --no-tags "$GITHUB_WORKSPACE/laplace-rsa/mundo-runtime.bundle" refs/heads/compositor/v2-rsa-runtime
+          git -C Fuentes/Prime/deps/mundo-X checkout --detach --quiet "$MUNDO_X_SHA"
+          git -C Fuentes/Prime fetch --no-tags "$GITHUB_WORKSPACE/laplace-v12/prime.bundle" refs/heads/laplace/v12-crypto
+          git -C Fuentes/Prime fetch --no-tags "$GITHUB_WORKSPACE/laplace-rsa/rsa.bundle" refs/heads/laplace/v12-rsa1
+          git -C Fuentes/Prime fetch --no-tags "$GITHUB_WORKSPACE/laplace-rsa/prime-runtime.bundle" refs/heads/laplace/v12-rsa-runtime
+          git -C Fuentes/Prime checkout --detach --quiet "$PRIME_SHA"
+          test "$(git -C Fuentes/Prime rev-parse HEAD)" = "$PRIME_SHA"
+          test "$(git -C Fuentes/Prime/deps/mundo-X rev-parse HEAD)" = "$MUNDO_X_SHA"
+          test "$(git -C Fuentes/Prime/deps/GPU-VIRTUAL rev-parse HEAD)" = d97b64a838113480898bde75b423c0e7ff3916c4
+          test "$(git -C Fuentes/Prime/deps/Virtual-qSSD- rev-parse HEAD)" = de67569bf1cbb37bff3eb283a417c09f61e1a854
+          test "$(git -C Fuentes/Prime/deps/REVERSE-PC rev-parse HEAD)" = d1f510eaa8d1122f5374c9a7cbbce2e62d5dbcb7
+          python3 Fuentes/Prime/scripts/verify_deps.py
+      - name: Measure both unchanged production arithmetic routes
+        shell: bash
+        run: |
+          set -euo pipefail
+          export P="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+          dir="$GITHUB_WORKSPACE/product-timing"
+          uname -m | tee machine.txt
+          lscpu | tee -a machine.txt
+          g++ --version | tee -a machine.txt
+          bash "$dir/build.sh" "$dir/product-bench.cpp" "$RUNNER_TEMP/product-bench" -lz -O3
+          cpu=$(python3 -c 'import os;print(min(os.sched_getaffinity(0)))')
+          taskset -c "$cpu" "$RUNNER_TEMP/product-bench" > measurements.csv
+          python3 "$dir/summarize.py" measurements.csv | tee medians.txt
+          cat medians.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: timing-${{ matrix.arch }}
+          path: |
+            measurements.csv
+            medians.txt
+            machine.txt
