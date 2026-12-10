@@ -1,0 +1,312 @@
+name: Laplace 12 Etapa 1, compilación 111
+on:
+  push:
+    branches: [ci/laplace12-etapa1-111]
+permissions:
+  contents: read
+env:
+  SOURCE_ZIP_SHA256: '50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab'
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: '33b3c0c965f46ef9dc31724f7723924523e38786'
+  MUNDO_X_108_SHA: 'dae1e9176a139d21f9725f48f712d7c536e4d8cd'
+  PRIME_SHA: '3b8f4269dda2beefd94ca984e32cc3b55c9940c4'
+  MUNDO_X_SHA: '65b56d9e9dd74f1ea256c88d4d960961098c70c5'
+  APP_VERSION_CODE: '111'
+  APP_PACKAGE: 'com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa1.m111'
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      APK: Windows-Reverse-alpha-v1-Laplace-12-Etapa-1-111-arm64-v8a.apk
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git python3 curl build-essential autoconf automake libtool pkg-config perl unzip zip util-linux
+      - name: Set up Android SDK and pinned native toolchain
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: '12266719'
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1'
+      - name: Verify Android toolchain
+        run: |
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -x "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+          test -x "$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+      - name: Verify and restore exact sources
+        shell: bash
+        run: bash etapa1/111/restore.sh
+      - name: Java policies of the VM worker
+        shell: bash
+        run: |
+          prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+          sources="$prime/android/app/src/main/java/com/reversewindows/android"
+          mkdir -p "$RUNNER_TEMP/worker-tests"
+          javac -d "$RUNNER_TEMP/worker-tests" "$sources"/{VmHostPacing,VmBusPolicy,VmHostCores,VmBootOptions}.java \
+            "$prime"/tests/{VmHostPacingTest,VmBusPolicyTest,VmHostCoresTest,VmBootOptionsTest}.java
+          for test in VmHostPacingTest VmBusPolicyTest VmHostCoresTest VmBootOptionsTest; do
+            java -cp "$RUNNER_TEMP/worker-tests" "com.reversewindows.android.$test"
+          done
+      - name: Build and verify signed APK
+        shell: bash
+        env:
+          ALPHA_KEYSTORE_B64: ${{ secrets.ALPHA_KEYSTORE_B64 }}
+          ALPHA_KEYSTORE_PASSWORD: ${{ secrets.ALPHA_KEYSTORE_PASSWORD }}
+        run: |
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+          export QRAM_CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          export QRAM_RAM_BUS_BITS=512 QRAM_EXPERIMENTAL_RAM_READ_SPANS=OFF QRAM_EXPERIMENTAL_VRAM_BUS512=ON QRAM_BUILD_JOBS=4
+          export QRAM_RAM_BUS512_BULK=ON QRAM_VRAM_BUS512_BULK=ON
+          export QRAM_ETHER_BULK_RULE_READ=ON QRAM_ETHER_DENSE_WRITE_REUSE=ON QRAM_QSSD_READ_EXTENTS=ON QRAM_QSSD_REPEAT_HASH=OFF
+          export QRAM_NVME_PRP_SCRATCH=ON QRAM_GPU_CONTIGUOUS_COPY=OFF QRAM_GPU_RESIDENT_PRESENT=ON
+          export QRAM_QSSD_DIGEST8=ON QRAM_GPU_READ_VIEW=ON QRAM_GPU_WRITE_VIEW=ON
+          export QRAM_WORK_CLOCK_STEPS_PER_SECOND=32000000 QRAM_CI_MULSUB32_HOOK=ON QRAM_JIT_CACHE_BUDGET_MIB=512
+          export QRAM_ZERO_FILL_BURST_PAGES=64 QRAM_WORK_CLOCK_TURN_STEPS=512
+          export QRAM_BUILD_DIR="$RUNNER_TEMP/salida-android"
+          export QRAM_APK_OUTPUT="$QRAM_BUILD_DIR/$APK"
+          mkdir -p "$QRAM_BUILD_DIR" "$RUNNER_TEMP/firma"
+          # Sin secretos, clave desechable del runner: Android no deja actualizar
+          # sobre una APK firmada con otra clave y hay que desinstalar la anterior.
+          export QRAM_KEYSTORE="$RUNNER_TEMP/firma/alpha.p12" QRAM_KEY_ALIAS=alpha
+          if [ -n "${ALPHA_KEYSTORE_B64:-}" ] && [ -n "${ALPHA_KEYSTORE_PASSWORD:-}" ]; then
+            # Clave fija guardada como secretos del repositorio (alias "alpha"):
+            # las APK firmadas con ella se actualizan una sobre otra sin
+            # desinstalar, y el disco virtual se conserva.
+            printf '%s' "$ALPHA_KEYSTORE_B64" | base64 -d > "$QRAM_KEYSTORE"
+            QRAM_SIGNING_PASSWORD="$ALPHA_KEYSTORE_PASSWORD"
+            echo "SIGNING_KEY fixed"
+          else
+            QRAM_SIGNING_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+            export QRAM_SIGNING_PASSWORD
+            keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$QRAM_KEYSTORE" -alias "$QRAM_KEY_ALIAS" \
+              -dname 'CN=Windows Reverse alpha v1 Laplace 12' -keyalg RSA -keysize 3072 \
+              -validity 3650 -storepass:env QRAM_SIGNING_PASSWORD -keypass:env QRAM_SIGNING_PASSWORD
+            echo "SIGNING_KEY disposable"
+          fi
+          export QRAM_SIGNING_PASSWORD
+          prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+          bash "$prime/scripts/construir-apk.sh" "$prime"
+          apk="$QRAM_APK_OUTPUT"
+          test -s "$apk"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/apksigner" verify --verbose --print-certs "$apk"
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa1.m111' versionCode='111' versionName='1.0.0-alpha.1-laplace.12-etapa.1.1'" "$RUNNER_TEMP/badging.txt"
+          grep -F "application-label:'Windows Reverse Laplace 12 Etapa 1 (111)'" "$RUNNER_TEMP/badging.txt"
+          unzip -l "$apk" | grep -F 'lib/arm64-v8a/libreverse_windows_android.so'
+          unzip -l "$apk" | grep -F 'res/mipmap-xxxhdpi'
+          evidence=$(find "$QRAM_BUILD_DIR/evidence" -mindepth 1 -maxdepth 1 -type d | head -1)
+          grep -F 'REVERSE_WINDOWS_RAM_BUS_BITS:STRING=512' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS:BOOL=OFF' "$evidence/CMakeCache.txt"
+          for on in ETHER_BULK_RULE_READ ETHER_DENSE_WRITE_REUSE QSSD_READ_EXTENTS NVME_PRP_SCRATCH GPU_RESIDENT_PRESENT ETHER_UNIFIED_READ_PROBE QSSD_DIGEST8 GPU_READ_VIEW GPU_WRITE_VIEW RAM_BUS512_BULK VRAM_BUS512_BULK RAM_BUS512_REFINEMENT VRAM_BUS512_REFINEMENT; do grep -F "REVERSE_WINDOWS_$on:BOOL=ON" "$evidence/CMakeCache.txt"; done
+          for off in QSSD_REPEAT_HASH GPU_CONTIGUOUS_COPY; do grep -F "REVERSE_WINDOWS_$off:BOOL=OFF" "$evidence/CMakeCache.txt"; done
+          grep -F 'REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512:BOOL=ON' "$evidence/CMakeCache.txt"
+          # Every native translation unit carries the same bus.
+          python3 - "$evidence/build-flags.json" <<'PY'
+          import json, sys
+          flags = json.load(open(sys.argv[1]))
+          definitions = flags['compile_definitions']
+          assert definitions['MUNDO_X_RAM_BUS_BITS'] == 512 and definitions['MUNDO_X_RAM_BUS512_BULK'] == 1, definitions
+          assert definitions['REVERSE_WINDOWS_VRAM_BUS512_BULK'] == 1 and flags['vram_bus512_compiled'] is True, flags
+          print('BUS512_BUILD_FLAGS_PASS units=%d' % flags['translation_units_verified'])
+          PY
+          grep -F 'REVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND:STRING=32000000' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_CI_MULSUB32_HOOK:BOOL=ON' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB:STRING=512' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_ZERO_FILL_BURST_PAGES:STRING=64' "$evidence/CMakeCache.txt"
+          grep -F 'REVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS:STRING=512' "$evidence/CMakeCache.txt"
+          delivery="$RUNNER_TEMP/entrega"
+          mkdir -p "$delivery/evidence"
+          cp "$apk" "$RUNNER_TEMP/badging.txt" "$delivery/"
+          cp -r "$evidence"/. "$delivery/evidence/"
+          cd "$delivery"
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-Reverse-alpha-v1-Laplace-12-Etapa-1-111-arm64
+          path: ${{ runner.temp }}/entrega/
+          if-no-files-found: error
+          retention-days: 30
+
+  apk-test:
+    name: Android APK button and JNI
+    runs-on: ubuntu-24.04
+    needs: build
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Windows-Reverse-alpha-v1-Laplace-12-Etapa-1-111-arm64
+          path: apk
+      - name: Enable runner KVM for the Android emulator
+        run: sudo chmod a+rw /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          profile: pixel_4
+          disable-animations: true
+          script: python3 etapa0/siguiente/android_probe.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rsa-android-result
+          path: android-result.txt
+  gates:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04-arm, arch: arm64, bus: 512}
+          - {runner: ubuntu-24.04-arm, arch: arm64, bus: 256}
+          - {runner: ubuntu-24.04, arch: x86, bus: 512}
+    name: ${{ matrix.arch }} bus${{ matrix.bus }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and restore exact sources
+        shell: bash
+        run: bash etapa1/111/restore.sh
+      - name: Build and test entire suite
+        shell: bash
+        run: |
+          prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+          b="$RUNNER_TEMP/gate-build"
+          flags=()
+          if [[ '${{matrix.bus}}' == 512 ]]; then flags+=(-DREVERSE_WINDOWS_RAM_BUS512_BULK=ON -DREVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=ON -DREVERSE_WINDOWS_VRAM_BUS512_BULK=ON); fi
+          cmake -S "$prime" -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DREVERSE_WINDOWS_RAM_BUS_BITS=${{matrix.bus}} -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON -DREVERSE_WINDOWS_GLES_GUEST=OFF "${flags[@]}"
+          cmake --build "$b" --parallel 4 > "$RUNNER_TEMP/build.log" 2>&1 || { tail -100 "$RUNNER_TEMP/build.log"; exit 1; }
+          ctest --test-dir "$b" --timeout 900 -j 4 --output-junit "$RUNNER_TEMP/tests.xml" > "$RUNNER_TEMP/ctest.log" 2>&1 || { tail -70 "$RUNNER_TEMP/ctest.log"; exit 1; }
+          if [[ '${{matrix.arch}}' == x86 ]]; then
+            LC_ALL=C lscpu > "$RUNNER_TEMP/lscpu.txt"
+            B="$b" bash etapa0/ronda.sh > "$RUNNER_TEMP/ronda.stdout"
+            tar -C "$b" -czf "$RUNNER_TEMP/ronda-completa.tgz" -T <(cd "$b" && ls run-reverse_windows_*.log)
+            python3 etapa0/siguiente/verificar-ronda.py "$RUNNER_TEMP/ronda.stdout"
+          fi
+          python3 etapa0/gate.py ${{matrix.arch}} "$RUNNER_TEMP/tests.xml" | tee "$RUNNER_TEMP/gate.txt"
+          if [[ '${{matrix.bus}}' == 512 ]]; then
+            python3 "$prime/tests/rsa_guest/check_vectors.py"
+            "$b/reverse_windows_laplace_crypto_probe_test" > "$RUNNER_TEMP/rsa-host.json"
+            python3 - "$RUNNER_TEMP/rsa-host.json" <<'PYTHON'
+          import json, sys
+          result = json.load(open(sys.argv[1]))
+          rsa = next(case for case in result['cases'] if case['id'] == 'rsa2048_pkcs1_sha256')
+          assert result['passed'] == result['total'] == 11, result
+          assert (rsa['accepted'], rsa['rejected'], rsa['joint_rows']) == (2, 6, 0), rsa
+          assert rsa['laplace_rows'] > 0 and rsa['laplace_limbs'] > 0, rsa
+          print('PUBLIC_RSA_VECTORS_PASS accepted=2 rejected=6')
+          PYTHON
+          fi
+      - name: Check family and third-byte retirement against the real SHA guest
+        if: matrix.bus == 512
+        shell: bash
+        run: |
+          set -euo pipefail
+          export P="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+          tmp="$RUNNER_TEMP/sha-guest"
+          mkdir -p "$tmp"
+          curl --fail --silent --show-error --location --retry 3 --max-time 90 https://msdl.microsoft.com/download/symbols/ci.dll/95498201e9000/ci.dll -o "$tmp/ci.dll"
+          python3 etapa1/111/sha-fixture.py "$tmp/ci.dll" "$tmp/fixture"
+          bash etapa0/fastbuild.sh "$P/deps/mundo-X/pc-android/native/tests/x86_winload_sha_batch_test.cpp" "$tmp/test" -O2 -lz
+          "$tmp/test" "$tmp/fixture" | tee "$RUNNER_TEMP/sha-guest.log"
+      - name: Compare short-loop thresholds on the same runner
+        if: matrix.bus == 512
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+          python3 experiments/short-loop-threshold/run.py | tee "$RUNNER_TEMP/short-loop-threshold.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gates-${{matrix.arch}}-${{matrix.bus}}
+          path: |
+            ${{ runner.temp }}/gate.txt
+            ${{ runner.temp }}/ronda.stdout
+            ${{ runner.temp }}/ronda-completa.tgz
+            ${{ runner.temp }}/lscpu.txt
+            ${{ runner.temp }}/tests.xml
+            ${{ runner.temp }}/ctest.log
+            ${{ runner.temp }}/build.log
+            ${{ runner.temp }}/rsa-host.json
+            ${{ runner.temp }}/short-loop-threshold.log
+            ${{ runner.temp }}/sha-guest.log
+
+  android-family-export:
+    permissions:
+      contents: read
+      actions: read
+    env:
+      MUNDO_X_SHA: '00bd2767fbe5874d9faed3d77d8ee8619a42875b'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Windows-Reverse-alpha-v1-Laplace-12-Etapa-1-111-arm64
+          path: apk
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          repository: ${{ github.repository }}
+          github-token: ${{ github.token }}
+          run-id: 48633491999
+          name: Windows-Reverse-alpha-v1-Laplace-12-Etapa-1-110-arm64
+          path: previous-apk
+      - run: (cd apk && sha256sum -c SHA256SUMS.txt) && sudo chmod a+rw /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          profile: pixel_4
+          disable-animations: true
+          script: python3 etapa1/111/android-family.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-family-export
+          path: android-family.json
+
+  mutation-controls:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and restore exact sources
+        shell: bash
+        run: bash etapa1/111/restore.sh
+      - name: Run mutations against the differential
+        shell: bash
+        run: |
+          set -o pipefail
+          export P="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+          python3 etapa1/mutations.py etapa0/fastbuild.sh | tee "$RUNNER_TEMP/stage1-mutations.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage1-mutations
+          path: ${{ runner.temp }}/stage1-mutations.log
