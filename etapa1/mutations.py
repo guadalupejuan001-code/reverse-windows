@@ -13,8 +13,9 @@ plan = mundo / "native/include/mundo_x/laplace/plan.hpp"
 cpu = native / "x86_memory_law.inc"
 mutations = (
     ("discard_overlay", cpu, "if (changed) value |=", "if (false && changed) value |=", "read-operate-write"),
-    ("ignore_exit", plan, "round + 1 == limit || !values[law_.taken]",
-     "round + 1 == limit", "data-dependent search"),
+    ("discard_data_exit", plan, "    if (round + 1 == limit || !values[law_.taken]) {",
+     "    if (!values[law_.taken]) return decline(Decline::Guard);\n    if (round + 1 == limit) {",
+     "data-dependent search"),
     ("commit_final_round", plan, "if (!memory.commit(prefix))", "if (!memory.commit(memory.size()))",
      "read-operate-write"),
     ("bad_repeating_phase", cpu, "(*bus & 4) ? high : low", "(*bus & 4) ? low : high", "repeating rules"),
