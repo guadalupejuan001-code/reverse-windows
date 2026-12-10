@@ -1,0 +1,51 @@
+name: Laplace 12 post-UEFI regression
+on:
+  push:
+    branches: [ci/laplace12-post-uefi]
+permissions:
+  contents: read
+env:
+  SOURCE_ZIP_SHA256: '50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab'
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: '33b3c0c965f46ef9dc31724f7723924523e38786'
+  MUNDO_X_108_SHA: 'dae1e9176a139d21f9725f48f712d7c536e4d8cd'
+  PRIME_SHA: '3b8f4269dda2beefd94ca984e32cc3b55c9940c4'
+  MUNDO_X_SHA: '65b56d9e9dd74f1ea256c88d4d960961098c70c5'
+  APP_VERSION_CODE: '110'
+  APP_PACKAGE: 'com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa1'
+jobs:
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04-arm, arch: arm64, bus: 512}
+          - {runner: ubuntu-24.04-arm, arch: arm64, bus: 256}
+          - {runner: ubuntu-24.04, arch: x86, bus: 512}
+    name: ${{ matrix.arch }} bus${{ matrix.bus }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Restore exact sources
+        run: bash etapa1/restore-post-uefi.sh
+      - name: Test SMP waits, loop accounting and bus policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+          build="$RUNNER_TEMP/regression"
+          flags=()
+          if [[ '${{ matrix.bus }}' == 512 ]]; then flags+=(-DREVERSE_WINDOWS_RAM_BUS512_BULK=ON); fi
+          cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DREVERSE_WINDOWS_RAM_BUS_BITS=${{ matrix.bus }} -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON -DREVERSE_WINDOWS_GLES_GUEST=OFF "${flags[@]}"
+          cmake --build "$build" --parallel 3 --target reverse_windows_causal_wait_board_test reverse_windows_memory_law_test reverse_windows_laplace_family_diagnostic_test reverse_windows_diagnostic_session_snapshot_test
+          ctest --test-dir "$build" --output-on-failure -R 'reverse_windows_(causal_wait_board|memory_law|laplace_family_diagnostic|diagnostic_session_snapshot)$'
+          mkdir -p "$RUNNER_TEMP/java-tests"
+          javac -d "$RUNNER_TEMP/java-tests" "$root/android/app/src/main/java/com/reversewindows/android/VmBusPolicy.java" "$root/tests/VmBusPolicyTest.java"
+          java -cp "$RUNNER_TEMP/java-tests" com.reversewindows.android.VmBusPolicyTest
