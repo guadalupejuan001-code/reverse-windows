@@ -1,0 +1,94 @@
+From 32cddba04d85c318b508747710aed0176a77329c Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Thu, 10 Dec 2026 07:25:38 -0500
+Subject: [PATCH] Verify deferred block accounting across eviction and INIT for
+ Etapa 0
+
+---
+ config/dependencies.lock.json            |  2 +-
+ config/integration-manifest.json         |  6 ++---
+ tests/laplace_family_diagnostic_test.cpp | 31 ++++++++++++++++++++++++
+ 3 files changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
+index 6cb3b1d..a4b406c 100644
+--- a/config/dependencies.lock.json
++++ b/config/dependencies.lock.json
+@@ -6,7 +6,7 @@
+     {
+       "key": "mundo_x",
+       "repository": "guadalupejuan001-code/mundo-X",
+-      "commit": "6e00b11b865b91a66d5809efae83959c0e400801",
++      "commit": "1523cb8db4fed80aa758eed76361f0cf384b9cc5",
+       "checkout": "deps/mundo-X",
+       "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
+       "status": "candidate-alpha-v1-laplace12-binary-scaling",
+diff --git a/config/integration-manifest.json b/config/integration-manifest.json
+index 96128d7..176b95f 100644
+--- a/config/integration-manifest.json
++++ b/config/integration-manifest.json
+@@ -6,9 +6,9 @@
+   "version_code": 5,
+   "application_id": "com.reversewindows.android.eter",
+   "qram_release": {
+-    "version_name": "1.0.0-alpha.1-laplace.12-etapa.0.2",
+-    "version_code": 107,
+-    "package_suffix": ".alpha1.laplace.prueba12.etapa0.r2",
++    "version_name": "1.0.0-alpha.1-laplace.12-etapa.0.3",
++    "version_code": 108,
++    "package_suffix": ".alpha1.laplace.prueba12.etapa0.r3",
+     "label": "Windows Reverse Laplace 12 Etapa 0",
+     "base_revision": "0.8.0-esp.12.16-platform",
+     "capabilities": [
+diff --git a/tests/laplace_family_diagnostic_test.cpp b/tests/laplace_family_diagnostic_test.cpp
+index e2e32f2..2f9b8a1 100644
+--- a/tests/laplace_family_diagnostic_test.cpp
++++ b/tests/laplace_family_diagnostic_test.cpp
+@@ -55,6 +55,33 @@ static void translated_differential() {
+   }
+   const auto count=n.ether_arm64_stats().steps-start;
+   require(count>0 && std::accumulate(expected.begin(),expected.end(),std::uint64_t{})==count,"no native translation observed");
++  // Retire an interval with no intermediate observation, then evict it before reading it.
++  const auto prior_families = n.translated_families();
++  const auto prior_steps = n.ether_arm64_stats().steps;
++  fd::cpu::Counts interval{};
++  unsigned interval_steps = 0;
++  for (unsigned i = 0; i < 12; ++i) {
++    const auto done = n.try_ether_arm64_block(117);
++    const auto baseline = p.scalar_families();
++    if (!done) require(n.step() == StepResult::Executed, "interval fallback");
++    for (unsigned j = 0; j < (done ? done : 1); ++j)
++      require(p.step() == StepResult::Executed, "interval reference");
++    if (done) for (unsigned f = 0; f < interval.size(); ++f)
++      interval[f] += p.scalar_families()[f] - baseline[f];
++    interval_steps += done;
++  }
++  n.trim_ether_arm64_cache();
++  const auto archived = n.translated_families();
++  for (unsigned f = 0; f < interval.size(); ++f)
++    require(archived.retired[f] == prior_families.retired[f] + interval[f], "unobserved eviction");
++  require(interval_steps > 0 && n.ether_arm64_stats().steps == prior_steps + interval_steps,
++          "translated step totals after eviction");
++  n.materialize_ether_flags(); p.materialize_ether_flags();
++  require(n.regs == p.regs && n.eip == p.eip && n.eflags == p.eflags &&
++          n.instructions == p.instructions, "unobserved interval changed architectural state");
++  n.reset();
++  require(n.ether_arm64_stats().steps == 0 && n.translated_families().retired == fd::cpu::Counts{},
++          "old translation visible after INIT");
+   std::cout<<"ETHER_FAMILY_DIFFERENTIAL_PASS translated_retirements="<<count<<" checked_dispatches=120 trims="<<cleared<<'\n';
+ }
+ 
+@@ -147,6 +174,10 @@ int main() {
+     arithmetic.scalar_minimum[unsigned(F::Arithmetic)]=12;
+     require(encode(arithmetic).find("\"CPU-01\":{\"canonicas_observadas\":15,\"expresado\":null,\"gobernado\":null,\"resuelto_sin_recorrer\":0,\"expresado_minimo\":12") != std::string::npos,
+             "ambiguous group was credited");
++    for (unsigned op = 0x90; op <= 0x99; ++op)
++      require(fd::cpu::classify(op) == F::Registers, "short-register taxonomy");
++    static_assert(fd::cpu::classify(0x63,0xc1,256,256,false,0,true)==F::Registers);
++    static_assert(fd::cpu::classify(0x63,0xc1,256,256,false,0,false)==F::Privilege);
+     static_assert(fd::cpu::classify(0x0f,0xae,0xe8)==F::Atomic);
+     static_assert(fd::cpu::classify(0x0f,0xae,0x10)==F::Simd);
+     static_assert(fd::cpu::classify(0x0f,0xc7,0x08)==F::Atomic);
+-- 
+2.56.1
+

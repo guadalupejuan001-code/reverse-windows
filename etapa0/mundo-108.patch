@@ -1,0 +1,264 @@
+From 1523cb8db4fed80aa758eed76361f0cf384b9cc5 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Thu, 10 Dec 2026 07:25:38 -0500
+Subject: [PATCH] Reuse native retirement counters for deferred CPU family
+ accounting
+
+---
+ pc-android/native/x86_cpu.hpp               | 24 ++++++-
+ pc-android/native/x86_ether_arm64.hpp       | 71 ++++++++++++++-------
+ pc-android/native/x86_ether_arm64.inc       |  9 +--
+ pc-android/native/x86_retirement_family.hpp |  2 +-
+ 4 files changed, 72 insertions(+), 34 deletions(-)
+
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index 053dabb..3041a7f 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -306,7 +306,7 @@ class Cpu {
+     (void)enabled;
+ #endif
+   }
+-  const EtherArm64Stats& ether_arm64_stats() const noexcept { return ether_arm64_stats_; }
++  const EtherArm64Stats& ether_arm64_stats() const noexcept { publish_translated_steps(); return ether_arm64_stats_; }
+   // Drop every translated block of this processor and give the pages of its
+   // cache metadata and code arena back to the host. Guest state is untouched;
+   // blocks are translated again on demand. Call at a vCPU boundary, as for
+@@ -789,10 +789,12 @@ class Cpu {
+     counted_call_loop_.reset();
+     affine_ram_rotate_block_.reset();
+     idt_bulk_reads = 0;
++    publish_translated_steps(); // Evolution totals span INIT; native translation totals restart.
+     ether_arm64_stats_ = {};
+     state_vector_interpreter_stats_ = {};
+     rejected_register_loop_.reset();
+ #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++    published_blocks_ = 0;
+     if (ether_arm64_cache_) { ether_arm64_cache_->clear(); ether_arm64_cache_->reset_family_history(); }
+ #endif
+     a20_enabled = false; halted = false; fault.reset(); instructions = 0; page_walks = 0; wbinvd_retired = 0;
+@@ -897,7 +899,7 @@ class Cpu {
+     std::uint64_t memory_whole_pages = 0;                     // pages given to the memory whole, not as bytes
+     std::array<std::uint64_t, std::size_t(mundo_x::laplace::Plan::Decline::Count)> memory_declined{};
+   };
+-  const EvolutionStats& evolution_stats() const noexcept { return evolution_stats_; }
++  const EvolutionStats& evolution_stats() const noexcept { publish_translated_steps(); return evolution_stats_; }
+   // Off: counting loops run round by round, as before Laplace 10.
+   void set_evolution_law(bool enabled) noexcept { evolution_law_ = enabled; }
+   bool evolution_law() const noexcept { return evolution_law_; }
+@@ -1312,6 +1314,7 @@ class Cpu {
+   const retirement::Escapes& retired_escapes() const noexcept { return retired_escapes_; }
+   retirement::BlockTotals translated_families() const noexcept {
+ #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++    publish_translated_steps();
+     if (ether_arm64_cache_) return ether_arm64_cache_->family_totals();
+ #endif
+     return {};
+@@ -2094,6 +2097,21 @@ class Cpu {
+   std::array<TranslationSet, 128> page_translations_{};
+   bool page_translation_cache_enabled_ = false;
+   mutable EtherArm64Stats ether_arm64_stats_{};
++#if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++  mutable std::uint64_t published_blocks_ = 0;
++#endif
++  void publish_translated_steps() const noexcept {
++#if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++    if (published_blocks_ == ether_arm64_stats_.blocks || !ether_arm64_cache_) return;
++    const auto steps = ether_arm64_cache_->publish_rounds();
++    ether_arm64_stats_.steps += steps.retired;
++    ether_arm64_stats_.state_vector_steps += steps.projected;
++    evolution_stats_.compare_exit_steps += steps.evolution;
++    evolution_stats_.composed_steps += steps.composed;
++    published_blocks_ = ether_arm64_stats_.blocks;
++#endif
++  }
++
+   mutable ether_arm64::LazyFlags ether_lazy_flags_;
+   unsigned ether_flag_scope_depth_ = 0;
+   [[gnu::always_inline]] inline void record_ether_alu_flags(ether_arm64::LazyFlags::Operation operation,
+@@ -2156,7 +2174,7 @@ class Cpu {
+   std::array<std::uint64_t, 16> laplace_regs_{};
+   LaplaceCycleStats laplace_stats_;
+   WaitStats wait_stats_;
+-  EvolutionStats evolution_stats_;
++  mutable EvolutionStats evolution_stats_;
+   std::uint64_t laplace_products_ = 0, laplace_carry_words_ = 0;
+   bool laplace_rsa_only_ = false;
+   bool evolution_law_ = true;
+diff --git a/pc-android/native/x86_ether_arm64.hpp b/pc-android/native/x86_ether_arm64.hpp
+index ab2b9a9..d0ae2bf 100644
+--- a/pc-android/native/x86_ether_arm64.hpp
++++ b/pc-android/native/x86_ether_arm64.hpp
+@@ -1892,6 +1892,16 @@ struct Cache {
+   // A negative lookup needs identity and validation bytes, not sixteen decoded
+   // instructions. Keep decoded payloads separate from the stable Entry slots.
+   // The counter belongs to this non-movable Cache and outlives all its sets.
++  // The four existing translated-step counters are accumulated as block rounds.
++  // Convert to steps, and distribute by Kind, only when observing or evicting.
++  struct StepTotals {
++    std::uint64_t retired = 0, projected = 0, evolution = 0, composed = 0;
++  };
++  struct RetirementHistory {
++    retirement::BlockTotals families{};
++    StepTotals unpublished{};
++  };
++
+   struct DecodedBlock {
+     Block block;
+     // The law of the block, compiled once when the block is translated, if
+@@ -1903,31 +1913,40 @@ struct Cache {
+     // is not asked runs as translated code, as it always did.
+     mutable std::atomic<std::uint8_t> law_wait{0}, law_backoff{0};
+     std::size_t* live;
+-    retirement::BlockTotals* archived;
++    RetirementHistory* archived;
+     std::array<std::uint8_t,retirement::size> histogram{};
+-    std::uint64_t committed_rounds=0, closed_rounds=0, governed_rounds=0;
+-    bool complete_law=false;
+-
+-    void add_to(retirement::BlockTotals& totals) const noexcept {
+-      for (unsigned i=0; i<histogram.size(); ++i) {
+-        totals.retired[i] += histogram[i]*committed_rounds;
+-        totals.closed[i] += histogram[i]*closed_rounds;
+-        totals.governed[i] += histogram[i]*governed_rounds;
+-        totals.expressed[i] += histogram[i]*(complete_law ? committed_rounds : governed_rounds);
++    std::uint64_t committed_rounds = 0, closed_rounds = 0;
++    std::uint64_t evolution_rounds = 0, composed_rounds = 0;
++    bool complete_law = false;
++
++    void archive() noexcept {
++      if (!committed_rounds) return;
++      auto& steps = archived->unpublished;
++      steps.retired += block.count * committed_rounds;
++      steps.projected += block.count * closed_rounds;
++      steps.evolution += block.count * evolution_rounds;
++      steps.composed += block.count * composed_rounds;
++      auto& totals = archived->families;
++      const auto governed_rounds = evolution_rounds + composed_rounds;
++      for (unsigned i = 0; i < histogram.size(); ++i) {
++        totals.retired[i] += histogram[i] * committed_rounds;
++        totals.closed[i] += histogram[i] * closed_rounds;
++        totals.governed[i] += histogram[i] * governed_rounds;
++        totals.expressed[i] += histogram[i] * (complete_law ? committed_rounds : governed_rounds);
+       }
++      committed_rounds = closed_rounds = evolution_rounds = composed_rounds = 0;
+     }
+     void describe(const Block& value) noexcept {
+       histogram.fill(0);
+-      committed_rounds=closed_rounds=governed_rounds=0;
+       complete_law=false;
+       for (unsigned i=0;i<value.count;++i)
+         ++histogram[unsigned(instruction_family(value.instructions[i].kind))];
+     }
+-    DecodedBlock(const Block& decoded, std::size_t& count, retirement::BlockTotals& history) noexcept
++    DecodedBlock(const Block& decoded, std::size_t& count, RetirementHistory& history) noexcept
+         : block(decoded), live(&count), archived(&history) { ++*live; describe(decoded); }
+     DecodedBlock(const DecodedBlock&) = delete;
+     DecodedBlock& operator=(const DecodedBlock&) = delete;
+-    ~DecodedBlock() { add_to(*archived); --*live; }
++    ~DecodedBlock() { archive(); --*live; }
+   };
+   struct Entry {
+     std::uint64_t rip = 0, physical = 0, cr3 = 0;
+@@ -2094,25 +2113,29 @@ struct Cache {
+   const CodeArena& code_arena() const noexcept { return code_arena_; }
+   const Set* find_set(std::uint64_t rip) const noexcept { return sets_[set_index(rip)]; }
+ 
+-  retirement::BlockTotals family_totals() const noexcept {
+-    auto result=archived_families_;
+-    // Entries and probationary slots can exchange payloads on admission.
+-    for (const auto* set:sets_) if (set)
+-      for (const auto* group:{&set->entries,&set->probes})
+-        for (const auto& entry:*group) if (entry.decoded) entry.decoded->add_to(result);
+-    return result;
++  StepTotals publish_rounds() noexcept {
++    // allocate_set constructs the live sets contiguously in the metadata mapping.
++    for (unsigned i = 0; i < allocated_sets_; ++i) {
++      auto* set = std::launder(reinterpret_cast<Set*>(metadata_ + i * sizeof(Set)));
++      for (auto* group : {&set->entries, &set->probes})
++        for (auto& entry : *group)
++          if (entry.decoded) entry.decoded->archive();
++    }
++    return std::exchange(history_.unpublished, StepTotals{});
+   }
+-  void reset_family_history() noexcept { archived_families_={}; } // after clear() during CPU reset
++  const retirement::BlockTotals& family_totals() const noexcept { return history_.families; }
++  void reset_family_history() noexcept { history_ = {}; }
++
+   void remember_decoded(Entry& entry, const Block& block) {
+     if (block.can_translate()) {
+       // Allocate before publishing validation state. If allocation fails, the
+       // caller retains checked_bytes == 0 and takes the existing scalar path.
+       if (entry.decoded) {
+-        entry.decoded->add_to(archived_families_);
++        entry.decoded->archive();
+         entry.decoded->block = block;
+         entry.decoded->describe(block);
+       }
+-      else entry.decoded = std::make_unique<DecodedBlock>(block, decoded_payloads_, archived_families_);
++      else entry.decoded = std::make_unique<DecodedBlock>(block, decoded_payloads_, history_);
+       entry.state_vector = RegisterStateVector::build(block);
+       entry.decoded->plan.reset();
+       entry.decoded->law_wait.store(0, std::memory_order_relaxed);
+@@ -2255,7 +2278,7 @@ struct Cache {
+   std::array<Set*, kSets> sets_{};
+   std::byte* metadata_;
+   unsigned allocated_sets_ = 0;
+-  retirement::BlockTotals archived_families_{};
++  RetirementHistory history_{};
+   std::size_t decoded_payloads_ = 0;
+   LawStats law_stats_;
+   bool compose_laws_ = false;  // the processor that owns the cache says so
+diff --git a/pc-android/native/x86_ether_arm64.inc b/pc-android/native/x86_ether_arm64.inc
+index 9c23ac5..316b42d 100644
+--- a/pc-android/native/x86_ether_arm64.inc
++++ b/pc-android/native/x86_ether_arm64.inc
+@@ -1109,10 +1109,7 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+       ? condition(last.opcode & 15) : outcome == 2;
+   retire_ether_decoded_block(block, entry.bytes.data(), origin, taken, retired);
+   ++ether_arm64_stats_.blocks;
+-  ether_arm64_stats_.steps += retired;
+   entry.decoded->committed_rounds += rounds;
+-  entry.decoded->closed_rounds += frame.state_vector_rounds;
+-  entry.decoded->governed_rounds += frame.evolution_rounds + frame.composed_rounds;
+   if (block.prefix) {
+     ++ether_arm64_stats_.prefix_blocks;
+     ether_arm64_stats_.prefix_steps += retired;
+@@ -1125,18 +1122,18 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+   if (frame.state_vector_rounds) {
+     ++ether_arm64_stats_.state_vector_dispatches;
+     const auto projected = std::uint64_t(frame.state_vector_rounds) * block.count;
+-    ether_arm64_stats_.state_vector_steps += projected;
++    entry.decoded->closed_rounds += frame.state_vector_rounds;
+     if (!long_mode) ether_arm64_stats_.protected32_state_vector_steps += projected;
+   }
+   if (frame.evolution_rounds) {
+     ++evolution_stats_.compare_exit_batches;
+-    evolution_stats_.compare_exit_steps += std::uint64_t(frame.evolution_rounds) * block.count;
++    entry.decoded->evolution_rounds += frame.evolution_rounds;
+   }
+   evolution_stats_.few_rounds += frame.evolution_few_rounds;
+   evolution_stats_.not_fixed_step += frame.evolution_not_fixed;
+   if (frame.composed_rounds) {
+     ++evolution_stats_.composed_batches;
+-    evolution_stats_.composed_steps += std::uint64_t(frame.composed_rounds) * block.count;
++    entry.decoded->composed_rounds += frame.composed_rounds;
+     evolution_stats_.binary_doubling_steps += std::uint64_t(frame.binary_doubling_rounds) * block.count;
+   }
+   for (std::size_t i = 0; i < frame.composer_declined.size(); ++i)
+diff --git a/pc-android/native/x86_retirement_family.hpp b/pc-android/native/x86_retirement_family.hpp
+index aff3fcf..601a5db 100644
+--- a/pc-android/native/x86_retirement_family.hpp
++++ b/pc-android/native/x86_retirement_family.hpp
+@@ -7,7 +7,7 @@ enum class Family : unsigned { Arithmetic, Logic, Bits, Registers, X87, Simd, Co
+ constexpr unsigned size = unsigned(Family::Size);
+ using Counts = std::array<std::uint64_t,size>;
+ inline constexpr std::array<const char*,size> ids{"CPU-01","CPU-02","CPU-03","CPU-04","CPU-05","CPU-06","CPU-07","CPU-08","CPU-09","CPU-10","CPU-11","CPU-12","CPU-13","CPU-14","sin_clasificar"};
+-inline constexpr std::array<const char*,size> labels{"Aritmética","Lógica","Bits","Registros","x87","SIMD","Control","Pila","Banderas","Cadenas","Criptografía","Privilegio","Atómicas","Modos","Sin clasificar"};
++inline constexpr std::array<const char*,size> labels{"Aritmética","Lógica","Bits","Registros","x87","SIMD","Control","Pila","Banderas","Cadenas","Cripto","Privilegio","Atómicas","Modos","Sin clasificar"};
+ 
+ constexpr Family alu(unsigned group) noexcept {
+   return group==1 || group==4 || group==6 ? Family::Logic : Family::Arithmetic;
+-- 
+2.56.1
+
