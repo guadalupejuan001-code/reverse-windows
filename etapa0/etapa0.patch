@@ -1,0 +1,410 @@
+From 3fb1be3f68fb594ebc837d92ffa3b1a8f3c7ed4f Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Thu, 10 Dec 2026 05:21:08 -0500
+Subject: [PATCH] Etapa 0: report observed coverage by family at diagnostic
+ capture only
+
+---
+ CMakeLists.txt                             |   2 +-
+ config/integration-manifest.json           |  11 +-
+ src/android_boot_session.hpp               |  37 ++++-
+ src/laplace_family_diagnostic.hpp          | 153 +++++++++++++++++++++
+ tests/diagnostic_session_snapshot_test.cpp |   9 ++
+ tests/laplace_family_diagnostic_test.cpp   |  84 +++++++++++
+ 6 files changed, 286 insertions(+), 10 deletions(-)
+ create mode 100644 src/laplace_family_diagnostic.hpp
+ create mode 100644 tests/laplace_family_diagnostic_test.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a2e38c3..af7279e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -115,7 +115,7 @@ if(BUILD_TESTING)
+   # Runtime refinement contracts. Metadata runs on Linux x86_64/AArch64; guest
+   # execution and ABI safety must also run on an actual AArch64 host in CI.
+   foreach(runtime_test IN ITEMS ether_jit_cache_lazy ether_jit_cache_lazy_guest
+-                                mulx_adx_cache qram_qssd_seed_dma laplace_crypto_probe laplace_wide_arithmetic)
++                                mulx_adx_cache qram_qssd_seed_dma laplace_crypto_probe laplace_wide_arithmetic laplace_family_diagnostic)
+     add_executable(reverse_windows_${runtime_test}_test tests/${runtime_test}_test.cpp)
+     target_link_libraries(reverse_windows_${runtime_test}_test PRIVATE reverse_windows_component_headers)
+     add_test(NAME reverse_windows_${runtime_test} COMMAND reverse_windows_${runtime_test}_test)
+diff --git a/config/integration-manifest.json b/config/integration-manifest.json
+index 463ac7b..e9cc08e 100644
+--- a/config/integration-manifest.json
++++ b/config/integration-manifest.json
+@@ -6,10 +6,10 @@
+   "version_code": 5,
+   "application_id": "com.reversewindows.android.eter",
+   "qram_release": {
+-    "version_name": "1.0.0-alpha.1-laplace.12-rsa.3",
+-    "version_code": 104,
+-    "package_suffix": ".alpha1.laplace.prueba12.rsa3",
+-    "label": "Windows Reverse Laplace 12 RSA",
++    "version_name": "1.0.0-alpha.1-laplace.12-etapa.0",
++    "version_code": 105,
++    "package_suffix": ".alpha1.laplace.prueba12.etapa0",
++    "label": "Windows Reverse Laplace 12 Etapa 0",
+     "base_revision": "0.8.0-esp.12.16-platform",
+     "capabilities": [
+       "acpi-pci-ecam",
+@@ -108,7 +108,8 @@
+       "on-device-crypto-probe",
+       "laplace-native-wide-product",
+       "laplace-guest-carry",
+-      "laplace-native-mulsub-rows"
++      "laplace-native-mulsub-rows",
++      "laplace-family-retirement-diagnostic"
+     ],
+     "gpu_base_prime": "7550097f353071e452109113d15f8f1e4dd8f13c",
+     "gpu_validation": {
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index 7b4c81b..4fdc12a 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "laplace_family_diagnostic.hpp"
+ 
+ #include "android_ram_backing.hpp"
+ #include "diagnostic_snapshot.hpp"
+@@ -855,7 +856,8 @@ class AndroidBootSession final {
+   // What lives under the state domain of Mundo X in this run, read from the
+   // machine: each law's outcomes, what Bridge X carried, what RAM adopted
+   // without producing bytes, and what the disk said its blocks were.
+-  void write_state_domain(std::ostream& out) const {
++  void write_state_domain(std::ostream& out, const std::array<std::uint64_t,512>& opcodes,
++                          std::uint64_t translated, std::uint64_t cycles) const {
+     using namespace mundo_x::state;
+     out << ",\"mundo_x_state\":{\"level\":" << state_level_
+         << ",\"rule_transfer\":" << (board_->rule_transfer() ? "true" : "false")
+@@ -988,6 +990,32 @@ class AndroidBootSession final {
+     const auto by_law = evolved.law.compare_exit_steps + evolved.law.composed_steps + evolved.law.memory_steps +
+         fill.region_steps;
+     const auto disk_law = pc_.mundo.stats(Law::StorageToMemory);
++    family_diagnostic::Snapshot family;
++    family.retired = governed;
++    family.bins = opcodes;
++    family.android_laplace_arithmetic = true;  // Selected for every vCPU when this session is created.
++    family.counting = evolved.law.compare_exit_steps;
++    family.composed = evolved.law.composed_steps;
++    family.memory = evolved.law.memory_steps;
++    family.zero = fill.region_steps;
++    family.cyclic = cycles;
++    family.translated = translated;
++    family.nvme_reads = nvme.reads;
++    family.nvme_rules = nvme.rule_reads;
++    family.parks = wait.parks;
++    family.polls = wait.polls_parked;
++    const auto secondary = board_->secondary_crypto_work();
++    family.rsa = (pc_.cpu.ci_mulsub32_stats().laplace_limbs + secondary.ci_mulsub32.laplace_limbs)
++        * cosmic_pc::ci_mulsub32::steps_per_limb;
++    family.products = pc_.cpu.laplace_products() + secondary.laplace_products;
++    family.carry = pc_.cpu.laplace_carry_words() + secondary.laplace_carry_words;
++    if (const auto* usb = board_->attached_installer_usb3()) family.usb_commands = usb->evidence().host_commands;
++    family.firmware_calls = uefi_firmware_ ? uefi_firmware_->evidence().calls : 0;
++    family.acpi_timer_reads = board_->hal_evidence().acpi_pm_timer_reads;
++    family.irqs = board_->evidence().irq_delivered;
++    family.video_bytes = vga_transfer_bytes_;
++    out << ",\"family_work\":";
++    family.write(out);
+     out << ",\"resolution\":{\"scope\":\"steps_retired_by_all_processors\",\"governed_steps\":" << governed
+         << ",\"resolved_by_law_steps\":" << by_law
+         << ",\"of_them\":{\"counting_loops\":" << evolved.law.compare_exit_steps
+@@ -1015,7 +1043,7 @@ class AndroidBootSession final {
+     ProcessorIdentity::write_json(out, pc_.cpu, use);
+   }
+ 
+-  void write_interpreted_opcodes(std::ostream& out) const {
++  std::array<std::uint64_t,cosmic_pc::Cpu::kInterpretedOpcodes> write_interpreted_opcodes(std::ostream& out) const {
+     constexpr auto entries = cosmic_pc::Cpu::kInterpretedOpcodes;
+     std::array<std::uint64_t, entries> steps{};
+     board_->inspect_configured_processors([&](const cosmic_pc::Cpu& cpu) {
+@@ -1038,6 +1066,7 @@ class AndroidBootSession final {
+           << digits[(opcode >> 4) & 15] << digits[opcode & 15] << "\",\"steps\":" << steps[opcode] << '}';
+     }
+     out << "]}";
++    return steps;
+   }
+ 
+   // Owner thread, after run() has joined its workers. At most once a second.
+@@ -1911,9 +1940,9 @@ class AndroidBootSession final {
+     else out << "null";
+     out << '}';
+     write_laplace_ledger(out, laplace, execution.guest_steps, execution.ether_steps, batched_steps);
+-    write_interpreted_opcodes(out);
++    const auto opcode_counts = write_interpreted_opcodes(out);
+     write_processor_identity(out);
+-    write_state_domain(out);
++    write_state_domain(out, opcode_counts, execution.ether_steps, laplace.cycles.jumped_steps);
+     out << ",\"ether_next\":{\"quantum_gates_in\":" << gate_work.input_gates
+         << ",\"quantum_gates_run\":" << gate_work.executed_gates
+         << ",\"quantum_gates_cancelled\":" << gate_work.cancelled_gates
+diff --git a/src/laplace_family_diagnostic.hpp b/src/laplace_family_diagnostic.hpp
+new file mode 100644
+index 0000000..669c2e6
+--- /dev/null
++++ b/src/laplace_family_diagnostic.hpp
+@@ -0,0 +1,153 @@
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <ostream>
++
++namespace reverse_windows::family_diagnostic {
++
++using Count = std::uint64_t;
++using Known = std::optional<Count>;
++
++// The CPU histogram keeps the primary opcode and, for 0F, the second byte.
++// Classify only when that identifies a family across supported widths/modes.
++// A memory operand does not turn an ALU instruction into a second retirement.
++enum class Family : unsigned { Integer, Move, Branch, Stack, Strings, Simd, X87, Io, Privilege, Flags, Unknown, Size };
++inline constexpr std::array<const char*,unsigned(Family::Size)> names{
++    "enteros","movimientos","control_de_flujo","pila","cadenas","simd","x87",
++    "puertos","sistema_y_privilegio","banderas","sin_clasificar"};
++
++inline Family opcode_family(unsigned opcode) noexcept {
++  using F = Family;
++  if (opcode >= 512) return F::Unknown;
++  if (opcode >= 256) {
++    const unsigned b = opcode - 256;
++    if (b >= 0x80 && b <= 0x8f) return F::Branch;
++    if ((b >= 0x40 && b <= 0x4f) || (b >= 0x90 && b <= 0x9f) ||
++        b == 0xb6 || b == 0xb7 || b == 0xbe || b == 0xbf) return F::Move;
++    if ((b >= 0xc8 && b <= 0xcf) || b == 0xaf || b == 0xa3 || b == 0xab ||
++        b == 0xb3 || b == 0xba || b == 0xbb || b == 0xbc || b == 0xbd) return F::Integer;
++    if ((b >= 0x10 && b <= 0x17) || (b >= 0x28 && b <= 0x2b) ||
++        (b >= 0x54 && b <= 0x5f) || b == 0x6f || b == 0x7f) return F::Simd;
++    if (b == 0x05 || b == 0x07 || b == 0x20 || b == 0x22 || b == 0x30 ||
++        b == 0x31 || b == 0x32 || b == 0x34 || b == 0x35 || b == 0xa2) return F::Privilege;
++    return F::Unknown;
++  }
++  const auto b = opcode;
++  if ((b <= 0x3d && (b & 7) <= 5) || (b >= 0x80 && b <= 0x85) ||
++      b == 0x69 || b == 0x6b || b == 0xa8 || b == 0xa9 || b == 0xf6 || b == 0xf7 ||
++      b == 0xfe || b == 0xc0 || b == 0xc1 || (b >= 0xd0 && b <= 0xd3)) return F::Integer;
++  if ((b >= 0x88 && b <= 0x8b) || b == 0x8d || (b >= 0xa0 && b <= 0xa3) ||
++      (b >= 0xb0 && b <= 0xbf)) return F::Move;
++  if ((b >= 0x70 && b <= 0x7f) || (b >= 0xe0 && b <= 0xe3) ||
++      (b >= 0xe8 && b <= 0xeb) || b == 0xc2 || b == 0xc3 || b == 0xca || b == 0xcb) return F::Branch;
++  if ((b >= 0x50 && b <= 0x5f) || b == 0x68 || b == 0x6a || b == 0x9c || b == 0x9d) return F::Stack;
++  if ((b >= 0xa4 && b <= 0xa7) || (b >= 0xaa && b <= 0xaf)) return F::Strings;
++  if (b >= 0xd8 && b <= 0xdf) return F::X87;
++  if ((b >= 0xe4 && b <= 0xe7) || (b >= 0xec && b <= 0xef)) return F::Io;
++  if (b == 0xf4 || b == 0xfa || b == 0xfb || b == 0xcf) return F::Privilege;
++  if (b == 0xf5 || b == 0xf8 || b == 0xf9 || b == 0xfc || b == 0xfd) return F::Flags;
++  return F::Unknown;
++}
++
++inline void number(std::ostream& out, Known value) {
++  if (value) out << *value;
++  else out << "null";
++}
++
++struct Snapshot {
++  Count retired{}, counting{}, composed{}, memory{}, zero{}, cyclic{}, rsa{};
++  Count products{}, carry{}, nvme_reads{}, nvme_rules{}, parks{}, polls{};
++  Count translated{}, usb_commands{}, firmware_calls{}, acpi_timer_reads{}, irqs{}, video_bytes{};
++  std::array<Count,512> bins{};
++  bool android_laplace_arithmetic = false;
++
++  void write(std::ostream& out) const {
++    // Each projected CPU step belongs to exactly one committed dispatch.
++    // Individual word products/carries can occur inside a larger dispatch.
++    // Device commands and host polls have different units. Keep both apart.
++    Count remainder = retired;
++    bool consistent = true;
++    for (const auto steps : {counting,composed,memory,zero,cyclic,rsa}) {
++      if (steps > remainder) { consistent = false; break; }
++      remainder -= steps;
++    }
++    out << "{\"version\":1,\"alcance\":\"arranque_actual_todas_las_vcpu\","
++           "\"unidad\":\"pasos_retirados_del_huesped\",\"retirados\":" << retired
++        << ",\"cobertura\":\"parcial\",\"gobernados_atribuidos\":";
++    number(out, consistent ? Known{retired-remainder} : Known{});
++    out << ",\"sin_atribucion_de_gobierno\":";
++    number(out, consistent ? Known{remainder} : Known{});
++    out << ",\"familias_con_operador\":{";
++    const auto metrics = [&](Known expressed, Known governed, Known closed) {
++      out << "\"expresado\":"; number(out, expressed);
++      out << ",\"gobernado\":"; number(out, governed);
++      out << ",\"resuelto_sin_recorrer\":"; number(out, closed);
++    };
++    const auto row = [&](const char* label, Count steps, Known closed) {
++      out << '"' << label << "\":{"; metrics(steps,steps,closed); out << '}';
++    };
++    row("enteros_ciclos_de_conteo",counting,counting); out << ',';
++    row("registros_ciclos_compuestos",composed,composed); out << ',';
++    row("ciclos_repetidos_demostrados",cyclic,cyclic); out << ',';
++    // A bulk copy may still visit every byte. Existing counters give guest
++    // steps projected, without distinguishing dense copies from QRAM rules.
++    row("memoria_regiones_compuestas",memory,memory ? Known{} : Known{0}); out << ',';
++    row("memoria_ceros_por_region",zero,zero); out << ',';
++    row("rsa_filas_de_reduccion",rsa,0);
++    out << "},\"interprete_por_familia\":{";
++    std::array<Count,names.size()> totals{};
++    for (unsigned i = 0; i < bins.size(); ++i) totals[unsigned(opcode_family(i))] += bins[i];
++    Count scalar_carries = 0;
++    if (android_laplace_arithmetic) {
++      // Every encoding in these ranges retires via Cpu::alu(ADC/SBB).
++      // Group opcodes (80/81/83) lack a stored ModRM and stay unattributed.
++      for (unsigned j = 0; j < 6; ++j) scalar_carries += bins[0x10+j] + bins[0x18+j];
++    }
++    for (unsigned i = 0; i < names.size(); ++i) {
++      if (i) out << ',';
++      out << '"' << names[i] << "\":{\"canonicas_observadas\":" << totals[i] << ',';
++      // step() completed these individually. No per-instruction record says
++      // whether a law existed or who selected the canonical route.
++      const auto minimum = i == unsigned(Family::Integer) ? scalar_carries : Count{};
++      const Known evidence = totals[i] == minimum ? Known{minimum} : Known{};
++      metrics(evidence,evidence,0);
++      out << ",\"expresado_minimo\":" << minimum << ",\"gobernado_minimo\":" << minimum;
++      out << '}';
++    }
++    out << "},\"familias_sin_contador_de_retiro\":{";
++    bool first_missing = true;
++    for (const auto* name : {"memoria_acumuladores_y_listas","memoria_salidas_por_dato","memoria_leer_operar_escribir",
++                             "codigo_fuera_de_ciclos","efectos_de_banderas","gpu_vram","planificacion_smp"}) {
++      if (!first_missing) out << ',';
++      first_missing = false;
++      out << '"' << name << "\":{"; metrics({},{},{}); out << '}';
++    }
++    out << "},\"operaciones_internas\":{";
++    row("productos_anchos",products,0); out << ',';
++    row("palabras_con_acarreo",carry,0);
++    out << "},\"dispositivos_y_tiempo\":{";
++    out << "\"lecturas_nvme\":{\"unidad\":\"lecturas\",\"observadas\":" << nvme_reads << ',';
++    // One published relation may include materialized pieces. Only the
++    // subset transferred under a rule is known to have a law.
++    out << "\"subconjunto_por_regla\":{"; metrics(nvme_rules,nvme_rules,nvme_rules ? Known{} : Known{0}); out << "}},";
++    const auto external = [&](const char* name,const char* unit,Known observed) {
++      out << '"' << name << "\":{\"unidad\":\"" << unit << "\",\"observadas\":";
++      number(out,observed); out << ',';
++      const Known no_work = observed && *observed == 0 ? Known{0} : Known{};
++      metrics(no_work,no_work,no_work); out << '}';
++    };
++    external("usb_xhci","comandos",usb_commands); out << ',';
++    external("uefi","llamadas",firmware_calls); out << ',';
++    external("video_vga","bytes_de_actualizacion_planificados",video_bytes); out << ',';
++    external("temporizador_acpi","lecturas",acpi_timer_reads); out << ',';
++    external("interrupciones","entregas",irqs); out << ',';
++    out << "\"esperas_causales\":{\"unidad\":\"estacionamientos\",";
++    metrics(parks,parks,0);
++    out << ",\"turnos_omitidos\":" << polls << "}},\"eter\":{\"pasos_traducidos\":" << translated
++        << ",\"desglose_por_instruccion\":null},\"null_significa\":\"sin evidencia suficiente\"}";
++  }
++};
++
++} // namespace reverse_windows::family_diagnostic
+diff --git a/tests/diagnostic_session_snapshot_test.cpp b/tests/diagnostic_session_snapshot_test.cpp
+index 73c1d13..70f5646 100644
+--- a/tests/diagnostic_session_snapshot_test.cpp
++++ b/tests/diagnostic_session_snapshot_test.cpp
+@@ -103,6 +103,15 @@ void session_contract(Session::BootSource source, Session::RamRuleMode mode) {
+     const auto snapshot = session->capture_diagnostic_snapshot(detailed);
+     const auto encoded = snapshot.serialize();
+     same(direct, encoded, name);
++    const auto families = object(object(encoded, "mundo_x_state"), "family_work");
++    require(number(families, "version") == 1 &&
++            number(families, "retirados") == number(families, "gobernados_atribuidos") +
++                                             number(families, "sin_atribucion_de_gobierno"),
++            "retirement conservation in the family snapshot");
++    require(object(families, "interprete_por_familia").find("\"sin_clasificar\":") != std::string::npos &&
++            object(families, "familias_sin_contador_de_retiro").find("\"gobernado\":null") != std::string::npos,
++            "family snapshot discarded its unknown coverage");
++
+     require(snapshot.scalar_count() > 100, "capture retained a preformatted JSON instead of scalar operands");
+     require(snapshot.text_bytes() < encoded.size(), "numeric data was not deferred to serialization");
+     require(snapshot.storage_bytes() < 512 * 1024, "bounded diagnostic fixture copied excessive state");
+diff --git a/tests/laplace_family_diagnostic_test.cpp b/tests/laplace_family_diagnostic_test.cpp
+new file mode 100644
+index 0000000..19dd487
+--- /dev/null
++++ b/tests/laplace_family_diagnostic_test.cpp
+@@ -0,0 +1,84 @@
++#include "laplace_family_diagnostic.hpp"
++#include "laplace_crypto_probe.hpp"
++#include <iostream>
++#include <random>
++
++namespace fd = reverse_windows::family_diagnostic;
++using namespace reverse_windows::laplace_probe;
++
++static std::string encode(const fd::Snapshot& s) {
++  std::ostringstream out;
++  s.write(out);
++  return out.str();
++}
++
++int main() {
++  try {
++    auto observed = guest(), reference = guest();
++    std::mt19937_64 random(0x435055);
++    struct Word { std::vector<std::uint8_t> bytes; fd::Family family; };
++    using F = fd::Family;
++    const std::vector<Word> vocabulary{
++      {{0x48,0x01,0xd8},F::Integer}, {{0x48,0x29,0xc1},F::Integer}, {{0x48,0x11,0xd8},F::Integer},
++      {{0x48,0x89,0xc3},F::Move}, {{0x48,0x8d,0x43,0x10},F::Move},
++      {{0x74,0},F::Branch}, {{0x0f,0x95,0xc0},F::Move},
++      {{0xf8},F::Flags}, {{0xf9},F::Flags},
++      {{0xc4,0xe2,0xfb,0xf6,0xd9},F::Unknown}, {{0x66,0x0f,0x38,0xf6,0xc1},F::Unknown}};
++    std::array<fd::Count,fd::names.size()> oracle{};
++    const auto initial = observed->cpu.interpreted_opcodes();
++    for (unsigned i = 0; i < 8192; ++i) {
++      const auto& choice = vocabulary[random() % vocabulary.size()];
++      for (auto* machine : {observed.get(),reference.get()}) {
++        auto& cpu = machine->cpu;
++        cpu.memory.write_block(entry,choice.bytes.data(),choice.bytes.size());
++        cpu.eip = entry;
++        require(cpu.step() == StepResult::Executed && !cpu.fault,"retirement");
++      }
++      ++oracle[unsigned(choice.family)];
++      if (i % 47 == 0 || i == 8191) {
++        fd::Snapshot snap;
++        snap.retired = i + 1;
++        std::array<fd::Count,fd::names.size()> actual{};
++        for (unsigned op = 0; op < initial.size(); ++op) {
++          snap.bins[op] = observed->cpu.interpreted_opcodes()[op] - initial[op];
++          actual[unsigned(fd::opcode_family(op))] += snap.bins[op];
++        }
++        const auto first = encode(snap);
++        require(first == encode(snap) && actual == oracle,"family differential");
++        require(observed->cpu.regs == reference->cpu.regs && observed->cpu.eflags == reference->cpu.eflags &&
++                observed->cpu.instructions == reference->cpu.instructions && observed->cpu.eip == reference->cpu.eip,
++                "observation changed architectural state");
++      }
++    }
++    for (unsigned i = 0; i < 1000; ++i) {
++      fd::Snapshot s;
++      s.counting = random()%999; s.memory = 1 + random()%999;
++      s.rsa = 1 + random()%999; s.translated = random()%999;
++      s.products = random()%99999; s.bins[0xc4] = 1 + random()%999;
++      const auto governed = s.counting + s.rsa + s.memory;
++      const auto rest = s.bins[0xc4] + s.translated;
++      s.retired = governed + rest;
++      const auto json = encode(s);
++      require(json.find("\"sin_atribucion_de_gobierno\":"+std::to_string(rest)+",")!=std::string::npos,
++              "mixed units counted as retired");
++      require(json.find("\"memoria_regiones_compuestas\":{\"expresado\":"+std::to_string(s.memory)+
++                        ",\"gobernado\":"+std::to_string(s.memory)+",\"resuelto_sin_recorrer\":null}")!=std::string::npos,
++              "dense memory counted as closed");
++      require(json.find("\"rsa_filas_de_reduccion\":{\"expresado\":"+std::to_string(s.rsa)+
++                        ",\"gobernado\":"+std::to_string(s.rsa)+",\"resuelto_sin_recorrer\":0}")!=std::string::npos,
++              "walked RSA counted as closed");
++    }
++    fd::Snapshot arithmetic;
++    arithmetic.android_laplace_arithmetic = true;
++    arithmetic.bins[0x10] = 5; arithmetic.bins[0x1d] = 7;
++    require(encode(arithmetic).find("\"enteros\":{\"canonicas_observadas\":12,\"expresado\":12,\"gobernado\":12,\"resuelto_sin_recorrer\":0") != std::string::npos,
++            "separately retired ADC/SBB were not credited");
++    arithmetic.bins[0x83] = 3;
++    require(encode(arithmetic).find("\"enteros\":{\"canonicas_observadas\":15,\"expresado\":null,\"gobernado\":null,\"resuelto_sin_recorrer\":0,\"expresado_minimo\":12") != std::string::npos,
++            "ambiguous group was credited");
++    fd::Snapshot overflow;
++    overflow.retired = UINT64_MAX; overflow.rsa = 1; overflow.cyclic = UINT64_MAX;
++    require(encode(overflow).find("\"sin_atribucion_de_gobierno\":null")!=std::string::npos,"overflow");
++    std::cout << "LAPLACE_FAMILY_DIAGNOSTIC_PASS guest_retirements=8192 paired_snapshots=176 mixed_ledgers=1000\n";
++  } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
++}
