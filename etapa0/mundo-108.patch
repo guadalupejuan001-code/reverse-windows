@@ -1,7 +1,7 @@
 From 1523cb8db4fed80aa758eed76361f0cf384b9cc5 Mon Sep 17 00:00:00 2001
 From: Codex <codex@openai.com>
 Date: Thu, 10 Dec 2026 07:25:38 -0500
-Subject: [PATCH 1/3] Reuse native retirement counters for deferred CPU family
+Subject: [PATCH 1/4] Reuse native retirement counters for deferred CPU family
  accounting
 
 ---
@@ -266,7 +266,7 @@ index aff3fcf..601a5db 100644
 From 1225233bc8c77db7015557c41fa3da8cb3dfc81b Mon Sep 17 00:00:00 2001
 From: Codex <codex@openai.com>
 Date: Thu, 10 Dec 2026 07:29:30 -0500
-Subject: [PATCH 2/3] Keep borrowed counters live and freeze copies at
+Subject: [PATCH 2/4] Keep borrowed counters live and freeze copies at
  observation
 
 ---
@@ -392,7 +392,7 @@ index 08bfafb..94be80b 100644
 From e28709adb7f09289667e86385c52391145661983 Mon Sep 17 00:00:00 2001
 From: Codex <codex@openai.com>
 Date: Thu, 10 Dec 2026 07:35:53 -0500
-Subject: [PATCH 3/3] Distinguish retired cache hints from fences and undefined
+Subject: [PATCH 3/4] Distinguish retired cache hints from fences and undefined
  opcode slots
 
 ---
@@ -454,6 +454,49 @@ index 601a5db..00e491d 100644
      return F::Unknown;
    }
    if (op<0x40 && (op&7)<6) return alu(op>>3);
+-- 
+2.56.1
+
+
+From dae1e9176a139d21f9725f48f712d7c536e4d8cd Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Thu, 10 Dec 2026 07:39:49 -0500
+Subject: [PATCH 4/4] Use the decoded hint opcode to distinguish PREFETCH from
+ translated NOP
+
+---
+ pc-android/native/x86_ether_arm64.hpp | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/pc-android/native/x86_ether_arm64.hpp b/pc-android/native/x86_ether_arm64.hpp
+index d0ae2bf..f807c3b 100644
+--- a/pc-android/native/x86_ether_arm64.hpp
++++ b/pc-android/native/x86_ether_arm64.hpp
+@@ -108,12 +108,13 @@ struct Instruction {
+   }
+ };
+ 
+-inline constexpr retirement::Family instruction_family(Instruction::Kind kind) noexcept {
++inline constexpr retirement::Family instruction_family(Instruction::Kind kind, unsigned opcode = 0) noexcept {
+   using I=Instruction;
+   using F=retirement::Family;
+   switch (kind) {
+     case I::Move: case I::MoveByte: case I::MoveZeroExtend: case I::MoveSignExtend:
+-    case I::Lea: case I::Nop: return F::Registers;
++    case I::Lea: return F::Registers;
++    case I::Nop: return opcode == 0x0f18 ? F::Cache : F::Registers;
+     case I::Add: case I::Subtract: case I::Increment: case I::Decrement:
+     case I::Compare: case I::SignedMultiply: return F::Arithmetic;
+     case I::Test: case I::And: case I::Or: case I::Xor: return F::Logic;
+@@ -1940,7 +1941,7 @@ struct Cache {
+       histogram.fill(0);
+       complete_law=false;
+       for (unsigned i=0;i<value.count;++i)
+-        ++histogram[unsigned(instruction_family(value.instructions[i].kind))];
++        ++histogram[unsigned(instruction_family(value.instructions[i].kind, value.instructions[i].opcode))];
+     }
+     DecodedBlock(const Block& decoded, std::size_t& count, RetirementHistory& history) noexcept
+         : block(decoded), live(&count), archived(&history) { ++*live; describe(decoded); }
 -- 
 2.56.1
 

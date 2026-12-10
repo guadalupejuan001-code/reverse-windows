@@ -1,7 +1,7 @@
 From 32cddba04d85c318b508747710aed0176a77329c Mon Sep 17 00:00:00 2001
 From: Codex <codex@openai.com>
 Date: Thu, 10 Dec 2026 07:25:38 -0500
-Subject: [PATCH 1/3] Verify deferred block accounting across eviction and INIT
+Subject: [PATCH 1/4] Verify deferred block accounting across eviction and INIT
  for Etapa 0
 
 ---
@@ -96,7 +96,7 @@ index e2e32f2..2f9b8a1 100644
 From 3f02a62d12b7cb0f982e689ce2a95a14d49d16e1 Mon Sep 17 00:00:00 2001
 From: Codex <codex@openai.com>
 Date: Thu, 10 Dec 2026 07:29:30 -0500
-Subject: [PATCH 2/3] Report the three proven CPU-11 totals and check live
+Subject: [PATCH 2/4] Report the three proven CPU-11 totals and check live
  versus copied snapshots
 
 ---
@@ -229,7 +229,7 @@ index 2f9b8a1..ae96812 100644
 From a3adc0d7d27cf202009abc881e2ff5e8be13fb27 Mon Sep 17 00:00:00 2001
 From: Codex <codex@openai.com>
 Date: Thu, 10 Dec 2026 07:35:53 -0500
-Subject: [PATCH 3/3] Identify cache work outside the CPU rows and verify
+Subject: [PATCH 3/4] Identify cache work outside the CPU rows and verify
  actual guest retirements
 
 ---
@@ -336,6 +336,190 @@ index ae96812..65dd6ba 100644
      fd::Snapshot crypto;
      crypto.has_instruction_detail = true;
      crypto.retired = 11;
+-- 
+2.56.1
+
+
+From 0d3c615ea575513a61b76b08df3bf7f33f76b85a Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Thu, 10 Dec 2026 07:39:49 -0500
+Subject: [PATCH 4/4] Verify and export translated family counts against
+ independently labelled guest PCs
+
+---
+ config/dependencies.lock.json            |  2 +-
+ src/laplace_family_diagnostic.hpp        | 36 +++++++-----
+ tests/laplace_family_diagnostic_test.cpp | 72 +++++++++++++++++++++++-
+ 3 files changed, 94 insertions(+), 16 deletions(-)
+
+diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
+index 0a284fb..a2034a2 100644
+--- a/config/dependencies.lock.json
++++ b/config/dependencies.lock.json
+@@ -6,7 +6,7 @@
+     {
+       "key": "mundo_x",
+       "repository": "guadalupejuan001-code/mundo-X",
+-      "commit": "e28709adb7f09289667e86385c52391145661983",
++      "commit": "dae1e9176a139d21f9725f48f712d7c536e4d8cd",
+       "checkout": "deps/mundo-X",
+       "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
+       "status": "candidate-alpha-v1-laplace12-binary-scaling",
+diff --git a/src/laplace_family_diagnostic.hpp b/src/laplace_family_diagnostic.hpp
+index c58185f..ed08aa7 100644
+--- a/src/laplace_family_diagnostic.hpp
++++ b/src/laplace_family_diagnostic.hpp
+@@ -98,11 +98,19 @@ struct Snapshot {
+       out<<",\"expresado_minimo\":"<<minimum<<",\"gobernado_minimo\":"<<minimum<<',';
+       identity(i);out<<'}';
+     }
+-    out << "},\"otras_familias_del_interprete\":{\"MEM-05\":{\"codigo\":\"MEM-05\","
+-           "\"nombre\":\"Coherencia de caché\",\"retiros_clasificados\":";
+-    number(out, has_instruction_detail ? Known{cache_hints} : Known{}); out << ',';
+-    const Known cache_laws = has_instruction_detail ? Known{0} : Known{};
+-    metrics(cache_laws,cache_laws,cache_laws); // Canonical cache hints and CLFLUSH use no Laplace law.
++    const auto mem = unsigned(Family::Cache);
++    const auto outside = unsigned(Family::Unknown);
++    auto cpu_blocks = blocks;
++    for (auto* counts : {&cpu_blocks.retired, &cpu_blocks.expressed, &cpu_blocks.governed, &cpu_blocks.closed})
++      (*counts)[outside] += (*counts)[mem];
++    out << "},\"otras_familias\":{\"MEM-05\":{\"codigo\":\"MEM-05\",\"nombre\":\"Coherencia de caché\","
++           "\"interpretados\":";
++    number(out, has_instruction_detail ? Known{cache_hints} : Known{});
++    out << ",\"traducidos\":" << blocks.retired[mem] << ",\"retiros_clasificados\":";
++    number(out, has_instruction_detail ? Known{cache_hints + blocks.retired[mem]} : Known{}); out << ',';
++    metrics(has_instruction_detail && blocks.retired[mem] == blocks.expressed[mem] ? Known{blocks.expressed[mem]} : Known{},
++            has_instruction_detail ? Known{blocks.governed[mem]} : Known{}, blocks.closed[mem]);
++    out << ",\"expresado_minimo\":" << blocks.expressed[mem] << ",\"gobernado_minimo\":" << blocks.governed[mem];
+     out << "}},\"familias_sin_contador_de_retiro\":{";
+     bool first_missing = true;
+     for (const auto* name : {"memoria_acumuladores_y_listas","memoria_salidas_por_dato","memoria_leer_operar_escribir",
+@@ -136,10 +144,10 @@ struct Snapshot {
+         << ",\"desglose_por_instruccion\":{";
+     for (unsigned i=0;i<cpu_rows;++i) {
+       if (i) out<<',';
+-      out<<'"'<<names[i]<<"\":{";identity(i);out<<",\"retirados\":"<<blocks.retired[i]<<',';
+-      metrics(blocks.retired[i]==blocks.expressed[i]?Known{blocks.expressed[i]}:Known{},
+-              blocks.governed[i],blocks.closed[i]);
+-      out<<",\"expresado_minimo\":"<<blocks.expressed[i]<<'}';
++      out<<'"'<<names[i]<<"\":{";identity(i);out<<",\"retirados\":"<<cpu_blocks.retired[i]<<',';
++      metrics(cpu_blocks.retired[i]==cpu_blocks.expressed[i]?Known{cpu_blocks.expressed[i]}:Known{},
++              cpu_blocks.governed[i],cpu_blocks.closed[i]);
++      out<<",\"expresado_minimo\":"<<cpu_blocks.expressed[i]<<'}';
+     }
+     out<<"}},\"escapes_retirados\":{";
+     for (unsigned map=0;map<2;++map) {
+@@ -160,20 +168,20 @@ struct Snapshot {
+       if (i) out<<',';
+       const Count rsa_rows=i==unsigned(Family::Crypto)?rsa:0;
+       const Count lower=has_instruction_detail?scalar_minimum[i]:(i==unsigned(Family::Arithmetic)?scalar_carries:0);
+-      const Count n=totals[i]+blocks.retired[i]+rsa_rows;
+-      const Count e=lower+blocks.expressed[i]+rsa_rows, g=lower+blocks.governed[i]+rsa_rows;
++      const Count n=totals[i]+cpu_blocks.retired[i]+rsa_rows;
++      const Count e=lower+cpu_blocks.expressed[i]+rsa_rows, g=lower+cpu_blocks.governed[i]+rsa_rows;
+       out<<'"'<<names[i]<<"\":{";identity(i);
+       out<<",\"retiros_clasificados\":"<<n<<',';
+       // Scalar AES, SHA and PCLMUL are canonical opcode handlers. Only the separate,
+       // observed RSA dispatch credits the Laplace governor for CPU-11.
+       const bool canonical_crypto = has_instruction_detail && i == unsigned(Family::Crypto);
+-      const bool exact_expression = n == e || (canonical_crypto && blocks.retired[i] == blocks.expressed[i]);
++      const bool exact_expression = n == e || (canonical_crypto && cpu_blocks.retired[i] == cpu_blocks.expressed[i]);
+       metrics(exact_expression ? Known{e} : Known{}, totals[i] == lower || canonical_crypto ? Known{g} : Known{},
+-              blocks.closed[i]);
++              cpu_blocks.closed[i]);
+       out<<",\"expresado_minimo\":"<<e<<",\"gobernado_minimo\":"<<g<<'}';
+     }
+     Count classified=rsa;
+-    for (unsigned i=0;i<unsigned(Family::Unknown);++i) classified+=totals[i]+blocks.retired[i];
++    for (unsigned i=0;i<unsigned(Family::Unknown);++i) classified+=totals[i]+cpu_blocks.retired[i];
+     out<<"},\"retiros_sin_codigo_cpu\":";
+     number(out,classified<=retired?Known{retired-classified}:Known{});
+     out<<",\"null_significa\":\"sin evidencia suficiente\"}";
+diff --git a/tests/laplace_family_diagnostic_test.cpp b/tests/laplace_family_diagnostic_test.cpp
+index 65dd6ba..73d87ff 100644
+--- a/tests/laplace_family_diagnostic_test.cpp
++++ b/tests/laplace_family_diagnostic_test.cpp
+@@ -89,9 +89,79 @@ static void translated_differential() {
+   std::cout<<"ETHER_FAMILY_DIFFERENTIAL_PASS translated_retirements="<<count<<" checked_dispatches=120 trims="<<cleared<<'\n';
+ }
+ 
+-int main() {
++// PREFETCH and NOP share a translated Kind. Compare every committed native
++// instruction to its independently labelled guest address, including cache hints.
++static void translated_hint_differential(std::ostream* report) {
++  if (!Cpu::ether_arm64_host()) {
++    require(!report, "native ARM64 required for a translated report");
++    return;
++  }
++  using F = fd::Family;
++  const std::array<std::uint8_t,18> program{
++    0x0f,0x18,0x07, 0x90, 0x83,0xc0,1, 0x31,0xc3, 0x8d,0x76,1, 0xd1,0xc2, 0xff,0xc9, 0x75,0xee
++  };
++  const std::array<unsigned,8> offsets{0,3,4,7,9,12,14,16};
++  const std::array<F,8> labels{F::Cache,F::Registers,F::Arithmetic,F::Logic,F::Registers,F::Bits,F::Arithmetic,F::Control};
++  auto fast = guest(), scalar = guest();
++  auto& n = fast->cpu;
++  auto& peer = scalar->cpu;
++  for (auto* cpu : {&n,&peer}) {
++    cpu->memory.write_block(entry,program.data(),program.size());
++    cpu->eip = entry;
++    cpu->regs[1] = 20000;
++    cpu->regs[7] = 0x18000;
++  }
++  n.enable_ether_arm64_blocks(true);
++  const auto initial = n.instructions;
++  const auto native_steps = n.ether_arm64_stats().steps;
++  const auto native_base = n.translated_families();
++  const auto scalars = n.scalar_families();
++  const auto minima = n.scalar_law_minimum();
++  fd::cpu::Counts expected{};
++  for (unsigned i = 0; i < 120; ++i) {
++    const auto done = n.try_ether_arm64_block(117);
++    if (!done) require(n.step() == StepResult::Executed, "hint fallback");
++    for (unsigned j = 0; j < (done ? done : 1); ++j) {
++      const auto pos = std::find(offsets.begin(),offsets.end(),peer.eip-entry);
++      require(pos != offsets.end(), "unexpected guest address in hint loop");
++      if (done) ++expected[unsigned(labels[pos-offsets.begin()])];
++      require(peer.step() == StepResult::Executed,"hint reference step");
++    }
++    n.materialize_ether_flags(); peer.materialize_ether_flags();
++    require(n.regs == peer.regs && n.eip == peer.eip && n.instructions == peer.instructions &&
++            n.eflags == peer.eflags,"hint program changed architectural state");
++  }
++  fd::Snapshot snapshot;
++  snapshot.has_instruction_detail = true;
++  snapshot.retired = n.instructions - initial;
++  snapshot.translated = n.ether_arm64_stats().steps - native_steps;
++  snapshot.blocks = n.translated_families();
++  for (unsigned i = 0; i < expected.size(); ++i) {
++    snapshot.blocks.retired[i] -= native_base.retired[i];
++    snapshot.blocks.expressed[i] -= native_base.expressed[i];
++    snapshot.blocks.governed[i] -= native_base.governed[i];
++    snapshot.blocks.closed[i] -= native_base.closed[i];
++  }
++  require(snapshot.blocks.retired == expected && expected[unsigned(F::Cache)] > 0 &&
++          expected[unsigned(F::Registers)] > 0,"PREFETCH and NOP family differential");
++  for (unsigned i = 0; i < expected.size(); ++i) {
++    snapshot.scalar[i] = n.scalar_families()[i] - scalars[i];
++    snapshot.scalar_minimum[i] = n.scalar_law_minimum()[i] - minima[i];
++  }
++  require(std::accumulate(expected.begin(),expected.end(),std::uint64_t{}) == snapshot.translated,
++          "translated hint ledger conservation");
++  if (report) { snapshot.write(*report); *report << '\n'; }
++}
++
++int main(int argc, char** argv) {
+   try {
++    if (argc == 2 && std::string(argv[1]) == "--json-ether") {
++      translated_hint_differential(&std::cout);
++      return 0;
++    }
++    require(argc == 1, "unexpected test argument");
+     translated_differential();
++    translated_hint_differential(nullptr);
+     auto observed = guest(), reference = guest();
+     std::mt19937_64 random(0x435055);
+     struct Word { std::vector<std::uint8_t> bytes; fd::Family family; };
 -- 
 2.56.1
 

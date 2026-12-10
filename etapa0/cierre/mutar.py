@@ -5,6 +5,7 @@ P=Path(os.environ['P']).resolve()
 N=P/'deps/mundo-X/pc-android/native'
 T=P/'tests/laplace_family_diagnostic_test.cpp'
 mutations=[
+ ('hint_as_nop','x86_ether_arm64.hpp','return opcode == 0x0f18 ? F::Cache : F::Registers;','return F::Registers;','PREFETCH and NOP family differential'),
  ('atomic_exchange','x86_retirement_family.hpp','if (op==0x86||op==0x87) return F::Atomic;','if (op==0x86||op==0x87) return F::Registers;','family differential'),
  ('collapse_third_byte','x86_cpu.hpp','++retired_escapes_.bins[second==0x3a][third];','++retired_escapes_.bins[second==0x3a][0];','three-byte retirement'),
  ('one_round_per_dispatch','x86_ether_arm64.inc','entry.decoded->committed_rounds += rounds;','entry.decoded->committed_rounds += 1;','translated per-family differential'),
