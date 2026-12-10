@@ -8,7 +8,7 @@ mutations=[
  ('atomic_exchange','x86_retirement_family.hpp','if (op==0x86||op==0x87) return F::Atomic;','if (op==0x86||op==0x87) return F::Registers;','family differential'),
  ('collapse_third_byte','x86_cpu.hpp','++retired_escapes_.bins[second==0x3a][third];','++retired_escapes_.bins[second==0x3a][0];','three-byte retirement'),
  ('one_round_per_dispatch','x86_ether_arm64.inc','entry.decoded->committed_rounds += rounds;','entry.decoded->committed_rounds += 1;','translated per-family differential'),
- ('drop_eviction_history','x86_ether_arm64.hpp','~DecodedBlock() { archive(); --*live; }','~DecodedBlock() { --*live; }','unobserved eviction'),
+ ('drop_eviction_history','x86_ether_arm64.hpp','~DecodedBlock() { archive(); --*live; }','~DecodedBlock() { --*live; }','borrowed and copied translation totals after eviction'),
 ]
 with tempfile.TemporaryDirectory() as raw:
     executable=Path(raw)/'test'

@@ -1,7 +1,7 @@
 From 1523cb8db4fed80aa758eed76361f0cf384b9cc5 Mon Sep 17 00:00:00 2001
 From: Codex <codex@openai.com>
 Date: Thu, 10 Dec 2026 07:25:38 -0500
-Subject: [PATCH] Reuse native retirement counters for deferred CPU family
+Subject: [PATCH 1/2] Reuse native retirement counters for deferred CPU family
  accounting
 
 ---
@@ -259,6 +259,132 @@ index aff3fcf..601a5db 100644
  
  constexpr Family alu(unsigned group) noexcept {
    return group==1 || group==4 || group==6 ? Family::Logic : Family::Arithmetic;
+-- 
+2.56.1
+
+
+From 1225233bc8c77db7015557c41fa3da8cb3dfc81b Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Thu, 10 Dec 2026 07:29:30 -0500
+Subject: [PATCH 2/2] Keep borrowed counters live and freeze copies at
+ observation
+
+---
+ pc-android/native/x86_cpu.hpp        | 47 ++++++++++++++++++++++++----
+ pc-android/native/x86_memory_law.inc |  2 +-
+ 2 files changed, 42 insertions(+), 7 deletions(-)
+
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index 3041a7f..cacaf6a 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -218,8 +218,36 @@ class Cpu {
+     return {ether_next_native_instructions_, ether_next_cache_.stats()};
+   }
+ #endif
++  // A borrowed stats object stays live even across dispatches. Copying a field
++  // or a whole stats object captures its numeric value at the time of the copy.
++  class StepCounter {
++   public:
++    StepCounter() = default;
++    StepCounter(const StepCounter& other) noexcept : value_(other.read()) {}
++    StepCounter& operator=(const StepCounter& other) noexcept {
++      value_ = other.read();
++      return *this;
++    }
++    StepCounter& operator=(std::uint64_t value) noexcept {
++      value_ = value;
++      return *this;
++    }
++    operator std::uint64_t() const noexcept { return read(); }
++    void operator+=(std::uint64_t delta) noexcept { value_ += delta; }
++
++   private:
++    friend class Cpu;
++    std::uint64_t read() const noexcept {
++      if (owner_) owner_->publish_translated_steps();
++      return value_;
++    }
++    const Cpu* owner_ = nullptr;
++    std::uint64_t value_ = 0;
++  };
++
+   struct EtherArm64Stats {
+-    std::uint64_t translated = 0, hits = 0, blocks = 0, steps = 0;
++    std::uint64_t translated = 0, hits = 0, blocks = 0;
++    StepCounter steps;
+     std::uint64_t protected32_steps = 0;
+     std::uint64_t invalidated = 0, data_fallbacks = 0;
+     std::uint64_t compiled_evictions = 0, native_compile_ns = 0;
+@@ -232,7 +260,8 @@ class Cpu {
+     std::uint64_t variable_rotate_steps = 0;
+     std::uint64_t resident_read_hits = 0, resident_read_misses = 0, ram_read_callbacks = 0;
+     std::uint64_t private_loop_steps = 0;
+-    std::uint64_t state_vector_dispatches = 0, state_vector_steps = 0;
++    std::uint64_t state_vector_dispatches = 0;
++    StepCounter state_vector_steps;
+     std::uint64_t protected32_state_vector_steps = 0;
+     std::uint64_t lazy_flag_records = 0, lazy_flag_materializations = 0;
+     std::uint64_t lazy_flags_evaluated = 0, lazy_flags_overwritten = 0;
+@@ -306,7 +335,7 @@ class Cpu {
+     (void)enabled;
+ #endif
+   }
+-  const EtherArm64Stats& ether_arm64_stats() const noexcept { publish_translated_steps(); return ether_arm64_stats_; }
++  const EtherArm64Stats& ether_arm64_stats() const noexcept { return ether_arm64_stats_; }
+   // Drop every translated block of this processor and give the pages of its
+   // cache metadata and code arena back to the host. Guest state is untouched;
+   // blocks are translated again on demand. Call at a vCPU boundary, as for
+@@ -882,12 +911,13 @@ class Cpu {
+   // Laplace 10: loops resolved by composing the law Ether describes.
+   struct EvolutionStats {
+     std::uint64_t compare_exit_batches = 0;   // loops answered for all rounds but the last
+-    std::uint64_t compare_exit_steps = 0;     // instructions those answers stand for, not executed
++    StepCounter compare_exit_steps;     // instructions those answers stand for, not executed
+     // Loops under the law that were not answered, by cause.
+     std::uint64_t few_rounds = 0;             // too few rounds left or granted
+     std::uint64_t not_fixed_step = 0;         // the registers met do not move by a fixed step
+     // Laplace 11: loops answered by a law the composer built from the laws of the instructions.
+-    std::uint64_t composed_batches = 0, composed_steps = 0;
++    std::uint64_t composed_batches = 0;
++    StepCounter composed_steps;
+     // Subset of resolved work whose binary recurrence used an integer doubling or scaling.
+     std::uint64_t binary_doubling_steps = 0;
+     std::uint64_t laws_compiled = 0, laws_reused = 0;   // on the interpreted path; translated blocks keep theirs
+@@ -899,7 +929,7 @@ class Cpu {
+     std::uint64_t memory_whole_pages = 0;                     // pages given to the memory whole, not as bytes
+     std::array<std::uint64_t, std::size_t(mundo_x::laplace::Plan::Decline::Count)> memory_declined{};
+   };
+-  const EvolutionStats& evolution_stats() const noexcept { publish_translated_steps(); return evolution_stats_; }
++  const EvolutionStats& evolution_stats() const noexcept { return evolution_stats_; }
+   // Off: counting loops run round by round, as before Laplace 10.
+   void set_evolution_law(bool enabled) noexcept { evolution_law_ = enabled; }
+   bool evolution_law() const noexcept { return evolution_law_; }
+@@ -2037,6 +2067,11 @@ class Cpu {
+   unsigned io_breakpoint_mask(std::uint16_t port, unsigned bytes) const noexcept;
+ 
+   void reserve_execution_state() {
++#if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++    for (auto* counter : {&ether_arm64_stats_.steps, &ether_arm64_stats_.state_vector_steps,
++                          &evolution_stats_.compare_exit_steps, &evolution_stats_.composed_steps})
++      counter->owner_ = this;
++#endif
+     if (memory.empty()) throw std::invalid_argument("RAM must not be empty");
+     decoded_.reserve(15);
+     journal_.reserve(64);
+diff --git a/pc-android/native/x86_memory_law.inc b/pc-android/native/x86_memory_law.inc
+index 08bfafb..94be80b 100644
+--- a/pc-android/native/x86_memory_law.inc
++++ b/pc-android/native/x86_memory_law.inc
+@@ -287,7 +287,7 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget) {
+     if (step() != StepResult::Executed) break;
+   // A loop of several blocks on registers alone is a composed law like the others; with memory it is counted apart.
+   ++(with_memory ? evolution_stats_.memory_batches : evolution_stats_.composed_batches);
+-  (with_memory ? evolution_stats_.memory_steps : evolution_stats_.composed_steps) += projected;
++  (with_memory ? evolution_stats_.memory_steps : evolution_stats_.composed_steps.value_) += projected;
+   if (plan.uses_binary_doubling()) evolution_stats_.binary_doubling_steps += projected;
+   return unsigned(instructions - before);
+ }
 -- 
 2.56.1
 
