@@ -1,0 +1,328 @@
+From 6e00b11b865b91a66d5809efae83959c0e400801 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Thu, 10 Dec 2026 05:53:17 -0500
+Subject: [PATCH] Attribute scalar retirements and compiled block rounds to
+ canonical CPU families
+
+---
+ pc-android/native/x86_cpu.hpp               |  29 +++++-
+ pc-android/native/x86_ether_arm64.hpp       |  66 ++++++++++--
+ pc-android/native/x86_ether_arm64.inc       |   3 +
+ pc-android/native/x86_retirement_family.hpp | 106 ++++++++++++++++++++
+ 4 files changed, 197 insertions(+), 7 deletions(-)
+ create mode 100644 pc-android/native/x86_retirement_family.hpp
+
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index b39926a..053dabb 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -793,7 +793,7 @@ class Cpu {
+     state_vector_interpreter_stats_ = {};
+     rejected_register_loop_.reset();
+ #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
+-    if (ether_arm64_cache_) ether_arm64_cache_->clear();
++    if (ether_arm64_cache_) { ether_arm64_cache_->clear(); ether_arm64_cache_->reset_family_history(); }
+ #endif
+     a20_enabled = false; halted = false; fault.reset(); instructions = 0; page_walks = 0; wbinvd_retired = 0;
+     instruction_page_ = {};
+@@ -1307,6 +1307,15 @@ class Cpu {
+   // value, the 0F map at 256 plus its second byte (0F 38 and 0F 3A each as
+   // one entry, C4 and C5 for VEX). Translated blocks and loop operators do
+   // not pass through step(), so this is what the interpreter is left with.
++  const retirement::Counts& scalar_families() const noexcept { return scalar_families_; }
++  const retirement::Counts& scalar_law_minimum() const noexcept { return scalar_law_minimum_; }
++  const retirement::Escapes& retired_escapes() const noexcept { return retired_escapes_; }
++  retirement::BlockTotals translated_families() const noexcept {
++#if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++    if (ether_arm64_cache_) return ether_arm64_cache_->family_totals();
++#endif
++    return {};
++  }
+   static constexpr unsigned kInterpretedOpcodes = 512;
+   const std::array<std::uint64_t, kInterpretedOpcodes>& interpreted_opcodes() const noexcept {
+     return interpreted_opcodes_;
+@@ -1518,6 +1527,8 @@ class Cpu {
+       addr32_ = is_long_mode() ? address_override_
+           : (cache_[CS].big != address_override_);
+       if (!preserves_floating_state(op)) before.floating.emplace(snapshot_floating());
++      const auto op_index = decoded_.size()-1;
++      const bool source_long_mode = is_long_mode();
+       execute(op);
+       if (fault) fail(fault->reason, fault->code);
+       if ((before.eflags | eflags) & TF) {
+@@ -1543,6 +1554,20 @@ class Cpu {
+       if (probing_user)
+         finish_user_probe(source_user_identity, before.cr3, 1);
+       ++instructions;
++      // Read only bytes the successful decode already fetched. Faults arrive above.
++      const auto part = [&](unsigned n) -> unsigned {
++        return op_index+n < decoded_.size() ? decoded_[op_index+n] : 256U;
++      };
++      const auto second=part(1), third=part(2);
++      const auto family=unsigned(retirement::classify(op,second,third,part(3),
++                                                     lock_prefix_,repeat_,source_long_mode));
++      ++scalar_families_[family];
++      if (laplace_arithmetic() && ((op>=0x10&&op<=0x15)||(op>=0x18&&op<=0x1d)||
++          (op==0x0f&&second==0x38&&third==0xf6)||
++          (op==0xc4&&(second&31)==2&&part(3)==0xf6)))
++        ++scalar_law_minimum_[family];
++      if (op==0x0f && (second==0x38 || second==0x3a) && third<256)
++        ++retired_escapes_.bins[second==0x3a][third];
+       ++interpreted_opcodes_[opcode_ < 0x100U ? opcode_ : 0x100U | (opcode_ & 0xffU)];
+       transaction_ = false; clear_write_journal();
+       if ((segments[CS] & 3U) == 3 && ((before.segments[CS] & 3U) != 3 ||
+@@ -2003,6 +2028,8 @@ class Cpu {
+   std::array<RaisedPageFault, kRecentPageFaults> recent_page_faults_{};
+   std::uint64_t raised_page_faults_ = 0;
+   std::array<std::uint64_t, kInterpretedOpcodes> interpreted_opcodes_{};
++  retirement::Counts scalar_families_{}, scalar_law_minimum_{};
++  retirement::Escapes retired_escapes_{};
+   unsigned pending_io_debug_ = 0;
+   unsigned io_breakpoint_mask(std::uint16_t port, unsigned bytes) const noexcept;
+ 
+diff --git a/pc-android/native/x86_ether_arm64.hpp b/pc-android/native/x86_ether_arm64.hpp
+index 7b8ed59..ab2b9a9 100644
+--- a/pc-android/native/x86_ether_arm64.hpp
++++ b/pc-android/native/x86_ether_arm64.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "x86_retirement_family.hpp"
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -107,6 +108,23 @@ struct Instruction {
+   }
+ };
+ 
++inline constexpr retirement::Family instruction_family(Instruction::Kind kind) noexcept {
++  using I=Instruction;
++  using F=retirement::Family;
++  switch (kind) {
++    case I::Move: case I::MoveByte: case I::MoveZeroExtend: case I::MoveSignExtend:
++    case I::Lea: case I::Nop: return F::Registers;
++    case I::Add: case I::Subtract: case I::Increment: case I::Decrement:
++    case I::Compare: case I::SignedMultiply: return F::Arithmetic;
++    case I::Test: case I::And: case I::Or: case I::Xor: return F::Logic;
++    case I::ShiftLeft: case I::ShiftRight: case I::ShiftArithmetic:
++    case I::RotateLeft: case I::RotateRight: return F::Bits;
++    case I::ConditionalMove: case I::Conditional: case I::Jump: return F::Control;
++    case I::Unsupported: return F::Unknown;
++  }
++  return F::Unknown;
++}
++
+ struct Block {
+   static constexpr unsigned kMaxBytes = 64, kMaxInstructions = 16;
+   static constexpr unsigned kMaxWrites = 4;
+@@ -1885,11 +1903,31 @@ struct Cache {
+     // is not asked runs as translated code, as it always did.
+     mutable std::atomic<std::uint8_t> law_wait{0}, law_backoff{0};
+     std::size_t* live;
+-    DecodedBlock(const Block& decoded, std::size_t& count) noexcept
+-        : block(decoded), live(&count) { ++*live; }
++    retirement::BlockTotals* archived;
++    std::array<std::uint8_t,retirement::size> histogram{};
++    std::uint64_t committed_rounds=0, closed_rounds=0, governed_rounds=0;
++    bool complete_law=false;
++
++    void add_to(retirement::BlockTotals& totals) const noexcept {
++      for (unsigned i=0; i<histogram.size(); ++i) {
++        totals.retired[i] += histogram[i]*committed_rounds;
++        totals.closed[i] += histogram[i]*closed_rounds;
++        totals.governed[i] += histogram[i]*governed_rounds;
++        totals.expressed[i] += histogram[i]*(complete_law ? committed_rounds : governed_rounds);
++      }
++    }
++    void describe(const Block& value) noexcept {
++      histogram.fill(0);
++      committed_rounds=closed_rounds=governed_rounds=0;
++      complete_law=false;
++      for (unsigned i=0;i<value.count;++i)
++        ++histogram[unsigned(instruction_family(value.instructions[i].kind))];
++    }
++    DecodedBlock(const Block& decoded, std::size_t& count, retirement::BlockTotals& history) noexcept
++        : block(decoded), live(&count), archived(&history) { ++*live; describe(decoded); }
+     DecodedBlock(const DecodedBlock&) = delete;
+     DecodedBlock& operator=(const DecodedBlock&) = delete;
+-    ~DecodedBlock() { --*live; }
++    ~DecodedBlock() { add_to(*archived); --*live; }
+   };
+   struct Entry {
+     std::uint64_t rip = 0, physical = 0, cr3 = 0;
+@@ -2056,12 +2094,25 @@ struct Cache {
+   const CodeArena& code_arena() const noexcept { return code_arena_; }
+   const Set* find_set(std::uint64_t rip) const noexcept { return sets_[set_index(rip)]; }
+ 
++  retirement::BlockTotals family_totals() const noexcept {
++    auto result=archived_families_;
++    // Entries and probationary slots can exchange payloads on admission.
++    for (const auto* set:sets_) if (set)
++      for (const auto* group:{&set->entries,&set->probes})
++        for (const auto& entry:*group) if (entry.decoded) entry.decoded->add_to(result);
++    return result;
++  }
++  void reset_family_history() noexcept { archived_families_={}; } // after clear() during CPU reset
+   void remember_decoded(Entry& entry, const Block& block) {
+     if (block.can_translate()) {
+       // Allocate before publishing validation state. If allocation fails, the
+       // caller retains checked_bytes == 0 and takes the existing scalar path.
+-      if (entry.decoded) entry.decoded->block = block;
+-      else entry.decoded = std::make_unique<DecodedBlock>(block, decoded_payloads_);
++      if (entry.decoded) {
++        entry.decoded->add_to(archived_families_);
++        entry.decoded->block = block;
++        entry.decoded->describe(block);
++      }
++      else entry.decoded = std::make_unique<DecodedBlock>(block, decoded_payloads_, archived_families_);
+       entry.state_vector = RegisterStateVector::build(block);
+       entry.decoded->plan.reset();
+       entry.decoded->law_wait.store(0, std::memory_order_relaxed);
+@@ -2069,7 +2120,9 @@ struct Cache {
+       if (compose_laws_ && block.repeats && block.register_only && block.long_mode) {
+         // Compose the law of the block from the laws of its instructions,
+         // once. A block whose law has no closed resolution keeps none.
+-        auto plan = mundo_x::laplace::Plan::compile(ether_laws::block_law(block));
++        auto law = ether_laws::block_law(block);
++        entry.decoded->complete_law = law.complete && !law.graph.exhausted();
++        auto plan = mundo_x::laplace::Plan::compile(law);
+         ++law_stats_.compiled;
+         ++law_stats_.rejected[std::size_t(plan.reject())];
+         if (plan.resolvable())
+@@ -2202,6 +2255,7 @@ struct Cache {
+   std::array<Set*, kSets> sets_{};
+   std::byte* metadata_;
+   unsigned allocated_sets_ = 0;
++  retirement::BlockTotals archived_families_{};
+   std::size_t decoded_payloads_ = 0;
+   LawStats law_stats_;
+   bool compose_laws_ = false;  // the processor that owns the cache says so
+diff --git a/pc-android/native/x86_ether_arm64.inc b/pc-android/native/x86_ether_arm64.inc
+index a75c65d..9c23ac5 100644
+--- a/pc-android/native/x86_ether_arm64.inc
++++ b/pc-android/native/x86_ether_arm64.inc
+@@ -1110,6 +1110,9 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+   retire_ether_decoded_block(block, entry.bytes.data(), origin, taken, retired);
+   ++ether_arm64_stats_.blocks;
+   ether_arm64_stats_.steps += retired;
++  entry.decoded->committed_rounds += rounds;
++  entry.decoded->closed_rounds += frame.state_vector_rounds;
++  entry.decoded->governed_rounds += frame.evolution_rounds + frame.composed_rounds;
+   if (block.prefix) {
+     ++ether_arm64_stats_.prefix_blocks;
+     ether_arm64_stats_.prefix_steps += retired;
+diff --git a/pc-android/native/x86_retirement_family.hpp b/pc-android/native/x86_retirement_family.hpp
+new file mode 100644
+index 0000000..aff3fcf
+--- /dev/null
++++ b/pc-android/native/x86_retirement_family.hpp
+@@ -0,0 +1,106 @@
++#pragma once
++#include <array>
++#include <cstdint>
++
++namespace cosmic_pc::retirement {
++enum class Family : unsigned { Arithmetic, Logic, Bits, Registers, X87, Simd, Control, Stack, Flags, Strings, Crypto, Privilege, Atomic, Modes, Unknown, Size };
++constexpr unsigned size = unsigned(Family::Size);
++using Counts = std::array<std::uint64_t,size>;
++inline constexpr std::array<const char*,size> ids{"CPU-01","CPU-02","CPU-03","CPU-04","CPU-05","CPU-06","CPU-07","CPU-08","CPU-09","CPU-10","CPU-11","CPU-12","CPU-13","CPU-14","sin_clasificar"};
++inline constexpr std::array<const char*,size> labels{"Aritmética","Lógica","Bits","Registros","x87","SIMD","Control","Pila","Banderas","Cadenas","Criptografía","Privilegio","Atómicas","Modos","Sin clasificar"};
++
++constexpr Family alu(unsigned group) noexcept {
++  return group==1 || group==4 || group==6 ? Family::Logic : Family::Arithmetic;
++}
++// Called only for a successful retirement. Prefixes have already been consumed.
++// A missing discriminator (256) is also used to inspect historical coarse bins.
++constexpr Family classify(unsigned op,unsigned second=256,unsigned third=256,unsigned fourth=256,
++                          bool locked=false,unsigned repeat=0,bool long_mode=true) noexcept {
++  using F=Family;
++  if (locked) return F::Atomic;
++  if (op==0x0f) {
++    const auto b=second;
++    if (b==0x38) {
++      if (third==256) return F::Unknown;
++      if ((third>=0xc8 && third<=0xcd) || (third>=0xdb && third<=0xdf)) return F::Crypto;
++      if (third==0xf6) return F::Arithmetic; // ADCX / ADOX
++      if (third==0xf0 || third==0xf1) return repeat==0xf2 ? F::Bits : F::Registers;
++      return F::Simd; // remaining successfully retired map-38 handlers are SSE
++    }
++    if (b==0x3a) {
++      if (third==256) return F::Unknown;
++      if (third==0x44 || third==0xcc || third==0xdf) return F::Crypto;
++      return F::Simd;
++    }
++    if (b==0xb0 || b==0xb1 || b==0xc0 || b==0xc1) return F::Atomic;
++    if (b==0xc7) return third==256 ? F::Unknown :
++        ((third>>3&7)==1 && third<0xc0 ? F::Atomic : F::Unknown);
++    if (b==0xae) {
++      if (third==256) return F::Unknown;
++      const unsigned group=(third>>3)&7;
++      if (third>=0xc0 && group>=5) return F::Atomic;
++      if (third<0xc0 && group<=3) return F::Simd;
++      return F::Unknown; // CLFLUSH has different semantics from a fence
++    }
++    if ((b>=0x40&&b<=0x4f)||(b>=0x80&&b<=0x9f)) return F::Control;
++    if (b==0xa0||b==0xa1||b==0xa8||b==0xa9) return F::Stack;
++    if (b==0xa3||b==0xa4||b==0xa5||b==0xab||b==0xac||b==0xad||b==0xb3||
++        b==0xb8||b==0xba||b==0xbb||b==0xbc||b==0xbd||(b>=0xc8&&b<=0xcf)) return F::Bits;
++    if (b==0xaf) return F::Arithmetic;
++    if (b==0xb2||b==0xb4||b==0xb5) return F::Modes;
++    if (b==0xb6||b==0xb7||b==0xbe||b==0xbf||b==0xc3||b==0x1f) return F::Registers;
++    if (b<=0x09 || (b>=0x20&&b<=0x23)||(b>=0x30&&b<=0x35)||b==0xa2||b==0xaa) return F::Privilege;
++    if ((b>=0x10&&b<=0x17)||(b>=0x28&&b<=0x2f)||(b>=0x50&&b<=0x7f)||
++        b==0xc2||(b>=0xc4&&b<=0xc6)||(b>=0xd0&&b<=0xff)) return F::Simd;
++    return F::Unknown;
++  }
++  if (op<0x40 && (op&7)<6) return alu(op>>3);
++  if (op>=0x40&&op<=0x4f) return F::Arithmetic;
++  if ((op>=0x50&&op<=0x61)||op==0x68||op==0x6a||op==0x8f||
++      op==0xc8||op==0xc9||op==0x9c||op==0x9d||op==0x06||op==0x07||
++      op==0x0e||op==0x16||op==0x17||op==0x1e||op==0x1f) return F::Stack;
++  if (op>=0x80&&op<=0x83) return second==256 ? F::Unknown : alu((second>>3)&7);
++  if (op==0x84||op==0x85||op==0xa8||op==0xa9) return F::Logic;
++  if (op==0x86||op==0x87) return F::Atomic;
++  if (op==0x8c||op==0x8e) return F::Modes;
++  if (op==0x63) return long_mode ? F::Registers : F::Privilege;
++  if ((op>=0x88&&op<=0x8d)||(op>=0x90&&op<=0x99)||
++      (op>=0xa0&&op<=0xa3)||(op>=0xb0&&op<=0xbf)||op==0xc6||op==0xc7||op==0xd7) return F::Registers;
++  if (op==0x69||op==0x6b||op==0xfe||op==0x27||op==0x2f||op==0x37||op==0x3f||
++      op==0xd4||op==0xd5) return F::Arithmetic;
++  if (op==0xf6||op==0xf7) return second==256 ? F::Unknown :
++      ((second>>3&7)<=2 ? F::Logic : F::Arithmetic);
++  if (op==0xff) {
++    if (second==256) return F::Unknown;
++    const auto group=second>>3&7;
++    return group<2 ? F::Arithmetic : group<6 ? F::Control : group==6 ? F::Stack : F::Unknown;
++  }
++  if ((op>=0x70&&op<=0x7f)||(op>=0xe0&&op<=0xe3)||(op>=0xe8&&op<=0xeb)||
++      op==0xc2||op==0xc3||op==0xca||op==0xcb||op==0x9a) return F::Control;
++  if (op==0x9e||op==0x9f||op==0xf5||op==0xf8||op==0xf9||op==0xfc||op==0xfd) return F::Flags;
++  if ((op>=0x6c&&op<=0x6f)||(op>=0xe4&&op<=0xe7)||(op>=0xec&&op<=0xef)||
++      (op>=0xcc&&op<=0xcf)||op==0xf4||op==0xfa||op==0xfb) return F::Privilege;
++  if ((op>=0xa4&&op<=0xa7)||(op>=0xaa&&op<=0xaf)) return F::Strings;
++  if (op==0xc0||op==0xc1||(op>=0xd0&&op<=0xd3)) return F::Bits;
++  if (op==0x9b||(op>=0xd8&&op<=0xdf)) return F::X87;
++  if (op==0xc4||op==0xc5) {
++    if (second!=256&&!long_mode&&second<0xc0) return F::Modes;
++    if (op==0xc4 && (second&31)==2 && fourth==0xf6) return F::Arithmetic;
++    if (op==0xc4 && (((second&31)==2 && (fourth==0xf5||fourth==0xf7)) ||
++        ((second&31)==3&&fourth==0xf0))) return F::Bits;
++  }
++  return F::Unknown;
++}
++struct Escapes {
++  std::array<std::array<std::uint64_t,256>,2> bins{};
++};
++struct BlockTotals {
++  Counts retired{}, closed{}, expressed{}, governed{};
++  void add(const BlockTotals& other) noexcept {
++    for (unsigned i=0;i<size;++i) {
++      retired[i]+=other.retired[i]; closed[i]+=other.closed[i];
++      expressed[i]+=other.expressed[i]; governed[i]+=other.governed[i];
++    }
++  }
++};
++} // namespace cosmic_pc::retirement
+-- 
+2.56.1
+

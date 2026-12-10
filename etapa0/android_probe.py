@@ -5,7 +5,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 
-app = 'com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa0.r1'
+app = 'com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa0.r2'
 def adb(*args):
     return subprocess.check_output(['adb', *map(str, args)], text=True, timeout=45).strip()
 

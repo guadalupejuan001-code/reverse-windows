@@ -6,7 +6,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 
-app = 'com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa0.r1'
+app = 'com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa0.r2'
 def adb(*args,check=True):
     r=subprocess.run(['adb',*map(str,args)],text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=45)
     if check and r.returncode: raise RuntimeError((args,r.stderr[-400:]))
@@ -55,11 +55,15 @@ for i in range(75):
             fam=machine['mundo_x_state']['family_work']
             n=fam['retirados']
             if not n:continue
-            assert fam['version']==1 and n==fam['gobernados_atribuidos']+fam['sin_atribucion_de_gobierno']
+            assert fam['version']==2 and n==fam['gobernados_atribuidos']+fam['sin_atribucion_de_gobierno']
             scalars=fam['interprete_por_familia']
             assert sum(f['canonicas_observadas'] for f in scalars.values())==machine['interpreted_opcodes']['steps']
             assert all(f['resuelto_sin_recorrer']==0 for f in scalars.values())
-            Path('android-family.json').write_text(json.dumps({'source':machine['source'],'version_code':106,'machine_status':machine['status'],'family_work':fam},indent=2))
+            ids={f'CPU-{n:02d}' for n in range(1,15)}
+            assert ids=={row['codigo'] for row in scalars.values() if row['codigo']}
+            assert sum(r['retirados'] for r in fam['eter']['desglose_por_instruccion'].values())==fam['eter']['pasos_traducidos']
+            assert set(fam['cpu_por_familia'])==ids|{'sin_clasificar'}
+            Path('android-family.json').write_text(json.dumps({'source':machine['source'],'version_code':107,'machine_status':machine['status'],'family_work':fam},indent=2))
             print('ANDROID_FAMILY_EXPORT_PASS',n,'retired,',len(scalars),'interpreter families')
             raise SystemExit(0)
         except (KeyError,TypeError,ValueError): pass
