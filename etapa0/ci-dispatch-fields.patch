@@ -1,0 +1,179 @@
+From 267af981ca4bb937758a5571f15b5ce55f9fe648 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Thu, 10 Dec 2026 06:39:33 -0500
+Subject: [PATCH] Check fresh CI dispatch diagnostics by JSON path and type
+
+---
+ tests/android_boot_session_test.cpp  | 36 ++++++++++++++----
+ tests/ci_dispatch_diagnostic.py      | 28 ++++++++++++++
+ tests/ci_dispatch_diagnostic_test.py | 55 ++++++++++++++++++++++++++++
+ 3 files changed, 111 insertions(+), 8 deletions(-)
+ create mode 100644 tests/ci_dispatch_diagnostic.py
+ create mode 100644 tests/ci_dispatch_diagnostic_test.py
+
+diff --git a/tests/android_boot_session_test.cpp b/tests/android_boot_session_test.cpp
+index f2a7804..b92a435 100644
+--- a/tests/android_boot_session_test.cpp
++++ b/tests/android_boot_session_test.cpp
+@@ -2,6 +2,7 @@
+ #include "long_mode_guest.hpp"
+ #include <algorithm>
+ #include <array>
++#include <cerrno>
+ #include <chrono>
+ #include <cstring>
+ #include <fcntl.h>
+@@ -14,6 +15,7 @@
+ #include <string>
+ #include <thread>
+ #include <vector>
++#include <sys/wait.h>
+ #include <unistd.h>
+ 
+ namespace {
+@@ -57,6 +59,31 @@ std::uint64_t counter(const std::string& json, const char* name) {
+   return std::stoull(json.substr(pos + key.size()));
+ }
+ 
++void verify_ci_dispatch(const std::string& diagnostic, const std::filesystem::path& directory) {
++  const auto report = directory / "fresh-session.json";
++  std::ofstream output(report);
++  output << diagnostic;
++  output.close();
++  require(output.good(), "Cannot write fresh-session diagnostic");
++
++  const auto checker = std::filesystem::path(__FILE__).parent_path() / "ci_dispatch_diagnostic.py";
++  const auto setting = cosmic_pc::Cpu::kCiMulSub32HookCompiled ? "on" : "off";
++  const auto child = ::fork();
++  require(child >= 0, "Cannot start the CI dispatch diagnostic checker");
++  if (child == 0) {
++    ::execlp("python3", "python3", checker.c_str(), report.c_str(), setting,
++             static_cast<char*>(nullptr));
++    ::_exit(127);
++  }
++  int status = 0;
++  pid_t result;
++  do {
++    result = ::waitpid(child, &status, 0);
++  } while (result < 0 && errno == EINTR);
++  require(result == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
++          "Fresh-session CI dispatch fields did not match their contract");
++}
++
+ std::string preparation_report(const std::string& json) {
+   const auto begin = json.find("\"reclaim_preparation\":{");
+   require(begin != std::string::npos, "Missing preparation diagnostics");
+@@ -1670,14 +1697,7 @@ int main(int argc, char** argv) {
+                 "A fresh session must expose empty SHA rejection details for both CPU scopes");
+       }
+       // The CI RawDivMod dispatch reports its build setting and starts at zero.
+-      require(progress.find(std::string("\"ci_crypto_hook_compiled\":") +
+-                            (cosmic_pc::Cpu::kCiMulSub32HookCompiled ? "true" : "false")) != std::string::npos &&
+-                  progress.find("\"ci_crypto_fastpath_hits\":0,\"ci_crypto_fastpath_misses\":0,"
+-                                "\"ci_crypto_foreign_loops\":0") != std::string::npos &&
+-                  progress.find("\"ci_crypto_miss_reasons\":{\"budget\":0,") != std::string::npos &&
+-                  progress.find("\"ci_crypto_joint_representation\":\"host_basis_permutation_not_qpu\"") !=
+-                      std::string::npos,
+-              "A fresh session must expose the CI crypto dispatch counters at zero");
++      verify_ci_dispatch(progress, dir.path);
+       // The work clock reports its build rate and stays on host time until ExitBootServices.
+       require(progress.find("\"work_clock\":{\"configured_steps_per_second\":" +
+                             std::to_string(Session::kPrimeWorkClockStepsPerSecond) +
+diff --git a/tests/ci_dispatch_diagnostic.py b/tests/ci_dispatch_diagnostic.py
+new file mode 100644
+index 0000000..08329c0
+--- /dev/null
++++ b/tests/ci_dispatch_diagnostic.py
+@@ -0,0 +1,28 @@
++"""Check the fresh boot's CI dispatch fields by JSON path and scalar type."""
++import json
++import sys
++
++
++def verify(snapshot, compiled):
++    expected = {
++        ("ci_crypto_hook_compiled",): compiled,
++        ("ci_crypto_fastpath_hits",): 0,
++        ("ci_crypto_fastpath_misses",): 0,
++        ("ci_crypto_foreign_loops",): 0,
++        ("ci_crypto_miss_reasons", "budget"): 0,
++        ("ci_crypto_joint_representation",): "host_basis_permutation_not_qpu",
++    }
++    for keys, wanted in expected.items():
++        path = ".".join(("ether_next", *keys))
++        value = snapshot
++        for key in ("ether_next", *keys):
++            if not isinstance(value, dict) or key not in value:
++                raise ValueError(f"{path}: missing field")
++            value = value[key]
++        if type(value) is not type(wanted) or value != wanted:
++            raise ValueError(f"{path}: expected {wanted!r}, got {value!r}")
++
++
++if __name__ == "__main__":
++    with open(sys.argv[1], encoding="utf-8") as stream:
++        verify(json.load(stream), {"on": True, "off": False}[sys.argv[2]])
+diff --git a/tests/ci_dispatch_diagnostic_test.py b/tests/ci_dispatch_diagnostic_test.py
+new file mode 100644
+index 0000000..e11422e
+--- /dev/null
++++ b/tests/ci_dispatch_diagnostic_test.py
+@@ -0,0 +1,55 @@
++"""Exercise the fresh-session contract against changes to a real boot report."""
++import copy
++import json
++import sys
++
++from ci_dispatch_diagnostic import verify
++
++
++def main(evidence, compiled):
++    with open(evidence, encoding="utf-8") as stream:
++        snapshot = json.load(stream)["before_restart"]
++    fields = snapshot["ether_next"]
++    # Insert an unrelated value between hits and misses and reverse every object,
++    # including miss_reasons, where budget previously had to appear first.
++    ordered = {}
++    for key, value in fields.items():
++        ordered[key] = value
++        if key == "ci_crypto_fastpath_hits":
++            ordered["future_dispatch_counter"] = 17
++    snapshot["ether_next"] = ordered
++    reordered = json.loads(json.dumps(snapshot, indent=2),
++                           object_pairs_hook=lambda pairs: dict(reversed(pairs)))
++    verify(reordered, compiled)
++
++    mutations = (
++        (("ci_crypto_fastpath_hits",), 1),
++        (("ci_crypto_fastpath_misses",), "0"),
++        (("ci_crypto_foreign_loops",), False),
++        (("ci_crypto_miss_reasons", "budget"), 1),
++        (("ci_crypto_hook_compiled",), not compiled),
++        (("ci_crypto_joint_representation",), "unexpected"),
++    )
++    for path, wrong in mutations:
++        for remove in (False, True):
++            changed = copy.deepcopy(reordered)
++            parent = changed["ether_next"]
++            for key in path[:-1]:
++                parent = parent[key]
++            if remove:
++                # A correct value under another parent must never satisfy this path.
++                changed[path[-1]] = parent.pop(path[-1])
++            else:
++                parent[path[-1]] = wrong
++            try:
++                verify(changed, compiled)
++            except ValueError as exc:
++                if ".".join(("ether_next", *path)) not in str(exc):
++                    raise
++            else:
++                raise AssertionError(f"Accepted invalid {path}, removed={remove}")
++    print(f"CI_DISPATCH_FIELDS_PASS reordered=1 mutations_rejected={2 * len(mutations)}")
++
++
++if __name__ == "__main__":
++    main(sys.argv[1], {"on": True, "off": False}[sys.argv[2]])
+-- 
+2.56.1
+
