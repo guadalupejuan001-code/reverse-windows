@@ -13,6 +13,7 @@ int main() {
     c.regs[4]=0x1a000; c.regs[5]=c.regs[4]; c.regs[6]=0x18200; c.regs[7]=0x18000;
     c.regs[2]=0x80;
     unsigned cases=0;
+    std::cerr << "bytes,codigo,delta_retirado\n";
     auto take=[&](F f,std::initializer_list<std::uint8_t> bytes) {
       const auto before=c.scalar_families();
       try { instruction(c,bytes); } catch (...) {
@@ -22,10 +23,17 @@ int main() {
       }
       for (unsigned i=0;i<before.size();++i)
         require(c.scalar_families()[i]==before[i]+(i==unsigned(f)),"retirement taxonomy mismatch");
+      constexpr char hex[] = "0123456789abcdef";
+      for (auto b : bytes) std::cerr << hex[b >> 4] << hex[b & 15];
+      std::cerr << ',' << fd::names[unsigned(f)] << ",1\n";
       ++cases;
     };
     take(F::Arithmetic,{0x11,0xc1}); take(F::Logic,{0x83,0xe0,7}); take(F::Arithmetic,{0x83,0xc0,7});
-    take(F::Bits,{0xd1,0xc0});take(F::Registers,{0x90});take(F::Registers,{0x97});take(F::Registers,{0x97});
+    take(F::Bits,{0xd1,0xc0});take(F::Registers,{0x90});
+    for (unsigned n=0x91; n<=0x97; ++n) {
+      const auto op=static_cast<std::uint8_t>(n);
+      take(F::Registers,{op});take(F::Registers,{op});
+    }
     take(F::Registers,{0x98});take(F::Registers,{0x99});take(F::Registers,{0x48,0x63,0xc0});
     take(F::X87,{0xd9,0xd0});take(F::Simd,{0x66,0x0f,0xef,0xdb});take(F::Control,{0x74,0});
     take(F::Stack,{0xc8,0x10,0,0});take(F::Stack,{0xc9});take(F::Stack,{0x50});take(F::Stack,{0x8f,0xc1});
@@ -43,9 +51,11 @@ int main() {
     take(F::Atomic,{0x86,0xc1});take(F::Atomic,{0x87,0xc1});
     take(F::Atomic,{0x0f,0xb0,0xd9});take(F::Atomic,{0x0f,0xb1,0xd9});
     take(F::Atomic,{0x0f,0xc0,0xd9});take(F::Atomic,{0x0f,0xc1,0xd9});
-    c.regs[7]=0x18000;take(F::Atomic,{0x0f,0xc7,0x0f});
+    c.regs[7]=0x18000;take(F::Atomic,{0x0f,0xc7,0x0f});take(F::Atomic,{0x48,0x0f,0xc7,0x0f});
     take(F::Atomic,{0x0f,0xae,0xe8});take(F::Atomic,{0x0f,0xae,0xf0});take(F::Atomic,{0x0f,0xae,0xf8});
     take(F::Modes,{0x8c,0xd8});take(F::Modes,{0x8e,0xd8});
+    c.regs[7]=0x18000;
+    take(F::Cache,{0x0f,0x0d,0x0f});take(F::Cache,{0x0f,0x18,0x07});take(F::Cache,{0x0f,0xae,0x3f});
     fd::Snapshot snap;snap.has_instruction_detail=true;snap.android_laplace_arithmetic=true;
     snap.retired=c.instructions-count;
     for(unsigned i=0;i<fd::cpu::size;++i) {
