@@ -1,0 +1,359 @@
+From 5d8b42315b3790294b4da840eef123b1f5918d3c Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Thu, 10 Dec 2026 05:14:49 -0500
+Subject: [PATCH] Ship Laplace-only RSA arithmetic for every vCPU and Android
+ state level
+
+---
+ .../reversewindows/android/MainActivity.java  |  4 +-
+ .../reversewindows/android/VmTelemetry.java   | 14 ++++--
+ config/dependencies.lock.json                 |  2 +-
+ config/integration-manifest.json              | 11 +++--
+ src/android_boot_session.hpp                  | 15 +++---
+ src/c06_motherboard.hpp                       | 14 ++++--
+ src/laplace_crypto_probe.hpp                  | 29 ++++++------
+ tests/laplace_wide_arithmetic_test.cpp        | 46 +++++++++++++++++--
+ 8 files changed, 93 insertions(+), 42 deletions(-)
+
+diff --git a/android/app/src/main/java/com/reversewindows/android/MainActivity.java b/android/app/src/main/java/com/reversewindows/android/MainActivity.java
+index f37f2cd..dd34919 100644
+--- a/android/app/src/main/java/com/reversewindows/android/MainActivity.java
++++ b/android/app/src/main/java/com/reversewindows/android/MainActivity.java
+@@ -674,7 +674,7 @@ public final class MainActivity extends Activity implements VmWorker.Listener, G
+                             case "sha256_block" -> "SHA-256 completo de «abc»";
+                             case "pclmul" -> "Producto binario PCLMUL";
+                             case "mulx_adx" -> "Multiplicación y acarreos MULX/ADX";
+-                            case "infinitecore_mulsub32" -> "InfiniteCore · fila de 32 palabras";
++                            case "laplace_mulsub32" -> "Laplace · fila de 32 palabras";
+                             case "rsa2048_pkcs1_sha256" -> "Firma RSA-2048 · PKCS#1 v1.5 y SHA-256";
+                             case "xtime_add" -> "Laplace · xtime con ADD";
+                             case "xtime_imul" -> "Laplace · xtime con IMUL";
+@@ -687,7 +687,7 @@ public final class MainActivity extends Activity implements VmWorker.Listener, G
+                         if (ok && id.equals("rsa2048_pkcs1_sha256"))
+                             body.append(" · ").append(item.getInt("accepted")).append(" válidas aceptadas, ")
+                                     .append(item.getInt("rejected")).append(" alteradas rechazadas · ")
+-                                    .append(item.getLong("joint_rows")).append(" filas de InfiniteCore");
++                                    .append(item.getLong("laplace_rows")).append(" filas de Laplace");
+                         if (ok && id.startsWith("xtime_"))
+                             body.append(" · ").append(item.getLong("units")).append(" pasos por ley");
+                         if (ok && id.startsWith("region_"))
+diff --git a/android/app/src/main/java/com/reversewindows/android/VmTelemetry.java b/android/app/src/main/java/com/reversewindows/android/VmTelemetry.java
+index 6a0edc1..f3db1a1 100644
+--- a/android/app/src/main/java/com/reversewindows/android/VmTelemetry.java
++++ b/android/app/src/main/java/com/reversewindows/android/VmTelemetry.java
+@@ -412,11 +412,15 @@ final class VmTelemetry extends LinearLayout {
+         if (operators != null) {
+             metric(row++, "SHA-256 por bloques · pasos", count(number(operators, "sha256_block")));
+             metric(row++, "Cadenas MULX / ADX · pasos", count(number(operators, "mulx_adx_chain")));
+-            metric(row++, "CI.dll · pasos de InfiniteCore", count(number(operators, "infinite_core_ci_row")));
+-        }
+-        if (loops != null && loops.has("laplace_joint_wide_products_boot")) {
+-            long products = number(loops, "laplace_joint_wide_products_boot")
+-                    + number(loops, "laplace_joint_wide_products_secondary");
++            if (operators.has("laplace_ci_row"))
++                metric(row++, "CI.dll · pasos de Laplace", count(number(operators, "laplace_ci_row")));
++            else
++                metric(row++, "CI.dll · pasos de InfiniteCore", count(number(operators, "infinite_core_ci_row")));
++        }
++        if (loops != null && (loops.has("laplace_native_wide_products_boot") || loops.has("laplace_joint_wide_products_boot"))) {
++            String prefix = loops.has("laplace_native_wide_products_boot") ? "laplace_native_wide_products_" : "laplace_joint_wide_products_";
++            long products = number(loops, prefix + "boot")
++                    + number(loops, prefix + "secondary");
+             long carries = number(loops, "laplace_carry_words_boot")
+                     + number(loops, "laplace_carry_words_secondary");
+             metric(row++, "Laplace · productos de 128 bits", count(products));
+diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
+index 5182ded..aefbbc6 100644
+--- a/config/dependencies.lock.json
++++ b/config/dependencies.lock.json
+@@ -6,7 +6,7 @@
+     {
+       "key": "mundo_x",
+       "repository": "guadalupejuan001-code/mundo-X",
+-      "commit": "ee797b84ec3f7dcadf3ba0f6af4f32b2c55f0718",
++      "commit": "113ae0d32aa10b1247ca3674bae45621e73a6a34",
+       "checkout": "deps/mundo-X",
+       "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
+       "status": "candidate-alpha-v1-laplace12-binary-scaling",
+diff --git a/config/integration-manifest.json b/config/integration-manifest.json
+index 3045990..463ac7b 100644
+--- a/config/integration-manifest.json
++++ b/config/integration-manifest.json
+@@ -6,9 +6,9 @@
+   "version_code": 5,
+   "application_id": "com.reversewindows.android.eter",
+   "qram_release": {
+-    "version_name": "1.0.0-alpha.1-laplace.12-rsa.2",
+-    "version_code": 103,
+-    "package_suffix": ".alpha1.laplace.prueba12.rsa2",
++    "version_name": "1.0.0-alpha.1-laplace.12-rsa.3",
++    "version_code": 104,
++    "package_suffix": ".alpha1.laplace.prueba12.rsa3",
+     "label": "Windows Reverse Laplace 12 RSA",
+     "base_revision": "0.8.0-esp.12.16-platform",
+     "capabilities": [
+@@ -106,8 +106,9 @@
+       "ether-states-its-instructions-as-laws",
+       "laplace-gf2-integer-doubling",
+       "on-device-crypto-probe",
+-      "laplace-joint-product-guest-dispatch",
+-      "laplace-guest-carry"
++      "laplace-native-wide-product",
++      "laplace-guest-carry",
++      "laplace-native-mulsub-rows"
+     ],
+     "gpu_base_prime": "7550097f353071e452109113d15f8f1e4dd8f13c",
+     "gpu_validation": {
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index 63bbc94..7b4c81b 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -451,7 +451,7 @@ class AndroidBootSession final {
+     board_->set_zero_fill_region(state_level_ >= kStateLevelEvolution);
+     // Laplace 11: the composer of laws. Below this level only the laws of
+     // Laplace 10 answer loops, exactly as that version did.
+-    board_->set_law_composer(state_level_ >= kStateLevelComposer);
++    board_->set_law_composer(state_level_ >= kStateLevelComposer, true);
+     // A processor waiting on a cause takes no turns until the cause can have
+     // changed. Only with worker threads, where a PAUSE hands the turn over.
+     board_->set_causal_wait(state_level_ >= kStateLevelCausal && threaded_guest && !self_test);
+@@ -1997,8 +1997,8 @@ class AndroidBootSession final {
+         << ",\"secondary_mulx_adx_chain_batches\":" << secondary_crypto.mulx_adx_batches
+         << ",\"laplace_carry_words_boot\":" << pc_.cpu.laplace_carry_words()
+         << ",\"laplace_carry_words_secondary\":" << secondary_crypto.laplace_carry_words
+-        << ",\"laplace_joint_wide_products_boot\":" << pc_.cpu.laplace_products()
+-        << ",\"laplace_joint_wide_products_secondary\":" << secondary_crypto.laplace_products
++        << ",\"laplace_native_wide_products_boot\":" << pc_.cpu.laplace_products()
++        << ",\"laplace_native_wide_products_secondary\":" << secondary_crypto.laplace_products
+         << ",\"secondary_mulx_adx_chain_steps\":" << secondary_mulx_steps
+         << ",\"secondary_mulx_adx_code_checks\":" << secondary_crypto.mulx_adx_code_checks
+         << ",\"secondary_mulx_adx_code_cache_hits\":" << secondary_crypto.mulx_adx_code_cache_hits;
+@@ -2010,20 +2010,21 @@ class AndroidBootSession final {
+       const auto& ap_ci = secondary_crypto.ci_mulsub32;
+       auto all_ci = boot_ci;
+       all_ci += ap_ci;
+-      // Guest steps retired by a Mundo X operator instead of instruction by
+-      // instruction. Only the CI.dll row goes through an InfiniteCore
+-      // register; the other three are host batch operators of the Mundo X CPU.
++      // Attribute each retired row to the backend that actually committed it.
+       const std::uint64_t sha_steps = sha256.steps + secondary_crypto.sha256.steps;
+       const std::uint64_t chain_steps = std::uint64_t(mulx_steps) + secondary_mulx_steps;
+       const std::uint64_t zero_steps = std::uint64_t(boot_work.zero_loop_steps) + board_->secondary_zero_steps();
+       out << ",\"mundo_x_active_tasks\":"
+           << unsigned(all_ci.steps != 0) + unsigned(sha_steps != 0) + unsigned(chain_steps != 0) + unsigned(zero_steps != 0)
+-          << ",\"mundo_x_operator_steps\":{\"infinite_core_ci_row\":" << all_ci.steps
++          << ",\"mundo_x_operator_steps\":{\"infinite_core_ci_row\":" << all_ci.steps - all_ci.laplace_limbs * cosmic_pc::ci_mulsub32::steps_per_limb
++          << ",\"laplace_ci_row\":" << all_ci.laplace_limbs * cosmic_pc::ci_mulsub32::steps_per_limb
+           << ",\"sha256_block\":" << sha_steps << ",\"mulx_adx_chain\":" << chain_steps
+           << ",\"zero_page\":" << zero_steps << '}';
+       out << ",\"ci_crypto_hook_compiled\":" << (cosmic_pc::Cpu::kCiMulSub32HookCompiled ? "true" : "false")
+           << ",\"ci_crypto_hook_enabled\":" << (pc_.cpu.ci_mulsub32_hook_enabled() ? "true" : "false")
+           << ",\"ci_crypto_fastpath_hits\":" << all_ci.hits
++          << ",\"ci_laplace_rows\":" << all_ci.laplace_rows
++          << ",\"ci_laplace_limbs\":" << all_ci.laplace_limbs
+           << ",\"ci_crypto_fastpath_misses\":" << all_ci.misses()
+           << ",\"ci_crypto_foreign_loops\":" << all_ci.foreign_loops
+           << ",\"ci_crypto_code_unreadable\":" << all_ci.code_unreadable
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index 9ba53b7..b943e9e 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -580,6 +580,7 @@ class PcMotherboardC06 {
+   bool ether_branches_attached_ = false;
+   cosmic_pc::Cpu::LaplaceCycleMode laplace_cycle_mode_ = cosmic_pc::Cpu::LaplaceCycleMode::Off;
+   bool evolution_law_ = true, evolution_law_attached_ = false, prior_evolution_law_ = true;
++  bool prior_laplace_rsa_only_ = false;
+   bool law_composer_ = false, law_composer_attached_ = false, prior_law_composer_ = false;
+   bool rule_transfer_ = false;
+   // Third chain: a processor waiting on a cause takes no turns until the
+@@ -3418,7 +3419,10 @@ class PcMotherboardC06 {
+     // The machine outlives this board; its processor keeps its own setting.
+     if (laplace_mode_attached_) pc_.cpu.set_laplace_cycle_mode(prior_laplace_mode_);
+     if (evolution_law_attached_) pc_.cpu.set_evolution_law(prior_evolution_law_);
+-    if (law_composer_attached_) pc_.cpu.set_law_composer(prior_law_composer_);
++    if (law_composer_attached_) {
++      pc_.cpu.set_law_composer(prior_law_composer_);
++      pc_.cpu.set_laplace_rsa_only(prior_laplace_rsa_only_);
++    }
+     pc_.cpu.set_local_apic_present(prior_local_apic_);
+     pc_.cpu.configure_topology(prior_topology_, prior_apic_id_);
+     if (clock_attached_) pc_.cpu.set_shared_clock(prior_clock_);
+@@ -3798,13 +3802,17 @@ class PcMotherboardC06 {
+   bool evolution_law() const noexcept { return evolution_law_; }
+   // Laplace 11. The composer builds the law of a loop from the laws of its
+   // instructions and resolves it. Off: only the laws of Laplace 10 answer.
+-  void set_law_composer(bool enabled) {
++  void set_law_composer(bool enabled, bool laplace_rsa_only = false) {
+     if (!law_composer_attached_) {
+       prior_law_composer_ = pc_.cpu.law_composer();
++      prior_laplace_rsa_only_ = pc_.cpu.laplace_rsa_only();
+       law_composer_attached_ = true;
+     }
+     law_composer_ = enabled;
+-    for (unsigned id = 0; id < processor_count_; ++id) apics_[id].cpu->set_law_composer(enabled);
++    for (unsigned id = 0; id < processor_count_; ++id) {
++      apics_[id].cpu->set_law_composer(enabled);
++      apics_[id].cpu->set_laplace_rsa_only(laplace_rsa_only);
++    }
+   }
+   bool law_composer() const noexcept { return law_composer_; }
+   struct EvolutionTotals {
+diff --git a/src/laplace_crypto_probe.hpp b/src/laplace_crypto_probe.hpp
+index c1d1cbf..0ce4929 100644
+--- a/src/laplace_crypto_probe.hpp
++++ b/src/laplace_crypto_probe.hpp
+@@ -133,9 +133,8 @@ inline std::uint64_t multiprecision() {
+   return 3;
+ }
+ 
+-inline std::uint64_t joint() {
++inline std::uint64_t laplace_row() {
+   using namespace mundo_x::crypto_detail;
+-  auto reg = mundo_x::make_crypto_register(mundo_x::InfiniteCore::Limits{});
+   std::array<std::uint32_t, 32> a{}, modulus{};
+   for (unsigned i = 0; i < a.size(); ++i) {
+     a[i] = 0x10203040U * (i + 1);
+@@ -143,11 +142,10 @@ inline std::uint64_t joint() {
+   }
+   auto expected = a;
+   const auto chains = mulsub32_row(expected.data(), modulus.data(), a.size(), 0xfffffffb, {7,1});
+-  CryptoStats stats;
+-  const auto result = mulsub32_row_joint(reg, a.data(), modulus.data(), a.size(), 0xfffffffb, {7,1}, stats);
+-  require(result && a == expected && chains.carry == result->chains.carry && chains.borrow == result->chains.borrow &&
+-          stats.ops == 1 && stats.limbs == a.size() && stats.tiles > 1, "fila multiprecision");
+-  return stats.limbs;
++  const auto result = mundo_x::laplace::resolve_mulsub32(a.data(), modulus.data(), a.size(), 0xfffffffb, {7,1});
++  require(a == expected && chains.carry == result.chains.carry && chains.borrow == result.chains.borrow,
++          "fila multiprecision");
++  return a.size();
+ }
+ 
+ // AES xtime. Compile a guest loop through the ordinary machine dispatcher.
+@@ -211,7 +209,7 @@ inline std::uint64_t memory_region(bool copy) {
+ 
+ struct RsaResult {
+     unsigned accepted = 0, rejected = 0;
+-    std::uint64_t rows = 0, limbs = 0, retired = 0;
++    std::uint64_t rows = 0, limbs = 0, retired = 0, joint_rows = 0;
+ };
+ 
+ inline RsaResult rsa_verify_suite() {
+@@ -248,9 +246,11 @@ inline RsaResult rsa_verify_suite() {
+         require(c.regs[Cpu::EAX] == unsigned(expected), "RSA verification verdict");
+         const auto& stats = c.ci_mulsub32_stats();
+         if (Cpu::kCiMulSub32HookCompiled)
+-            require((stats.joint.ops > 0) == enters_rsa && stats.joint.ops == stats.hits, "RSA joint rows");
+-        result.rows += stats.joint.ops;
+-        result.limbs += stats.joint.limbs;
++            require((stats.laplace_rows > 0) == enters_rsa && stats.laplace_rows == stats.hits, "RSA Laplace rows");
++        require(stats.joint.ops == 0 && stats.joint.tiles == 0, "RSA dispatched to InfiniteCore");
++        result.rows += stats.laplace_rows;
++        result.limbs += stats.laplace_limbs;
++        result.joint_rows += stats.joint.ops;
+         result.retired += c.instructions - before;
+         if (expected) ++result.accepted;
+         else ++result.rejected;
+@@ -273,11 +273,11 @@ inline RsaResult rsa_verify_suite() {
+ struct Case { const char* id; std::uint64_t (*run)(); };
+ inline std::string report() {
+   const Case cases[] = {{"aes",aes},{"sha_ni",sha_instructions},{"sha256_block",sha_block},
+-    {"pclmul",polynomial},{"mulx_adx",multiprecision},{"infinitecore_mulsub32",joint},
++    {"pclmul",polynomial},{"mulx_adx",multiprecision},{"laplace_mulsub32",laplace_row},
+     {"xtime_add",[] { return xtime(false); }},{"xtime_imul",[] { return xtime(true); }},
+     {"region_fill",[] { return memory_region(false); }},{"region_copy",[] { return memory_region(true); }}};
+   std::ostringstream out;
+-  out << R"({"schema":"laplace-crypto-probe-v1","scope":"isolated","cases":[)";
++  out << R"({"schema":"laplace-crypto-probe-v2","scope":"isolated","cases":[)";
+   unsigned passed = 0;
+   for (const auto& item : cases) {
+     if (&item != cases) out << ',';
+@@ -296,7 +296,8 @@ inline std::string report() {
+     const auto rsa = rsa_verify_suite();
+     out << R"(,"ok":true,"units":)" << rsa.accepted + rsa.rejected
+         << R"(,"accepted":)" << rsa.accepted << R"(,"rejected":)" << rsa.rejected
+-        << R"(,"joint_rows":)" << rsa.rows << R"(,"joint_limbs":)" << rsa.limbs
++        << R"(,"laplace_rows":)" << rsa.rows << R"(,"laplace_limbs":)" << rsa.limbs
++        << R"(,"joint_rows":)" << rsa.joint_rows
+         << R"(,"guest_steps":)" << rsa.retired;
+     ++passed;
+   } catch (const std::runtime_error&) {
+diff --git a/tests/laplace_wide_arithmetic_test.cpp b/tests/laplace_wide_arithmetic_test.cpp
+index 95b7224..d069422 100644
+--- a/tests/laplace_wide_arithmetic_test.cpp
++++ b/tests/laplace_wide_arithmetic_test.cpp
+@@ -8,16 +8,22 @@
+ using namespace reverse_windows::laplace_probe;
+ 
+ int main() {
+-    auto joint = mundo_x::make_crypto_register(mundo_x::InfiniteCore::Limits{});
+     std::mt19937_64 random(0x4c61706c616365ULL);
+     constexpr std::uint64_t edge[]{0,1,2,0xffffffffULL,0x100000000ULL,
+                                    0x7fffffffffffffffULL,0x8000000000000000ULL,UINT64_MAX};
+     for (unsigned i = 0; i < 100064; ++i) {
+         const auto x = i < 64 ? edge[i % 8] : random();
+         const auto y = i < 64 ? edge[i / 8] : random();
+-        const auto wide = mundo_x::laplace::resolve_product(joint, x, y);
+-        const auto ref = cosmic_pc::wide_integer::multiply(x,y);
+-        require(wide.low == ref.low && wide.high == ref.high, "joint full product");
++        const auto wide = mundo_x::laplace::resolve_product(x, y);
++        // Shift-and-add oracle uses only 64-bit additions and shifts.
++        std::uint64_t high = 0, low = 0;
++        for (unsigned bit = 0; bit < 64; ++bit) {
++            if (((y >> bit) & 1) == 0) continue;
++            const auto add = x << bit;
++            low += add;
++            high += (bit ? x >> (64 - bit) : 0) + (low < add);
++        }
++        require(wide.low == low && wide.high == high, "Laplace full product");
+         for (unsigned bits : {8,16,32,64}) {
+             const auto mask = mundo_x::laplace::low_mask(bits);
+             for (bool carry : {false,true}) {
+@@ -32,11 +38,41 @@ int main() {
+         }
+     }
+ 
++    // Check each result word and both final scratch registers against an
++    // independent base-2^32 recurrence, including maximal carries/borrows.
++    for (unsigned trial = 0; trial < 1024; ++trial) {
++        const unsigned length = 1 + random() % 256;
++        std::vector<std::uint32_t> a(length), mod(length);
++        const std::uint32_t q = trial % 4 ? std::uint32_t(random()) : UINT32_MAX;
++        const std::uint32_t carry = trial % 4 ? std::uint32_t(random()) : UINT32_MAX;
++        const std::uint32_t borrow = trial & 1;
++        for (unsigned i = 0; i < length; ++i) {
++            a[i] = trial % 4 ? std::uint32_t(random()) : 0;
++            mod[i] = trial % 4 ? std::uint32_t(random()) : UINT32_MAX;
++        }
++        auto expected = a;
++        std::uint64_t next_carry = carry, next_borrow = borrow, low = 0, difference = 0;
++        for (unsigned i = 0; i < length; ++i) {
++            const std::uint64_t product = std::uint64_t(q) * mod[i] + next_carry;
++            next_carry = product >> 32;
++            low = std::uint32_t(product);
++            const auto debit = low + next_borrow;
++            next_borrow = expected[i] < debit;
++            difference = std::uint64_t(expected[i]) - debit;
++            expected[i] = std::uint32_t(difference);
++        }
++        const auto row = mundo_x::laplace::resolve_mulsub32(a.data(), mod.data(), length, q, {carry, borrow});
++        require(a == expected && row.chains.carry == next_carry && row.chains.borrow == next_borrow &&
++                row.low == low && row.difference == difference, "Laplace row differs from base-2^32 oracle");
++    }
++
+     auto native = guest(), composed = guest();
+     native->cpu.set_law_composer(false);
+     auto& l = composed->cpu;
+     auto& n = native->cpu;
+     for (unsigned i = 0; i < 1024; ++i) {
++        l.set_law_composer(i % 2 == 0);
++        l.set_laplace_rsa_only(i % 2 != 0);
+         for (unsigned r = 0; r < 16; ++r) l.regs[r] = n.regs[r] = random();
+         l.eflags = n.eflags = 2 | (random() & 0x8d5);
+         auto compare = [&](std::initializer_list<std::uint8_t> bytes) {
+@@ -56,5 +92,5 @@ int main() {
+     }
+     require(l.laplace_products() == 3072 && l.laplace_carry_words() == 4096 &&
+             !n.laplace_products() && !n.laplace_carry_words(), "execution accounting");
+-    std::cout << "LAPLACE_WIDE_ARITHMETIC_PASS products=100064 carry_cases=1601024 cpu_steps=7168\n";
++    std::cout << "LAPLACE_WIDE_ARITHMETIC_PASS products=100064 carry_cases=1601024 cpu_steps=7168 mulsub_rows=1024\n";
+ }

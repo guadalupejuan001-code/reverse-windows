@@ -1,0 +1,361 @@
+From 113ae0d32aa10b1247ca3674bae45621e73a6a34 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Thu, 10 Dec 2026 05:14:49 -0500
+Subject: [PATCH] Resolve individual products and validated RSA rows with
+ native Laplace arithmetic
+
+---
+ .../mundo_x/infinite_crypto_register.hpp      | 28 ++---------
+ native/include/mundo_x/laplace/mulsub.hpp     | 46 ++++++++++++++++++
+ native/include/mundo_x/laplace/product.hpp    | 47 +++++++------------
+ pc-android/native/x86_ci_mulsub_loop.inc      | 31 ++++++++----
+ pc-android/native/x86_cpu.hpp                 | 19 ++++----
+ pc-android/native/x86_mulx_adx_chain.inc      |  2 +-
+ pc-android/native/x86_wide_integer.hpp        | 15 ++----
+ 7 files changed, 104 insertions(+), 84 deletions(-)
+ create mode 100644 native/include/mundo_x/laplace/mulsub.hpp
+
+diff --git a/native/include/mundo_x/infinite_crypto_register.hpp b/native/include/mundo_x/infinite_crypto_register.hpp
+index 7c24a70..381e41e 100644
+--- a/native/include/mundo_x/infinite_crypto_register.hpp
++++ b/native/include/mundo_x/infinite_crypto_register.hpp
+@@ -27,27 +27,13 @@
+ #include <vector>
+ 
+ #include "mundo_x/infinite_core.hpp"
++#include "mundo_x/laplace/mulsub.hpp"
+ 
+ namespace mundo_x::crypto_detail {
+ 
+-struct MulSubStep {
+-  std::uint32_t result, carry, borrow, low;
+-  std::uint64_t difference;  // the guest's 64-bit RCX after both subtractions
+-};
+-
+-// One guest iteration. q, m and carry are below 2^32, so q*m + carry < 2^64.
+-constexpr MulSubStep mulsub32_step(std::uint32_t a, std::uint32_t q, std::uint32_t m,
+-                                   std::uint32_t carry, std::uint32_t borrow) noexcept {
+-  const std::uint64_t product = std::uint64_t(q) * m + carry;
+-  const auto low = std::uint32_t(product);
+-  const std::uint64_t difference = std::uint64_t(a) - (borrow & 1U) - low;
+-  return {std::uint32_t(difference), std::uint32_t(product >> 32),
+-          std::uint32_t((difference >> 32) & 1U), low, difference};
+-}
+-
+-struct MulSubChains {
+-  std::uint32_t carry, borrow;
+-};
++using laplace::MulSubChains;
++using laplace::MulSubStep;
++using laplace::mulsub32_step;
+ 
+ inline MulSubChains mulsub32_row(std::uint32_t* a, const std::uint32_t* m, std::size_t n,
+                                  std::uint32_t q, MulSubChains in) noexcept {
+@@ -198,11 +184,7 @@ struct CryptoStats {
+   std::uint64_t rejects = 0;
+ };
+ 
+-struct MulSubRowResult {
+-  MulSubChains chains;         // carry and borrow after the last limb
+-  std::uint32_t low;           // lo32(q*M + carry) of the last limb (guest EAX)
+-  std::uint64_t difference;    // 64-bit difference of the last limb (guest RCX)
+-};
++using laplace::MulSubRowResult;
+ 
+ // Classical-input row through 13-limb tiles chained by their two accumulators.
+ // `a` must be the caller's scratch copy: on failure it may be partly updated
+diff --git a/native/include/mundo_x/laplace/mulsub.hpp b/native/include/mundo_x/laplace/mulsub.hpp
+new file mode 100644
+index 0000000..eaef02c
+--- /dev/null
++++ b/native/include/mundo_x/laplace/mulsub.hpp
+@@ -0,0 +1,46 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++namespace mundo_x::laplace {
++
++struct MulSubStep {
++  std::uint32_t result, carry, borrow, low;
++  std::uint64_t difference;  // the guest's 64-bit RCX after both subtractions
++};
++
++// One guest iteration. q, m and carry are below 2^32, so q*m + carry < 2^64.
++constexpr MulSubStep mulsub32_step(std::uint32_t a, std::uint32_t q, std::uint32_t m,
++                                   std::uint32_t carry, std::uint32_t borrow) noexcept {
++  const std::uint64_t product = std::uint64_t(q) * m + carry;
++  const auto low = std::uint32_t(product);
++  const std::uint64_t difference = std::uint64_t(a) - (borrow & 1U) - low;
++  return {std::uint32_t(difference), std::uint32_t(product >> 32),
++          std::uint32_t((difference >> 32) & 1U), low, difference};
++}
++
++struct MulSubChains {
++  std::uint32_t carry, borrow;
++};
++
++struct MulSubRowResult {
++  MulSubChains chains;         // carry and borrow after the last limb
++  std::uint32_t low;           // lo32(q*M + carry) of the last limb (guest EAX)
++  std::uint64_t difference;    // 64-bit difference of the last limb (guest RCX)
++};
++
++// A previously validated row in guest limb order. Preserve all values
++// visible after its last iteration, including the intermediate difference.
++inline MulSubRowResult resolve_mulsub32(std::uint32_t* a, const std::uint32_t* m,
++                                       std::size_t count, std::uint32_t q, MulSubChains in) noexcept {
++  MulSubRowResult row{in, 0, 0};
++  for (std::size_t i = 0; i < count; ++i) {
++    const auto step = mulsub32_step(a[i], q, m[i], row.chains.carry, row.chains.borrow);
++    a[i] = step.result;
++    row = {{step.carry, step.borrow}, step.low, step.difference};
++  }
++  return row;
++}
++
++}  // namespace mundo_x::laplace
+diff --git a/native/include/mundo_x/laplace/product.hpp b/native/include/mundo_x/laplace/product.hpp
+index 664e8ee..62b27ab 100644
+--- a/native/include/mundo_x/laplace/product.hpp
++++ b/native/include/mundo_x/laplace/product.hpp
+@@ -1,39 +1,26 @@
+ #pragma once
+ 
+-#include "mundo_x/infinite_crypto_register.hpp"
++#include <cstdint>
+ 
+ namespace mundo_x::laplace {
+ 
+-struct ProductWords {
+-  std::uint64_t high, low;
+-};
++// Exact unsigned 64 x 64 -> 128. The two output words are the guest's
++// architectural result. No register construction or per-product allocation.
++struct ProductWords { std::uint64_t high, low; };
+ 
+-// Compose a 64 x 64 -> 128 product from two applications of InfiniteCore's
+-// inverse multiply-subtract law. In base B=2^32 the first application
+-// writes x*y0; the second adds B*x*y1. Each lifted row gets a zero
+-// multiplicand limb at the top, so both its carry chains end inside the
+-// three output limbs. The two inputs are arbitrary, including equal words
+-// (squaring). The arithmetic knows nothing about guest code or addresses.
+-inline ProductWords resolve_product(crypto_detail::MulSubRegister& target,
+-                                    std::uint64_t x, std::uint64_t y) {
+-  using Ket = crypto_detail::MulSubKet;
+-  if (!target.is_basis()) throw std::logic_error("product needs a basis register");
+-  Ket row{};
+-  row.m()[0] = std::uint32_t(x);
+-  row.m()[1] = std::uint32_t(x >> 32);
+-  row.w[Ket::q_word] = std::uint32_t(y);
+-  target.set_basis(row);
+-  target.apply(3, true);
+-  const auto& first = target.basis();
+-  const auto low = first.a()[0];
+-  row.a()[0] = first.a()[1];
+-  row.a()[1] = first.a()[2];
+-  row.w[Ket::q_word] = std::uint32_t(y >> 32);
+-  target.set_basis(row);
+-  target.apply(3, true);
+-  const auto* top = target.basis().a();
+-  return {(std::uint64_t(top[2]) << 32) | top[1],
+-          (std::uint64_t(top[0]) << 32) | low};
++inline ProductWords resolve_product(std::uint64_t lhs, std::uint64_t rhs) {
++#if defined(__SIZEOF_INT128__)
++  const auto product = static_cast<__uint128_t>(lhs) * rhs;
++  return {std::uint64_t(product >> 64), std::uint64_t(product)};
++#else
++  constexpr std::uint64_t half = 0xffffffffULL;
++  const auto a = lhs & half, b = lhs >> 32;
++  const auto c = rhs & half, d = rhs >> 32;
++  const auto low = a * c;
++  const auto cross = b * c + (low >> 32);
++  const auto middle = a * d + (cross & half);
++  return {b * d + (cross >> 32) + (middle >> 32), (middle << 32) | (low & half)};
++#endif
+ }
+ 
+ }  // namespace mundo_x::laplace
+diff --git a/pc-android/native/x86_ci_mulsub_loop.inc b/pc-android/native/x86_ci_mulsub_loop.inc
+index 8af116a..6c4e4be 100644
+--- a/pc-android/native/x86_ci_mulsub_loop.inc
++++ b/pc-android/native/x86_ci_mulsub_loop.inc
+@@ -95,12 +95,19 @@ inline unsigned Cpu::try_ci_mulsub32_loop_batch(unsigned budget) {
+     load(*from, mod.data());
+     load(*to, a.data());  // also the M == A case: the row then sees M before its own stores
+ 
+-    if (!ci_mulsub32_joint_)
+-      ci_mulsub32_joint_.emplace(mundo_x::make_crypto_register(mundo_x::InfiniteCore::Limits{}));
+-    const auto row = mundo_x::crypto_detail::mulsub32_row_joint(
+-        *ci_mulsub32_joint_, a.data(), mod.data(), limbs, std::uint32_t(regs[EBX]),
+-        {std::uint32_t(regs[R9]), std::uint32_t(regs[R8])}, m.joint);
+-    if (!row) return reject(Reject::Joint);
++    const auto q = std::uint32_t(regs[EBX]);
++    const mundo_x::laplace::MulSubChains incoming{std::uint32_t(regs[R9]), std::uint32_t(regs[R8])};
++    mundo_x::laplace::MulSubRowResult row;
++    if (laplace_arithmetic()) {
++      row = mundo_x::laplace::resolve_mulsub32(a.data(), mod.data(), limbs, q, incoming);
++    } else {
++      if (!ci_mulsub32_joint_)
++        ci_mulsub32_joint_.emplace(mundo_x::make_crypto_register(mundo_x::InfiniteCore::Limits{}));
++      const auto joint = mundo_x::crypto_detail::mulsub32_row_joint(
++          *ci_mulsub32_joint_, a.data(), mod.data(), limbs, q, incoming, m.joint);
++      if (!joint) return reject(Reject::Joint);
++      row = *joint;
++    }
+     for (unsigned i = 0; i < limbs; ++i)
+       for (unsigned b = 0; b < limb_bytes; ++b)
+         wire[i * limb_bytes + b] = std::uint8_t(a[i] >> (8 * b));
+@@ -111,17 +118,21 @@ inline unsigned Cpu::try_ci_mulsub32_loop_batch(unsigned budget) {
+       memory.prepare_write(*to, bytes);
+       memory.write_block(*to, wire.data(), bytes);
+     }
+-    regs[EAX] = row->low;                 // mov eax,r9d of the last limb
+-    regs[ECX] = row->difference;          // 64-bit difference of the last limb
++    regs[EAX] = row.low;                 // mov eax,r9d of the last limb
++    regs[ECX] = row.difference;          // 64-bit difference of the last limb
+     regs[EDX] = target + bytes;
+-    regs[R8] = row->chains.borrow;
+-    regs[R9] = row->chains.carry;
++    regs[R8] = row.chains.borrow;
++    regs[R9] = row.chains.carry;
+     // SUB R15,1 of the last limb defines CF, PF, AF, ZF, SF and OF.
+     regs[R15] = alu(5, remaining - limbs + 1, 1, 8);
+     ip_written_ = regs[R15] != 0;
+     if (!ip_written_) eip = cursor_;
+     const auto steps = limbs * steps_per_limb;
+     retire_guest_work(steps);
++    if (laplace_arithmetic()) {
++      ++m.laplace_rows;
++      m.laplace_limbs += limbs;
++    }
+     ++m.hits;
+     m.steps += steps;
+     m.limbs += limbs;
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index fa8c618..b39926a 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -933,6 +933,9 @@ class Cpu {
+   }
+   std::uint64_t laplace_carry_words() const noexcept { return laplace_carry_words_; }
+   std::uint64_t laplace_products() const noexcept { return laplace_products_; }
++  void set_laplace_rsa_only(bool enabled) noexcept { laplace_rsa_only_ = enabled; }
++  bool laplace_rsa_only() const noexcept { return laplace_rsa_only_; }
++  bool laplace_arithmetic() const noexcept { return law_composer_ || laplace_rsa_only_; }
+   bool law_composer() const noexcept { return law_composer_; }
+   // Ask the composed law before the older, narrower ones. Both answer the
+   // same on what both cover; the tests use this to prove it.
+@@ -1109,7 +1112,7 @@ class Cpu {
+   std::uint64_t mulx_adx_code_checks() const noexcept { return mulx_adx_code_checks_; }
+   std::uint64_t mulx_adx_code_cache_hits() const noexcept { return mulx_adx_code_cache_hits_; }
+   unsigned try_mulx_adx_chain(unsigned budget);
+-  // ci!SymCryptFdefRawDivMod limb loop through InfiniteCore's joint register.
++  // ci!SymCryptFdefRawDivMod limb loop with per-backend accounting.
+   // Dispatched unless MUNDO_X_CI_MULSUB32_HOOK=0 or a host disables it.
+   struct CiMulSub32Stats {
+     enum class Reject : unsigned {
+@@ -1127,6 +1130,7 @@ class Cpu {
+     unsigned max_limbs = 0;
+     // Largest grant that was still too small for two limbs (32 guest steps).
+     unsigned largest_rejected_budget = 0;
++    std::uint64_t laplace_rows = 0, laplace_limbs = 0;
+     mundo_x::crypto_detail::CryptoStats joint;
+     std::uint64_t misses() const noexcept { return attempts - hits; }
+     CiMulSub32Stats& operator+=(const CiMulSub32Stats& other) noexcept {
+@@ -1136,6 +1140,7 @@ class Cpu {
+       for (unsigned i = 0; i < memory_reasons.size(); ++i) memory_reasons[i] += other.memory_reasons[i];
+       max_limbs = std::max(max_limbs, other.max_limbs);
+       largest_rejected_budget = std::max(largest_rejected_budget, other.largest_rejected_budget);
++      laplace_rows += other.laplace_rows; laplace_limbs += other.laplace_limbs;
+       joint.ops += other.joint.ops; joint.limbs += other.joint.limbs; joint.tiles += other.joint.tiles;
+       joint.host_ns += other.joint.host_ns; joint.rejects += other.joint.rejects;
+       joint.active_qubits = std::max(joint.active_qubits, other.joint.active_qubits);
+@@ -2126,9 +2131,7 @@ class Cpu {
+   WaitStats wait_stats_;
+   EvolutionStats evolution_stats_;
+   std::uint64_t laplace_products_ = 0, laplace_carry_words_ = 0;
+-  // Private computational-basis workspace of this vCPU; no cross-vCPU scratch.
+-  mundo_x::InfiniteCryptoRegister product_register_ =
+-      mundo_x::make_crypto_register(mundo_x::InfiniteCore::Limits{});
++  bool laplace_rsa_only_ = false;
+   bool evolution_law_ = true;
+   // Off unless asked for: a processor built on its own behaves as Laplace 10
+   // did, path for path. The session turns the composer on (Mundo X level 4).
+@@ -4220,7 +4223,7 @@ class Cpu {
+     } else {
+       const unsigned carry = (operation == 2 || operation == 3) && flag(CF) ? 1 : 0;
+       const bool subtract = operation == 3 || operation == 5 || operation == 7;
+-      if (law_composer_ && (operation == 2 || operation == 3)) {
++      if (laplace_arithmetic() && (operation == 2 || operation == 3)) {
+         const auto word = subtract ? mundo_x::laplace::resolve_word_carry<true>(a, b, carry, bytes * 8)
+                                    : mundo_x::laplace::resolve_word_carry<false>(a, b, carry, bytes * 8);
+         result = word.value;
+@@ -4567,9 +4570,9 @@ class Cpu {
+   void group3_wide(unsigned operation, std::uint64_t operand);
+   wide_integer::DoubleWord resolve_wide_product(std::uint64_t a, std::uint64_t b,
+                                                 bool signed_product = false) {
+-    if (!law_composer_)
++    if (!laplace_arithmetic())
+       return signed_product ? wide_integer::multiply_signed(a, b) : wide_integer::multiply(a, b);
+-    auto words = mundo_x::laplace::resolve_product(product_register_, a, b);
++    auto words = mundo_x::laplace::resolve_product(a, b);
+     if (signed_product) {
+       if (a >> 63) words.high -= b;
+       if (b >> 63) words.high -= a;
+@@ -6315,7 +6318,7 @@ inline bool Cpu::try_adx(unsigned subopcode) {
+   const auto lhs = get_reg(operands.reg, bytes);
+   const auto rhs = get(operands.rm, bytes);
+   const auto carry_flag = adcx ? CF : OF;
+-  if (law_composer_) {
++  if (laplace_arithmetic()) {
+     const auto word = mundo_x::laplace::resolve_word_carry<false>(lhs, rhs, flag(carry_flag), bytes * 8);
+     put_reg(operands.reg, bytes, word.value);
+     set_flag(carry_flag, word.carry);
+diff --git a/pc-android/native/x86_mulx_adx_chain.inc b/pc-android/native/x86_mulx_adx_chain.inc
+index a8f8f27..b158206 100644
+--- a/pc-android/native/x86_mulx_adx_chain.inc
++++ b/pc-android/native/x86_mulx_adx_chain.inc
+@@ -91,7 +91,7 @@ inline unsigned Cpu::try_mulx_adx_chain(unsigned budget) {
+     decoded_.reserve(6);
+     bool cf = flag(CF), of = flag(OF);
+     const auto add = [this](std::uint64_t& acc, std::uint64_t word, bool& carry) {
+-      if (law_composer_) {
++      if (laplace_arithmetic()) {
+         const auto result = mundo_x::laplace::resolve_word_carry<false>(acc, word, carry, 64);
+         acc = result.value;
+         carry = result.carry;
+diff --git a/pc-android/native/x86_wide_integer.hpp b/pc-android/native/x86_wide_integer.hpp
+index 640c512..44419fe 100644
+--- a/pc-android/native/x86_wide_integer.hpp
++++ b/pc-android/native/x86_wide_integer.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include "mundo_x/laplace/product.hpp"
+ 
+ namespace cosmic_pc::wide_integer {
+ 
+@@ -13,18 +14,8 @@ inline DoubleWord negate(DoubleWord value) {
+ }
+ 
+ inline DoubleWord multiply(std::uint64_t lhs, std::uint64_t rhs) {
+-#if defined(__SIZEOF_INT128__)
+-  const auto product = static_cast<__uint128_t>(lhs) * rhs;
+-  return {std::uint64_t(product >> 64), std::uint64_t(product)};
+-#else
+-  constexpr std::uint64_t half = 0xffffffffULL;
+-  const auto a = lhs & half, b = lhs >> 32;
+-  const auto c = rhs & half, d = rhs >> 32;
+-  const auto low = a * c;
+-  const auto cross = b * c + (low >> 32);
+-  const auto middle = a * d + (cross & half);
+-  return {b * d + (cross >> 32) + (middle >> 32), (middle << 32) | (low & half)};
+-#endif
++  const auto product = mundo_x::laplace::resolve_product(lhs, rhs);
++  return {product.high, product.low};
+ }
+ 
+ inline DoubleWord multiply_signed(std::uint64_t lhs, std::uint64_t rhs) {
