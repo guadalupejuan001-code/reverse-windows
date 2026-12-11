@@ -43,6 +43,22 @@ for _ in range(36):
 adb('shell', 'screencap', '-p', '/sdcard/terminalx.png')
 subprocess.run(['adb', 'pull', '/sdcard/terminalx.png', 'terminalx-emulador.png'], check=False)
 crash = subprocess.run(['adb', 'logcat', '-d', '-b', 'crash'], text=True, capture_output=True).stdout
+# Diagnóstico en el propio registro: textos en pantalla, actividad al frente,
+# avisos de la app y la captura en base64 (los artefactos piden permisos).
+print('TEXTOS', [t for t in texts() if t][:20], flush=True)
+print(subprocess.run(['adb', 'shell', 'dumpsys', 'activity', 'activities'], text=True,
+                     capture_output=True).stdout.count('TerminalActivity'), 'TerminalActivity en dumpsys', flush=True)
+for line in subprocess.run(['adb', 'shell', 'dumpsys', 'activity', 'activities'], text=True,
+                           capture_output=True).stdout.splitlines():
+    if 'mResumedActivity' in line or 'topResumedActivity' in line:
+        print(line.strip(), flush=True)
+log = subprocess.run(['adb', 'logcat', '-d'], text=True, capture_output=True).stdout
+for line in log.splitlines():
+    if 'TerminalX' in line or 'AndroidRuntime' in line or ('terminalx' in line and 'ActivityManager' in line):
+        print('LOG', line[:300], flush=True)
+import base64
+if Path('terminalx-emulador.png').exists():
+    print('CAPTURA_B64', base64.b64encode(Path('terminalx-emulador.png').read_bytes()).decode(), flush=True)
 log.append(crash)
 Path('terminalx-emulador.txt').write_text('\n'.join(log))
 assert adb('shell', 'pidof', app), 'el proceso de Terminal-X murio'
