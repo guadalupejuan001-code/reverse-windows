@@ -1,0 +1,64 @@
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index 3d29382..7652bba 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -1377,7 +1377,7 @@ class Cpu {
+   // Per-boot ledgers survive a processor INIT/SIPI within the same boot.
+   void reset_boot_family_counters() noexcept {
+     batch_families_ = {};
+-    scalar_families_ = {};
++    unprobed_scalar_families_ = {};
+     scalar_fallbacks_ = {};
+     pending_fallback_.reason = retirement::ScalarFallback::NoOrdinaryAttempt;
+     scalar_law_minimum_ = {};
+@@ -1391,7 +1391,15 @@ class Cpu {
+   }
+   const retirement::BatchTotals& batch_families() const noexcept { return batch_families_; }
+   const retirement::ScalarFallbackTotals& scalar_fallbacks() const noexcept { return scalar_fallbacks_; }
+-  const retirement::Counts& scalar_families() const noexcept { return scalar_families_; }
++  retirement::Counts scalar_families() const noexcept {
++    auto counts = unprobed_scalar_families_;
++    // Each retirement in a probed family has exactly one fallback cause.
++    for (unsigned row = 0; row < retirement::scalar_probe_families.size(); ++row) {
++      auto& count = counts[unsigned(retirement::scalar_probe_families[row])];
++      for (const auto retired : scalar_fallbacks_.by_family[row]) count += retired;
++    }
++    return counts;
++  }
+   const retirement::Counts& scalar_law_minimum() const noexcept { return scalar_law_minimum_; }
+   const retirement::Escapes& retired_escapes() const noexcept { return retired_escapes_; }
+   retirement::BlockTotals translated_families() const noexcept {
+@@ -1656,8 +1664,7 @@ class Cpu {
+       const auto second=part(1), third=part(2);
+       const auto family=unsigned(retirement::classify(op,second,third,part(3),
+                                                      lock_prefix_,repeat_,source_long_mode));
+-      ++scalar_families_[family];
+-      record_scalar_fallback(retirement::Family(family), fallback);
++      record_scalar_retirement(retirement::Family(family), fallback);
+       if (observed_loop_.active)
+         observe_loop_commit(before.eip, decoded_.data(), unsigned(decoded_.size()), 1, 1, source_long_mode,
+                             before.cr3, before.segments[CS], 0, &ObservedPlanWork::scalar);
+@@ -2145,7 +2152,7 @@ class Cpu {
+   bool pending_gpu_access_ = false, pending_ipi_command_ = false;
+   using RetireFamily = retirement::Family;
+   retirement::BatchTotals batch_families_{};
+-  retirement::Counts scalar_families_{}, scalar_law_minimum_{};
++  retirement::Counts unprobed_scalar_families_{}, scalar_law_minimum_{};
+ 
+   using Fallback = retirement::ScalarFallback;
+   retirement::ScalarFallbackTotals scalar_fallbacks_{};
+@@ -2195,9 +2202,12 @@ class Cpu {
+     return reason;
+   }
+ 
+-  void record_scalar_fallback(retirement::Family family, Fallback reason) noexcept {
++  void record_scalar_retirement(retirement::Family family, Fallback reason) noexcept {
+     const auto row = retirement::scalar_probe_row(family);
+-    if (row == retirement::scalar_probe_families.size()) return;
++    if (row == retirement::scalar_probe_families.size()) {
++      ++unprobed_scalar_families_[unsigned(family)];
++      return;
++    }
+     if (reason != Fallback::NoOrdinaryAttempt && reason != Fallback::CanonicalLawTail &&
+         pending_fallback_.checked &&
+         (pending_fallback_.checked < decoded_.size() ||
