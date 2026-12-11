@@ -1,13 +1,21 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index af7279e..313d727 100644
+index af7279e..f375b76 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -230,6 +230,12 @@ if(BUILD_TESTING)
+@@ -230,6 +230,20 @@ if(BUILD_TESTING)
      set_tests_properties(reverse_windows_riso_probe PROPERTIES
        PASS_REGULAR_EXPRESSION "\"compressed_media_mounted\":true.*\"machine\":\\{\"status\":\"halted\",\"instructions\":3,.*\"cpuid_vendor\":\"GenuineIntel\"")
    endif()
 +  add_executable(reverse_windows_linux_boot_probe tests/linux_boot_probe.cpp)
 +  target_link_libraries(reverse_windows_linux_boot_probe PRIVATE reverse_windows_component_headers)
++  # The same probe built like the phone's library (Éter Next, seeded Ether, Éter's own sources).
++  add_executable(reverse_windows_linux_boot_probe_phone tests/linux_boot_probe.cpp
++    "${REVERSE_MUNDO_X_ROOT}/native/src/ether_transform.cpp"
++    "${REVERSE_MUNDO_X_ROOT}/native/src/ether_neon.cpp")
++  target_compile_definitions(reverse_windows_linux_boot_probe_phone PRIVATE MUNDO_X_PC_ETHER_NEXT=1
++    REVERSE_WINDOWS_SEEDED_ETHER=1)
++  target_compile_options(reverse_windows_linux_boot_probe_phone PRIVATE -frounding-math)
++  target_link_libraries(reverse_windows_linux_boot_probe_phone PRIVATE reverse_windows_component_headers)
 +  add_executable(reverse_windows_lab_engine_test tests/lab_engine_test.cpp)
 +  target_link_libraries(reverse_windows_lab_engine_test PRIVATE reverse_windows_component_headers)
 +  add_test(NAME reverse_windows_lab_engine COMMAND reverse_windows_lab_engine_test)
@@ -839,10 +847,10 @@ index b849d3d..200eccd 100644
          jlong available, jlong threshold, jboolean low_memory, jboolean prime_ram,
 diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
 new file mode 100644
-index 0000000..5800da3
+index 0000000..6620025
 --- /dev/null
 +++ b/android/app/src/main/cpp/terminal_native.cpp
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,301 @@
 +// JNI de Terminal-X. Arranca la ISO de Linux incluida en la APK sobre la placa
 +// completa de Prime (UEFI propio, APIC, HPET, PCI, NVMe) con COM1 encendido, y
 +// mueve bytes entre la terminal de Android y el puerto serie del invitado.
@@ -964,6 +972,7 @@ index 0000000..5800da3
 +    machine->enable_com1();
 +    machine->enable_open_bus();
 +    machine->declare_sse41();
++    machine->enable_pc_details();  // no ACPI or keylock warnings at boot
 +    if (boot_options) machine->set_boot_options(utf8(env, boot_options));  // e.g. video=efifb:1280x720
 +    // The phone's own resolvers first (IPv4, host order), then public ones.
 +    reverse_windows::UserNet::Options net;
@@ -1112,6 +1121,17 @@ index 0000000..5800da3
 +    const auto size = jint(audio_of(handle)->take(bytes.data(), std::size_t(room)));
 +    if (size > 0) env->SetByteArrayRegion(output, 0, size, reinterpret_cast<const jbyte*>(bytes.data()));
 +    return size;
++  });
++}
++
++JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_size(
++    JNIEnv* env, jclass, jlong handle, jint columns, jint rows) {
++  guarded<bool>(env, false, [&] {
++    if (columns <= 0 || rows <= 0) return false;
++    return with_terminal(handle, [&](Session& machine) {
++      machine.set_terminal_size(unsigned(columns), unsigned(rows));
++      return true;
++    });
 +  });
 +}
 +
@@ -1447,10 +1467,10 @@ index 97b3bb0..416bf35 100644
      static native void kdConnected(long handle, boolean connected);
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
 new file mode 100644
-index 0000000..3e24994
+index 0000000..bfff137
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,241 @@
 +package com.reversewindows.android;
 +
 +import android.app.Activity;
@@ -1598,8 +1618,11 @@ index 0000000..3e24994
 +        }
 +        CharSequence text = data.getItemAt(0).coerceToText(this);
 +        if (text == null || text.length() == 0) return;
-+        // Bracketed paste is not announced, so line breaks become Enter.
-+        machine.type(text.toString().replace("\r\n", "\r").replace('\n', '\r').getBytes(StandardCharsets.UTF_8));
++        String pasted = text.toString().replace("\r\n", "\n");
++        // A program that asked for bracketed paste (2004) gets it whole; otherwise line breaks are Enter.
++        if (machine.emulator.bracketedPaste()) pasted = "\u001b[200~" + pasted.replace("\u001b", "") + "\u001b[201~";
++        else pasted = pasted.replace('\n', '\r');
++        machine.type(pasted.getBytes(StandardCharsets.UTF_8));
 +    }
 +
 +    /** Copia lo que se ve en la terminal (con el historial que se haya desplazado). */
@@ -1822,10 +1845,10 @@ index 0000000..5990101
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalEmulator.java b/android/app/src/main/java/com/reversewindows/android/TerminalEmulator.java
 new file mode 100644
-index 0000000..ce34091
+index 0000000..799737d
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalEmulator.java
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,570 @@
 +package com.reversewindows.android;
 +
 +import java.nio.charset.StandardCharsets;
@@ -1837,6 +1860,13 @@ index 0000000..ce34091
 + * Linux escribe por COM1 (UTF-8 con secuencias de escape) y mantiene la
 + * cuadrícula, el cursor, los colores y un historial. No depende de Android,
 + * para poder probarla en el anfitrión.
++ *
++ * Cada celda guarda un punto de código completo (emojis incluidos); los
++ * caracteres anchos (CJK, emojis) ocupan dos celdas, la segunda marcada como
++ * cola. Los colores de 24 bits se guardan exactos en una tabla compartida de
++ * 3840 entradas (después, el más cercano de la paleta de 256). También
++ * entiende el ratón de xterm (1000/1002/1003, con SGR 1006) y el pegado entre
++ * corchetes (2004).
 + */
 +final class TerminalEmulator {
 +    /** Lo que la terminal contesta al invitado (posición del cursor, identidad). */
@@ -1845,22 +1875,24 @@ index 0000000..ce34091
 +    }
 +
 +    static final int DEFAULT_FG = 7, DEFAULT_BG = 0;
-+    private static final int BOLD = 1 << 24, INVERSE = 1 << 25, UNDERLINE = 1 << 26;
++    private static final int BOLD = 1 << 24, INVERSE = 1 << 25, UNDERLINE = 1 << 26, WIDE_TAIL = 1 << 27;
++    private static final int COLOR = 0xfff;  // 0-255 paleta xterm, 256-4095 colores de 24 bits
 +    private static final int MAX_HISTORY = 3000;
 +
 +    private int cols, rows;
-+    private char[][] text;
++    private int[][] text;
 +    private int[][] style;
 +    private final ArrayList<Line> history = new ArrayList<>();
 +    private Reply reply;
 +
-+    // Estilo actual: fg (8 bits) | bg (8 bits) << 8 | banderas. Los índices
-+    // 0-255 son la paleta xterm; 256 colores bastan para todo lo que usa Linux.
++    // Estilo actual: fg (12 bits) | bg (12 bits) << 12 | banderas.
 +    private int fg = DEFAULT_FG, bg = DEFAULT_BG, flags;
++    private int mouseMode;  // 0, 1000 (clics), 1002 (y arrastre) o 1003 (todo movimiento)
++    private boolean sgrMouse, bracketedPaste;
 +    private int x, y, savedX, savedY, savedFg = DEFAULT_FG, savedBg = DEFAULT_BG, savedFlags;
 +    private int top, bottom;
 +    private boolean wrapPending, cursorVisible = true, autowrap = true, applicationCursor;
-+    private char[][] mainText;
++    private int[][] mainText;
 +    private int[][] mainStyle;
 +    private int mainX, mainY;
 +
@@ -1872,9 +1904,9 @@ index 0000000..ce34091
 +    private long revision;
 +
 +    static final class Line {
-+        final char[] text;
++        final int[] text;
 +        final int[] style;
-+        Line(char[] text, int[] style) { this.text = text; this.style = style; }
++        Line(int[] text, int[] style) { this.text = text; this.style = style; }
 +    }
 +
 +    TerminalEmulator(int cols, int rows) {
@@ -1891,10 +1923,32 @@ index 0000000..ce34091
 +    synchronized boolean applicationCursor() { return applicationCursor; }
 +    synchronized long revision() { return revision; }
 +    synchronized int historySize() { return history.size(); }
++    synchronized int mouseMode() { return mouseMode; }
++    synchronized boolean bracketedPaste() { return bracketedPaste; }
 +
-+    /** Fila visible: negativa para el historial (-1 es la más reciente). */
-+    synchronized void copyRow(int row, char[] outText, int[] outStyle) {
-+        char[] t; int[] s;
++    /**
++     * Lo que se manda al invitado por un evento de ratón en la celda (col, row),
++     * contadas desde 0: botón 0-2, 64/65 rueda arriba/abajo, motion para arrastre.
++     * null si el programa no pidió ratón.
++     */
++    synchronized byte[] mouse(int button, int col, int row, boolean press, boolean motion) {
++        if (mouseMode == 0 || (motion && mouseMode == 1000)) return null;
++        int b = button + (motion ? 32 : 0);
++        col = clamp(col, 0, cols - 1) + 1;
++        row = clamp(row, 0, rows - 1) + 1;
++        String out;
++        if (sgrMouse) out = "\u001b[<" + b + ";" + col + ";" + row + (press ? "M" : "m");
++        else {
++            if (col > 222 || row > 222) return null;
++            int code = press || button >= 64 ? b : 3;
++            out = "\u001b[M" + (char) (32 + code) + (char) (32 + col) + (char) (32 + row);
++        }
++        return out.getBytes(StandardCharsets.ISO_8859_1);
++    }
++
++    /** Fila visible: negativa para el historial (-1 es la más reciente). Las colas de los anchos valen 0. */
++    synchronized void copyRow(int row, int[] outText, int[] outStyle) {
++        int[] t; int[] s;
 +        if (row >= 0) {
 +            t = text[row]; s = style[row];
 +        } else {
@@ -1913,11 +1967,12 @@ index 0000000..ce34091
 +    }
 +
 +    static int fgOf(int cell) {
-+        int f = cell & 0xff, b = (cell >> 8) & 0xff;
++        int f = cell & COLOR, b = (cell >> 12) & COLOR;
 +        if ((cell & INVERSE) != 0) return b;
 +        return (cell & BOLD) != 0 && f < 8 ? f + 8 : f;
 +    }
-+    static int bgOf(int cell) { return (cell & INVERSE) != 0 ? cell & 0xff : (cell >> 8) & 0xff; }
++    static int bgOf(int cell) { return (cell & INVERSE) != 0 ? cell & COLOR : (cell >> 12) & COLOR; }
++    static boolean wideTail(int cell) { return (cell & WIDE_TAIL) != 0; }
 +    static boolean underline(int cell) { return (cell & UNDERLINE) != 0; }
 +    static boolean bold(int cell) { return (cell & BOLD) != 0; }
 +
@@ -1925,7 +1980,7 @@ index 0000000..ce34091
 +        newCols = Math.max(8, Math.min(newCols, 400));
 +        newRows = Math.max(4, Math.min(newRows, 200));
 +        if (newCols == cols && newRows == rows) return;
-+        char[][] nt = new char[newRows][newCols];
++        int[][] nt = new int[newRows][newCols];
 +        int[][] ns = new int[newRows][newCols];
 +        // Si la pantalla se acorta, las filas de arriba pasan al historial.
 +        int shift = text == null ? 0 : Math.max(0, (y + 1) - newRows);
@@ -1964,13 +2019,13 @@ index 0000000..ce34091
 +    private void decodeUtf8(int b) {
 +        if (utf8Need > 0 && (b & 0xc0) == 0x80) {
 +            utf8Code = (utf8Code << 6) | (b & 0x3f);
-+            if (--utf8Need == 0) print(utf8Code > 0xffff ? '�' : (char) utf8Code);
++            if (--utf8Need == 0) print(utf8Code > 0x10ffff ? 0xfffd : utf8Code);
 +            return;
 +        }
 +        if ((b & 0xe0) == 0xc0) { utf8Code = b & 0x1f; utf8Need = 1; }
 +        else if ((b & 0xf0) == 0xe0) { utf8Code = b & 0x0f; utf8Need = 2; }
 +        else if ((b & 0xf8) == 0xf0) { utf8Code = b & 0x07; utf8Need = 3; }
-+        else { utf8Need = 0; print('�'); }
++        else { utf8Need = 0; print(0xfffd); }
 +    }
 +
 +    private void process(int b) {
@@ -2001,7 +2056,7 @@ index 0000000..ce34091
 +            case '\t': x = Math.min(cols - 1, (x / 8 + 1) * 8); wrapPending = false; return;
 +            case 7: case 0: case 0x0e: case 0x0f: case 0x7f: return;
 +            default:
-+                if (b >= 0x20) print((char) b);
++                if (b >= 0x20) print(b);
 +        }
 +    }
 +
@@ -2091,6 +2146,9 @@ index 0000000..ce34091
 +                case 1: applicationCursor = on; break;
 +                case 7: autowrap = on; break;
 +                case 25: cursorVisible = on; break;
++                case 1000: case 1002: case 1003: mouseMode = on ? m : 0; break;
++                case 1006: sgrMouse = on; break;
++                case 2004: bracketedPaste = on; break;
 +                case 47: case 1047: case 1049: alternateScreen(on, m == 1049); break;
 +                default: break;
 +            }
@@ -2102,7 +2160,7 @@ index 0000000..ce34091
 +        if (on) {
 +            if (cursor) saveCursor();
 +            mainText = text; mainStyle = style; mainX = x; mainY = y;
-+            text = new char[rows][cols]; style = new int[rows][cols];
++            text = new int[rows][cols]; style = new int[rows][cols];
 +            for (int r = 0; r < rows; r++) { Arrays.fill(text[r], ' '); Arrays.fill(style[r], blank()); }
 +        } else {
 +            text = mainText; style = mainStyle; x = mainX; y = mainY;
@@ -2131,11 +2189,26 @@ index 0000000..ce34091
 +                int color = -1;
 +                if (n[i + 1] == 5 && i + 2 < n.length) { color = n[i + 2] & 0xff; i += 2; }
 +                else if (n[i + 1] == 2 && i + 4 < n.length) {
-+                    color = nearest256(n[i + 2], n[i + 3], n[i + 4]); i += 4;
++                    color = trueColor(n[i + 2], n[i + 3], n[i + 4]); i += 4;
 +                }
 +                if (color >= 0) { if (c == 38) fg = color; else bg = color; }
 +            }
 +        }
++    }
++
++    // Colores de 24 bits: índice 256 + posición en esta tabla, compartida.
++    private static final int[] RGB = new int[COLOR + 1 - 256];
++    private static final java.util.HashMap<Integer, Integer> RGB_INDEX = new java.util.HashMap<>();
++
++    static synchronized int trueColor(int r, int g, int b) {
++        int rgb = clamp(r, 0, 255) << 16 | clamp(g, 0, 255) << 8 | clamp(b, 0, 255);
++        Integer known = RGB_INDEX.get(rgb);
++        if (known != null) return known;
++        if (RGB_INDEX.size() >= RGB.length) return nearest256(r, g, b);
++        int index = 256 + RGB_INDEX.size();
++        RGB[index - 256] = 0xff000000 | rgb;
++        RGB_INDEX.put(rgb, index);
++        return index;
 +    }
 +
 +    static int nearest256(int r, int g, int b) {
@@ -2146,6 +2219,7 @@ index 0000000..ce34091
 +
 +    /** Color ARGB de un índice de la paleta xterm. */
 +    static int argb(int index) {
++        if (index >= 256) { synchronized (TerminalEmulator.class) { return RGB[(index - 256) % RGB.length]; } }
 +        final int[] base = {
 +            0xff000000, 0xffcd3131, 0xff0dbc79, 0xffe5e510, 0xff2472c8, 0xffbc3fbc, 0xff11a8cd, 0xffe5e5e5,
 +            0xff666666, 0xfff14c4c, 0xff23d18b, 0xfff5f543, 0xff3b8eea, 0xffd670d6, 0xff29b8db, 0xffffffff};
@@ -2159,17 +2233,71 @@ index 0000000..ce34091
 +        return 0xff000000 | v << 16 | v << 8 | v;
 +    }
 +
-+    private void print(char c) {
++    private void print(int c) {
++        int w = width(c);
++        if (w == 0) return;  // marcas combinantes y de formato: sin celda propia
 +        if (wrapPending) {
 +            if (autowrap) { x = 0; lineFeed(); }
 +            wrapPending = false;
 +        }
 +        x = Math.min(x, cols - 1);
-+        text[y][x] = c;
-+        style[y][x] = current();
-+        if (x == cols - 1) wrapPending = true;
-+        else x++;
++        if (w == 2 && x == cols - 1) {  // no cabe al final: pasa entero a la fila siguiente
++            put(x, ' ', current());
++            if (!autowrap) return;
++            x = 0; lineFeed();
++        }
++        put(x, c, current());
++        if (w == 2) put(x + 1, 0, current() | WIDE_TAIL);
++        if (x + w >= cols) { x = cols - 1; wrapPending = true; }
++        else x += w;
 +    }
++
++    /** Escribe una celda; si pisa medio carácter ancho, la otra mitad queda en blanco. */
++    private void put(int at, int c, int st) {
++        if ((style[y][at] & WIDE_TAIL) != 0 && at > 0 && (st & WIDE_TAIL) == 0) {
++            text[y][at - 1] = ' '; style[y][at - 1] &= ~WIDE_TAIL;
++        }
++        if ((st & WIDE_TAIL) == 0 && at + 1 < cols && (style[y][at + 1] & WIDE_TAIL) != 0) {
++            text[y][at + 1] = ' '; style[y][at + 1] &= ~WIDE_TAIL;
++        }
++        text[y][at] = c;
++        style[y][at] = st;
++    }
++
++    /** Columnas que ocupa un punto de código, como wcwidth: 0, 1 o 2. */
++    static int width(int c) {
++        if (c < 0x300) return 1;
++        if (c == 0x200b || c == 0x200c || c == 0x200d || c == 0x2060 || (c >= 0xfe00 && c <= 0xfe0f)
++                || (c >= 0xe0100 && c <= 0xe01ef)) return 0;
++        int type = Character.getType(c);
++        if (type == Character.NON_SPACING_MARK || type == Character.ENCLOSING_MARK
++                || (type == Character.FORMAT && c != 0xad)) return 0;
++        for (int i = 0; i < WIDE.length; i += 2) {
++            if (c < WIDE[i]) return 1;
++            if (c <= WIDE[i + 1]) return 2;
++        }
++        return 1;
++    }
++
++    // Rangos anchos de Unicode 15 (East Asian Wide/Fullwidth y emojis de presentación), ordenados.
++    private static final int[] WIDE = {
++        0x1100, 0x115f, 0x231a, 0x231b, 0x2329, 0x232a, 0x23e9, 0x23ec, 0x23f0, 0x23f0, 0x23f3, 0x23f3,
++        0x25fd, 0x25fe, 0x2614, 0x2615, 0x2648, 0x2653, 0x267f, 0x267f, 0x2693, 0x2693, 0x26a1, 0x26a1,
++        0x26aa, 0x26ab, 0x26bd, 0x26be, 0x26c4, 0x26c5, 0x26ce, 0x26ce, 0x26d4, 0x26d4, 0x26ea, 0x26ea,
++        0x26f2, 0x26f3, 0x26f5, 0x26f5, 0x26fa, 0x26fa, 0x26fd, 0x26fd, 0x2705, 0x2705, 0x270a, 0x270b,
++        0x2728, 0x2728, 0x274c, 0x274c, 0x274e, 0x274e, 0x2753, 0x2755, 0x2757, 0x2757, 0x2795, 0x2797,
++        0x27b0, 0x27b0, 0x27bf, 0x27bf, 0x2b1b, 0x2b1c, 0x2b50, 0x2b50, 0x2b55, 0x2b55, 0x2e80, 0x303e,
++        0x3041, 0x33ff, 0x3400, 0x4dbf, 0x4e00, 0x9fff, 0xa000, 0xa4cf, 0xa960, 0xa97f, 0xac00, 0xd7a3,
++        0xf900, 0xfaff, 0xfe10, 0xfe19, 0xfe30, 0xfe6f, 0xff00, 0xff60, 0xffe0, 0xffe6, 0x16fe0, 0x16fe4,
++        0x17000, 0x18aff, 0x1b000, 0x1b2ff, 0x1f004, 0x1f004, 0x1f0cf, 0x1f0cf, 0x1f18e, 0x1f18e,
++        0x1f191, 0x1f19a, 0x1f200, 0x1f202, 0x1f210, 0x1f23b, 0x1f240, 0x1f248, 0x1f250, 0x1f251,
++        0x1f260, 0x1f265, 0x1f300, 0x1f320, 0x1f32d, 0x1f335, 0x1f337, 0x1f37c, 0x1f37e, 0x1f393,
++        0x1f3a0, 0x1f3ca, 0x1f3cf, 0x1f3d3, 0x1f3e0, 0x1f3f0, 0x1f3f4, 0x1f3f4, 0x1f3f8, 0x1f43e,
++        0x1f440, 0x1f440, 0x1f442, 0x1f4fc, 0x1f4ff, 0x1f53d, 0x1f54b, 0x1f54e, 0x1f550, 0x1f567,
++        0x1f57a, 0x1f57a, 0x1f595, 0x1f596, 0x1f5a4, 0x1f5a4, 0x1f5fb, 0x1f64f, 0x1f680, 0x1f6c5,
++        0x1f6cc, 0x1f6cc, 0x1f6d0, 0x1f6d2, 0x1f6d5, 0x1f6d7, 0x1f6dc, 0x1f6df, 0x1f6eb, 0x1f6ec,
++        0x1f6f4, 0x1f6fc, 0x1f7e0, 0x1f7eb, 0x1f7f0, 0x1f7f0, 0x1f90c, 0x1f93a, 0x1f93c, 0x1f945,
++        0x1f947, 0x1f9ff, 0x1fa70, 0x1faff, 0x20000, 0x2fffd, 0x30000, 0x3fffd};
 +
 +    private void lineFeed() {
 +        wrapPending = false;
@@ -2185,10 +2313,10 @@ index 0000000..ce34091
 +    private void scrollUp(int from, int count, boolean keep) {
 +        count = Math.min(count, bottom - from + 1);
 +        for (int k = 0; k < count; k++) {
-+            char[] t = text[from]; int[] s = style[from];
++            int[] t = text[from]; int[] s = style[from];
 +            if (keep && from == 0 && mainText == null) pushHistory(t, s);
 +            for (int r = from; r < bottom; r++) { text[r] = text[r + 1]; style[r] = style[r + 1]; }
-+            char[] nt = new char[cols]; int[] ns = new int[cols];
++            int[] nt = new int[cols]; int[] ns = new int[cols];
 +            Arrays.fill(nt, ' '); Arrays.fill(ns, blank());
 +            text[bottom] = nt; style[bottom] = ns;
 +        }
@@ -2198,13 +2326,13 @@ index 0000000..ce34091
 +        count = Math.min(count, bottom - from + 1);
 +        for (int k = 0; k < count; k++) {
 +            for (int r = bottom; r > from; r--) { text[r] = text[r - 1]; style[r] = style[r - 1]; }
-+            char[] nt = new char[cols]; int[] ns = new int[cols];
++            int[] nt = new int[cols]; int[] ns = new int[cols];
 +            Arrays.fill(nt, ' '); Arrays.fill(ns, blank());
 +            text[from] = nt; style[from] = ns;
 +        }
 +    }
 +
-+    private void pushHistory(char[] t, int[] s) {
++    private void pushHistory(int[] t, int[] s) {
 +        history.add(new Line(t.clone(), s.clone()));
 +        while (history.size() > MAX_HISTORY) history.remove(0);
 +    }
@@ -2264,13 +2392,14 @@ index 0000000..ce34091
 +    private void reset() {
 +        fg = DEFAULT_FG; bg = DEFAULT_BG; flags = 0; x = y = 0; top = 0; bottom = rows - 1;
 +        cursorVisible = true; autowrap = true; applicationCursor = false; wrapPending = false;
++        mouseMode = 0; sgrMouse = false; bracketedPaste = false;
 +        if (mainText != null) alternateScreen(false, false);
 +        for (int r = 0; r < rows; r++) clearRow(r, 0, cols);
 +    }
 +
-+    private int current() { return (fg & 0xff) | (bg & 0xff) << 8 | flags; }
++    private int current() { return (fg & COLOR) | (bg & COLOR) << 12 | flags; }
 +    private int blank() { return blankWith(fg, bg); }
-+    private static int blankWith(int f, int b) { return (DEFAULT_FG & 0xff) | (b & 0xff) << 8; }
++    private static int blankWith(int f, int b) { return (DEFAULT_FG & COLOR) | (b & COLOR) << 12; }
 +
 +    private void send(String s) {
 +        if (reply != null) reply.send(s.getBytes(StandardCharsets.US_ASCII));
@@ -2284,7 +2413,8 @@ index 0000000..ce34091
 +        for (int r = 0; r < rows; r++) {
 +            int end = cols;
 +            while (end > 0 && text[r][end - 1] == ' ') end--;
-+            sb.append(text[r], 0, end).append('\n');
++            for (int c = 0; c < end; c++) if (text[r][c] != 0) sb.appendCodePoint(text[r][c]);
++            sb.append('\n');
 +        }
 +        return sb.toString();
 +    }
@@ -2415,10 +2545,10 @@ index 0000000..c640e17
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 new file mode 100644
-index 0000000..e1ab59c
+index 0000000..ec41dec
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,325 @@
 +package com.reversewindows.android;
 +
 +import android.app.ActivityManager;
@@ -2663,6 +2793,7 @@ index 0000000..e1ab59c
 +        final byte[] buffer = new byte[4096];
 +        final long start = SystemClock.elapsedRealtime();
 +        long lastStatusAt = 0, lastScreen = 0;
++        int sentCols = 0, sentRows = 0;
 +        boolean ready = false;
 +        String tail = "";
 +        while (running) {
@@ -2679,6 +2810,12 @@ index 0000000..e1ab59c
 +                TerminalKeys.Event k = keys.poll();
 +                if (k == null) break;
 +                TerminalNative.key(handle, k.ascii, k.scan, k.down);
++            }
++            // The terminal's size goes to Linux (tamano applies it to ttyS0), also after rotating.
++            int cols = emulator.cols(), rows = emulator.rows();
++            if (cols != sentCols || rows != sentRows) {
++                TerminalNative.size(handle, cols, rows);
++                sentCols = cols; sentRows = rows;
 +            }
 +            int result = TerminalNative.step(handle, 5_000_000L);
 +            long tick = SystemClock.elapsedRealtime();
@@ -2739,10 +2876,10 @@ index 0000000..e1ab59c
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
 new file mode 100644
-index 0000000..d7fdac3
+index 0000000..8c80d5b
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,57 @@
 +package com.reversewindows.android;
 +
 +/** Puente a terminal_native.cpp: Linux en la placa de Prime con COM1 como terminal. */
@@ -2794,6 +2931,9 @@ index 0000000..d7fdac3
 +
 +    /** Bytes PCM que esperan el altavoz; 0 si Linux está en silencio. */
 +    static native int audio(long handle, byte[] output);
++
++    /** Columnas y filas de la terminal; Linux las recibe por UDP 10.0.2.2:5. */
++    static native void size(long handle, int columns, int rows);
 +
 +    static native void close(long handle);
 +}
@@ -2955,10 +3095,10 @@ index 0000000..038eb6d
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalView.java b/android/app/src/main/java/com/reversewindows/android/TerminalView.java
 new file mode 100644
-index 0000000..c43e04c
+index 0000000..6d00ec3
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalView.java
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,311 @@
 +package com.reversewindows.android;
 +
 +import android.content.Context;
@@ -3000,7 +3140,7 @@ index 0000000..c43e04c
 +    private float scrollRemainder;
 +    private boolean ctrlArmed, altArmed;
 +    private Runnable modifiersChanged;
-+    private char[] rowText = new char[0];
++    private int[] rowText = new int[0];
 +    private int[] rowStyle = new int[0];
 +    private String composing = "";
 +
@@ -3020,11 +3160,32 @@ index 0000000..c43e04c
 +            }
 +        });
 +        gestures = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
-+            @Override public boolean onSingleTapUp(MotionEvent e) { showKeyboard(); return true; }
++            @Override public boolean onSingleTapUp(MotionEvent e) {
++                // Un programa con ratón (htop, mc, vim con mouse=a) recibe el clic;
++                // si no, el toque abre el teclado.
++                int col = (int) (e.getX() / cellWidth), row = (int) (e.getY() / cellHeight);
++                byte[] press = emulator.mouse(0, col, row, true, false);
++                if (press != null) {
++                    keyboard.send(press);
++                    byte[] release = emulator.mouse(0, col, row, false, false);
++                    if (release != null) keyboard.send(release);
++                    return true;
++                }
++                showKeyboard();
++                return true;
++            }
 +            @Override public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
 +                scrollRemainder += dy / cellHeight;
 +                int lines = (int) scrollRemainder;
 +                scrollRemainder -= lines;
++                if (emulator.mouseMode() != 0 && scrollBack == 0) {  // la rueda va al programa
++                    int col = (int) (b.getX() / cellWidth), row = (int) (b.getY() / cellHeight);
++                    for (int i = 0; i < Math.abs(lines); i++) {
++                        byte[] wheel = emulator.mouse(lines < 0 ? 64 : 65, col, row, true, false);
++                        if (wheel != null) keyboard.send(wheel);
++                    }
++                    return true;
++                }
 +                scrollBack = Math.max(0, Math.min(emulator.historySize(), scrollBack - lines));
 +                invalidate();
 +                return true;
@@ -3038,14 +3199,15 @@ index 0000000..c43e04c
 +    String visibleText() {
 +        final int cols = emulator.cols(), rows = emulator.rows();
 +        final int back = Math.min(scrollBack, emulator.historySize());
-+        char[] text = new char[cols];
++        int[] text = new int[cols];
 +        int[] style = new int[cols];
 +        StringBuilder out = new StringBuilder();
 +        for (int r = 0; r < rows; r++) {
 +            emulator.copyRow(r - back, text, style);
 +            int end = cols;
 +            while (end > 0 && text[end - 1] == ' ') end--;
-+            out.append(text, 0, end).append('\n');
++            for (int c = 0; c < end; c++) if (text[c] != 0) out.appendCodePoint(text[c]);
++            out.append('\n');
 +        }
 +        int end = out.length();
 +        while (end > 0 && out.charAt(end - 1) == '\n') end--;
@@ -3076,7 +3238,7 @@ index 0000000..c43e04c
 +    @Override protected void onDraw(Canvas canvas) {
 +        canvas.drawColor(TerminalEmulator.argb(TerminalEmulator.DEFAULT_BG));
 +        final int cols = emulator.cols(), rows = emulator.rows();
-+        if (rowText.length != cols) { rowText = new char[cols]; rowStyle = new int[cols]; }
++        if (rowText.length != cols) { rowText = new int[cols]; rowStyle = new int[cols]; }
 +        final int back = Math.min(scrollBack, emulator.historySize());
 +        for (int r = 0; r < rows; r++) {
 +            emulator.copyRow(r - back, rowText, rowStyle);
@@ -3084,7 +3246,11 @@ index 0000000..c43e04c
 +            int c = 0;
 +            while (c < cols) {
 +                int cell = rowStyle[c], end = c + 1;
-+                while (end < cols && rowStyle[end] == cell) end++;
++                // A wide character (followed by its tail cell) is drawn alone, two cells wide.
++                final boolean wide = c + 1 < cols && TerminalEmulator.wideTail(rowStyle[c + 1]);
++                if (wide) end = c + 2;
++                else while (end < cols && rowStyle[end] == cell
++                        && !(end + 1 < cols && TerminalEmulator.wideTail(rowStyle[end + 1]))) end++;
 +                int bg = TerminalEmulator.bgOf(cell);
 +                if (bg != TerminalEmulator.DEFAULT_BG) {
 +                    fill.setColor(TerminalEmulator.argb(bg));
@@ -3093,7 +3259,15 @@ index 0000000..c43e04c
 +                text.setColor(TerminalEmulator.argb(TerminalEmulator.fgOf(cell)));
 +                text.setFakeBoldText(TerminalEmulator.bold(cell));
 +                text.setUnderlineText(TerminalEmulator.underline(cell));
-+                canvas.drawText(rowText, c, end - c, c * cellWidth, top + ascent, text);
++                if (wide) {
++                    String glyph = new String(rowText, c, 1);
++                    float w = text.measureText(glyph);
++                    if (w > 2 * cellWidth) text.setTextScaleX(2 * cellWidth / w);
++                    canvas.drawText(glyph, c * cellWidth, top + ascent, text);
++                    text.setTextScaleX(1f);
++                } else {
++                    canvas.drawText(new String(rowText, c, end - c), c * cellWidth, top + ascent, text);
++                }
 +                c = end;
 +            }
 +        }
@@ -3272,7 +3446,7 @@ index ce2ecb8..49e6e17 100755
      mkdir -p "$package/jni-headers"
      "$jdk/bin/javac" --release 17 -encoding UTF-8 -cp "$android_jar" -d "$package/classes" \
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index 34c3eeb..8f20b4e 100644
+index 34c3eeb..094d328 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
 @@ -138,8 +138,14 @@ class AndroidBootSession final {
@@ -3331,7 +3505,7 @@ index 34c3eeb..8f20b4e 100644
      write_windows_boot(out,detailed);
      write_pci_config_evidence(out);
      const auto branch_evidence = board_->ether_branch_evidence();
-@@ -1530,6 +1546,39 @@ class AndroidBootSession final {
+@@ -1530,6 +1546,46 @@ class AndroidBootSession final {
      if(installer_media_) installer_media_->enable_kd_bcd();
      board_->enable_kd_serial();
    }
@@ -3346,6 +3520,13 @@ index 34c3eeb..8f20b4e 100644
 +  // CPUID declares SSE4.1 too (the instructions run either way). Linux and its
 +  // programs take SSE4.1 for granted next to SSE4.2 and PCLMULQDQ.
 +  void declare_sse41(){ board_->set_sse41_declared(true); }
++  // PM1_EN keeps the ACPI fixed events Linux enables, and the 8042 reports no keylock.
++  void enable_pc_details(){ board_->set_pc_details(true); }
++  // Diagnostics: no Éter ARM64 blocks on any processor (see where a fault comes from).
++  void disable_ether_blocks(){
++    if(guest_step_started_)throw std::invalid_argument("Éter se apaga antes del primer turno.");
++    board_->set_ether_blocks(false);
++  }
 +  // Command line for the image the firmware starts (UEFI LoadOptions); a
 +  // Linux EFI stub appends it to its built-in one, e.g. video=efifb:1280x720.
 +  void set_boot_options(const std::string& options){
@@ -3371,7 +3552,7 @@ index 34c3eeb..8f20b4e 100644
    KdSerial& kd_serial(){
      auto* serial=board_->kd_serial();
      if(!serial)throw std::invalid_argument("COM1 KD no está activo.");
-@@ -2341,6 +2390,8 @@ class AndroidBootSession final {
+@@ -2341,6 +2397,8 @@ class AndroidBootSession final {
        gpu->write_json(out);
      }
      if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
@@ -3430,7 +3611,7 @@ index 94f6cbd..c3f3c7c 100644
      if(dsdt_pointer==dsdt_address && dsdt.size()>tpm2_address-dsdt_address)
        throw std::length_error("Single-processor ACPI namespace overlaps the TPM table");
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 9af99b9..04a3b7e 100644
+index 9af99b9..c20a8ce 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -13,6 +13,8 @@
@@ -3464,16 +3645,18 @@ index 9af99b9..04a3b7e 100644
             (keyboard_->configuration() & 2) && mouse_.needs_irq();
    }
    std::function<std::optional<std::uint32_t>(std::uint16_t,unsigned)> prior_in_;
-@@ -437,6 +448,8 @@ class PcMotherboardC06 {
+@@ -437,6 +448,10 @@ class PcMotherboardC06 {
    PrimeStorageTrace storage_trace_;
    bool qssd_nvme_ = false;
    std::unique_ptr<QssdUsb3Installer> installer_usb3_;
 +  std::unique_ptr<VirtioNet> nic_;  // virtio-net with user-mode NAT, only when a session asks
 +  std::unique_ptr<VirtioSound> snd_;  // virtio-snd, only when a session asks
++  bool pc_details_=false;  // see set_pc_details
++  std::uint32_t pm_enable_mask() const noexcept { return pc_details_ ? 0x0721U : 1U; }
    std::unique_ptr<GuestGpuC08> gpu_;
    bool prior_pci_reservation_=false;
    std::array<std::uint8_t,256> ata_cfg_{};
-@@ -664,6 +677,7 @@ class PcMotherboardC06 {
+@@ -664,6 +679,7 @@ class PcMotherboardC06 {
      supervisor_regular_grant_due_ = false;
      if(keyboard_) keyboard_->reset();
      mouse_ = {}; aux_command_ = aux_test_reply_ = false;
@@ -3481,7 +3664,7 @@ index 9af99b9..04a3b7e 100644
      master_=Pic{};slave_=Pic{};slave_.vector=0x70;
      pit_=Pit{};pit2_=Pit{};pit_phase_=0;speaker_control_=0;pci_selector_=0;
      hpet_ = HpetC06{};
-@@ -701,6 +715,8 @@ class PcMotherboardC06 {
+@@ -701,6 +717,8 @@ class PcMotherboardC06 {
      if(installer_nvme_)installer_nvme_->reset();
      if(qssd_ahci_)qssd_ahci_->reset();
      if(installer_usb3_)installer_usb3_->reset();
@@ -3490,7 +3673,7 @@ index 9af99b9..04a3b7e 100644
      if(tpm_crb_)tpm_crb_->reset();
      if(gpu_)gpu_->reset(ticks_);
      pc_.cpu.set_apic_task_priority(0);
-@@ -791,7 +807,7 @@ class PcMotherboardC06 {
+@@ -791,7 +809,7 @@ class PcMotherboardC06 {
             (p>=AcpiC06::pm_event_port&&p<AcpiC06::pm_timer_port+4);
    }
    bool pci_ecam_enabled() const noexcept {
@@ -3499,7 +3682,7 @@ index 9af99b9..04a3b7e 100644
    }
    static unsigned selected_pci_device(std::uint32_t selector) noexcept {
      if(!(selector & 0x80000000U) ||
-@@ -820,6 +836,10 @@ class PcMotherboardC06 {
+@@ -820,6 +838,10 @@ class PcMotherboardC06 {
        return installer_nvme_->config(static_cast<std::uint8_t>(offset), width);
      if (installer_usb3_ && dev == QssdUsb3Installer::pci_device)
        return installer_usb3_->config(static_cast<std::uint8_t>(offset), width);
@@ -3510,7 +3693,7 @@ index 9af99b9..04a3b7e 100644
      if (offset >= RW_PRIME_PCI_CLOCK_HZ && offset < RW_PRIME_PCI_CLOCK_CYCLES + 8 &&
          (dev == 0 || (dev == 2 && ide_present()) || (dev == GuestGpuC08::pci_device && gpu_))) {
        if (offset == RW_PRIME_PCI_CLOCK_CYCLES) {
-@@ -887,6 +907,8 @@ class PcMotherboardC06 {
+@@ -887,6 +909,8 @@ class PcMotherboardC06 {
        if (config || (qssd_ahci_ && dev == QssdAhci::pci_device) ||
            (installer_nvme_ && dev == QssdNvmeInstaller::pci_device) ||
            (installer_usb3_ && dev == QssdUsb3Installer::pci_device) ||
@@ -3519,7 +3702,7 @@ index 9af99b9..04a3b7e 100644
            (gpu_ && dev == GuestGpuC08::pci_device)) reject(stats.read_only);
        else reject(stats.absent_function);
        return true;
-@@ -909,6 +931,18 @@ class PcMotherboardC06 {
+@@ -909,6 +933,18 @@ class PcMotherboardC06 {
        pc_.cpu.memory.invalidate_page_tables();
        return true;
      }
@@ -3538,8 +3721,12 @@ index 9af99b9..04a3b7e 100644
      if(gpu_ && dev==GuestGpuC08::pci_device) {
        routed();
        if(gpu_->config_write(offset,width,value))pc_.cpu.memory.invalidate_page_tables();
-@@ -1101,10 +1135,16 @@ class PcMotherboardC06 {
-       const auto status=prior_in_(0x64,1).value_or(0);
+@@ -1098,13 +1134,19 @@ class PcMotherboardC06 {
+     if(kd_serial_ && KdSerial::handles(p))return kd_serial_->read(p,width);
+     if(active_clock_running_&&timer_port(p))sync_active_clock();
+     if(keyboard_&&width==1&&(p==0x60||p==0x64)){
+-      const auto status=prior_in_(0x64,1).value_or(0);
++      const auto status=prior_in_(0x64,1).value_or(0)|(pc_details_?0x10U:0U);
        if(p==0x64) {
          if (status & 1U) return status;
 +        if (loop_reply_) return status | (loop_aux_ ? 0x21U : 1U);
@@ -3555,7 +3742,7 @@ index 9af99b9..04a3b7e 100644
        if(aux_test_reply_){aux_test_reply_=false;return 0;}
        if(keyboard_->has_data())return keyboard_->read_data();
        return aux_ready() ? mouse_.read() : 0xffU;
-@@ -1158,8 +1198,14 @@ class PcMotherboardC06 {
+@@ -1158,8 +1200,14 @@ class PcMotherboardC06 {
          aux_command_=false;
          return mouse_.command(data);
        }
@@ -3570,7 +3757,22 @@ index 9af99b9..04a3b7e 100644
          if(data==0xa9){aux_test_reply_=true;return true;}
          if(data==0xa8){
            const auto config=keyboard_->configuration() & ~0x20U;
-@@ -1253,6 +1299,8 @@ class PcMotherboardC06 {
+@@ -1198,12 +1246,12 @@ class PcMotherboardC06 {
+     }
+     if(p==AcpiC06::pm_event_port&&(width==2||width==4)){
+       pm_status_&=~std::uint16_t(value&1U); // TMR_STS is write-one-to-clear.
+-      if(width==4)pm_enable_=std::uint16_t((value>>16)&1U);
++      if(width==4)pm_enable_=std::uint16_t((value>>16)&pm_enable_mask());
+       update_sci();
+       return true;
+     }
+     if(p==AcpiC06::pm_event_port+2&&width==2){
+-      pm_enable_=std::uint16_t(value&1U);
++      pm_enable_=std::uint16_t(value&pm_enable_mask());
+       update_sci();
+       return true;
+     }
+@@ -1253,6 +1301,8 @@ class PcMotherboardC06 {
          (installer_nvme_ && installer_nvme_->claims(start,length)) ||
          (qssd_ahci_ && qssd_ahci_->claims(start,length)) ||
          (installer_usb3_ && installer_usb3_->claims(start,length)) ||
@@ -3579,7 +3781,7 @@ index 9af99b9..04a3b7e 100644
          (gpu_ && gpu_->claims(start,length)) ||
          (prior_mmio_claim_ && (!prior_mmio_range_claim_ || prior_mmio_range_claim_(start,length))));
    }
-@@ -2078,7 +2126,12 @@ class PcMotherboardC06 {
+@@ -2078,7 +2128,12 @@ class PcMotherboardC06 {
      // A held input can gain a destination after the guest enables or retargets its LAPIC.
      resample_rtc_level();
      if(sci_active_&&(io_redir_low_[AcpiC06::sci_irq]&0x8000U))deliver_sci();
@@ -3593,7 +3795,7 @@ index 9af99b9..04a3b7e 100644
        signal_isa_irq(1);
        keyboard_->mark_irq();
      }
-@@ -2123,7 +2176,8 @@ class PcMotherboardC06 {
+@@ -2123,7 +2178,8 @@ class PcMotherboardC06 {
  
    unsigned device_batch_limit(unsigned steps) const {
      if(prior_tick_ || powered_off_ || pc_.cpu.x87_ferr_asserted()!=ferr_was_asserted_ ||
@@ -3603,7 +3805,7 @@ index 9af99b9..04a3b7e 100644
      steps = deadline_batch_limit(steps);
      // A masked PM event still latches status. An already-latched event
      // cannot create a second SCI before the guest clears its status.
-@@ -2198,6 +2252,8 @@ class PcMotherboardC06 {
+@@ -2198,6 +2254,8 @@ class PcMotherboardC06 {
               (installer_nvme_ && installer_nvme_->owns(address)) ||
               (qssd_ahci_ && qssd_ahci_->owns(address)) ||
               (installer_usb3_ && installer_usb3_->owns(address)) ||
@@ -3612,7 +3814,7 @@ index 9af99b9..04a3b7e 100644
               (gpu_ && gpu_->claims(address)) || pci_mmio_claim(address) ||
               (prior_mmio_claim_ && prior_mmio_claim_(address));
      };
-@@ -2220,6 +2276,10 @@ class PcMotherboardC06 {
+@@ -2220,6 +2278,10 @@ class PcMotherboardC06 {
          return std::optional<std::uint8_t>(qssd_ahci_->read_mmio(address, 1));
        if (installer_usb3_ && installer_usb3_->owns(address))
          return std::optional<std::uint8_t>(installer_usb3_->read_mmio(address, 1));
@@ -3623,7 +3825,7 @@ index 9af99b9..04a3b7e 100644
        if (gpu_ && gpu_->claims(address)) {
          apic.cpu->note_guest_gpu_access();
          return std::optional<std::uint8_t>(gpu_->read(address));
-@@ -2258,6 +2318,14 @@ class PcMotherboardC06 {
+@@ -2258,6 +2320,14 @@ class PcMotherboardC06 {
          installer_usb3_->write_mmio(address, 1, value);
          return true;
        }
@@ -3638,7 +3840,7 @@ index 9af99b9..04a3b7e 100644
        if (gpu_ && gpu_->claims(address)) {
          const bool accepted = gpu_->write(address, value);
          if (accepted) apic.cpu->note_guest_gpu_access();
-@@ -2285,6 +2353,10 @@ class PcMotherboardC06 {
+@@ -2285,6 +2355,10 @@ class PcMotherboardC06 {
          return std::optional<std::uint32_t>(qssd_ahci_->read_mmio(address, 4));
        if (installer_usb3_ && installer_usb3_->owns(address))
          return std::optional<std::uint32_t>(installer_usb3_->read_mmio(address, 4));
@@ -3649,7 +3851,7 @@ index 9af99b9..04a3b7e 100644
        if (gpu_ && gpu_->claims(address)) {
          apic.cpu->note_guest_gpu_access();
          return std::optional<std::uint32_t>(gpu_->read32(address));
-@@ -2320,6 +2392,14 @@ class PcMotherboardC06 {
+@@ -2320,6 +2394,14 @@ class PcMotherboardC06 {
          installer_usb3_->write_mmio(address, 4, value);
          return true;
        }
@@ -3664,7 +3866,7 @@ index 9af99b9..04a3b7e 100644
        if (gpu_ && gpu_->claims(address)) {
          if (gpu_->write32(address, value)) {
            apic.cpu->note_guest_gpu_access();
-@@ -2358,7 +2438,9 @@ class PcMotherboardC06 {
+@@ -2358,7 +2440,9 @@ class PcMotherboardC06 {
    bool gpu_can_decode_wide_mmio(std::uint64_t address) const noexcept {
      return gpu_ && !(installer_nvme_ && installer_nvme_->claims(address, 8)) &&
             !(qssd_ahci_ && qssd_ahci_->claims(address, 8)) &&
@@ -3675,7 +3877,7 @@ index 9af99b9..04a3b7e 100644
    }
  
    bool needs_service(const LocalApic& apic) const noexcept {
-@@ -3579,11 +3661,29 @@ class PcMotherboardC06 {
+@@ -3579,11 +3663,38 @@ class PcMotherboardC06 {
    }
  
    // Explicit opt-in before the first guest step; existing port path otherwise unchanged.
@@ -3684,6 +3886,15 @@ index 9af99b9..04a3b7e 100644
 +  void set_open_bus(bool enabled){
 +    pc_.cpu.set_open_bus(enabled);
 +    for(auto& ap:secondary_cpus_) if(ap) ap->set_open_bus(enabled);
++  }
++  // Two details of a real PC that Windows never looked at, opt-in: PM1_EN keeps
++  // GBL_EN, PWRBTN_EN, SLPBTN_EN and RTC_EN as written (Linux's ACPICA reads
++  // them back), and the 8042 status says the keyboard is not locked (bit 4).
++  void set_pc_details(bool enabled){ pc_details_=enabled; }
++  // Diagnostics: run every processor without Éter's ARM64 blocks (interpreter and batches only).
++  void set_ether_blocks(bool enabled){
++    pc_.cpu.enable_ether_arm64_blocks(enabled);
++    for(auto& ap:secondary_cpus_) if(ap) ap->enable_ether_arm64_blocks(enabled);
 +  }
 +  void set_sse41_declared(bool declared){
 +    pc_.cpu.set_sse41_declared(declared);
@@ -3705,7 +3916,7 @@ index 9af99b9..04a3b7e 100644
    KdSerial* kd_serial() noexcept {return kd_serial_.get();}
    const KdSerial* kd_serial() const noexcept {return kd_serial_.get();}
  
-@@ -4087,7 +4187,8 @@ class PcMotherboardC06 {
+@@ -4087,7 +4198,8 @@ class PcMotherboardC06 {
    void enable_execution_target() {
      if (pc_.register_projection_limit_hook || prior_tick_ || prior_batch_limit_ || prior_batch_advance_) return;
      pc_.register_projection_limit_hook = [this](unsigned requested) {
@@ -3715,7 +3926,7 @@ index 9af99b9..04a3b7e 100644
            pc_.cpu.x87_ferr_asserted() != ferr_was_asserted_) return 0U;
        // The proven loop has neither I/O nor RAM operands. With IF clear
        // device time can be sampled after applying its atomic register state.
-@@ -4537,8 +4638,9 @@ class PcMotherboardC06 {
+@@ -4537,8 +4649,9 @@ class PcMotherboardC06 {
    }
    void enable_ps2_keyboard(){keyboard_.emplace();install_firmware_input();}
    void install_firmware_input() {
@@ -3727,7 +3938,7 @@ index 9af99b9..04a3b7e 100644
    }
    const TpmCrb* attached_tpm_crb() const noexcept { return tpm_crb_.get(); }
    void pointer(int dx,int dy,unsigned buttons){if(keyboard_)mouse_.input(dx,dy,buttons);}
-@@ -4600,6 +4702,50 @@ class PcMotherboardC06 {
+@@ -4600,6 +4713,50 @@ class PcMotherboardC06 {
    const QssdAhci* attached_qssd_ahci() const { return qssd_ahci_.get(); }
    const QssdNvme* attached_qssd_nvme() const {return qssd_nvme_ ? installer_nvme_.get() : nullptr;}
    const QssdUsb3Installer* attached_installer_usb3() const {return installer_usb3_.get();}
@@ -6312,14 +6523,15 @@ index 0000000..995bc22
 +}  // namespace reverse_windows
 diff --git a/tests/TerminalEmulatorTest.java b/tests/TerminalEmulatorTest.java
 new file mode 100644
-index 0000000..76a0d1c
+index 0000000..ed1cb15
 --- /dev/null
 +++ b/tests/TerminalEmulatorTest.java
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,74 @@
 +package com.reversewindows.android;
 +
 +/** Pantalla de Terminal-X: texto, borrado de línea, color, UTF-8, respuesta a ESC[6n,
-+ * historial, autoajuste, pantalla alterna y cambio de tamaño. */
++ * historial, autoajuste, pantalla alterna, cambio de tamaño, caracteres anchos,
++ * color de 24 bits, ratón y pegado entre corchetes. */
 +import java.nio.charset.StandardCharsets;
 +public final class TerminalEmulatorTest {
 +  static void check(boolean ok, String what){ if(!ok) throw new AssertionError(what); }
@@ -6357,6 +6569,35 @@ index 0000000..76a0d1c
 +    check(e.size() == accents.length, "acentos PS/2: " + e.size());
 +    for (int i = 0; i < accents.length; i++)
 +      check(e.get(i).scan == accents[i][0] && e.get(i).down == (accents[i][1] == 1), "acento PS/2 " + i);
++    // Anchos: un ideograma y un emoji ocupan dos columnas cada uno; un acento combinante, cero.
++    TerminalEmulator u = new TerminalEmulator(10, 3);
++    byte[] wide = "a\u4e2d\ud83d\ude00b\r\ne\u0301x".getBytes(StandardCharsets.UTF_8);
++    u.write(wide, 0, wide.length);
++    check(u.screenText().startsWith("a\u4e2d\ud83d\ude00b\nex\n"), "anchos: " + u.screenText());
++    int[] cells = new int[10], st = new int[10];
++    u.copyRow(0, cells, st);
++    check(cells[1] == 0x4e2d && cells[2] == 0 && TerminalEmulator.wideTail(st[2]) && cells[3] == 0x1f600
++          && cells[5] == 'b', "celdas anchas");
++    // Un ancho que no cabe al final pasa entero a la fila siguiente.
++    byte[] edge = "\u001b[3;1H123456789\u4e2d".getBytes(StandardCharsets.UTF_8);
++    TerminalEmulator v = new TerminalEmulator(10, 4);
++    v.write(edge, 0, edge.length);
++    check(v.screenText().split("\n")[3].equals("\u4e2d"), "ancho al borde: " + v.screenText());
++    // Color de 24 bits exacto.
++    byte[] rgb = "\u001b[38;2;18;52;86mZ".getBytes(StandardCharsets.US_ASCII);
++    u.write(rgb, 0, rgb.length);
++    u.copyRow(1, cells, st);
++    check(TerminalEmulator.argb(TerminalEmulator.fgOf(st[2])) == 0xff123456, "color 24 bits");
++    // Ratón SGR (htop, mc) y pegado entre corchetes.
++    byte[] m = "\u001b[?1000h\u001b[?1006h\u001b[?2004h".getBytes(StandardCharsets.US_ASCII);
++    u.write(m, 0, m.length);
++    check(new String(u.mouse(0, 4, 1, true, false), StandardCharsets.ISO_8859_1).equals("\u001b[<0;5;2M"), "raton SGR");
++    check(new String(u.mouse(0, 4, 1, false, false), StandardCharsets.ISO_8859_1).equals("\u001b[<0;5;2m"), "raton suelta");
++    check(u.mouse(0, 4, 1, true, true) == null, "1000 no manda arrastre");
++    check(u.bracketedPaste(), "pegado 2004");
++    byte[] off = "\u001b[?1006l".getBytes(StandardCharsets.US_ASCII);
++    u.write(off, 0, off.length);
++    check(new String(u.mouse(64, 0, 0, true, false), StandardCharsets.ISO_8859_1).equals("\u001b[M`!!"), "rueda X10");
 +    System.out.println("TERMINAL_EMULATOR_PASS");
 +  }
 +}
@@ -6448,10 +6689,10 @@ index 0000000..9911def
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
 new file mode 100644
-index 0000000..46e2250
+index 0000000..d7c9050
 --- /dev/null
 +++ b/tests/linux_boot_probe.cpp
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,272 @@
 +// Arranca una ISO de Linux en la placa completa de Prime (UEFI, APIC, HPET,
 +// PCI), con COM1 encendido sin tocar el medio, y vuelca todo lo que el
 +// invitado escribe por el puerto serie. Uso:
@@ -6584,6 +6825,11 @@ index 0000000..46e2250
 +  session.enable_com1();
 +  session.enable_open_bus();
 +  session.declare_sse41();
++  session.enable_pc_details();
++  if (env("PROBE_ETHER", "on") == "off") {  // PROBE_ETHER=off: no translated ARM64 blocks
++    session.disable_ether_blocks();
++    std::cerr << "[probe] sin bloques ARM64 de Eter\n";
++  }
 +  if (const char* options = std::getenv("PROBE_CMDLINE")) session.set_boot_options(options);
 +  if (const char* dns = std::getenv("PROBE_DNS")) {  // IP[:PORT] of a local test resolver
 +    reverse_windows::UserNet::Options net;
