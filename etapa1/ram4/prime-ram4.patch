@@ -1,0 +1,205 @@
+diff --git a/android/app/src/main/cpp/native_machine.cpp b/android/app/src/main/cpp/native_machine.cpp
+index b849d3d..200eccd 100644
+--- a/android/app/src/main/cpp/native_machine.cpp
++++ b/android/app/src/main/cpp/native_machine.cpp
+@@ -85,8 +85,14 @@ auto session(jlong handle, Action action) {
+     return action(*instance->machine);
+ }
+ 
++// Diagnostic only, chosen in the app before a session opens: installed guest
++// RAM in GiB. 0 keeps the profile of the build (64 GiB in QRAM). A new
++// session reads it once.
++static std::atomic<int> guest_ram_diagnostic_gib{0};
++
+ Session::RamProfile ram_profile(jlong available, jlong threshold, jboolean low_memory,
+                                 jboolean prime_ram, jlong ceiling, jint ram_rule_mode, jlong ram_seed) {
++    const auto diagnostic_gib = guest_ram_diagnostic_gib.load(std::memory_order_relaxed);
+     if ((ram_rule_mode != 0 && ram_rule_mode != 1) ||
+         (!reverse_windows::kQramPackedBuild && ram_rule_mode != 0))
+         throw std::invalid_argument("Perfil de reglas de RAM no admitido por esta APK.");
+@@ -101,7 +107,8 @@ Session::RamProfile ram_profile(jlong available, jlong threshold, jboolean low_m
+         throw std::invalid_argument("Android devolvió un perfil de RAM inválido.");
+     auto profile = Session::ram_profile(static_cast<std::uint64_t>(available),
+             static_cast<std::uint64_t>(threshold), low_memory == JNI_TRUE, prime_ram == JNI_TRUE,
+-            static_cast<std::uint64_t>(ceiling));
++            static_cast<std::uint64_t>(ceiling),
++            diagnostic_gib > 0 ? std::uint64_t(diagnostic_gib) << 30 : 0);
+     if (!have_memory_info) profile.backing_bytes = Session::kDefaultRamProfile.backing_bytes;
+     profile.ram_rule_mode = static_cast<Session::RamRuleMode>(ram_rule_mode);
+     // A Java long carries all 64 seed bits, including values above INT64_MAX.
+@@ -160,6 +167,11 @@ Java_com_reversewindows_android_NativeMachine_setStateLevel(JNIEnv*, jclass, jin
+     state_level.store(level, std::memory_order_relaxed);
+ }
+ 
++extern "C" JNIEXPORT void JNICALL
++Java_com_reversewindows_android_NativeMachine_setGuestRamDiagnosticGib(JNIEnv*, jclass, jint gib) {
++    guest_ram_diagnostic_gib.store(gib > 0 ? gib : 0, std::memory_order_relaxed);
++}
++
+ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_NativeMachine_openWithRam(
+         JNIEnv* env, jclass, jstring disk, jlong capacity, jint iso_fd, jlong iso_bytes, jint source,
+         jlong available, jlong threshold, jboolean low_memory, jboolean prime_ram,
+diff --git a/android/app/src/main/java/com/reversewindows/android/MainActivity.java b/android/app/src/main/java/com/reversewindows/android/MainActivity.java
+index dd34919..695617a 100644
+--- a/android/app/src/main/java/com/reversewindows/android/MainActivity.java
++++ b/android/app/src/main/java/com/reversewindows/android/MainActivity.java
+@@ -163,7 +163,9 @@ public final class MainActivity extends Activity implements VmWorker.Listener, G
+     private Button cryptoProbe;
+     private boolean checkingCrypto;
+     private Button ramProfile, cpuProfile, residentLimit;
+-    private Button ramRuleProfile, ramRuleSeed;
++    private Button ramRuleProfile, ramRuleSeed, guestRamDiagnostic;
++    private static final String GUEST_RAM_DIAGNOSTIC_PREF = "diagnostic_guest_ram_4_gib";
++    private static final int GUEST_RAM_DIAGNOSTIC_GIB = 4;
+     private Button backgroundMode, displayAwake, overlayMode;
+     private String overlayText = "", overlayDevice = "";
+     private boolean androidKeyboardVisible;
+@@ -485,7 +487,15 @@ public final class MainActivity extends Activity implements VmWorker.Listener, G
+             ramRuleSeed = action("", false, this::chooseRamSeed);
+             add(equipment, ramRuleProfile, 6);
+             add(equipment, ramRuleSeed, 6);
+-            add(equipment, label("64 GiB virtuales sin respaldo de páginas. Perfil, semilla, CPU y tope físico se aplican al encender.",
++            guestRamDiagnostic = action("", false, () -> {
++                boolean enabled = !prefs.getBoolean(GUEST_RAM_DIAGNOSTIC_PREF, false);
++                prefs.edit().putBoolean(GUEST_RAM_DIAGNOSTIC_PREF, enabled).apply();
++                clearHardwareResult();
++                updateControls();
++            });
++            add(equipment, guestRamDiagnostic, 6);
++            add(equipment, label("64 GiB virtuales sin respaldo de páginas. Perfil, semilla, CPU y tope físico se aplican al encender."
++                    + " La RAM de 4 GiB es solo para diagnóstico: compara la misma ISO con 64 y con 4.",
+                     13, MUTED), 7);
+         } else {
+             ramProfile = action("", false, () -> {
+@@ -1555,6 +1565,12 @@ public final class MainActivity extends Activity implements VmWorker.Listener, G
+         identityProfile.setText("Identidad · " + IDENTITY_SHORT[selection.processorIdentity()]);
+         identityProfile.setEnabled(setup);
+         NativeMachine.stateLevel = stateLevel();
++        boolean guestRam4 = BuildConfig.QRAM_LAB && prefs.getBoolean(GUEST_RAM_DIAGNOSTIC_PREF, false);
++        NativeMachine.guestRamDiagnosticGib = guestRam4 ? GUEST_RAM_DIAGNOSTIC_GIB : 0;
++        if (guestRamDiagnostic != null) {
++            guestRamDiagnostic.setText(guestRam4 ? "RAM del invitado · 4 GiB · diagnóstico" : "RAM del invitado · 64 GiB");
++            guestRamDiagnostic.setEnabled(setup);
++        }
+         cryptoProbe.setEnabled(!session && !pending && !checkingCrypto);
+         stateProfile.setText("Mundo X · " + STATE_SHORT[stateLevel()]);
+         stateProfile.setEnabled(setup);
+diff --git a/android/app/src/main/java/com/reversewindows/android/NativeMachine.java b/android/app/src/main/java/com/reversewindows/android/NativeMachine.java
+index 97b3bb0..416bf35 100644
+--- a/android/app/src/main/java/com/reversewindows/android/NativeMachine.java
++++ b/android/app/src/main/java/com/reversewindows/android/NativeMachine.java
+@@ -38,6 +38,7 @@ final class NativeMachine {
+     static String checkHardware(Context context, String qssdPath, int isoFd, long isoBytes,
+                                 String isoError, VmBootOptions options) {
+         ActivityManager.MemoryInfo memory = memoryInfo(context);
++        setGuestRamDiagnosticGib(guestRamDiagnosticGib);
+         return checkHardwareWithRam(qssdPath, isoFd, isoBytes, isoError,
+                 memory == null ? -1 : memory.availMem, memory == null ? 0 : memory.threshold,
+                 memory != null && memory.lowMemory, options.primeRam(), options.cores(),
+@@ -63,6 +64,7 @@ final class NativeMachine {
+         }
+         // An empty RAM backing path selects the resident field.
+         setStateLevel(stateLevel);
++        setGuestRamDiagnosticGib(guestRamDiagnosticGib);
+         return openWithRam(qssdPath, capacityBytes, isoFd, isoBytes, bootSource,
+                 memory == null ? -1 : memory.availMem, memory == null ? 0 : memory.threshold,
+                 memory != null && memory.lowMemory, options.primeRam(), options.cores(),
+@@ -113,6 +115,10 @@ final class NativeMachine {
+     // 0 canonical, 1 disk to memory by rules, 2 and causal waits.
+     static volatile int stateLevel = 4;
+     private static native void setStateLevel(int level);
++    // Diagnostic only: installed guest RAM in GiB for the next session.
++    // 0 keeps the profile of the build (64 GiB in QRAM).
++    static volatile int guestRamDiagnosticGib = 0;
++    private static native void setGuestRamDiagnosticGib(int gib);
+     static native void close(long handle);
+     static native void enableKernelDebug(long handle);
+     static native void kdConnected(long handle, boolean connected);
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index 34c3eeb..c74a046 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -138,8 +138,14 @@ class AndroidBootSession final {
+   static constexpr std::uint64_t kMaxResidentBytes = 1024ULL * 1024 * 1024;
+   static constexpr std::uint64_t kMinResidentBytes = 16ULL * 1024 * 1024;
+ 
++  // Diagnostic only. Installed guest RAM accepted in place of the 64 GiB of
++  // the expanded profile; the address space keeps the same holes and PCI
++  // window, so the board, QRAM and pressure paths stay the expanded ones.
++  static constexpr std::uint64_t kMinDiagnosticRamBytes = 4ULL << 30;
++
+   static RamProfile ram_profile(std::uint64_t available_bytes, std::uint64_t low_threshold,
+-                                bool low_memory, bool prime_ram = false, std::uint64_t ceiling = 0) {
++                                bool low_memory, bool prime_ram = false, std::uint64_t ceiling = 0,
++                                std::uint64_t installed_override = 0) {
+     constexpr std::uint64_t MiB = 1024 * 1024;
+     const auto headroom = available_bytes > low_threshold ? available_bytes - low_threshold : 0;
+     using Pc = cosmic_pc::PcMachine;
+@@ -148,7 +154,13 @@ class AndroidBootSession final {
+                                               : headroom / 2);
+     if (low_memory || backing < kMinResidentBytes)
+       throw std::runtime_error("Android tiene poca RAM disponible para iniciar el equipo virtual.");
+-    auto physical = expanded ? PcMotherboardC06::kPrimeRamAddressSpaceBytes : kDefaultRamProfile.physical_bytes;
++    if (installed_override &&
++        (!expanded || installed_override < kMinDiagnosticRamBytes || installed_override > kPrimeRamBytes ||
++         installed_override % (1ULL << 30)))
++      throw std::invalid_argument("RAM de diagnóstico no admitida.");
++    auto physical = !expanded ? kDefaultRamProfile.physical_bytes :
++        installed_override ? Pc::high_ram_address_space(installed_override, true)
++                           : PcMotherboardC06::kPrimeRamAddressSpaceBytes;
+     if (!expanded && backing >= 768 * MiB && Pc::max_ram_mib() >= 4096)
+       physical = Pc::kLegacyPhysicalLimit;
+     if (physical > std::numeric_limits<std::size_t>::max())
+diff --git a/tests/android_boot_session_test.cpp b/tests/android_boot_session_test.cpp
+index b92a435..3332b58 100644
+--- a/tests/android_boot_session_test.cpp
++++ b/tests/android_boot_session_test.cpp
+@@ -101,6 +101,40 @@ void verify_sparse_data_disk(const std::string& json) {
+           "Session did not report the attached sparse 8 PiB data disk");
+ }
+ 
++// Diagnostic RAM: the same expanded machine with 4 GiB installed instead of
++// 64 GiB. Only the installed size may change; the backing budget and the
++// expanded paths (QRAM, PCI window, Prime pressure) must stay as they were.
++void verify_diagnostic_guest_ram(const Session::RamProfile& phone) {
++  constexpr std::uint64_t mib = 1024 * 1024, gib = 1024 * mib;
++  const auto diag = Session::ram_profile(768 * mib, 256 * mib, false, true, 0, 4 * gib);
++  require(diag.physical_bytes == cosmic_pc::PcMachine::high_ram_address_space(4 * gib, true) &&
++              diag.physical_bytes > cosmic_pc::PcMachine::kLegacyPhysicalLimit &&
++              diag.physical_bytes < phone.physical_bytes &&
++              diag.backing_bytes == phone.backing_bytes,
++          "Diagnostic RAM must change only the installed size of the expanded machine");
++  const auto report = Session::check_hardware({}, -1, 0, {}, diag);
++  require(counter(report, "usable_bytes") == 4 * gib &&
++              counter(report, "address_space_bytes") == diag.physical_bytes,
++          "Hardware preflight must report 4 GiB of guest RAM under the diagnostic");
++  Session live({}, 0, Session::BootSource::SelfTest, -1, 0, diag);
++  const auto live_report = live.diagnostic();
++  require(counter(live_report, "usable_bytes") == 4 * gib &&
++              counter(live_report, "resident_budget_bytes") == counter(live.diagnostic(), "backing_budget_bytes"),
++          "A diagnostic session must expose 4 GiB to the guest");
++  const auto unchanged = Session::ram_profile(768 * mib, 256 * mib, false, true, 0, 0);
++  require(unchanged.physical_bytes == phone.physical_bytes && unchanged.backing_bytes == phone.backing_bytes,
++          "No diagnostic must keep the 64 GiB profile untouched");
++  for (const std::uint64_t bad : {3 * gib, 4 * gib + mib, Session::kPrimeRamBytes + gib}) {
++    bool rejected = false;
++    try {
++      (void)Session::ram_profile(768 * mib, 256 * mib, false, true, 0, bad);
++    } catch (const std::invalid_argument&) { rejected = true; }
++    require(rejected, "Diagnostic RAM outside whole GiB from 4 to 64 must be rejected");
++  }
++  std::cout << "DIAGNOSTIC_GUEST_RAM_PASS address_space=" << diag.physical_bytes
++            << " usable=" << counter(live_report, "usable_bytes") << "\n";
++}
++
+ void verify_ram_profile() {
+   constexpr std::uint64_t mib = 1024 * 1024;
+   constexpr auto prime_ceiling = 256 * mib;
+@@ -171,6 +205,7 @@ void verify_ram_profile() {
+   require(!live.maintain_ram_budget() &&
+               counter(live.diagnostic(false), "resident_budget_bytes") == prime_ceiling,
+           "Prime must restore recovered headroom only up to the hard ceiling");
++  verify_diagnostic_guest_ram(phone);
+   try {
+     (void)Session::ram_profile(300 * mib, 256 * mib, true);
+   } catch (const std::runtime_error&) { return; }
