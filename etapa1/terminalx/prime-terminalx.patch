@@ -3439,7 +3439,7 @@ index 0000000..6d00ec3
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index b080b5e..3a6de1e 100644
+index b080b5e..b00c298 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -3447,7 +3447,7 @@ index b080b5e..3a6de1e 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "4c993f90ec77b4443d66f6d26a287e78e9224024",
-+      "commit": "ffcd3a03be7defaaebb3be94ffd8d5ad58e9717e",
++      "commit": "47435397161df837139899de62340d714c19fe19",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-alpha-v1-laplace12-binary-scaling",
@@ -3693,7 +3693,7 @@ index 94f6cbd..c3f3c7c 100644
      if(dsdt_pointer==dsdt_address && dsdt.size()>tpm2_address-dsdt_address)
        throw std::length_error("Single-processor ACPI namespace overlaps the TPM table");
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 9af99b9..b2da82f 100644
+index 9af99b9..2746cd1 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -13,6 +13,8 @@
@@ -4009,7 +4009,18 @@ index 9af99b9..b2da82f 100644
    }
  
    bool needs_service(const LocalApic& apic) const noexcept {
-@@ -3468,6 +3571,7 @@ class PcMotherboardC06 {
+@@ -2844,7 +2947,9 @@ class PcMotherboardC06 {
+           continue;
+         }
+       }
+-      if (remaining > 1 && cpu.ether_arm64_block_candidate()) {
++      // A block Éter already declined goes straight to the interpreter: no
++      // dispatch, no device-time grant computed for it.
++      if (remaining > 1 && cpu.ether_arm64_block_candidate() && !cpu.ether_arm64_known_decline()) {
+         // A scheduler turn can span a local timer edge. Native blocks do not
+         // poll the APIC internally, so bound their grant when IF is set.
+         const auto limit = cpu.flag(cosmic_pc::Cpu::IF) ? secondary_batch_limit(apic, remaining) : remaining;
+@@ -3468,6 +3573,7 @@ class PcMotherboardC06 {
      pc_.cpu.pio_batch_transfer_hook=std::move(prior_pio_batch_transfer_);
      pc_.cpu.mmio_claim_hook=std::move(prior_mmio_claim_);
      pc_.cpu.mmio_range_claim_hook=std::move(prior_mmio_range_claim_);
@@ -4017,7 +4028,7 @@ index 9af99b9..b2da82f 100644
      pc_.cpu.mmio_read_hook=std::move(prior_mmio_read_);
      pc_.cpu.mmio_write_hook=std::move(prior_mmio_write_);
      pc_.cpu.mmio_read32_hook=std::move(prior_mmio_read32_);
-@@ -3579,11 +3683,38 @@ class PcMotherboardC06 {
+@@ -3579,11 +3685,38 @@ class PcMotherboardC06 {
    }
  
    // Explicit opt-in before the first guest step; existing port path otherwise unchanged.
@@ -4056,7 +4067,7 @@ index 9af99b9..b2da82f 100644
    KdSerial* kd_serial() noexcept {return kd_serial_.get();}
    const KdSerial* kd_serial() const noexcept {return kd_serial_.get();}
  
-@@ -4087,7 +4218,8 @@ class PcMotherboardC06 {
+@@ -4087,7 +4220,8 @@ class PcMotherboardC06 {
    void enable_execution_target() {
      if (pc_.register_projection_limit_hook || prior_tick_ || prior_batch_limit_ || prior_batch_advance_) return;
      pc_.register_projection_limit_hook = [this](unsigned requested) {
@@ -4066,7 +4077,7 @@ index 9af99b9..b2da82f 100644
            pc_.cpu.x87_ferr_asserted() != ferr_was_asserted_) return 0U;
        // The proven loop has neither I/O nor RAM operands. With IF clear
        // device time can be sampled after applying its atomic register state.
-@@ -4537,8 +4669,9 @@ class PcMotherboardC06 {
+@@ -4537,8 +4671,9 @@ class PcMotherboardC06 {
    }
    void enable_ps2_keyboard(){keyboard_.emplace();install_firmware_input();}
    void install_firmware_input() {
@@ -4078,7 +4089,7 @@ index 9af99b9..b2da82f 100644
    }
    const TpmCrb* attached_tpm_crb() const noexcept { return tpm_crb_.get(); }
    void pointer(int dx,int dy,unsigned buttons){if(keyboard_)mouse_.input(dx,dy,buttons);}
-@@ -4600,6 +4733,50 @@ class PcMotherboardC06 {
+@@ -4600,6 +4735,50 @@ class PcMotherboardC06 {
    const QssdAhci* attached_qssd_ahci() const { return qssd_ahci_.get(); }
    const QssdNvme* attached_qssd_nvme() const {return qssd_nvme_ ? installer_nvme_.get() : nullptr;}
    const QssdUsb3Installer* attached_installer_usb3() const {return installer_usb3_.get();}
@@ -6911,7 +6922,7 @@ index 0000000..9911def
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
 new file mode 100644
-index 0000000..b2c7d23
+index 0000000..a9c104d
 --- /dev/null
 +++ b/tests/linux_boot_probe.cpp
 @@ -0,0 +1,283 @@
@@ -7049,10 +7060,10 @@ index 0000000..b2c7d23
 +  session.enable_open_bus();
 +  session.declare_sse41();
 +  session.enable_pc_details();
-+  // PROBE_MEMCHAIN=off: memory blocks do not link into native chains.
-+  if (env("PROBE_MEMCHAIN", "on") == "off") {
-+    cosmic_pc::Cpu::set_ether_memory_chains(false);
-+    std::cerr << "[probe] cadenas de Eter solo con registros\n";
++  // PROBE_MEMCHAIN=on|off: whether memory blocks link into native chains.
++  if (const auto chains = env("PROBE_MEMCHAIN", ""); !chains.empty()) {
++    cosmic_pc::Cpu::set_ether_memory_chains(chains == "on");
++    std::cerr << "[probe] cadenas de memoria de Eter: " << chains << "\n";
 +  }
 +  // PROBE_CHAIN=N: steps one translated dispatch may retire (default 64).
 +  if (const auto chain = env("PROBE_CHAIN", ""); !chain.empty()) {
