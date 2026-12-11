@@ -63,3 +63,12 @@ COM1 como terminal de Android.
     que Linux repite.
   - virtio-snd: el estado de control se escribía antes de que la respuesta creciera (orden de
     evaluación): en ARM64 rompía el montón. Corregido.
+- Versión 7 (velocidad):
+  - Éter traduce ENDBR64, CALL rel32, RET, PUSH r64 y POP r64 dentro de sus bloques (antes
+    cortaban el bloque en cada llamada de función). Linux en ARM64 real (Neoverse N2): pasos
+    sin traducir 135 M → 62 M; traducido 67,7 % → 79,2 %; prompt 65,8 s → 51,6 s; prueba de
+    CPU 82,4 s → 63,1 s. Sin Éter, en la misma corrida: 73,6 s y 94,9 s.
+  - Pruebas en aarch64: contrato del decodificador, función tipo kernel (17 003 de 18 003
+    pasos traducidos, estado idéntico), fuzz diferencial con marcos y llamadas al azar (3
+    semillas, 3 600 comparaciones, 0 diferencias), JIT_SAFETY (1 034 962 comprobaciones),
+    LAPLACE_CYCLE, y las 38 de x86_ether_arm64_test.
