@@ -1,0 +1,74 @@
+name: Etapa 1, prueba estática ARM64 Bionic compilada con NDK
+'on':
+  push:
+    branches:
+    - ci/laplace12-etapa1-rendimiento-arm-ndk
+    paths:
+    - .github/workflows/laplace12-etapa1-ndk-prueba.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Restore candidate sources
+      shell: bash
+      run: bash etapa1/cierre/restore.sh
+    - name: Compile arm64-v8a benchmarks with pinned Android Clang
+      shell: bash
+      run: "set -euo pipefail\ncd \"$RUNNER_TEMP/laplace-v11/Fuentes/Prime\"\nndk=\"$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin\"\nif [[ ! -x \"$ndk/aarch64-linux-android26-clang++\" ]]; then\n  \"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager\"\
+        \ 'ndk;27.2.12479018'\nfi\n\"$ndk/aarch64-linux-android26-clang++\" --version\nmkdir -p \"$RUNNER_TEMP/ndk\"\nflags=(-std=c++17 -O2 -fvisibility=hidden -fPIC -frounding-math -pthread -static -DNDEBUG -DHAVE_GENERATIONS=1 -DMUNDO_X_PC_STATE_RAM=1\
+        \ -DMUNDO_X_RAM_BUS_BITS=512 -DMUNDO_X_RAM_BUS512_BULK=1 -Ideps/mundo-X -Ideps/mundo-X/native/include)\n\"$ndk/aarch64-linux-android26-clang++\" \"${flags[@]}\" experiments/jit-retirement-cost/benchmark.cpp -lz -o \"$RUNNER_TEMP/ndk/jit\"\
+        \n\"$ndk/llvm-readelf\" -h \"$RUNNER_TEMP/ndk/jit\"\nsha256sum \"$RUNNER_TEMP/ndk/jit\" | cut -d' ' -f1 > \"$RUNNER_TEMP/ndk/hash\"\n"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ndk-smoke-binary
+        retention-days: 1
+        path: ${{runner.temp}}/ndk
+        if-no-files-found: error
+  execute:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: ndk-smoke-binary
+        path: ndk
+    - name: Verify and exercise Bionic on physical ARM64
+      run: 'set -euo pipefail
+
+        cd ndk
+
+        test "$(sha256sum jit | cut -d'' '' -f1)" = "$(cat hash)"
+
+        chmod +x jit
+
+        ./jit 1 | tee results
+
+        python3 - <<''PY''
+
+        import json
+
+        rows = [json.loads(x) for x in open(''results'')]
+
+        assert len(rows) >= 9
+
+        assert any(r[''hits''] == 96000 and r[''fixture''] == ''memory'' for r in rows)
+
+        PY
+
+        '
+env:
+  SOURCE_ZIP_SHA256: 50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: 33b3c0c965f46ef9dc31724f7723924523e38786
+  MUNDO_X_108_SHA: dae1e9176a139d21f9725f48f712d7c536e4d8cd
+  PRIME_SHA: 3b8f4269dda2beefd94ca984e32cc3b55c9940c4
+  MUNDO_X_SHA: 65b56d9e9dd74f1ea256c88d4d960961098c70c5
+  APP_VERSION_CODE: '112'
+  APP_PACKAGE: com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa1.m112
