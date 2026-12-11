@@ -4135,10 +4135,10 @@ index e069f1c..95c17a6 100644
          if (args.b || !can_store(args.c,8) || !load(args.a,guid.data(),guid.size())) return invalid;
 diff --git a/src/user_net.hpp b/src/user_net.hpp
 new file mode 100644
-index 0000000..acc5bec
+index 0000000..8d7f60f
 --- /dev/null
 +++ b/src/user_net.hpp
-@@ -0,0 +1,727 @@
+@@ -0,0 +1,720 @@
 +#pragma once
 +
 +// Red de usuario para el invitado (como la "slirp" de QEMU): una LAN virtual
@@ -4152,7 +4152,8 @@ index 0000000..acc5bec
 +// IPv6 también: el anfitrión anuncia el prefijo fd00::/64 (dirección local
 +// única, así los programas siguen prefiriendo IPv4 hacia internet), responde
 +// NDP como fe80::2 / fd00::2, el DNS está además en fd00::3, y las conexiones
-+// a direcciones IPv6 se vuelven sockets AF_INET6 del anfitrión.
++// a direcciones IPv6 se vuelven sockets AF_INET6 del anfitrión (fd00::2 es el
++// propio teléfono, como 10.0.2.2: va a 127.0.0.1).
 +//
 +// La placa llama from_guest() con cada trama Ethernet que el invitado
 +// transmite, poll() entre ventanas del motor, y take() para recoger las tramas
@@ -4549,15 +4550,6 @@ index 0000000..acc5bec
 +  std::uint32_t host_address(std::uint32_t guest_view) const noexcept {
 +    return guest_view == kGateway ? options_.gateway_target : guest_view;
 +  }
-+  static bool host_has_ipv6() noexcept {
-+    static const bool ok = [] {
-+      const int fd = ::socket(AF_INET6, SOCK_DGRAM, 0);
-+      if (fd < 0) return false;
-+      ::close(fd);
-+      return true;
-+    }();
-+    return ok;
-+  }
 +  // A host socket address for what the guest addressed: the gateway is the
 +  // host's loopback (127.0.0.1 or ::1).
 +  socklen_t host_sockaddr(const Addr& a, std::uint16_t port, sockaddr_storage& out) const noexcept {
@@ -4569,7 +4561,9 @@ index 0000000..acc5bec
 +      in.sin_addr.s_addr = htonl(host_address(v4_of(a)));
 +      return sizeof in;
 +    }
-+    if (gateway_address(a) && !host_has_ipv6()) {  // the host is still reachable over IPv4
++    // fd00::2 / fe80::2 are the phone itself, reached over IPv4 loopback like
++    // 10.0.2.2: servers bound to 127.0.0.1 or to the dual-stack :: both answer.
++    if (gateway_address(a)) {
 +      auto& in = reinterpret_cast<sockaddr_in&>(out);
 +      in.sin_family = AF_INET;
 +      in.sin_port = htons(port);
@@ -4579,8 +4573,7 @@ index 0000000..acc5bec
 +    auto& in6 = reinterpret_cast<sockaddr_in6&>(out);
 +    in6.sin6_family = AF_INET6;
 +    in6.sin6_port = htons(port);
-+    if (gateway_address(a)) in6.sin6_addr = in6addr_loopback;
-+    else std::memcpy(&in6.sin6_addr, a.data(), 16);
++    std::memcpy(&in6.sin6_addr, a.data(), 16);
 +    return sizeof in6;
 +  }
 +

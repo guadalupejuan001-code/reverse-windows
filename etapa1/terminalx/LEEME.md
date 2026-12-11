@@ -37,7 +37,7 @@ COM1 como terminal de Android.
     isofs, udf, binfmt_misc) dentro del initramfs; `modulos.py` escribe `modules.dep`.
   - IPv6: el NAT anuncia fd00::/64 (RA desde fe80::2, RDNSS fd00::3), responde NDP y ping;
     TCP/UDP a direcciones IPv6 salen por sockets AF_INET6 del teléfono; fd00::2 es el teléfono
-    (::1, o 127.0.0.1 si el teléfono no tiene IPv6).
+    (por 127.0.0.1, igual que 10.0.2.2).
   - Pantalla: DRM `simpledrm` (/dev/dri/card0, /dev/fb0) y resolución elegible con el botón RES
     (1024x768, 1280x720, 1920x1080, 2340x1080); va a Linux como `video=efifb:WxH` por UEFI LoadOptions.
   - Sonido: `src/virtio_sound.hpp` (virtio-snd, PCI 00:08, MSI-X), un flujo de salida U8/S16,
