@@ -15,7 +15,7 @@ import tempfile
 PRIME = Path.cwd()
 MUNDO = PRIME / 'deps/mundo-X'
 REVS = {'110':'986362bcb834f3a85deb61739e361ea0e494fd18', '112':'d56e456fe565475ae7b4fa842e57edcc28eea4b9',
-        'prior':'8ed441f90544d499cd98f2e28c0462fbc9fc0ca7', 'integrated':'0900f5cc563997d0ad2fc0d8811a417ba03a2198'}
+        'integrated':'0900f5cc563997d0ad2fc0d8811a417ba03a2198'}
 PRIME_REVISIONS = {'410e827d0cd5d14409ae297abdb8dd7c9f7418f9','c05af5bbd5f452a0bdf69d9e7326db9fa814d3a5','1b09ef82739f24b21f1e91bcf1446167980204a8'}
 FLAGS = ['-std=c++17','-O2','-DNDEBUG','-frounding-math','-pthread',
          '-DMUNDO_X_PC_STATE_RAM=1','-DMUNDO_X_RAM_BUS_BITS=512','-DMUNDO_X_RAM_BUS512_BULK=1']
@@ -121,7 +121,7 @@ def main():
     for (kind,name,mode,w),values in sorted(samples.items()):
         for v,run in values.items():
             row={'experiment':kind,'fixture':name,'mode':mode,'index':w,'variant':v,'ns':quant(run)}
-            for ref in ('110','112','prior','integrated'):
+            for ref in ('110','112','integrated'):
                 row['vs_'+ref+'_pct']=quant([100*(b/a-1) for a,b in zip(values[ref],run)])
             summary.append(row)
     output={'host':platform.machine(),'hardware':Path('/proc/cpuinfo').read_text()[:1800],'cpu':cpu,
