@@ -1,5 +1,6 @@
 """Resolvedor DNS mínimo para la prueba de red de Terminal-X: responde a toda
-consulta A con 10.0.2.2 (el anfitrión visto desde el invitado). Uso: PUERTO."""
+consulta A con 10.0.2.2 y toda AAAA con fd00::2 (el anfitrión visto desde el
+invitado, por IPv4 o IPv6). Uso: PUERTO."""
 import socket, struct, sys
 
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -11,5 +12,10 @@ while True:
         i += q[i] + 1
     question = q[12:i + 5]
     qtype = struct.unpack('>H', q[i + 1:i + 3])[0]
-    answers = b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 60, 4) + bytes([10, 0, 2, 2]) if qtype == 1 else b''
+    if qtype == 1:
+        answers = b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 60, 4) + bytes([10, 0, 2, 2])
+    elif qtype == 28:
+        answers = b'\xc0\x0c' + struct.pack('>HHIH', 28, 1, 60, 16) + bytes([0xfd] + [0] * 14 + [2])
+    else:
+        answers = b''
     s.sendto(q[:2] + b'\x81\x80' + struct.pack('>HHHH', 1, 1 if answers else 0, 0, 0) + question + answers, addr)

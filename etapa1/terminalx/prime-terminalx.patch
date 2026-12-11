@@ -839,10 +839,10 @@ index b849d3d..200eccd 100644
          jlong available, jlong threshold, jboolean low_memory, jboolean prime_ram,
 diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
 new file mode 100644
-index 0000000..77e89ba
+index 0000000..5800da3
 --- /dev/null
 +++ b/android/app/src/main/cpp/terminal_native.cpp
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,289 @@
 +// JNI de Terminal-X. Arranca la ISO de Linux incluida en la APK sobre la placa
 +// completa de Prime (UEFI propio, APIC, HPET, PCI, NVMe) con COM1 encendido, y
 +// mueve bytes entre la terminal de Android y el puerto serie del invitado.
@@ -868,6 +868,8 @@ index 0000000..77e89ba
 +struct Terminal {
 +  std::mutex mutex;
 +  std::unique_ptr<Session> machine;
++  // virtio-snd output; the audio thread reads it without the session mutex.
++  std::shared_ptr<reverse_windows::AudioRing> audio = std::make_shared<reverse_windows::AudioRing>();
 +};
 +
 +std::mutex registry_mutex;
@@ -918,6 +920,13 @@ index 0000000..77e89ba
 +  return action(*terminal->machine);
 +}
 +
++std::shared_ptr<reverse_windows::AudioRing> audio_of(jlong handle) {
++  std::lock_guard<std::mutex> lock(registry_mutex);
++  const auto it = registry.find(handle);
++  if (it == registry.end()) throw std::invalid_argument("La terminal está cerrada.");
++  return it->second->audio;
++}
++
 +// Linux ve 4 GiB instalados: el perfil de diagnóstico de la 117, que deja la
 +// misma placa y el mismo mapa que Windows con menos RAM que inicializar.
 +constexpr std::uint64_t kLinuxRamBytes = 4ULL << 30;
@@ -937,7 +946,7 @@ index 0000000..77e89ba
 +
 +JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
 +    JNIEnv* env, jclass, jstring folder, jint iso_fd, jlong iso_bytes, jlong available, jlong threshold,
-+    jboolean low_memory, jintArray dns_servers, jint host_cores) {
++    jboolean low_memory, jintArray dns_servers, jint host_cores, jstring boot_options) {
 +  return guarded<jlong>(env, 0, [&] {
 +    if (iso_fd < 0 || iso_bytes <= 0) throw std::invalid_argument("La ISO de Linux no se pudo abrir.");
 +    if (available < 0 || threshold < 0) throw std::invalid_argument("Android devolvió un perfil de RAM inválido.");
@@ -955,6 +964,7 @@ index 0000000..77e89ba
 +    machine->enable_com1();
 +    machine->enable_open_bus();
 +    machine->declare_sse41();
++    if (boot_options) machine->set_boot_options(utf8(env, boot_options));  // e.g. video=efifb:1280x720
 +    // The phone's own resolvers first (IPv4, host order), then public ones.
 +    reverse_windows::UserNet::Options net;
 +    std::vector<std::uint32_t> dns;
@@ -967,8 +977,9 @@ index 0000000..77e89ba
 +    for (const auto fallback : net.dns) dns.push_back(fallback);
 +    net.dns = std::move(dns);
 +    machine->enable_network(std::move(net));
-+    machine->kd_serial().connected(true);
 +    auto terminal = std::make_shared<Terminal>();
++    machine->enable_sound(terminal->audio);  // virtio-snd at PCI 00:08
++    machine->kd_serial().connected(true);
 +    terminal->machine = std::move(machine);
 +    std::lock_guard<std::mutex> lock(registry_mutex);
 +    if (next_handle == std::numeric_limits<jlong>::max()) throw std::overflow_error("Sin identificadores.");
@@ -1076,6 +1087,31 @@ index 0000000..77e89ba
 +    return with_terminal(handle, [&](Session& machine) {
 +      return machine.key(unsigned(ascii) & 0xffU, unsigned(scancode), down == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
 +    });
++  });
++}
++
++// Sound format the guest chose: {rate, channels, bits, generation}.
++JNIEXPORT jintArray JNICALL Java_com_reversewindows_android_TerminalNative_audioFormat(
++    JNIEnv* env, jclass, jlong handle) {
++  return guarded<jintArray>(env, nullptr, [&]() -> jintArray {
++    const auto f = audio_of(handle)->format();
++    const jint words[4] = {jint(f.rate), jint(f.channels), jint(f.bits), jint(f.generation)};
++    auto result = env->NewIntArray(4);
++    if (result) env->SetIntArrayRegion(result, 0, 4, words);
++    return result;
++  });
++}
++
++// PCM bytes waiting for the speaker; 0 when the guest is silent.
++JNIEXPORT jint JNICALL Java_com_reversewindows_android_TerminalNative_audio(
++    JNIEnv* env, jclass, jlong handle, jbyteArray output) {
++  return guarded<jint>(env, 0, [&] {
++    if (!output) throw std::invalid_argument("Búfer nulo.");
++    const auto room = std::min<jsize>(env->GetArrayLength(output), 16384);
++    std::array<std::uint8_t, 16384> bytes{};
++    const auto size = jint(audio_of(handle)->take(bytes.data(), std::size_t(room)));
++    if (size > 0) env->SetByteArrayRegion(output, 0, size, reinterpret_cast<const jbyte*>(bytes.data()));
++    return size;
 +  });
 +}
 +
@@ -1411,10 +1447,10 @@ index 97b3bb0..416bf35 100644
      static native void kdConnected(long handle, boolean connected);
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
 new file mode 100644
-index 0000000..888b97f
+index 0000000..3e24994
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,238 @@
 +package com.reversewindows.android;
 +
 +import android.app.Activity;
@@ -1587,6 +1623,14 @@ index 0000000..888b97f
 +        mode = key("PANTALLA", v -> toggleScreen());
 +        row.addView(mode);
 +        row.addView(key("⌨", v -> view.showKeyboard()));
++        Button res = key("RES " + TerminalMachine.resolution(this), null);
++        res.setOnClickListener(v -> {
++            String next = TerminalMachine.nextResolution(this);
++            res.setText("RES " + next);
++            Toast.makeText(this, "Pantalla " + next + ": se aplica al volver a arrancar Linux (APAGAR y abrir)",
++                    Toast.LENGTH_LONG).show();
++        });
++        row.addView(res);
 +        row.addView(key("PEGAR", v -> paste()));
 +        row.addView(key("COPIAR", v -> copy()));
 +        row.addView(key("ESC", v -> view.sendSpecial("\u001b")));
@@ -1643,6 +1687,137 @@ index 0000000..888b97f
 +
 +    private int dp(int v) {
 +        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
++    }
++}
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalAudio.java b/android/app/src/main/java/com/reversewindows/android/TerminalAudio.java
+new file mode 100644
+index 0000000..5990101
+--- /dev/null
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalAudio.java
+@@ -0,0 +1,125 @@
++package com.reversewindows.android;
++
++import android.media.AudioAttributes;
++import android.media.AudioFormat;
++import android.media.AudioTrack;
++import android.os.SystemClock;
++
++/**
++ * Saca por el altavoz lo que Linux toca en su tarjeta virtio-snd. El sonido
++ * espera en un anillo nativo pequeño; este hilo lo pasa a un AudioTrack, que
++ * se bloquea al ritmo real del teléfono, y así marca el ritmo del invitado.
++ */
++final class TerminalAudio implements Runnable {
++    private final long handle;
++    private final Thread thread;
++    private volatile boolean running = true;
++
++    TerminalAudio(long handle) {
++        this.handle = handle;
++        thread = new Thread(this, "Terminal-X sonido");
++    }
++
++    void start() {
++        thread.start();
++    }
++
++    void stop() {
++        running = false;
++        thread.interrupt();
++        try {
++            thread.join(2000);
++        } catch (InterruptedException e) {
++            Thread.currentThread().interrupt();
++        }
++    }
++
++    @Override
++    public void run() {
++        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
++        final byte[] buffer = new byte[8192];
++        AudioTrack track = null;
++        int generation = -1, bytesPerSecond = 48000 * 4;
++        long quietSince = 0;
++        try {
++            while (running) {
++                int[] format = TerminalNative.audioFormat(handle);
++                if (format == null || format.length < 4) break;
++                if (format[3] != generation) {
++                    release(track);
++                    generation = format[3];
++                    bytesPerSecond = format[0] * format[1] * (format[2] / 8);
++                    track = open(format[0], format[1], format[2]);
++                }
++                int n = TerminalNative.audio(handle, buffer);
++                long now = SystemClock.elapsedRealtime();
++                if (n > 0) {
++                    quietSince = 0;
++                    if (track != null) {
++                        if (track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) track.play();
++                        for (int at = 0; at < n && running; ) {
++                            int wrote = track.write(buffer, at, n - at);
++                            if (wrote <= 0) break;
++                            at += wrote;
++                        }
++                    } else {
++                        // Sin altavoz el sonido se tira, pero a ritmo real.
++                        sleep(1000L * n / Math.max(1, bytesPerSecond));
++                    }
++                } else {
++                    if (quietSince == 0) quietSince = now;
++                    // Tras un segundo de silencio se pausa, para no gastar batería.
++                    if (track != null && now - quietSince > 1000
++                            && track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) track.pause();
++                    sleep(5);
++                }
++            }
++        } catch (RuntimeException closed) {
++            // La terminal se cerró mientras sonaba.
++        } finally {
++            release(track);
++        }
++    }
++
++    private static AudioTrack open(int rate, int channels, int bits) {
++        try {
++            int mask = channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
++            int encoding = bits == 8 ? AudioFormat.ENCODING_PCM_8BIT : AudioFormat.ENCODING_PCM_16BIT;
++            int minimum = AudioTrack.getMinBufferSize(rate, mask, encoding);
++            int size = Math.max(minimum, rate * channels * (bits / 8) / 20);  // 50 ms or more
++            return new AudioTrack.Builder()
++                    .setAudioAttributes(new AudioAttributes.Builder()
++                            .setUsage(AudioAttributes.USAGE_MEDIA)
++                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
++                            .build())
++                    .setAudioFormat(new AudioFormat.Builder()
++                            .setSampleRate(rate)
++                            .setChannelMask(mask)
++                            .setEncoding(encoding)
++                            .build())
++                    .setBufferSizeInBytes(size)
++                    .setTransferMode(AudioTrack.MODE_STREAM)
++                    .build();
++        } catch (RuntimeException e) {
++            return null;
++        }
++    }
++
++    private static void release(AudioTrack track) {
++        if (track == null) return;
++        try {
++            track.pause();
++            track.flush();
++            track.release();
++        } catch (RuntimeException ignored) {
++        }
++    }
++
++    private static void sleep(long ms) {
++        try {
++            Thread.sleep(Math.max(1, ms));
++        } catch (InterruptedException e) {
++            Thread.currentThread().interrupt();
++        }
 +    }
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalEmulator.java b/android/app/src/main/java/com/reversewindows/android/TerminalEmulator.java
@@ -2240,10 +2415,10 @@ index 0000000..c640e17
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 new file mode 100644
-index 0000000..93ac7b2
+index 0000000..e1ab59c
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,318 @@
 +package com.reversewindows.android;
 +
 +import android.app.ActivityManager;
@@ -2270,6 +2445,23 @@ index 0000000..93ac7b2
 +final class TerminalMachine {
 +    static final String ISO_ASSET = "linux/terminal-x.iso";
 +    static final String READY = "MUNDO_X_LINUX_USERSPACE_OK";
++    // GOP modes of Prime's UEFI; the Linux EFI stub picks one with video=efifb:WxH.
++    static final String[] RESOLUTIONS = {"1024x768", "1280x720", "1920x1080", "2340x1080"};
++    static final String PREFS = "terminal-x", RESOLUTION = "resolucion";
++
++    static String resolution(Context context) {
++        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(RESOLUTION, "1280x720");
++    }
++
++    /** La siguiente resolución de la lista; se aplica al volver a arrancar Linux. */
++    static String nextResolution(Context context) {
++        String now = resolution(context);
++        int at = 0;
++        for (int i = 0; i < RESOLUTIONS.length; i++) if (RESOLUTIONS[i].equals(now)) at = i;
++        String next = RESOLUTIONS[(at + 1) % RESOLUTIONS.length];
++        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(RESOLUTION, next).apply();
++        return next;
++    }
 +
 +    /** Lo que la pantalla necesita saber; se llama desde el hilo de Linux. */
 +    interface Listener {
@@ -2425,6 +2617,7 @@ index 0000000..93ac7b2
 +    private void run(Context app) {
 +        ParcelFileDescriptor iso = null;
 +        long handle = 0;
++        TerminalAudio audio = null;
 +        try {
 +            show("\u001b[38;5;214mTerminal-X\u001b[0m · Linux x86-64 dentro de Mundo X\n"
 +                    + "Placa Prime: UEFI propio, APIC, HPET, PCI, NVMe. Consola: COM1.\n"
@@ -2440,15 +2633,20 @@ index 0000000..93ac7b2
 +            final int hostCores = Runtime.getRuntime().availableProcessors();
 +            // Same shape as terminal_native.cpp: 2, 4 or 8 cores of two threads.
 +            final int processors = 2 * (hostCores >= 16 ? 8 : hostCores >= 8 ? 4 : 2);
++            final String screen = resolution(app);
 +            handle = TerminalNative.open(work.getAbsolutePath(), iso.getFd(), file.length(),
-+                    memory.availMem, memory.threshold, memory.lowMemory, dns, hostCores);
-+            show("Máquina abierta: 4 GiB, " + processors + " procesadores x86, red virtio-net con NAT ("
-+                    + dns.length + " DNS del teléfono). Arrancando la ISO por UEFI...\n\n");
++                    memory.availMem, memory.threshold, memory.lowMemory, dns, hostCores, "video=efifb:" + screen);
++            audio = new TerminalAudio(handle);
++            audio.start();
++            show("Máquina abierta: 4 GiB, " + processors + " procesadores x86, pantalla " + screen
++                    + ", red virtio-net con NAT (IPv4 e IPv6, " + dns.length + " DNS del teléfono), sonido virtio-snd."
++                    + " Arrancando la ISO por UEFI...\n\n");
 +            loop(handle);
 +        } catch (Throwable error) {
 +            show("\n\u001b[31m[Terminal-X] " + error + "\u001b[0m\n");
 +            say("Terminal-X · error: " + error.getMessage());
 +        } finally {
++            if (audio != null) audio.stop();
 +            if (handle != 0) TerminalNative.close(handle);
 +            if (iso != null) try { iso.close(); } catch (IOException ignored) { }
 +            running = false;
@@ -2541,10 +2739,10 @@ index 0000000..93ac7b2
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
 new file mode 100644
-index 0000000..80d2d85
+index 0000000..d7fdac3
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,54 @@
 +package com.reversewindows.android;
 +
 +/** Puente a terminal_native.cpp: Linux en la placa de Prime con COM1 como terminal. */
@@ -2561,9 +2759,10 @@ index 0000000..80d2d85
 +     * Abre la máquina con la ISO ya abierta en isoFd; los archivos de trabajo van a folder.
 +     * dnsServers: los DNS IPv4 del teléfono (orden de red ya convertido a entero), para el NAT.
 +     * hostCores: núcleos del teléfono; la placa recibe tantos procesadores x86 como quepan.
++     * bootOptions: se agrega a la línea de órdenes de Linux (UEFI LoadOptions), p. ej. la resolución.
 +     */
 +    static native long open(String folder, int isoFd, long isoBytes, long availableBytes, long thresholdBytes,
-+                            boolean lowMemory, int[] dnsServers, int hostCores);
++                            boolean lowMemory, int[] dnsServers, int hostCores, String bootOptions);
 +
 +    /** Corre una ventana del motor (1 a 8 ms) y devuelve el estado. */
 +    static native int step(long handle, long budgetNs);
@@ -2589,6 +2788,12 @@ index 0000000..80d2d85
 +
 +    /** Tecla PS/2 (scancode del conjunto 1; 0xE0xx para las extendidas). */
 +    static native boolean key(long handle, int ascii, int scancode, boolean down);
++
++    /** Formato del sonido que eligió Linux: {hercios, canales, bits, generación}. */
++    static native int[] audioFormat(long handle);
++
++    /** Bytes PCM que esperan el altavoz; 0 si Linux está en silencio. */
++    static native int audio(long handle, byte[] output);
 +
 +    static native void close(long handle);
 +}
@@ -3067,7 +3272,7 @@ index ce2ecb8..49e6e17 100755
      mkdir -p "$package/jni-headers"
      "$jdk/bin/javac" --release 17 -encoding UTF-8 -cp "$android_jar" -d "$package/classes" \
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index 34c3eeb..3fd4677 100644
+index 34c3eeb..235013e 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
 @@ -138,8 +138,14 @@ class AndroidBootSession final {
@@ -3117,15 +3322,16 @@ index 34c3eeb..3fd4677 100644
      engine_elapsed_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
      ++engine_windows_;
      engine_total_retired_ += engine_retired_;
-@@ -1463,6 +1477,7 @@ class AndroidBootSession final {
+@@ -1463,6 +1477,8 @@ class AndroidBootSession final {
          << ",\"cpu_mode\":\"" << pc_.cpu.mode_name() << "\",\"rip_hex\":\"" << rip.str()
          << "\",\"windows_ready\":" << (windows_boot_.ready() ? "true" : "false") << '}';
      if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
 +    if(const auto* nic=board_->attached_nic()){out<<",\"network\":";nic->write_json(out);}
++    if(const auto* snd=board_->attached_sound()){out<<",\"sound\":";snd->write_json(out);}
      write_windows_boot(out,detailed);
      write_pci_config_evidence(out);
      const auto branch_evidence = board_->ether_branch_evidence();
-@@ -1530,6 +1545,23 @@ class AndroidBootSession final {
+@@ -1530,6 +1546,37 @@ class AndroidBootSession final {
      if(installer_media_) installer_media_->enable_kd_bcd();
      board_->enable_kd_serial();
    }
@@ -3140,20 +3346,35 @@ index 34c3eeb..3fd4677 100644
 +  // CPUID declares SSE4.1 too (the instructions run either way). Linux and its
 +  // programs take SSE4.1 for granted next to SSE4.2 and PCLMULQDQ.
 +  void declare_sse41(){ board_->set_sse41_declared(true); }
++  // Command line for the image the firmware starts (UEFI LoadOptions); a
++  // Linux EFI stub appends it to its built-in one, e.g. video=efifb:1280x720.
++  void set_boot_options(const std::string& options){
++    if(guest_step_started_)throw std::invalid_argument("Las opciones de arranque van antes del primer turno.");
++    if(!uefi_firmware_)throw std::invalid_argument("Esta sesión no arranca por UEFI.");
++    std::u16string wide(options.begin(),options.end());
++    if(!uefi_firmware_->set_load_options(wide))throw std::invalid_argument("Opciones de arranque demasiado largas.");
++  }
 +  // A virtio-net card (PCI 00:07) on a user-mode NAT: the guest is 10.0.2.15,
 +  // the host 10.0.2.2 and the DNS 10.0.2.3. Sockets are the app's own.
 +  void enable_network(UserNet::Options options = {}){
 +    if(guest_step_started_)throw std::invalid_argument("Activa la red antes del primer turno del invitado.");
 +    board_->enable_network(std::make_unique<UserNet>(std::move(options)));
 +  }
++  // A virtio-snd card (PCI 00:08) with one output stream; its sound lands in
++  // `ring`, which the host player empties.
++  void enable_sound(std::shared_ptr<AudioRing> ring){
++    if(guest_step_started_)throw std::invalid_argument("Activa el sonido antes del primer turno del invitado.");
++    board_->enable_sound(std::move(ring));
++  }
    KdSerial& kd_serial(){
      auto* serial=board_->kd_serial();
      if(!serial)throw std::invalid_argument("COM1 KD no está activo.");
-@@ -2341,6 +2373,7 @@ class AndroidBootSession final {
+@@ -2341,6 +2388,8 @@ class AndroidBootSession final {
        gpu->write_json(out);
      }
      if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
 +    if(const auto* nic=board_->attached_nic()){out<<",\"network\":";nic->write_json(out);}
++    if(const auto* snd=board_->attached_sound()){out<<",\"sound\":";snd->write_json(out);}
      write_windows_boot(out,detailed);
      write_pci_config_evidence(out);
      out << ",\"machine\":";
@@ -3207,18 +3428,19 @@ index 94f6cbd..c3f3c7c 100644
      if(dsdt_pointer==dsdt_address && dsdt.size()>tpm2_address-dsdt_address)
        throw std::length_error("Single-processor ACPI namespace overlaps the TPM table");
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 9af99b9..5301550 100644
+index 9af99b9..beaa99e 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
-@@ -13,6 +13,7 @@
+@@ -13,6 +13,8 @@
  #include "qssd_nvme_installer.hpp"
  #include "qssd_ahci.hpp"
  #include "qssd_usb3_installer.hpp"
 +#include "virtio_net.hpp"
++#include "virtio_sound.hpp"
  #include "ether_x86_sessions.hpp"
  #include "hpet_c06.hpp"
  #include "infinite_core_smp.hpp"
-@@ -372,11 +373,20 @@ class PcMotherboardC06 {
+@@ -372,11 +374,20 @@ class PcMotherboardC06 {
    std::optional<Ps2Keyboard> keyboard_;
    Ps2Mouse mouse_;
    bool aux_command_ = false, aux_test_reply_ = false;
@@ -3240,15 +3462,16 @@ index 9af99b9..5301550 100644
             (keyboard_->configuration() & 2) && mouse_.needs_irq();
    }
    std::function<std::optional<std::uint32_t>(std::uint16_t,unsigned)> prior_in_;
-@@ -437,6 +447,7 @@ class PcMotherboardC06 {
+@@ -437,6 +448,8 @@ class PcMotherboardC06 {
    PrimeStorageTrace storage_trace_;
    bool qssd_nvme_ = false;
    std::unique_ptr<QssdUsb3Installer> installer_usb3_;
 +  std::unique_ptr<VirtioNet> nic_;  // virtio-net with user-mode NAT, only when a session asks
++  std::unique_ptr<VirtioSound> snd_;  // virtio-snd, only when a session asks
    std::unique_ptr<GuestGpuC08> gpu_;
    bool prior_pci_reservation_=false;
    std::array<std::uint8_t,256> ata_cfg_{};
-@@ -664,6 +675,7 @@ class PcMotherboardC06 {
+@@ -664,6 +677,7 @@ class PcMotherboardC06 {
      supervisor_regular_grant_due_ = false;
      if(keyboard_) keyboard_->reset();
      mouse_ = {}; aux_command_ = aux_test_reply_ = false;
@@ -3256,41 +3479,45 @@ index 9af99b9..5301550 100644
      master_=Pic{};slave_=Pic{};slave_.vector=0x70;
      pit_=Pit{};pit2_=Pit{};pit_phase_=0;speaker_control_=0;pci_selector_=0;
      hpet_ = HpetC06{};
-@@ -701,6 +713,7 @@ class PcMotherboardC06 {
+@@ -701,6 +715,8 @@ class PcMotherboardC06 {
      if(installer_nvme_)installer_nvme_->reset();
      if(qssd_ahci_)qssd_ahci_->reset();
      if(installer_usb3_)installer_usb3_->reset();
 +    if(nic_)nic_->reset();
++    if(snd_)snd_->reset();
      if(tpm_crb_)tpm_crb_->reset();
      if(gpu_)gpu_->reset(ticks_);
      pc_.cpu.set_apic_task_priority(0);
-@@ -791,7 +804,7 @@ class PcMotherboardC06 {
+@@ -791,7 +807,7 @@ class PcMotherboardC06 {
             (p>=AcpiC06::pm_event_port&&p<AcpiC06::pm_timer_port+4);
    }
    bool pci_ecam_enabled() const noexcept {
 -    return gpu_ || installer_nvme_ || qssd_ahci_ || installer_usb3_;
-+    return gpu_ || installer_nvme_ || qssd_ahci_ || installer_usb3_ || nic_;
++    return gpu_ || installer_nvme_ || qssd_ahci_ || installer_usb3_ || nic_ || snd_;
    }
    static unsigned selected_pci_device(std::uint32_t selector) noexcept {
      if(!(selector & 0x80000000U) ||
-@@ -820,6 +833,8 @@ class PcMotherboardC06 {
+@@ -820,6 +836,10 @@ class PcMotherboardC06 {
        return installer_nvme_->config(static_cast<std::uint8_t>(offset), width);
      if (installer_usb3_ && dev == QssdUsb3Installer::pci_device)
        return installer_usb3_->config(static_cast<std::uint8_t>(offset), width);
 +    if (nic_ && dev == VirtioNet::pci_device)
 +      return nic_->config(static_cast<std::uint8_t>(offset), width);
++    if (snd_ && dev == VirtioSound::pci_device)
++      return snd_->config(static_cast<std::uint8_t>(offset), width);
      if (offset >= RW_PRIME_PCI_CLOCK_HZ && offset < RW_PRIME_PCI_CLOCK_CYCLES + 8 &&
          (dev == 0 || (dev == 2 && ide_present()) || (dev == GuestGpuC08::pci_device && gpu_))) {
        if (offset == RW_PRIME_PCI_CLOCK_CYCLES) {
-@@ -887,6 +902,7 @@ class PcMotherboardC06 {
+@@ -887,6 +907,8 @@ class PcMotherboardC06 {
        if (config || (qssd_ahci_ && dev == QssdAhci::pci_device) ||
            (installer_nvme_ && dev == QssdNvmeInstaller::pci_device) ||
            (installer_usb3_ && dev == QssdUsb3Installer::pci_device) ||
 +          (nic_ && dev == VirtioNet::pci_device) ||
++          (snd_ && dev == VirtioSound::pci_device) ||
            (gpu_ && dev == GuestGpuC08::pci_device)) reject(stats.read_only);
        else reject(stats.absent_function);
        return true;
-@@ -909,6 +925,12 @@ class PcMotherboardC06 {
+@@ -909,6 +931,18 @@ class PcMotherboardC06 {
        pc_.cpu.memory.invalidate_page_tables();
        return true;
      }
@@ -3300,10 +3527,16 @@ index 9af99b9..5301550 100644
 +      pc_.cpu.memory.invalidate_page_tables();
 +      return true;
 +    }
++    if (snd_ && dev == VirtioSound::pci_device) {
++      snd_->set_config(static_cast<std::uint8_t>(offset), width, value);
++      routed();
++      pc_.cpu.memory.invalidate_page_tables();
++      return true;
++    }
      if(gpu_ && dev==GuestGpuC08::pci_device) {
        routed();
        if(gpu_->config_write(offset,width,value))pc_.cpu.memory.invalidate_page_tables();
-@@ -1101,10 +1123,16 @@ class PcMotherboardC06 {
+@@ -1101,10 +1135,16 @@ class PcMotherboardC06 {
        const auto status=prior_in_(0x64,1).value_or(0);
        if(p==0x64) {
          if (status & 1U) return status;
@@ -3320,7 +3553,7 @@ index 9af99b9..5301550 100644
        if(aux_test_reply_){aux_test_reply_=false;return 0;}
        if(keyboard_->has_data())return keyboard_->read_data();
        return aux_ready() ? mouse_.read() : 0xffU;
-@@ -1158,8 +1186,14 @@ class PcMotherboardC06 {
+@@ -1158,8 +1198,14 @@ class PcMotherboardC06 {
          aux_command_=false;
          return mouse_.command(data);
        }
@@ -3335,15 +3568,16 @@ index 9af99b9..5301550 100644
          if(data==0xa9){aux_test_reply_=true;return true;}
          if(data==0xa8){
            const auto config=keyboard_->configuration() & ~0x20U;
-@@ -1253,6 +1287,7 @@ class PcMotherboardC06 {
+@@ -1253,6 +1299,8 @@ class PcMotherboardC06 {
          (installer_nvme_ && installer_nvme_->claims(start,length)) ||
          (qssd_ahci_ && qssd_ahci_->claims(start,length)) ||
          (installer_usb3_ && installer_usb3_->claims(start,length)) ||
 +        (nic_ && nic_->claims(start,length)) ||
++        (snd_ && snd_->claims(start,length)) ||
          (gpu_ && gpu_->claims(start,length)) ||
          (prior_mmio_claim_ && (!prior_mmio_range_claim_ || prior_mmio_range_claim_(start,length))));
    }
-@@ -2078,7 +2113,12 @@ class PcMotherboardC06 {
+@@ -2078,7 +2126,12 @@ class PcMotherboardC06 {
      // A held input can gain a destination after the guest enables or retargets its LAPIC.
      resample_rtc_level();
      if(sci_active_&&(io_redir_low_[AcpiC06::sci_irq]&0x8000U))deliver_sci();
@@ -3357,7 +3591,7 @@ index 9af99b9..5301550 100644
        signal_isa_irq(1);
        keyboard_->mark_irq();
      }
-@@ -2123,7 +2163,8 @@ class PcMotherboardC06 {
+@@ -2123,7 +2176,8 @@ class PcMotherboardC06 {
  
    unsigned device_batch_limit(unsigned steps) const {
      if(prior_tick_ || powered_off_ || pc_.cpu.x87_ferr_asserted()!=ferr_was_asserted_ ||
@@ -3367,24 +3601,27 @@ index 9af99b9..5301550 100644
      steps = deadline_batch_limit(steps);
      // A masked PM event still latches status. An already-latched event
      // cannot create a second SCI before the guest clears its status.
-@@ -2198,6 +2239,7 @@ class PcMotherboardC06 {
+@@ -2198,6 +2252,8 @@ class PcMotherboardC06 {
               (installer_nvme_ && installer_nvme_->owns(address)) ||
               (qssd_ahci_ && qssd_ahci_->owns(address)) ||
               (installer_usb3_ && installer_usb3_->owns(address)) ||
 +             (nic_ && nic_->owns(address)) ||
++             (snd_ && snd_->owns(address)) ||
               (gpu_ && gpu_->claims(address)) || pci_mmio_claim(address) ||
               (prior_mmio_claim_ && prior_mmio_claim_(address));
      };
-@@ -2220,6 +2262,8 @@ class PcMotherboardC06 {
+@@ -2220,6 +2276,10 @@ class PcMotherboardC06 {
          return std::optional<std::uint8_t>(qssd_ahci_->read_mmio(address, 1));
        if (installer_usb3_ && installer_usb3_->owns(address))
          return std::optional<std::uint8_t>(installer_usb3_->read_mmio(address, 1));
 +      if (nic_ && nic_->owns(address))
 +        return std::optional<std::uint8_t>(nic_->read_mmio(address, 1));
++      if (snd_ && snd_->owns(address))
++        return std::optional<std::uint8_t>(snd_->read_mmio(address, 1));
        if (gpu_ && gpu_->claims(address)) {
          apic.cpu->note_guest_gpu_access();
          return std::optional<std::uint8_t>(gpu_->read(address));
-@@ -2258,6 +2302,10 @@ class PcMotherboardC06 {
+@@ -2258,6 +2318,14 @@ class PcMotherboardC06 {
          installer_usb3_->write_mmio(address, 1, value);
          return true;
        }
@@ -3392,19 +3629,25 @@ index 9af99b9..5301550 100644
 +        nic_->write_mmio(address, 1, value);
 +        return true;
 +      }
++      if (snd_ && snd_->owns(address)) {
++        snd_->write_mmio(address, 1, value);
++        return true;
++      }
        if (gpu_ && gpu_->claims(address)) {
          const bool accepted = gpu_->write(address, value);
          if (accepted) apic.cpu->note_guest_gpu_access();
-@@ -2285,6 +2333,8 @@ class PcMotherboardC06 {
+@@ -2285,6 +2353,10 @@ class PcMotherboardC06 {
          return std::optional<std::uint32_t>(qssd_ahci_->read_mmio(address, 4));
        if (installer_usb3_ && installer_usb3_->owns(address))
          return std::optional<std::uint32_t>(installer_usb3_->read_mmio(address, 4));
 +      if (nic_ && nic_->owns(address))
 +        return std::optional<std::uint32_t>(std::uint32_t(nic_->read_mmio(address, 4)));
++      if (snd_ && snd_->owns(address))
++        return std::optional<std::uint32_t>(std::uint32_t(snd_->read_mmio(address, 4)));
        if (gpu_ && gpu_->claims(address)) {
          apic.cpu->note_guest_gpu_access();
          return std::optional<std::uint32_t>(gpu_->read32(address));
-@@ -2320,6 +2370,10 @@ class PcMotherboardC06 {
+@@ -2320,6 +2392,14 @@ class PcMotherboardC06 {
          installer_usb3_->write_mmio(address, 4, value);
          return true;
        }
@@ -3412,20 +3655,25 @@ index 9af99b9..5301550 100644
 +        nic_->write_mmio(address, 4, value);
 +        return true;
 +      }
++      if (snd_ && snd_->owns(address)) {
++        snd_->write_mmio(address, 4, value);
++        return true;
++      }
        if (gpu_ && gpu_->claims(address)) {
          if (gpu_->write32(address, value)) {
            apic.cpu->note_guest_gpu_access();
-@@ -2358,7 +2412,8 @@ class PcMotherboardC06 {
+@@ -2358,7 +2438,9 @@ class PcMotherboardC06 {
    bool gpu_can_decode_wide_mmio(std::uint64_t address) const noexcept {
      return gpu_ && !(installer_nvme_ && installer_nvme_->claims(address, 8)) &&
             !(qssd_ahci_ && qssd_ahci_->claims(address, 8)) &&
 -           !(installer_usb3_ && installer_usb3_->claims(address, 8));
 +           !(installer_usb3_ && installer_usb3_->claims(address, 8)) &&
-+           !(nic_ && nic_->claims(address, 8));
++           !(nic_ && nic_->claims(address, 8)) &&
++           !(snd_ && snd_->claims(address, 8));
    }
  
    bool needs_service(const LocalApic& apic) const noexcept {
-@@ -3579,11 +3634,29 @@ class PcMotherboardC06 {
+@@ -3579,11 +3661,29 @@ class PcMotherboardC06 {
    }
  
    // Explicit opt-in before the first guest step; existing port path otherwise unchanged.
@@ -3455,7 +3703,7 @@ index 9af99b9..5301550 100644
    KdSerial* kd_serial() noexcept {return kd_serial_.get();}
    const KdSerial* kd_serial() const noexcept {return kd_serial_.get();}
  
-@@ -4087,7 +4160,8 @@ class PcMotherboardC06 {
+@@ -4087,7 +4187,8 @@ class PcMotherboardC06 {
    void enable_execution_target() {
      if (pc_.register_projection_limit_hook || prior_tick_ || prior_batch_limit_ || prior_batch_advance_) return;
      pc_.register_projection_limit_hook = [this](unsigned requested) {
@@ -3465,19 +3713,19 @@ index 9af99b9..5301550 100644
            pc_.cpu.x87_ferr_asserted() != ferr_was_asserted_) return 0U;
        // The proven loop has neither I/O nor RAM operands. With IF clear
        // device time can be sampled after applying its atomic register state.
-@@ -4537,8 +4611,9 @@ class PcMotherboardC06 {
+@@ -4537,8 +4638,9 @@ class PcMotherboardC06 {
    }
    void enable_ps2_keyboard(){keyboard_.emplace();install_firmware_input();}
    void install_firmware_input() {
 -    AcpiC06::install(pc_.cpu,ide_present(),gpu_ || installer_nvme_ || qssd_ahci_ || installer_usb3_,
 -        bool(keyboard_),bool(tpm_crb_),tpm_crb_ && tpm_log_ ? tpm_log_() : AcpiC06::TpmLog{},reset_reason_,bool(kd_serial_));
-+    AcpiC06::install(pc_.cpu,ide_present(),gpu_ || installer_nvme_ || qssd_ahci_ || installer_usb3_ || nic_,
++    AcpiC06::install(pc_.cpu,ide_present(),gpu_ || installer_nvme_ || qssd_ahci_ || installer_usb3_ || nic_ || snd_,
 +        bool(keyboard_),bool(tpm_crb_),tpm_crb_ && tpm_log_ ? tpm_log_() : AcpiC06::TpmLog{},reset_reason_,bool(kd_serial_),
 +        kd_serial_ && kd_serial_->interrupts());
    }
    const TpmCrb* attached_tpm_crb() const noexcept { return tpm_crb_.get(); }
    void pointer(int dx,int dy,unsigned buttons){if(keyboard_)mouse_.input(dx,dy,buttons);}
-@@ -4600,6 +4675,28 @@ class PcMotherboardC06 {
+@@ -4600,6 +4702,48 @@ class PcMotherboardC06 {
    const QssdAhci* attached_qssd_ahci() const { return qssd_ahci_.get(); }
    const QssdNvme* attached_qssd_nvme() const {return qssd_nvme_ ? installer_nvme_.get() : nullptr;}
    const QssdUsb3Installer* attached_installer_usb3() const {return installer_usb3_.get();}
@@ -3501,8 +3749,28 @@ index 9af99b9..5301550 100644
 +    pc_.reserve_pci_mmio(true);
 +    install_firmware_input();
 +  }
-+  void service_network(){ if(nic_) nic_->service(); }
++  void service_network(){ if(nic_) nic_->service(); if(snd_) snd_->service(); }
 +  const VirtioNet* attached_nic() const {return nic_.get();}
++  // virtio-snd (PCI 00:08): one output stream into `ring`, which the host
++  // player empties at the speaker's pace. Serviced with the network.
++  void enable_sound(std::shared_ptr<AudioRing> ring){
++    if(snd_) return;
++    const auto read=[this](std::uint64_t address,std::uint8_t* dest,std::size_t bytes){
++      if(!installer_dma_ram(address,bytes)) return false;
++      pc_.cpu.memory.read_block(address,dest,bytes);
++      return true;
++    };
++    const auto write=[this](std::uint64_t address,const std::uint8_t* source,std::size_t bytes){
++      if(!installer_dma_ram(address,bytes)) return false;
++      pc_.cpu.memory.write_block(address,source,bytes);
++      return true;
++    };
++    snd_=std::make_unique<VirtioSound>(read,write,
++        [this](std::uint64_t address,std::uint16_t data){return signal_pci_msi(address,data);},std::move(ring));
++    pc_.reserve_pci_mmio(true);
++    install_firmware_input();
++  }
++  const VirtioSound* attached_sound() const {return snd_.get();}
    bool optical_attached()const{return bool(optical_);}
  };
  } // namespace reverse_windows
@@ -3645,6 +3913,18 @@ index c54a239..fd92be6 100644
    }
  };
  } // namespace reverse_windows
+diff --git a/src/qssd_uefi_entry.hpp b/src/qssd_uefi_entry.hpp
+index cb8eb29..95b241f 100644
+--- a/src/qssd_uefi_entry.hpp
++++ b/src/qssd_uefi_entry.hpp
+@@ -17,6 +17,7 @@ public:
+     const auto& evidence() const noexcept { return services_.evidence(); }
+     const auto& graphics() const noexcept { return services_.graphics(); }
+     bool has_console_input() const noexcept { return services_.has_console_input(); }
++    bool set_load_options(std::u16string_view options) { return services_.set_load_options(options); }
+     bool secure_boot_enabled() const noexcept { return services_.secure_boot_policy() != nullptr; }
+     void set_trace(PrimeUefiTrace trace) { services_.set_trace(std::move(trace)); }
+     std::uint64_t tpm_event_log_address() const noexcept { return services_.tpm_event_log_address(); }
 diff --git a/src/qssd_uefi_image.hpp b/src/qssd_uefi_image.hpp
 index bdc5800..71ba035 100644
 --- a/src/qssd_uefi_image.hpp
@@ -3697,7 +3977,7 @@ index 193a968..5dcaab8 100644
              return std::nullopt;
          const auto size = pages * page;
 diff --git a/src/qssd_uefi_services.hpp b/src/qssd_uefi_services.hpp
-index e069f1c..d47ac81 100644
+index e069f1c..95c17a6 100644
 --- a/src/qssd_uefi_services.hpp
 +++ b/src/qssd_uefi_services.hpp
 @@ -176,6 +176,7 @@ class QssdUefiServices final {
@@ -3717,7 +3997,17 @@ index e069f1c..d47ac81 100644
          ExitBootServices=26, Monotonic=27, Stall=28,
          SetWatchdogTimer=29, OpenProtocol=32, CloseProtocol=33, LocateHandleBuffer=36,
          LocateProtocol=37, CalculateCrc32=40, CopyMem=41, SetMem=42,
-@@ -351,6 +352,9 @@ class QssdUefiServices final {
+@@ -290,6 +291,9 @@ class QssdUefiServices final {
+     static constexpr std::uint64_t key_event_extended = console_input_extended + 48, rng_interface = 0x814c0;
+     static constexpr std::uint64_t rng_handle = 6, boot_mode_handle = 7, boot_mode_interface = 0x814d0;
+     static constexpr std::uint64_t hsti_handle = 8, hsti_interface = 0x814f0;
++    // load_options: the UCS-2 command line of the first image (free space
++    // between its EFI_LOADED_IMAGE record and the file system interface).
++    static constexpr std::uint64_t load_options=0x81060;
+     static constexpr std::uint64_t thunks=0x80800, loaded=0x81000, simple_file=0x81100,
+         device_path=0x81120, image_path=0x81200, block_media=0x81300, block_io=0x81380,
+         disk_io=0x81400, file_handles=0x82000,
+@@ -351,6 +355,9 @@ class QssdUefiServices final {
      std::uint32_t shift_state_ = shift_state_valid;
      std::uint8_t toggle_state_ = toggle_state_valid, toggle_pressed_ = 0;
      std::array<std::uint8_t,65536> buffer_{};
@@ -3727,7 +4017,31 @@ index e069f1c..d47ac81 100644
      unsigned tpl_=4, device_path_bytes_=0, target_path_bytes_=0, installer_disk_path_bytes_=0, target_esp_path_bytes_=0;
      std::uint64_t monotonic_ = 0;
  
-@@ -638,6 +642,7 @@ class QssdUefiServices final {
+@@ -476,6 +483,23 @@ class QssdUefiServices final {
+     static constexpr std::uint64_t runtime_thunk(unsigned slot) noexcept {
+         return QssdUefiMemory::runtime_code + 16 * slot;
+     }
++public:
++    // LoadOptions of the image the firmware starts (EFI_LOADED_IMAGE at
++    // offsets 48 and 56). A Linux EFI stub reads its command line from here.
++    // Set before the image runs; at most 79 characters.
++    bool set_load_options(std::u16string_view options) {
++        const auto bytes = (options.size() + 1) * 2;
++        if (bytes > simple_file - load_options) return false;
++        std::vector<std::uint8_t> text(bytes,0);
++        for (std::size_t i = 0; i < options.size(); ++i) put(text.data() + 2 * i,options[i],2);
++        pc_.cpu.memory.write_block(load_options,text.data(),text.size());
++        std::array<std::uint8_t,16> fields{};
++        put(fields.data(),options.empty() ? 0 : bytes,4);
++        put(fields.data() + 8,options.empty() ? 0 : load_options,8);
++        pc_.cpu.memory.write_block(loaded + 48,fields.data(),fields.size());
++        return true;
++    }
++private:
+     void build_handles(std::uint64_t image,std::uint64_t bytes) {
+         std::array<std::uint8_t,96> li{};
+         put(li.data(),0x1000,4); put(li.data() + 16,system_table,8);
+@@ -638,6 +662,7 @@ class QssdUefiServices final {
              if (args.a == 2) address = args.b;
              break;
          case LocateProtocol: address = args.a; break;
@@ -3735,7 +4049,7 @@ index e069f1c..d47ac81 100644
          case LoadImage:
              event.handle = args.b;
              event.size_requested = stack(args);
-@@ -728,6 +733,7 @@ class QssdUefiServices final {
+@@ -728,6 +753,7 @@ class QssdUefiServices final {
              return protocol(args.a,guid) ? success : missing;
          }
          case LocateProtocol: return locate_protocol(args);
@@ -3743,7 +4057,7 @@ index e069f1c..d47ac81 100644
          case LocateHandle: case LocateHandleBuffer: return locate_handles(operation,args);
          case LocateDevicePath: return locate_path(args);
          case LoadImage: return load_image(args,event);
-@@ -799,7 +805,7 @@ class QssdUefiServices final {
+@@ -799,7 +825,7 @@ class QssdUefiServices final {
              event->page_allocation.emplace(PrimeUefiTraceEvent::PageAllocation{
                  args.a,args.b,args.c,args.a ? input : std::nullopt,std::nullopt});
          }
@@ -3752,7 +4066,7 @@ index e069f1c..d47ac81 100644
          const auto result = memory_.allocate(args.a,args.b,args.c,*input,QssdUefiMemory::Owned::Pages);
          if (!result) return no_memory;
          ++stats_.allocations;
-@@ -808,7 +814,7 @@ class QssdUefiServices final {
+@@ -808,7 +834,7 @@ class QssdUefiServices final {
          return success;
      }
      std::uint64_t alloc_pool(std::uint64_t type,std::uint64_t size,std::uint64_t out) {
@@ -3761,7 +4075,7 @@ index e069f1c..d47ac81 100644
              return invalid;
          const auto bytes = QssdUefiMemory::up(std::max<std::uint64_t>(size,1));
          const auto result = memory_.allocate(0,type,bytes / QssdUefiMemory::page,0,QssdUefiMemory::Owned::Pool);
-@@ -889,7 +895,7 @@ class QssdUefiServices final {
+@@ -889,7 +915,7 @@ class QssdUefiServices final {
          pc_.cpu.memory.read_block(system_table,st.data(),st.size());
          put(st.data() + 24,mapped_pointer(vendor_address),8);
          put(st.data() + 88,mapped_pointer(runtime_services),8);
@@ -3770,7 +4084,7 @@ index e069f1c..d47ac81 100644
          header(st,system_signature);
          install(system_table,st);
          stats_.runtime_descriptors = static_cast<unsigned>(translations.size());
-@@ -1262,6 +1268,48 @@ class QssdUefiServices final {
+@@ -1262,6 +1288,48 @@ class QssdUefiServices final {
              if (is_image(child) && (!guid || protocol(child,*guid))) list[found++] = child;
          return found;
      }
@@ -3821,10 +4135,10 @@ index e069f1c..d47ac81 100644
          if (args.b || !can_store(args.c,8) || !load(args.a,guid.data(),guid.size())) return invalid;
 diff --git a/src/user_net.hpp b/src/user_net.hpp
 new file mode 100644
-index 0000000..1ede728
+index 0000000..acc5bec
 --- /dev/null
 +++ b/src/user_net.hpp
-@@ -0,0 +1,561 @@
+@@ -0,0 +1,727 @@
 +#pragma once
 +
 +// Red de usuario para el invitado (como la "slirp" de QEMU): una LAN virtual
@@ -3834,6 +4148,11 @@ index 0000000..1ede728
 +// socket normal del anfitrión (en Android, de la app). El enlace virtual no
 +// pierde tramas, así que el TCP de este lado no retransmite: respeta la
 +// ventana que anuncia el invitado y nunca le manda más de lo que cabe.
++//
++// IPv6 también: el anfitrión anuncia el prefijo fd00::/64 (dirección local
++// única, así los programas siguen prefiriendo IPv4 hacia internet), responde
++// NDP como fe80::2 / fd00::2, el DNS está además en fd00::3, y las conexiones
++// a direcciones IPv6 se vuelven sockets AF_INET6 del anfitrión.
 +//
 +// La placa llama from_guest() con cada trama Ethernet que el invitado
 +// transmite, poll() entre ventanas del motor, y take() para recoger las tramas
@@ -3867,6 +4186,8 @@ index 0000000..1ede728
 + public:
 +  using Frame = std::vector<std::uint8_t>;
 +  using Clock = std::chrono::steady_clock;
++  // Every address is 16 bytes: IPv4 ones as ::ffff:a.b.c.d.
++  using Addr = std::array<std::uint8_t, 16>;
 +
 +  static constexpr std::uint32_t kNetwork = 0x0a000200;  // 10.0.2.0
 +  static constexpr std::uint32_t kGateway = 0x0a000202;  // 10.0.2.2
@@ -3875,6 +4196,10 @@ index 0000000..1ede728
 +  static constexpr std::array<std::uint8_t, 6> kGatewayMac{0x52, 0x55, 0x0a, 0x00, 0x02, 0x02};
 +  static constexpr std::array<std::uint8_t, 6> kGuestMac{0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
 +  static constexpr std::size_t kMss = 1460, kMaxQueuedFrames = 4096;
++  static constexpr Addr kPrefix6{0xfd, 0x00};                                   // fd00::/64
++  static constexpr Addr kGateway6{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};  // fd00::2
++  static constexpr Addr kDns6{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3};      // fd00::3
++  static constexpr Addr kRouterLink{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};  // fe80::2
 +
 +  struct Options {
 +    // Upstream DNS servers (IPv4, host order). The first that answers wins.
@@ -3888,6 +4213,7 @@ index 0000000..1ede728
 +    std::uint64_t frames_in = 0, frames_out = 0, arp = 0, dhcp = 0, dns = 0, icmp = 0;
 +    std::uint64_t tcp_opened = 0, tcp_refused = 0, tcp_bytes_out = 0, tcp_bytes_in = 0;
 +    std::uint64_t udp_datagrams_out = 0, udp_datagrams_in = 0, dropped = 0;
++    std::uint64_t ipv6_in = 0, ndp = 0, router_adverts = 0;
 +    std::size_t tcp_live = 0, udp_live = 0;
 +  };
 +
@@ -3921,13 +4247,14 @@ index 0000000..1ede728
 +    const auto type = be16(data + 12);
 +    if (type == 0x0806) arp(data + 14, size - 14);
 +    else if (type == 0x0800) ipv4(data + 14, size - 14);
++    else if (type == 0x86dd) ipv6(data + 14, size - 14);
 +  }
 +
 +  // Moves data between host sockets and the guest; never blocks.
 +  void poll() {
 +    const auto now = Clock::now();
 +    std::vector<pollfd> fds;
-+    std::vector<std::pair<int, std::tuple<std::uint16_t, std::uint32_t, std::uint16_t>>> owners;
++    std::vector<std::pair<int, Key>> owners;
 +    for (auto& [key, c] : tcp_) {
 +      if (c.fd < 0) continue;
 +      short events = 0;
@@ -3978,7 +4305,8 @@ index 0000000..1ede728
 +        << ",\"tcp_refused\":" << e.tcp_refused << ",\"tcp_bytes_out\":" << e.tcp_bytes_out
 +        << ",\"tcp_bytes_in\":" << e.tcp_bytes_in << ",\"udp_out\":" << e.udp_datagrams_out
 +        << ",\"udp_in\":" << e.udp_datagrams_in << ",\"tcp_live\":" << e.tcp_live
-+        << ",\"udp_live\":" << e.udp_live << ",\"dropped\":" << e.dropped << '}';
++        << ",\"udp_live\":" << e.udp_live << ",\"dropped\":" << e.dropped << ",\"ipv6_in\":" << e.ipv6_in
++        << ",\"ndp\":" << e.ndp << ",\"router_adverts\":" << e.router_adverts << '}';
 +  }
 +
 + private:
@@ -3986,7 +4314,7 @@ index 0000000..1ede728
 +  struct TcpConn {
 +    int fd = -1;
 +    Tcp state = Tcp::Connecting;
-+    std::uint32_t guest_ip = kGuest, remote_ip = 0;  // remote_ip as the guest sees it
++    Addr guest_ip{}, remote_ip{};  // remote_ip as the guest sees it
 +    std::uint16_t guest_port = 0, remote_port = 0;
 +    std::uint32_t snd_una = 0, snd_nxt = 0;  // our sequence space
 +    std::uint32_t rcv_nxt = 0;               // next byte expected from the guest
@@ -3997,7 +4325,7 @@ index 0000000..1ede728
 +  };
 +  struct UdpFlow {
 +    int fd = -1;
-+    std::uint32_t remote_ip = 0;  // as the guest addressed it
++    Addr remote_ip{}, guest_ip{};  // remote as the guest addressed it
 +    std::uint16_t remote_port = 0;
 +    bool dns = false;
 +    Clock::time_point last;
@@ -4006,8 +4334,9 @@ index 0000000..1ede728
 +  Options options_;
 +  Evidence evidence_;
 +  std::deque<Frame> out_;
-+  std::map<std::tuple<std::uint16_t, std::uint32_t, std::uint16_t>, TcpConn> tcp_;
-+  std::map<std::tuple<std::uint16_t, std::uint32_t, std::uint16_t>, UdpFlow> udp_;
++  using Key = std::tuple<std::uint16_t, Addr, std::uint16_t>;  // guest port, remote, remote port
++  std::map<Key, TcpConn> tcp_;
++  std::map<Key, UdpFlow> udp_;
 +  std::mt19937_64 rng_;
 +  std::uint16_t ip_id_ = 1;
 +
@@ -4029,7 +4358,33 @@ index 0000000..1ede728
 +    return std::uint16_t(~acc);
 +  }
 +
++  static Addr v4(std::uint32_t ip) noexcept {
++    Addr a{};
++    a[10] = a[11] = 0xff;
++    a[12] = std::uint8_t(ip >> 24); a[13] = std::uint8_t(ip >> 16); a[14] = std::uint8_t(ip >> 8); a[15] = std::uint8_t(ip);
++    return a;
++  }
++  static bool is_v4(const Addr& a) noexcept {
++    for (int i = 0; i < 10; ++i) if (a[std::size_t(i)]) return false;
++    return a[10] == 0xff && a[11] == 0xff;
++  }
++  static std::uint32_t v4_of(const Addr& a) noexcept { return be32(a.data() + 12); }
++  static Addr addr6(const std::uint8_t* p) noexcept { Addr a; std::memcpy(a.data(), p, 16); return a; }
 +  static bool local(std::uint32_t ip) noexcept { return ip == kGateway || ip == kDns; }
++  static bool local(const Addr& a) noexcept {
++    return is_v4(a) ? local(v4_of(a)) : (a == kGateway6 || a == kDns6 || a == kRouterLink);
++  }
++  static bool dns_address(const Addr& a) noexcept { return is_v4(a) ? v4_of(a) == kDns : a == kDns6; }
++  static bool gateway_address(const Addr& a) noexcept {
++    return is_v4(a) ? v4_of(a) == kGateway : (a == kGateway6 || a == kRouterLink);
++  }
++  // The guest's own IPv6 address on fd00::/64, from its MAC (EUI-64).
++  static Addr guest6() noexcept {
++    Addr a = kPrefix6;
++    a[8] = std::uint8_t(kGuestMac[0] ^ 2); a[9] = kGuestMac[1]; a[10] = kGuestMac[2];
++    a[11] = 0xff; a[12] = 0xfe; a[13] = kGuestMac[3]; a[14] = kGuestMac[4]; a[15] = kGuestMac[5];
++    return a;
++  }
 +
 +  void queue(Frame&& frame) {
 +    if (out_.size() >= kMaxQueuedFrames) { ++evidence_.dropped; return; }
@@ -4042,6 +4397,21 @@ index 0000000..1ede728
 +    std::copy(kGatewayMac.begin(), kGatewayMac.end(), f.begin() + 6);
 +    put16(f.data() + 12, type);
 +    return f;
++  }
++
++  void send_ip(std::uint8_t protocol, const Addr& from, const Addr& to, const std::uint8_t* payload,
++               std::size_t length) {
++    if (is_v4(from)) { send_ip(protocol, v4_of(from), v4_of(to), payload, length); return; }
++    auto f = ethernet(0x86dd, 40 + length);
++    auto* ip = f.data() + 14;
++    ip[0] = 0x60;
++    put16(ip + 4, std::uint16_t(length));
++    ip[6] = protocol;
++    ip[7] = 255;  // neighbour discovery requires 255; harmless for the rest
++    std::memcpy(ip + 8, from.data(), 16);
++    std::memcpy(ip + 24, to.data(), 16);
++    std::memcpy(ip + 40, payload, length);
++    queue(std::move(f));
 +  }
 +
 +  // IPv4 packet from `from` to the guest with the given protocol and payload.
@@ -4062,6 +4432,11 @@ index 0000000..1ede728
 +
 +  static std::uint32_t pseudo(std::uint32_t src, std::uint32_t dst, std::uint8_t protocol, std::size_t length) {
 +    return (src >> 16) + (src & 0xffff) + (dst >> 16) + (dst & 0xffff) + protocol + std::uint32_t(length);
++  }
++  static std::uint32_t pseudo(const Addr& src, const Addr& dst, std::uint8_t protocol, std::size_t length) {
++    if (is_v4(src)) return pseudo(v4_of(src), v4_of(dst), protocol, length);
++    return sum(src.data(), 16, sum(dst.data(), 16)) + protocol + std::uint32_t(length >> 16) +
++           std::uint32_t(length & 0xffff);
 +  }
 +
 +  void arp(const std::uint8_t* p, std::size_t n) {
@@ -4090,9 +4465,73 @@ index 0000000..1ede728
 +    const auto length = total - header;
 +    switch (ip[9]) {
 +      case 1: icmp(src, dst, l4, length); break;
++      case 6: tcp(v4(src), v4(dst), l4, length); break;
++      case 17: udp(v4(src), v4(dst), l4, length); break;
++      default: ++evidence_.dropped; break;
++    }
++  }
++
++  void ipv6(const std::uint8_t* ip, std::size_t n) {
++    if (n < 40 || (ip[0] >> 4) != 6) return;
++    const std::size_t length = be16(ip + 4);
++    if (40 + length > n) return;
++    ++evidence_.ipv6_in;
++    const auto src = addr6(ip + 8), dst = addr6(ip + 24);
++    const auto* l4 = ip + 40;
++    switch (ip[6]) {  // extension headers are not followed
++      case 58: icmp6(src, dst, l4, length); break;
 +      case 6: tcp(src, dst, l4, length); break;
 +      case 17: udp(src, dst, l4, length); break;
 +      default: ++evidence_.dropped; break;
++    }
++  }
++
++  void send_icmp6(const Addr& from, const Addr& to, std::vector<std::uint8_t> m) {
++    put16(m.data() + 2, 0);
++    put16(m.data() + 2, fold(sum(m.data(), m.size(), pseudo(from, to, 58, m.size()))));
++    send_ip(58, from, to, m.data(), m.size());
++  }
++
++  // Router and neighbour discovery for fe80::2 / fd00::2 / fd00::3, and echo.
++  void icmp6(const Addr& src, const Addr& dst, const std::uint8_t* p, std::size_t n) {
++    if (n < 4) return;
++    const auto type = p[0];
++    if (type == 133) {  // router solicitation: advertise fd00::/64 and the DNS
++      ++evidence_.router_adverts;
++      std::vector<std::uint8_t> m(16, 0);
++      m[0] = 134; m[4] = 64;                 // hop limit
++      put16(m.data() + 6, 1800);             // router lifetime
++      const auto option = [&](std::initializer_list<std::uint8_t> bytes) { m.insert(m.end(), bytes); };
++      option({1, 1}); m.insert(m.end(), kGatewayMac.begin(), kGatewayMac.end());   // source link layer
++      option({5, 1, 0, 0, 0, 0, 0x05, 0xdc});                                       // MTU 1500
++      option({3, 4, 64, 0xc0, 0, 1, 0x51, 0x80, 0, 0, 0x38, 0x40, 0, 0, 0, 0});     // prefix, L+A
++      m.insert(m.end(), kPrefix6.begin(), kPrefix6.end());
++      option({25, 3, 0, 0, 0, 0, 0x0e, 0x10});                                      // RDNSS, 3600 s
++      m.insert(m.end(), kDns6.begin(), kDns6.end());
++      const Addr all{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
++      const bool unspecified = src == Addr{};
++      send_icmp6(kRouterLink, unspecified ? all : src, std::move(m));
++      return;
++    }
++    if (type == 135 && n >= 24) {  // neighbour solicitation for one of ours
++      const auto target = addr6(p + 8);
++      if (!local(target)) return;
++      ++evidence_.ndp;
++      std::vector<std::uint8_t> m(24, 0);
++      m[0] = 136;
++      put32(m.data() + 4, 0xe0000000);  // router, solicited, override
++      std::memcpy(m.data() + 8, target.data(), 16);
++      m.insert(m.end(), {2, 1});
++      m.insert(m.end(), kGatewayMac.begin(), kGatewayMac.end());
++      const Addr all{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
++      send_icmp6(target, src == Addr{} ? all : src, std::move(m));
++      return;
++    }
++    if (type == 128 && local(dst)) {  // echo request
++      ++evidence_.icmp;
++      std::vector<std::uint8_t> m(p, p + n);
++      m[0] = 129;
++      send_icmp6(dst, src, std::move(m));
 +    }
 +  }
 +
@@ -4110,9 +4549,47 @@ index 0000000..1ede728
 +  std::uint32_t host_address(std::uint32_t guest_view) const noexcept {
 +    return guest_view == kGateway ? options_.gateway_target : guest_view;
 +  }
++  static bool host_has_ipv6() noexcept {
++    static const bool ok = [] {
++      const int fd = ::socket(AF_INET6, SOCK_DGRAM, 0);
++      if (fd < 0) return false;
++      ::close(fd);
++      return true;
++    }();
++    return ok;
++  }
++  // A host socket address for what the guest addressed: the gateway is the
++  // host's loopback (127.0.0.1 or ::1).
++  socklen_t host_sockaddr(const Addr& a, std::uint16_t port, sockaddr_storage& out) const noexcept {
++    std::memset(&out, 0, sizeof out);
++    if (is_v4(a)) {
++      auto& in = reinterpret_cast<sockaddr_in&>(out);
++      in.sin_family = AF_INET;
++      in.sin_port = htons(port);
++      in.sin_addr.s_addr = htonl(host_address(v4_of(a)));
++      return sizeof in;
++    }
++    if (gateway_address(a) && !host_has_ipv6()) {  // the host is still reachable over IPv4
++      auto& in = reinterpret_cast<sockaddr_in&>(out);
++      in.sin_family = AF_INET;
++      in.sin_port = htons(port);
++      in.sin_addr.s_addr = htonl(options_.gateway_target);
++      return sizeof in;
++    }
++    auto& in6 = reinterpret_cast<sockaddr_in6&>(out);
++    in6.sin6_family = AF_INET6;
++    in6.sin6_port = htons(port);
++    if (gateway_address(a)) in6.sin6_addr = in6addr_loopback;
++    else std::memcpy(&in6.sin6_addr, a.data(), 16);
++    return sizeof in6;
++  }
 +
 +  // ---------------------------------------------------------------- UDP
 +  void send_udp(std::uint32_t from, std::uint16_t from_port, std::uint32_t to, std::uint16_t to_port,
++                const std::uint8_t* payload, std::size_t n) {
++    send_udp(v4(from), from_port, v4(to), to_port, payload, n);
++  }
++  void send_udp(const Addr& from, std::uint16_t from_port, const Addr& to, std::uint16_t to_port,
 +                const std::uint8_t* payload, std::size_t n) {
 +    std::vector<std::uint8_t> u(8 + n);
 +    put16(u.data(), from_port); put16(u.data() + 2, to_port); put16(u.data() + 4, std::uint16_t(8 + n));
@@ -4122,24 +4599,27 @@ index 0000000..1ede728
 +    send_ip(17, from, to, u.data(), u.size());
 +  }
 +
-+  void udp(std::uint32_t src, std::uint32_t dst, const std::uint8_t* p, std::size_t n) {
++  void udp(const Addr& src, const Addr& dst, const std::uint8_t* p, std::size_t n) {
 +    if (n < 8) return;
 +    const auto sport = be16(p), dport = be16(p + 2);
 +    const std::size_t length = std::min<std::size_t>(be16(p + 4), n);
 +    if (length < 8) return;
 +    const auto* data = p + 8;
 +    const auto size = length - 8;
-+    if (dport == 67) { dhcp(data, size); return; }
-+    const bool dns = dst == kDns && dport == 53;
-+    if (local(dst) && !dns && dst != kGateway) return;
++    if (dport == 67 && is_v4(dst)) { dhcp(data, size); return; }
++    const bool dns = dns_address(dst) && dport == 53;
++    if (local(dst) && !dns && !gateway_address(dst)) return;
 +    const auto key = std::make_tuple(sport, dst, dport);
 +    auto it = udp_.find(key);
 +    if (it == udp_.end()) {
-+      const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
++      // DNS always goes to the IPv4 resolvers, whatever family the guest used.
++      sockaddr_storage probe;
++      const int family = dns ? AF_INET : (host_sockaddr(dst, dport, probe), probe.ss_family);
++      const int fd = ::socket(family, SOCK_DGRAM, 0);
 +      if (fd < 0) { ++evidence_.dropped; return; }
 +      nonblocking(fd);
 +      UdpFlow flow;
-+      flow.fd = fd; flow.remote_ip = dst; flow.remote_port = dport; flow.dns = dns;
++      flow.fd = fd; flow.remote_ip = dst; flow.guest_ip = src; flow.remote_port = dport; flow.dns = dns;
 +      it = udp_.emplace(key, flow).first;
 +    }
 +    it->second.last = Clock::now();
@@ -4147,7 +4627,9 @@ index 0000000..1ede728
 +      ++evidence_.dns;
 +      for (const auto server : options_.dns) sendto_host(it->second.fd, server, options_.dns_port, data, size);
 +    } else {
-+      sendto_host(it->second.fd, host_address(dst), dport, data, size);
++      sockaddr_storage to;
++      const auto length = host_sockaddr(dst, dport, to);
++      (void)::sendto(it->second.fd, data, size, 0, reinterpret_cast<const sockaddr*>(&to), length);
 +    }
 +    ++evidence_.udp_datagrams_out;
 +  }
@@ -4160,15 +4642,14 @@ index 0000000..1ede728
 +    (void)::sendto(fd, data, n, 0, reinterpret_cast<const sockaddr*>(&to), sizeof to);
 +  }
 +
-+  void udp_ready(const std::tuple<std::uint16_t, std::uint32_t, std::uint16_t>& key, UdpFlow& flow,
-+                 Clock::time_point now) {
++  void udp_ready(const Key& key, UdpFlow& flow, Clock::time_point now) {
 +    std::array<std::uint8_t, 65536> buffer;
 +    for (;;) {
 +      const auto got = ::recv(flow.fd, buffer.data(), buffer.size(), 0);
 +      if (got <= 0) break;
 +      flow.last = now;
 +      ++evidence_.udp_datagrams_in;
-+      send_udp(flow.remote_ip, flow.remote_port, kGuest, std::get<0>(key), buffer.data(), std::size_t(got));
++      send_udp(flow.remote_ip, flow.remote_port, flow.guest_ip, std::get<0>(key), buffer.data(), std::size_t(got));
 +      if (flow.dns) break;  // the first answer is enough; later duplicates are dropped
 +    }
 +  }
@@ -4229,14 +4710,14 @@ index 0000000..1ede728
 +    t[13] = flags;
 +    const auto room = c.to_host.size() < 65535 ? 65535 - c.to_host.size() : 0;
 +    put16(t.data() + 14, std::uint16_t(room));
-+    if (mss_option) { t[20] = 2; t[21] = 4; put16(t.data() + 22, std::uint16_t(kMss)); }
++    if (mss_option) { t[20] = 2; t[21] = 4; put16(t.data() + 22, std::uint16_t(is_v4(c.remote_ip) ? kMss : kMss - 20)); }
 +    if (n) std::memcpy(t.data() + header, data, n);
 +    put16(t.data() + 16, fold(sum(t.data(), t.size(), pseudo(c.remote_ip, c.guest_ip, 6, t.size()))));
 +    send_ip(6, c.remote_ip, c.guest_ip, t.data(), t.size());
 +    c.snd_nxt += std::uint32_t(n) + ((flags & 0x03) ? 1 : 0);  // SYN and FIN take one number
 +  }
 +
-+  void reset_guest(std::uint32_t src, std::uint32_t dst, std::uint16_t sport, std::uint16_t dport,
++  void reset_guest(const Addr& src, const Addr& dst, std::uint16_t sport, std::uint16_t dport,
 +                   std::uint32_t ack) {
 +    TcpConn c;
 +    c.guest_ip = src; c.remote_ip = dst; c.guest_port = sport; c.remote_port = dport;
@@ -4244,7 +4725,7 @@ index 0000000..1ede728
 +    send_tcp(c, 0x14, nullptr, 0);  // RST+ACK
 +  }
 +
-+  void tcp(std::uint32_t src, std::uint32_t dst, const std::uint8_t* p, std::size_t n) {
++  void tcp(const Addr& src, const Addr& dst, const std::uint8_t* p, std::size_t n) {
 +    if (n < 20) return;
 +    const auto sport = be16(p), dport = be16(p + 2);
 +    const auto seq = be32(p + 4), ack = be32(p + 8);
@@ -4265,7 +4746,7 @@ index 0000000..1ede728
 +        if (!(flags & 0x04)) reset_guest(src, dst, sport, dport, seq + std::uint32_t(size) + ((flags & 1) ? 1 : 0));
 +        return;
 +      }
-+      if (dst == kDns) { reset_guest(src, dst, sport, dport, seq + 1); return; }
++      if (dns_address(dst)) { reset_guest(src, dst, sport, dport, seq + 1); return; }
 +      TcpConn c;
 +      c.guest_ip = src; c.remote_ip = dst; c.guest_port = sport; c.remote_port = dport;
 +      c.rcv_nxt = seq + 1;
@@ -4280,14 +4761,13 @@ index 0000000..1ede728
 +        if (kind == 2 && len == 4) c.mss = std::min<std::size_t>(be16(p + i + 2), kMss);
 +        i += len;
 +      }
-+      c.fd = ::socket(AF_INET, SOCK_STREAM, 0);
++      sockaddr_storage to;
++      const auto to_length = host_sockaddr(dst, dport, to);
++      c.fd = ::socket(to.ss_family, SOCK_STREAM, 0);
 +      if (c.fd < 0) { reset_guest(src, dst, sport, dport, seq + 1); return; }
 +      nonblocking(c.fd);
-+      sockaddr_in to{};
-+      to.sin_family = AF_INET;
-+      to.sin_port = htons(dport);
-+      to.sin_addr.s_addr = htonl(host_address(dst));
-+      const int r = ::connect(c.fd, reinterpret_cast<const sockaddr*>(&to), sizeof to);
++      if (!is_v4(dst)) c.mss = std::min<std::size_t>(c.mss, kMss - 20);  // IPv6 header is 20 bytes larger
++      const int r = ::connect(c.fd, reinterpret_cast<const sockaddr*>(&to), to_length);
 +      if (r < 0 && errno != EINPROGRESS) {
 +        ::close(c.fd);
 +        ++evidence_.tcp_refused;
@@ -4813,6 +5293,633 @@ index 0000000..c12f706
 +};
 +
 +}  // namespace reverse_windows
+diff --git a/src/virtio_sound.hpp b/src/virtio_sound.hpp
+new file mode 100644
+index 0000000..995bc22
+--- /dev/null
++++ b/src/virtio_sound.hpp
+@@ -0,0 +1,621 @@
++#pragma once
++
++// virtio-snd 1.x sobre PCI (dispositivo moderno 1AF4:1059) para la placa C06.
++// Igual que virtio-net: un BAR de 16 KiB con configuración común, campanas,
++// ISR, configuración del dispositivo y tabla MSI-X, sin INTx. Cuatro colas:
++// 0 control, 1 eventos, 2 reproducción (tx) y 3 captura (rx).
++//
++// Ofrece un solo flujo de salida: U8 o S16, de 8 000 a 48 000 Hz, mono o
++// estéreo. Cada mensaje de la cola tx es un periodo del búfer del invitado; el
++// dispositivo lo copia a un anillo (AudioRing) y lo devuelve, y así el
++// invitado cree que ya sonó. El anillo es pequeño (unos 80 ms), y lo vacía
++// quien reproduce de verdad (AudioTrack en Android, a ritmo real), así que el
++// ritmo del invitado lo marca el reloj de audio del teléfono.
++
++#include "pci_memory_bar.hpp"
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <deque>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <ostream>
++#include <stdexcept>
++#include <type_traits>
++#include <vector>
++
++namespace reverse_windows {
++
++// PCM bytes on their way from the guest to the host's speaker. The device
++// fills it from the engine thread; the player empties it from its own.
++class AudioRing final {
++ public:
++  struct Format {
++    unsigned rate = 48000, channels = 2, bits = 16;
++    std::uint32_t generation = 0;  // changes whenever the format does
++  };
++
++  Format format() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return format_;
++  }
++
++  // Copies up to `max` bytes out; never blocks.
++  std::size_t take(std::uint8_t* out, std::size_t max) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    const auto n = std::min(max, size_);
++    for (std::size_t i = 0; i < n; ++i) out[i] = data_[(head_ + i) % data_.size()];
++    head_ = data_.empty() ? 0 : (head_ + n) % data_.size();
++    size_ -= n;
++    taken_ += n;
++    return n;
++  }
++
++  std::uint64_t taken() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return taken_;
++  }
++
++  // Device side.
++  void configure(unsigned rate, unsigned channels, unsigned bits, std::size_t capacity) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (format_.rate != rate || format_.channels != channels || format_.bits != bits ||
++        data_.size() != capacity) {
++      format_.rate = rate; format_.channels = channels; format_.bits = bits;
++      ++format_.generation;
++      data_.assign(capacity, 0);
++      head_ = size_ = 0;
++    }
++  }
++  std::size_t room() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return data_.size() - size_;
++  }
++  std::size_t queued() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return size_;
++  }
++  void put(const std::uint8_t* in, std::size_t n) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    n = std::min(n, data_.size() - size_);
++    for (std::size_t i = 0; i < n; ++i) data_[(head_ + size_ + i) % data_.size()] = in[i];
++    size_ += n;
++    put_ += n;
++  }
++  std::uint64_t put_total() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return put_;
++  }
++
++ private:
++  mutable std::mutex mutex_;
++  Format format_;
++  std::vector<std::uint8_t> data_;
++  std::size_t head_ = 0, size_ = 0;
++  std::uint64_t taken_ = 0, put_ = 0;
++};
++
++class VirtioSound final {
++ public:
++  using ReadRam = std::function<bool(std::uint64_t, std::uint8_t*, std::size_t)>;
++  using WriteRam = std::function<bool(std::uint64_t, const std::uint8_t*, std::size_t)>;
++  using Interrupt = std::function<bool(std::uint64_t, std::uint16_t)>;
++  static constexpr unsigned pci_device = 8, bar_bytes = 0x4000, queues = 4, queue_size = 256;
++  static constexpr std::uint32_t initial_bar = 0xe1400000;
++  static constexpr unsigned common = 0x0000, notify = 0x1000, isr = 0x2000, device = 0x2100;
++  static constexpr unsigned msix_table = 0x3000, msix_pba = 0x3800, vectors = 5, notify_multiplier = 4;
++  static constexpr std::uint16_t no_vector = 0xffff;
++
++  struct Evidence {
++    std::uint64_t control = 0, periods = 0, bytes = 0, interrupts = 0, notifies = 0, bad_descriptors = 0;
++    std::uint64_t starts = 0, stops = 0, refused = 0;
++    std::uint8_t status = 0;
++  };
++
++  VirtioSound(ReadRam read, WriteRam write, Interrupt irq, std::shared_ptr<AudioRing> ring)
++      : read_(std::move(read)), write_(std::move(write)), irq_(std::move(irq)), ring_(std::move(ring)) {
++    if (!read_ || !write_ || !irq_ || !ring_) throw std::invalid_argument("virtio-snd necesita DMA, MSI y salida.");
++    reset_device();
++  }
++
++  const Evidence& evidence() const noexcept { return evidence_; }
++  AudioRing& ring() noexcept { return *ring_; }
++
++  bool owns(std::uint64_t address) const noexcept { return claims(address, 1); }
++  bool claims(std::uint64_t start, std::size_t length) const noexcept {
++    return (pci_command_ & 2) && bar_.claims(start, length);
++  }
++
++  // ------------------------------------------------------------ PCI config
++  std::uint32_t config(std::uint8_t offset, unsigned width) const noexcept {
++    std::uint32_t word = 0;
++    switch (offset & ~3U) {
++      case 0x00: word = 0x10591af4; break;
++      case 0x04: word = 0x00100000 | pci_command_; break;
++      case 0x08: word = 0x04010001; break;  // multimedia audio, revision 1
++      case 0x10: word = bar_.config(); break;
++      case 0x2c: word = 0x00191af4; break;
++      case 0x34: word = 0x40; break;
++      case 0x40: word = 0x11 | (0x50 << 8) | ((vectors - 1U) << 16) | (msix_mask_ ? 1U << 30 : 0) |
++                        (msix_enabled_ ? 1U << 31 : 0); break;
++      case 0x44: word = msix_table; break;
++      case 0x48: word = msix_pba; break;
++      case 0x50: word = cap(0x60, 16, 1); break;
++      case 0x54: word = 0; break;
++      case 0x58: word = common; break;
++      case 0x5c: word = 0x38; break;
++      case 0x60: word = cap(0x74, 20, 2); break;
++      case 0x64: word = 0; break;
++      case 0x68: word = notify; break;
++      case 0x6c: word = queues * notify_multiplier; break;
++      case 0x70: word = notify_multiplier; break;
++      case 0x74: word = cap(0x84, 16, 3); break;
++      case 0x78: word = 0; break;
++      case 0x7c: word = isr; break;
++      case 0x80: word = 4; break;
++      case 0x84: word = cap(0x00, 16, 4); break;
++      case 0x88: word = 0; break;
++      case 0x8c: word = device; break;
++      case 0x90: word = 16; break;
++    }
++    return extract(word, offset, width);
++  }
++
++  void set_config(std::uint8_t offset, unsigned width, std::uint32_t value) noexcept {
++    if (width != 1 && width != 2 && width != 4) return;
++    switch (offset & ~3U) {
++      case 0x04: pci_command_ = merge(pci_command_, offset, width, value) & 0x0406; break;
++      case 0x10: if (!(pci_command_ & 2)) bar_.write(offset, width, value); break;
++      case 0x40: {
++        const auto word = merge(config(0x40, 4), offset, width, value);
++        msix_enabled_ = (word >> 31) & 1U;
++        msix_mask_ = (word >> 30) & 1U;
++        break;
++      }
++    }
++  }
++
++  void reset() noexcept {
++    bar_ = PciMemoryBar<bar_bytes>(initial_bar);
++    pci_command_ = 0;
++    msix_enabled_ = msix_mask_ = false;
++    for (auto& entry : msix_) entry = {0, 0, 0, 1};
++    pending_ = 0;
++    reset_device();
++  }
++
++  // ------------------------------------------------------------ MMIO
++  std::uint64_t read_mmio(std::uint64_t address, unsigned width) const noexcept {
++    const auto offset = address - bar_.address();
++    std::uint64_t value = 0;
++    for (unsigned i = 0; i < width && i < 8; ++i) value |= std::uint64_t(read_byte(offset + i)) << (8 * i);
++    if (offset >= isr && offset < isr + 4) isr_ = 0;
++    return value;
++  }
++
++  void write_mmio(std::uint64_t address, unsigned width, std::uint64_t value) {
++    const auto offset = address - bar_.address();
++    if (offset >= notify && offset < notify + queues * notify_multiplier) {
++      ++evidence_.notifies;
++      const auto queue = unsigned((offset - notify) / notify_multiplier);
++      if (queue == 0) control();
++      else if (queue == 2) transmit();
++      else if (queue == 3) capture();
++      deliver();
++      return;
++    }
++    for (unsigned i = 0; i < width && i < 8; ++i) write_byte(offset + i, std::uint8_t(value >> (8 * i)));
++  }
++
++  // Between engine windows: periods into the ring as it empties, interrupts.
++  void service() {
++    pump();
++    deliver();
++  }
++
++  void write_json(std::ostream& out) const {
++    const auto f = ring_->format();
++    out << "{\"device\":\"virtio-snd 1af4:1059\",\"status\":" << unsigned(status_)
++        << ",\"msix\":" << (msix_enabled_ ? "true" : "false") << ",\"state\":\"" << state_name() << '"'
++        << ",\"rate\":" << f.rate << ",\"channels\":" << f.channels << ",\"bits\":" << f.bits
++        << ",\"control\":" << evidence_.control << ",\"periods\":" << evidence_.periods
++        << ",\"bytes\":" << evidence_.bytes << ",\"played\":" << ring_->taken()
++        << ",\"starts\":" << evidence_.starts << ",\"stops\":" << evidence_.stops
++        << ",\"refused\":" << evidence_.refused << ",\"interrupts\":" << evidence_.interrupts
++        << ",\"notifies\":" << evidence_.notifies << ",\"bad_descriptors\":" << evidence_.bad_descriptors << '}';
++  }
++
++ private:
++  struct Queue {
++    std::uint16_t size = queue_size, vector = no_vector, enable = 0;
++    std::uint16_t ring() const noexcept {
++      return size && size <= queue_size && !(size & (size - 1)) ? size : queue_size;
++    }
++    std::uint64_t desc = 0, driver = 0, device = 0;
++    std::uint16_t last_avail = 0, used_idx = 0;
++  };
++  struct Segment { std::uint64_t addr; std::uint32_t len; };
++  struct Chain {
++    std::uint16_t head = 0;
++    std::vector<Segment> in, out;  // device-readable, device-writable
++    std::size_t in_bytes = 0, out_bytes = 0;
++    bool ok = true;
++  };
++  enum class State { Idle, Set, Prepared, Running, Stopped };
++
++  ReadRam read_;
++  WriteRam write_;
++  Interrupt irq_;
++  std::shared_ptr<AudioRing> ring_;
++  Evidence evidence_;
++  PciMemoryBar<bar_bytes> bar_{initial_bar};
++  std::uint32_t pci_command_ = 0;
++  bool msix_enabled_ = false, msix_mask_ = false;
++  std::array<std::array<std::uint32_t, 4>, vectors> msix_{};
++  std::uint32_t pending_ = 0;
++  std::uint32_t device_feature_select_ = 0, driver_feature_select_ = 0;
++  std::uint64_t driver_features_ = 0;
++  std::uint16_t msix_config_ = no_vector, queue_select_ = 0;
++  std::uint8_t status_ = 0, generation_ = 0;
++  mutable std::uint8_t isr_ = 0;
++  std::array<Queue, queues> queue_{};
++  // The one output stream.
++  State state_ = State::Idle;
++  unsigned rate_ = 48000, channels_ = 2, bits_ = 16;
++  std::uint32_t period_bytes_ = 0;
++  std::deque<Chain> periods_;
++  std::vector<std::uint8_t> scratch_;
++
++  static constexpr std::uint64_t kFeatures = 1ULL << 32;  // VIRTIO_F_VERSION_1
++  static constexpr std::uint32_t kOk = 0x8000, kBadMsg = 0x8001, kNotSupp = 0x8002, kIoErr = 0x8003;
++  // virtio-snd rate indexes 1..7 → Hz.
++  static constexpr std::array<unsigned, 8> kRates{5512, 8000, 11025, 16000, 22050, 32000, 44100, 48000};
++  static constexpr std::uint64_t kRateBits = 0xfe;                       // 8000 … 48000
++  static constexpr std::uint64_t kFormatBits = (1ULL << 4) | (1ULL << 5);  // U8, S16
++
++  const char* state_name() const noexcept {
++    switch (state_) {
++      case State::Idle: return "idle";
++      case State::Set: return "set";
++      case State::Prepared: return "prepared";
++      case State::Running: return "running";
++      case State::Stopped: return "stopped";
++    }
++    return "?";
++  }
++
++  static std::uint32_t cap(unsigned next, unsigned length, unsigned type) noexcept {
++    return 0x09U | (next << 8) | (length << 16) | (type << 24);
++  }
++  static std::uint32_t extract(std::uint32_t word, unsigned offset, unsigned width) noexcept {
++    const auto shift = (offset & 3U) * 8;
++    return width >= 4 ? word : (word >> shift) & ((1U << (8 * width)) - 1U);
++  }
++  static std::uint32_t merge(std::uint32_t old, unsigned offset, unsigned width, std::uint32_t value) noexcept {
++    if (width >= 4) return value;
++    const auto shift = (offset & 3U) * 8;
++    const auto mask = ((1U << (8 * width)) - 1U) << shift;
++    return (old & ~mask) | ((value << shift) & mask);
++  }
++  static std::uint32_t le32(const std::uint8_t* p) noexcept {
++    return std::uint32_t(p[0]) | std::uint32_t(p[1]) << 8 | std::uint32_t(p[2]) << 16 | std::uint32_t(p[3]) << 24;
++  }
++  static void put32(std::uint8_t* p, std::uint32_t v) noexcept {
++    for (int i = 0; i < 4; ++i) p[i] = std::uint8_t(v >> (8 * i));
++  }
++
++  void reset_device() noexcept {
++    device_feature_select_ = driver_feature_select_ = 0;
++    driver_features_ = 0;
++    msix_config_ = no_vector;
++    queue_select_ = 0;
++    status_ = 0;
++    isr_ = 0;
++    for (auto& q : queue_) q = Queue{};
++    periods_.clear();
++    state_ = State::Idle;
++  }
++
++  bool ready() const noexcept { return (status_ & 4) && !(status_ & 0x40); }
++
++  std::uint8_t read_byte(std::uint64_t offset) const noexcept {
++    if (offset < 0x38) {
++      const auto& q = queue_[queue_select_ < queues ? queue_select_ : 0];
++      const bool valid = queue_select_ < queues;
++      std::array<std::uint8_t, 0x38> c{};
++      const auto put = [&](unsigned at, std::uint64_t v, unsigned n) {
++        for (unsigned i = 0; i < n; ++i) c[at + i] = std::uint8_t(v >> (8 * i));
++      };
++      put(0x00, device_feature_select_, 4);
++      put(0x04, device_feature_select_ < 2 ? std::uint32_t(kFeatures >> (32 * device_feature_select_)) : 0, 4);
++      put(0x08, driver_feature_select_, 4);
++      put(0x0c, driver_feature_select_ < 2 ? std::uint32_t(driver_features_ >> (32 * driver_feature_select_)) : 0, 4);
++      put(0x10, msix_config_ < vectors ? msix_config_ : no_vector, 2);
++      put(0x12, queues, 2);
++      put(0x14, status_, 1);
++      put(0x15, generation_, 1);
++      put(0x16, queue_select_, 2);
++      put(0x18, valid ? q.size : 0, 2);
++      put(0x1a, valid && q.vector < vectors ? q.vector : no_vector, 2);
++      put(0x1c, valid ? q.enable : 0, 2);
++      put(0x1e, valid ? queue_select_ : 0, 2);
++      put(0x20, valid ? q.desc : 0, 8);
++      put(0x28, valid ? q.driver : 0, 8);
++      put(0x30, valid ? q.device : 0, 8);
++      return c[offset];
++    }
++    if (offset >= isr && offset < isr + 4) return offset == isr ? isr_ : 0;
++    if (offset >= device && offset < device + 16) {
++      const auto at = offset - device;
++      return at == 4 ? 1 : 0;  // jacks 0, streams 1, chmaps 0, controls 0
++    }
++    if (offset >= msix_table && offset < msix_table + vectors * 16) {
++      const auto at = offset - msix_table;
++      return std::uint8_t(msix_[at / 16][(at % 16) / 4] >> (8 * (at % 4)));
++    }
++    if (offset >= msix_pba && offset < msix_pba + 8) return std::uint8_t(pending_ >> (8 * (offset - msix_pba)));
++    return 0;
++  }
++
++  void write_byte(std::uint64_t offset, std::uint8_t b) {
++    const auto set = [&](auto& field, unsigned base) {
++      using T = std::remove_reference_t<decltype(field)>;
++      const auto shift = unsigned(offset - base) * 8;
++      field = T((field & ~(T(0xff) << shift)) | (T(b) << shift));
++    };
++    auto* q = queue_select_ < queues ? &queue_[queue_select_] : nullptr;
++    if (offset < 0x04) { set(device_feature_select_, 0x00); return; }
++    if (offset >= 0x08 && offset < 0x0c) { set(driver_feature_select_, 0x08); return; }
++    if (offset >= 0x0c && offset < 0x10) {
++      if (driver_feature_select_ < 2) {
++        auto word = std::uint32_t(driver_features_ >> (32 * driver_feature_select_));
++        set(word, 0x0c);
++        const auto shift = 32 * driver_feature_select_;
++        driver_features_ = (driver_features_ & ~(0xffffffffULL << shift)) | (std::uint64_t(word) << shift);
++        driver_features_ &= kFeatures;
++      }
++      return;
++    }
++    if (offset >= 0x10 && offset < 0x12) { set(msix_config_, 0x10); return; }
++    if (offset == 0x14) {
++      if (!b) { reset_device(); return; }
++      status_ = b;
++      if ((b & 8) && !(driver_features_ & (1ULL << 32))) status_ &= std::uint8_t(~8U);
++      return;
++    }
++    if (offset >= 0x16 && offset < 0x18) { set(queue_select_, 0x16); return; }
++    if (!q) return;
++    if (offset >= 0x18 && offset < 0x1a) { set(q->size, 0x18); return; }
++    if (offset >= 0x1a && offset < 0x1c) { set(q->vector, 0x1a); return; }
++    if (offset >= 0x1c && offset < 0x1e) { set(q->enable, 0x1c); return; }
++    if (offset >= 0x20 && offset < 0x28) { set(q->desc, 0x20); return; }
++    if (offset >= 0x28 && offset < 0x30) { set(q->driver, 0x28); return; }
++    if (offset >= 0x30 && offset < 0x38) { set(q->device, 0x30); return; }
++    if (offset >= msix_table && offset < msix_table + vectors * 16) {
++      const auto at = offset - msix_table;
++      auto& word = msix_[at / 16][(at % 16) / 4];
++      const auto shift = unsigned(at % 4) * 8;
++      word = (word & ~(0xffU << shift)) | (std::uint32_t(b) << shift);
++    }
++  }
++
++  std::uint16_t ram16(std::uint64_t address) const {
++    std::uint8_t b[2] = {};
++    read_(address, b, 2);
++    return std::uint16_t(b[0] | b[1] << 8);
++  }
++  void put_ram16(std::uint64_t address, std::uint16_t v) {
++    const std::uint8_t b[2] = {std::uint8_t(v), std::uint8_t(v >> 8)};
++    write_(address, b, 2);
++  }
++
++  // Takes the next chain the driver offered on queue `index`.
++  bool next_chain(unsigned index, Chain& chain) {
++    auto& q = queue_[index];
++    if (!ready() || !q.enable) return false;
++    if (q.last_avail == ram16(q.driver + 2)) return false;
++    chain = Chain{};
++    chain.head = ram16(q.driver + 4 + 2ULL * (q.last_avail % q.ring()));
++    ++q.last_avail;
++    auto at = chain.head;
++    for (unsigned hops = 0; hops < q.ring(); ++hops) {
++      std::uint8_t raw[16];
++      if (at >= q.ring() || !read_(q.desc + 16ULL * at, raw, 16)) { chain.ok = false; break; }
++      Segment s{};
++      std::memcpy(&s.addr, raw, 8);
++      std::memcpy(&s.len, raw + 8, 4);
++      std::uint16_t flags = 0, next = 0;
++      std::memcpy(&flags, raw + 12, 2);
++      std::memcpy(&next, raw + 14, 2);
++      if (s.len > (1U << 20)) { chain.ok = false; break; }
++      if (flags & 2) { chain.out.push_back(s); chain.out_bytes += s.len; }
++      else { chain.in.push_back(s); chain.in_bytes += s.len; }
++      if (!(flags & 1)) break;
++      at = next;
++    }
++    if (!chain.ok) ++evidence_.bad_descriptors;
++    return true;
++  }
++
++  // Readable bytes [from, from+n) of the chain.
++  bool gather(const Chain& chain, std::size_t from, std::uint8_t* out, std::size_t n) const {
++    std::size_t at = 0;
++    for (const auto& s : chain.in) {
++      if (!n) break;
++      if (from < at + s.len) {
++        const auto skip = from - at;
++        const auto take = std::min<std::size_t>(s.len - skip, n);
++        if (!read_(s.addr + skip, out, take)) return false;
++        out += take; from += take; n -= take;
++      }
++      at += s.len;
++    }
++    return n == 0;
++  }
++
++  std::uint32_t scatter(const Chain& chain, const std::uint8_t* in, std::size_t n) {
++    std::size_t written = 0;
++    for (const auto& s : chain.out) {
++      if (written >= n) break;
++      const auto take = std::min<std::size_t>(s.len, n - written);
++      write_(s.addr, in + written, take);
++      written += take;
++    }
++    return std::uint32_t(written);
++  }
++
++  void used(unsigned index, std::uint16_t head, std::uint32_t length) {
++    auto& q = queue_[index];
++    std::uint8_t element[8];
++    const std::uint32_t id = head;
++    std::memcpy(element, &id, 4);
++    std::memcpy(element + 4, &length, 4);
++    write_(q.device + 4 + 8ULL * (q.used_idx % q.ring()), element, 8);
++    ++q.used_idx;
++    put_ram16(q.device + 2, q.used_idx);
++    if (!(ram16(q.driver) & 1)) raise(index);
++  }
++
++  void raise(unsigned queue) {
++    isr_ |= 1;
++    const auto vector = queue_[queue].vector;
++    if (vector < vectors) pending_ |= 1U << vector;
++  }
++
++  void deliver() {
++    if (!msix_enabled_ || msix_mask_) return;
++    for (unsigned i = 0; i < vectors; ++i) {
++      const auto bit = 1U << i;
++      if (!(pending_ & bit) || (msix_[i][3] & 1U)) continue;
++      const auto address = msix_[i][0] | (std::uint64_t(msix_[i][1]) << 32);
++      if (irq_(address, std::uint16_t(msix_[i][2]))) { pending_ &= ~bit; ++evidence_.interrupts; }
++    }
++  }
++
++  // ------------------------------------------------------------ control queue
++  void control() {
++    Chain chain;
++    while (next_chain(0, chain)) {
++      ++evidence_.control;
++      std::vector<std::uint8_t> reply(4, 0);
++      put32(reply.data(), chain.ok ? answer(chain, reply) : kBadMsg);
++      used(0, chain.head, scatter(chain, reply.data(), reply.size()));
++    }
++  }
++
++  std::uint32_t answer(const Chain& chain, std::vector<std::uint8_t>& reply) {
++    std::array<std::uint8_t, 24> request{};
++    const auto size = std::min<std::size_t>(chain.in_bytes, request.size());
++    if (size < 4 || !gather(chain, 0, request.data(), size)) return kBadMsg;
++    const auto code = le32(request.data());
++    if (code == 0x0100) {  // PCM_INFO
++      if (size < 16) return kBadMsg;
++      const auto start = le32(request.data() + 4), count = le32(request.data() + 8),
++                 item = le32(request.data() + 12);
++      if (start + std::uint64_t(count) > 1 || item < 32 || item > 256) return kBadMsg;
++      for (std::uint32_t i = 0; i < count; ++i) {
++        std::vector<std::uint8_t> info(item, 0);
++        // hda_fn_nid 0, features 0
++        for (int b = 0; b < 8; ++b) info[8 + b] = std::uint8_t(kFormatBits >> (8 * b));
++        for (int b = 0; b < 8; ++b) info[16 + b] = std::uint8_t(kRateBits >> (8 * b));
++        info[24] = 0;  // output
++        info[25] = 1; info[26] = 2;
++        reply.insert(reply.end(), info.begin(), info.end());
++      }
++      return kOk;
++    }
++    if (code >= 0x0101 && code <= 0x0105) {
++      if (size < 8 || le32(request.data() + 4) != 0) return kBadMsg;
++      switch (code) {
++        case 0x0101: return set_params(request.data(), size);
++        case 0x0102:  // PREPARE
++          if (!period_bytes_) return kBadMsg;
++          state_ = State::Prepared;
++          return kOk;
++        case 0x0104:  // START
++          state_ = State::Running;
++          ++evidence_.starts;
++          pump();
++          return kOk;
++        case 0x0105:  // STOP: pending periods wait, as on a pause
++          state_ = State::Stopped;
++          ++evidence_.stops;
++          return kOk;
++        case 0x0103:  // RELEASE: every pending period goes back
++          state_ = State::Set;
++          while (!periods_.empty()) {
++            finish(periods_.front(), kOk);
++            periods_.pop_front();
++          }
++          return kOk;
++      }
++    }
++    return kNotSupp;  // jacks, channel maps and controls: there are none
++  }
++
++  std::uint32_t set_params(const std::uint8_t* r, std::size_t size) {
++    if (size < 24) return kBadMsg;
++    const auto buffer = le32(r + 8), period = le32(r + 12), features = le32(r + 16);
++    const unsigned channels = r[20], format = r[21], rate = r[22];
++    if (features || channels < 1 || channels > 2 || format > 63 || !(kFormatBits >> format & 1) ||
++        rate > 7 || !(kRateBits >> rate & 1) || !period || period > buffer) return kNotSupp;
++    rate_ = kRates[rate];
++    channels_ = channels;
++    bits_ = format == 4 ? 8 : 16;
++    period_bytes_ = period;
++    // About 80 ms of sound between the guest and the speaker, and never less
++    // than two periods so that one always fits.
++    const std::size_t frame = channels_ * (bits_ / 8);
++    const std::size_t capacity = std::max<std::size_t>(2ULL * period, rate_ * frame * 80 / 1000);
++    ring_->configure(rate_, channels_, bits_, capacity);
++    state_ = State::Set;
++    return kOk;
++  }
++
++  // ------------------------------------------------------------ PCM data
++  void transmit() {
++    Chain chain;
++    while (next_chain(2, chain)) {
++      if (!chain.ok || chain.in_bytes < 4 || chain.out_bytes < 8) { finish(chain, kBadMsg); continue; }
++      periods_.push_back(std::move(chain));
++    }
++    pump();
++  }
++
++  void capture() {  // there is no input stream
++    Chain chain;
++    while (next_chain(3, chain)) finish(chain, kNotSupp, 3);
++  }
++
++  void finish(const Chain& chain, std::uint32_t status, unsigned index = 2) {
++    std::uint8_t reply[8];
++    put32(reply, status);
++    put32(reply + 4, std::uint32_t(ring_->queued()));
++    if (status != kOk) ++evidence_.refused;
++    used(index, chain.head, scatter(chain, reply, sizeof reply));
++  }
++
++  // While running, each period that fits in the ring goes in and back.
++  void pump() {
++    while (state_ == State::Running && !periods_.empty()) {
++      const auto& chain = periods_.front();
++      const auto bytes = chain.in_bytes - 4;
++      if (bytes > ring_->room()) break;
++      scratch_.resize(bytes);
++      if (gather(chain, 4, scratch_.data(), bytes)) {
++        ring_->put(scratch_.data(), bytes);
++        evidence_.bytes += bytes;
++        ++evidence_.periods;
++        finish(chain, kOk);
++      } else {
++        finish(chain, kIoErr);
++      }
++      periods_.pop_front();
++    }
++  }
++};
++
++}  // namespace reverse_windows
 diff --git a/tests/TerminalEmulatorTest.java b/tests/TerminalEmulatorTest.java
 new file mode 100644
 index 0000000..76a0d1c
@@ -4951,10 +6058,10 @@ index 0000000..9911def
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
 new file mode 100644
-index 0000000..4fea037
+index 0000000..9623058
 --- /dev/null
 +++ b/tests/linux_boot_probe.cpp
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,217 @@
 +// Arranca una ISO de Linux en la placa completa de Prime (UEFI, APIC, HPET,
 +// PCI), con COM1 encendido sin tocar el medio, y vuelca todo lo que el
 +// invitado escribe por el puerto serie. Uso:
@@ -5053,6 +6160,7 @@ index 0000000..4fea037
 +  session.enable_com1();
 +  session.enable_open_bus();
 +  session.declare_sse41();
++  if (const char* options = std::getenv("PROBE_CMDLINE")) session.set_boot_options(options);
 +  if (const char* dns = std::getenv("PROBE_DNS")) {  // IP[:PORT] of a local test resolver
 +    reverse_windows::UserNet::Options net;
 +    const std::string spec(dns);
@@ -5063,6 +6171,10 @@ index 0000000..4fea037
 +  } else {
 +    session.enable_network();
 +  }
++  // virtio-snd: whatever the guest plays lands in sonido.raw (no pacing here).
++  auto audio = std::make_shared<reverse_windows::AudioRing>();
++  session.enable_sound(audio);
++  std::ofstream sound(folder / "sonido.raw", std::ios::binary);
 +  auto& com1 = session.kd_serial();
 +  com1.connected(true);
 +  std::ofstream log(folder / "com1.txt", std::ios::binary);
@@ -5091,6 +6203,8 @@ index 0000000..4fea037
 +  std::uint8_t buffer[4096];
 +  while (std::chrono::steady_clock::now() - start < std::chrono::seconds(seconds)) {
 +    const auto status = session.step_engine_window(std::chrono::milliseconds(5));
++    for (std::size_t n; (n = audio->take(buffer, sizeof buffer)) != 0;)
++      sound.write(reinterpret_cast<const char*>(buffer), std::streamsize(n));
 +    for (std::size_t n; (n = com1.drain(buffer, sizeof buffer)) != 0;) {
 +      std::cout.write(reinterpret_cast<const char*>(buffer), std::streamsize(n));
 +      std::cout.flush();

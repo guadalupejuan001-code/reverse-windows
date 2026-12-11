@@ -2,7 +2,7 @@
 # Reconstruye terminal-x.iso: Linux 6.18.67 (stub EFI, initramfs con BusyBox 1.36.1
 # estático) dentro de una ISO con catálogo El Torito EFI, como las de Windows.
 # Uso: bash construir.sh DIRECTORIO_DE_TRABAJO   (necesita gcc, make, flex, bison,
-# libelf-dev, bc, lz4, dosfstools, mtools, python3-pycdlib)
+# libelf-dev, bc, lz4, dosfstools, mtools, python3-pycdlib, binutils)
 set -euo pipefail
 aqui=$(cd "$(dirname "$0")" && pwd)
 w=$(realpath "${1:?directorio de trabajo}")
@@ -11,11 +11,18 @@ mkdir -p "$w"
 [ -d "$w/busybox" ] || git clone --depth 1 --branch 1_36_1 https://git.busybox.net/busybox "$w/busybox"
 cp "$aqui/busybox.config" "$w/busybox/.config"
 gcc -static -Os -s -o "$aqui/rootfs/teclas-es" "$aqui/teclas-es.c"  # á ñ ¿ con AltGr en tty1
+gcc -static -O2 -s -o "$aqui/rootfs/tono" "$aqui/tono.c" -lm        # pitido por /dev/dsp (virtio-snd)
+as --32 -o "$w/hola32.o" "$aqui/hola32.S" && ld -m elf_i386 -s -o "$aqui/rootfs/hola32" "$w/hola32.o"  # 32 bits
 make -C "$w/busybox" -j"$(nproc)" busybox
 sed "s#BUSYBOX#$w/busybox/busybox#; s#ROOTFS#$aqui/rootfs#" "$aqui/initramfs.list.in" > "$w/initramfs.list"
 cp "$aqui/linux.config" "$w/linux/.config"
 "$w/linux/scripts/config" --file "$w/linux/.config" --set-str INITRAMFS_SOURCE "$w/initramfs.list"
 make -C "$w/linux" olddefconfig
+# Módulos (loop, fuse, overlay, squashfs, tun, vfat...) dentro del initramfs.
+make -C "$w/linux" -j"$(nproc)" modules
+rm -rf "$w/mods"
+make -C "$w/linux" modules_install INSTALL_MOD_PATH="$w/mods" INSTALL_MOD_STRIP=1 DEPMOD=/bin/true
+python3 "$aqui/modulos.py" "$w/mods" "$(make -s -C "$w/linux" kernelrelease)" "$w/initramfs.list"
 make -C "$w/linux" -j"$(nproc)" bzImage
 python3 "$aqui/hacer_iso.py" "$w/linux/arch/x86/boot/bzImage" "$w/terminal-x.iso"
 sha256sum "$w/terminal-x.iso"

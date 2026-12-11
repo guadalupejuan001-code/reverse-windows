@@ -31,3 +31,16 @@ COM1 como terminal de Android.
   procesadores x86 en un teléfono de 8 núcleos (4 núcleos de 2 hilos; el kernel admite 16), y
   á é í ó ú ñ ü ¿ ¡ en PANTALLA (AltGr + tecla, que `teclas-es` enseña a la consola tty1).
 - `probe_terminalx.py`: prueba en el emulador de Android.
+- Versión 5:
+  - Programas de 32 bits (`IA32_EMULATION`; `hola32` lo prueba con int 0x80).
+  - Módulos del kernel (`modprobe loop`, fuse, overlay, squashfs, tun, veth, bridge, vfat,
+    isofs, udf, binfmt_misc) dentro del initramfs; `modulos.py` escribe `modules.dep`.
+  - IPv6: el NAT anuncia fd00::/64 (RA desde fe80::2, RDNSS fd00::3), responde NDP y ping;
+    TCP/UDP a direcciones IPv6 salen por sockets AF_INET6 del teléfono; fd00::2 es el teléfono
+    (::1, o 127.0.0.1 si el teléfono no tiene IPv6).
+  - Pantalla: DRM `simpledrm` (/dev/dri/card0, /dev/fb0) y resolución elegible con el botón RES
+    (1024x768, 1280x720, 1920x1080, 2340x1080); va a Linux como `video=efifb:WxH` por UEFI LoadOptions.
+  - Sonido: `src/virtio_sound.hpp` (virtio-snd, PCI 00:08, MSI-X), un flujo de salida U8/S16,
+    8-48 kHz, mono o estéreo; en Android `TerminalAudio` lo saca por AudioTrack, que marca el
+    ritmo. `/dev/snd/*` (ALSA) y `/dev/dsp` (OSS); `tono 440 1` toca un pitido.
+  - Siguiente paso: aceleración 3D (virtio-gpu con virgl/venus hacia la GPU del teléfono).
