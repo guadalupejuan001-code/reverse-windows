@@ -16,5 +16,10 @@ COM1 como terminal de Android.
 - `mundo-x-terminalx.bundle`: Mundo X 4c993f90 + ENDBR64/NOP de pista, #GP de MSR
   ausente, bus abierto opcional, SSE4.1 completo y conversiones CVT corregidas (SSE4.1 se declara en CPUID solo
   si la sesión lo pide; el perfil de Windows no cambia).
+- Red: `src/virtio_net.hpp` (virtio-net 1.x, PCI 00:07, MSI-X) y `src/user_net.hpp` (NAT de
+  usuario: DHCP 10.0.2.15, puerta 10.0.2.2, DNS 10.0.2.3 reenviado a los DNS del teléfono,
+  TCP y UDP como sockets normales de la app). `red/dns_prueba.py` es el DNS de la prueba de CI.
+- Pantalla: botón PANTALLA muestra el framebuffer del invitado (GOP del UEFI, efifb de Linux) y
+  manda el teclado al PS/2; Linux tiene una shell en tty1 además de la de COM1.
 - `linux/`: ISO y todo lo necesario para reconstruirla (`construir.sh`).
 - `probe_terminalx.py`: prueba en el emulador de Android.
