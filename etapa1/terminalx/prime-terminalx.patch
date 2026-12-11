@@ -847,10 +847,10 @@ index b849d3d..200eccd 100644
          jlong available, jlong threshold, jboolean low_memory, jboolean prime_ram,
 diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
 new file mode 100644
-index 0000000..6620025
+index 0000000..c1d489e
 --- /dev/null
 +++ b/android/app/src/main/cpp/terminal_native.cpp
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,318 @@
 +// JNI de Terminal-X. Arranca la ISO de Linux incluida en la APK sobre la placa
 +// completa de Prime (UEFI propio, APIC, HPET, PCI, NVMe) con COM1 encendido, y
 +// mueve bytes entre la terminal de Android y el puerto serie del invitado.
@@ -954,7 +954,7 @@ index 0000000..6620025
 +
 +JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
 +    JNIEnv* env, jclass, jstring folder, jint iso_fd, jlong iso_bytes, jlong available, jlong threshold,
-+    jboolean low_memory, jintArray dns_servers, jint host_cores, jstring boot_options) {
++    jboolean low_memory, jintArray dns_servers, jint host_cores, jstring boot_options, jint engine) {
 +  return guarded<jlong>(env, 0, [&] {
 +    if (iso_fd < 0 || iso_bytes <= 0) throw std::invalid_argument("La ISO de Linux no se pudo abrir.");
 +    if (available < 0 || threshold < 0) throw std::invalid_argument("Android devolvió un perfil de RAM inválido.");
@@ -964,11 +964,25 @@ index 0000000..6620025
 +    // El disco NVMe de Linux se conserva entre arranques: solo se crea la primera vez.
 +    const auto disk = dir / "linux-disco.rqvd";
 +    const std::uint64_t create = std::filesystem::exists(disk) ? 0 : Session::kPrimeQssdBytes;
++    // The engine, as the app chose it (TerminalMachine.ENGINE_*): bits 0-1 Laplace
++    // (0 off, 1 observe, 2 act), 2-3 Éter branches (0 off, 1 prepare, 2 live),
++    // 4-6 processor identity, bit 7 the ISO through Éter's connectors, bit 8 no
++    // Éter ARM64 blocks at all (diagnostics).
++    using Laplace = cosmic_pc::Cpu::LaplaceCycleMode;
++    using Branches = cosmic_pc::Cpu::EtherBranchMode;
++    const unsigned e = unsigned(engine);
++    const auto laplace = (e & 3U) == 2 ? Laplace::Act : (e & 3U) == 1 ? Laplace::Observe : Laplace::Off;
++    const auto branches = ((e >> 2) & 3U) == 2 ? Branches::Live : ((e >> 2) & 3U) == 1 ? Branches::Prepare
++                                                                                     : Branches::Off;
++    const auto identity = reverse_windows::ProcessorIdentity::clamp((e >> 4) & 7U);
++    const auto optical = (e & 0x80U) ? Session::OpticalAccess::EtherConnectors : Session::OpticalAccess::Direct;
 +    auto machine = std::make_unique<Session>(
 +        disk, 0, Session::BootSource::UefiUsbInstaller, iso_fd, std::uint64_t(iso_bytes),
 +        profile, std::filesystem::path{}, dir / "linux-vram.rqvd", std::filesystem::path{},
 +        linux_topology(host_cores), true, Session::kPrimeCpuClock, create,
-+        Session::OpticalAccess::Direct, false, std::vector<std::uint8_t>{}, true);
++        optical, false, std::vector<std::uint8_t>{}, true,
++        reverse_windows::PcMotherboardC06::RtcClock::Standard, branches, laplace, identity);
++    if (e & 0x100U) machine->disable_ether_blocks();
 +    machine->enable_com1();
 +    machine->enable_open_bus();
 +    machine->declare_sse41();
@@ -985,6 +999,9 @@ index 0000000..6620025
 +    }
 +    for (const auto fallback : net.dns) dns.push_back(fallback);
 +    net.dns = std::move(dns);
++    // Programs in Linux reachable from the phone at 127.0.0.1: ssh, OpenCode's
++    // server and the usual development ports.
++    net.forwards = {{2222, 22}, {4096, 4096}, {3000, 3000}, {5000, 5000}, {8000, 8000}, {8080, 8080}};
 +    machine->enable_network(std::move(net));
 +    auto terminal = std::make_shared<Terminal>();
 +    machine->enable_sound(terminal->audio);  // virtio-snd at PCI 00:08
@@ -2545,10 +2562,10 @@ index 0000000..c640e17
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 new file mode 100644
-index 0000000..ec41dec
+index 0000000..1ff3a33
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,331 @@
 +package com.reversewindows.android;
 +
 +import android.app.ActivityManager;
@@ -2578,6 +2595,11 @@ index 0000000..ec41dec
 +    // GOP modes of Prime's UEFI; the Linux EFI stub picks one with video=efifb:WxH.
 +    static final String[] RESOLUTIONS = {"1024x768", "1280x720", "1920x1080", "2340x1080"};
 +    static final String PREFS = "terminal-x", RESOLUTION = "resolucion";
++    // The engine Windows gets: Laplace acts (closed cycles retire at once), Éter
++    // prepares both sides of branches, the processor born today (invariant TSC,
++    // fast REP MOVSB) and the ISO read through Éter's connectors.
++    static final int ENGINE = 2 /* Laplace act */ | 1 << 2 /* branches prepare */ | 4 << 4 /* identity */
++            | 0x80 /* optical through Éter */;
 +
 +    static String resolution(Context context) {
 +        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(RESOLUTION, "1280x720");
@@ -2765,7 +2787,8 @@ index 0000000..ec41dec
 +            final int processors = 2 * (hostCores >= 16 ? 8 : hostCores >= 8 ? 4 : 2);
 +            final String screen = resolution(app);
 +            handle = TerminalNative.open(work.getAbsolutePath(), iso.getFd(), file.length(),
-+                    memory.availMem, memory.threshold, memory.lowMemory, dns, hostCores, "video=efifb:" + screen);
++                    memory.availMem, memory.threshold, memory.lowMemory, dns, hostCores, "video=efifb:" + screen,
++                    ENGINE);
 +            audio = new TerminalAudio(handle);
 +            audio.start();
 +            show("Máquina abierta: 4 GiB, " + processors + " procesadores x86, pantalla " + screen
@@ -2876,10 +2899,10 @@ index 0000000..ec41dec
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
 new file mode 100644
-index 0000000..8c80d5b
+index 0000000..6c1f31e
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,58 @@
 +package com.reversewindows.android;
 +
 +/** Puente a terminal_native.cpp: Linux en la placa de Prime con COM1 como terminal. */
@@ -2897,9 +2920,10 @@ index 0000000..8c80d5b
 +     * dnsServers: los DNS IPv4 del teléfono (orden de red ya convertido a entero), para el NAT.
 +     * hostCores: núcleos del teléfono; la placa recibe tantos procesadores x86 como quepan.
 +     * bootOptions: se agrega a la línea de órdenes de Linux (UEFI LoadOptions), p. ej. la resolución.
++     * engine: Laplace, ramas de Éter, identidad del procesador y lectura de la ISO (TerminalMachine.ENGINE_*).
 +     */
 +    static native long open(String folder, int isoFd, long isoBytes, long availableBytes, long thresholdBytes,
-+                            boolean lowMemory, int[] dnsServers, int hostCores, String bootOptions);
++                            boolean lowMemory, int[] dnsServers, int hostCores, String bootOptions, int engine);
 +
 +    /** Corre una ventana del motor (1 a 8 ms) y devuelve el estado. */
 +    static native int step(long handle, long budgetNs);
@@ -4350,10 +4374,10 @@ index e069f1c..95c17a6 100644
          if (args.b || !can_store(args.c,8) || !load(args.a,guid.data(),guid.size())) return invalid;
 diff --git a/src/user_net.hpp b/src/user_net.hpp
 new file mode 100644
-index 0000000..58ac350
+index 0000000..16abe83
 --- /dev/null
 +++ b/src/user_net.hpp
-@@ -0,0 +1,1113 @@
+@@ -0,0 +1,1114 @@
 +#pragma once
 +
 +// Red de usuario para el invitado (como la "slirp" de QEMU): una LAN virtual
@@ -4605,7 +4629,7 @@ index 0000000..58ac350
 +    std::deque<std::uint8_t> unacked;        // data bytes sent and not yet acknowledged
 +    std::size_t advertised = 0;              // the receive window we last told the guest
 +    Clock::time_point rto_at{};              // when the oldest unacknowledged byte goes again
-+    std::chrono::milliseconds rto{1000};
++    std::chrono::milliseconds rto{3000};
 +    unsigned retries = 0, dup_acks = 0;
 +    bool host_eof = false, fin_sent = false, guest_fin = false, host_shut = false;
 +  };
@@ -5191,10 +5215,11 @@ index 0000000..58ac350
 +  void ack_guest(TcpConn& c) { segment(c, c.snd_nxt, 0x10, nullptr, 0); }
 +
 +  // Everything outstanding goes again from snd_una (the guest keeps what it
-+  // already has). After eight tries in a row the connection is given up.
++  // already has). The first wait is 3 s (an emulated guest can be slow to
++  // answer), doubling to 30 s; after ten tries in a row the connection ends.
 +  void retransmit(TcpConn& c, Clock::time_point now, bool fast) {
 +    if (c.snd_una == c.snd_nxt) { c.rto_at = {}; return; }
-+    if (!fast && ++c.retries > 8) {
++    if (!fast && ++c.retries > 10) {
 +      ++evidence_.tcp_timeouts;
 +      reset_guest(c.guest_ip, c.remote_ip, c.guest_port, c.remote_port, c.rcv_nxt);
 +      c.state = Tcp::Closed;
@@ -5215,7 +5240,7 @@ index 0000000..58ac350
 +      }
 +      if (c.fin_sent && seq + 1 == c.snd_nxt) segment(c, seq, 0x11, nullptr, 0);
 +    }
-+    if (!fast) c.rto = std::min(c.rto * 2, std::chrono::milliseconds(16000));
++    if (!fast) c.rto = std::min(c.rto * 2, std::chrono::milliseconds(30000));
 +    c.rto_at = now + c.rto;
 +  }
 +
@@ -5328,7 +5353,7 @@ index 0000000..58ac350
 +        c.unacked.erase(c.unacked.begin(), c.unacked.begin() + std::ptrdiff_t(std::min(bytes, c.unacked.size())));
 +        c.snd_una = ack;
 +        c.retries = c.dup_acks = 0;
-+        c.rto = std::chrono::milliseconds(1000);
++        c.rto = std::chrono::milliseconds(3000);
 +        c.rto_at = c.snd_una == c.snd_nxt ? Clock::time_point{} : Clock::now() + c.rto;
 +        if (c.state == Tcp::SynReceived) c.state = Tcp::Established;
 +      } else if (ack == c.snd_una && c.snd_una != c.snd_nxt && !size && !(flags & 0x01) &&
@@ -5896,10 +5921,10 @@ index 0000000..c12f706
 +}  // namespace reverse_windows
 diff --git a/src/virtio_sound.hpp b/src/virtio_sound.hpp
 new file mode 100644
-index 0000000..995bc22
+index 0000000..71907ed
 --- /dev/null
 +++ b/src/virtio_sound.hpp
-@@ -0,0 +1,621 @@
+@@ -0,0 +1,636 @@
 +#pragma once
 +
 +// virtio-snd 1.x sobre PCI (dispositivo moderno 1AF4:1059) para la placa C06.
@@ -5920,6 +5945,8 @@ index 0000000..995bc22
 +#include <array>
 +#include <cstdint>
 +#include <cstring>
++#include <cstdio>
++#include <cstdlib>
 +#include <deque>
 +#include <functional>
 +#include <memory>
@@ -6399,12 +6426,25 @@ index 0000000..995bc22
 +
 +  // ------------------------------------------------------------ control queue
 +  void control() {
++    static const bool trace = std::getenv("VIRTIO_SND_TRACE") != nullptr;
 +    Chain chain;
 +    while (next_chain(0, chain)) {
 +      ++evidence_.control;
 +      std::vector<std::uint8_t> reply(4, 0);
-+      put32(reply.data(), chain.ok ? answer(chain, reply) : kBadMsg);
-+      used(0, chain.head, scatter(chain, reply.data(), reply.size()));
++      // answer() may grow reply (PCM_INFO appends), so the status is written
++      // only after it returns: reply.data() taken first would dangle.
++      const auto status = chain.ok ? answer(chain, reply) : kBadMsg;
++      put32(reply.data(), status);
++      const auto written = scatter(chain, reply.data(), reply.size());
++      if (trace) {
++        std::uint8_t head[16] = {};
++        gather(chain, 0, head, std::min<std::size_t>(chain.in_bytes, sizeof head));
++        std::fprintf(stderr, "[snd] ctl ok=%d in=%zu/%zu out=%zu/%zu req=", int(chain.ok), chain.in.size(),
++                     chain.in_bytes, chain.out.size(), chain.out_bytes);
++        for (auto b : head) std::fprintf(stderr, "%02x", b);
++        std::fprintf(stderr, " status=%08x written=%u\n", le32(reply.data()), written);
++      }
++      used(0, chain.head, written);
 +    }
 +  }
 +
@@ -6689,7 +6729,7 @@ index 0000000..9911def
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
 new file mode 100644
-index 0000000..d7c9050
+index 0000000..38dccf2
 --- /dev/null
 +++ b/tests/linux_boot_probe.cpp
 @@ -0,0 +1,272 @@
@@ -6850,7 +6890,7 @@ index 0000000..d7c9050
 +  }
 +  // virtio-snd: whatever the guest plays lands in sonido.raw (no pacing here).
 +  auto audio = std::make_shared<reverse_windows::AudioRing>();
-+  session.enable_sound(audio);
++  if (env("PROBE_SOUND", "on") != "off") session.enable_sound(audio);
 +  std::ofstream sound(folder / "sonido.raw", std::ios::binary);
 +  auto& com1 = session.kd_serial();
 +  com1.connected(true);

@@ -9,9 +9,25 @@ import xml.etree.ElementTree as ET
 app = os.environ['APP_PACKAGE']
 def adb(*args, timeout=60):
     return subprocess.check_output(['adb', *map(str, args)], text=True, timeout=timeout).strip()
-def texts():
+def nodes():
     adb('shell', 'uiautomator', 'dump', '/sdcard/probe.xml')
-    return [n.get('text', '') for n in ET.fromstring(adb('exec-out', 'cat', '/sdcard/probe.xml')).iter('node')]
+    return list(ET.fromstring(adb('exec-out', 'cat', '/sdcard/probe.xml')).iter('node'))
+def texts():
+    return [n.get('text', '') for n in nodes()]
+def dismiss_anr():
+    # The emulator is slow (arm64 translated to x86_64): a system "isn't responding"
+    # dialog can cover the app. Press "Wait" and bring Terminal-X back to the front.
+    found = False
+    for n in nodes():
+        if n.get('text', '') in ('Wait', 'Esperar'):
+            b = re.findall(r'\d+', n.get('bounds', ''))
+            if len(b) == 4:
+                adb('shell', 'input', 'tap', (int(b[0]) + int(b[2])) // 2, (int(b[1]) + int(b[3])) // 2)
+                found = True
+    if found:
+        time.sleep(2)
+        adb('shell', 'am', 'start', '-n', app + '/com.reversewindows.android.TerminalActivity')
+    return found
 def status():
     for t in texts():
         if t.startswith('Terminal-X'):
@@ -28,8 +44,10 @@ adb('logcat', '-c')
 adb('shell', 'am', 'start', '-W', '-n', app + '/com.reversewindows.android.TerminalActivity')
 log = []
 first = last = -1
-for _ in range(36):
+for _ in range(48):
     time.sleep(5)
+    if dismiss_anr():
+        print('dialogo de ANR cerrado', flush=True)
     s = status()
     log.append(s)
     print(s, flush=True)

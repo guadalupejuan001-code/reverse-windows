@@ -1,18 +1,69 @@
 #!/bin/sh
-# Prepara el disco NVMe que se conserva entre arranques: una partición ext4
-# (formateada como ext2, que el controlador ext4 monta) en /mnt/disco.
-set -e
+# El disco NVMe que se conserva entre arranques, montado en /mnt/disco.
+#   disco             lo prepara la primera vez (ext4 con journal, todo el disco) o lo muestra
+#   disco montar      lo monta al arrancar (lo llama init)
+#   disco actualizar  pasa un disco viejo (ext2 de 32 GiB) a ext4 con journal en todo el disco
 d=/dev/nvme0n1
+p=${d}p1
+m=/mnt/disco
 [ -b $d ] || { echo "no hay disco NVMe ($d)"; exit 1; }
-if mountpoint -q /mnt/disco; then echo "ya está montado en /mnt/disco"; df -h /mnt/disco; exit 0; fi
-if [ ! -b ${d}p1 ]; then
-  echo "creando una partición de 32 GiB en $d"
-  printf 'o\nn\np\n1\n\n+32G\nw\n' | fdisk $d >/dev/null
+mkdir -p $m
+
+montar() {
+  mount -t ext4 -o noinit_itable,commit=30 $p $m 2>/dev/null
+}
+tiene_journal() {
+  tune2fs -l $p 2>/dev/null | grep -q has_journal
+}
+# Partición 1 hasta el final del disco: solo cambia su número de sectores en el MBR.
+crecer_particion() {
+  total=$(cat /sys/block/nvme0n1/size)
+  inicio=$(cat /sys/block/nvme0n1/nvme0n1p1/start)
+  actual=$(cat /sys/block/nvme0n1/nvme0n1p1/size)
+  nuevo=$((total - inicio))
+  [ $nuevo -gt 4294967295 ] && nuevo=4294967295
+  [ $nuevo -le $((actual + 2048)) ] && return 1
+  printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $((nuevo & 255)) $((nuevo >> 8 & 255)) $((nuevo >> 16 & 255)) $((nuevo >> 24 & 255)))" |
+    dd of=$d bs=1 seek=458 count=4 conv=notrunc 2>/dev/null
+  sync
+  blockdev --rereadpt $d
   sleep 1
-fi
-if ! mount -t ext4 ${d}p1 /mnt/disco 2>/dev/null; then
-  echo "formateando ${d}p1 (una sola vez)"
-  mke2fs -i 65536 -L mundo-x ${d}p1
-  mount -t ext4 ${d}p1 /mnt/disco
-fi
-df -h /mnt/disco
+  return 0
+}
+
+case "$1" in
+  montar)
+    [ -b $p ] || exit 0
+    montar || { echo "disco: $p no se pudo montar (prueba: e2fsck -fy $p)"; exit 1; }
+    echo "disco: $p montado en $m ($(df -h $m | awk 'NR==2 {print $2}'))"
+    tiene_journal || echo "disco: es el formato viejo sin journal; escribe  disco actualizar  (una vez)"
+    ;;
+  actualizar)
+    [ -b $p ] || { echo "no hay disco preparado; escribe  disco"; exit 1; }
+    umount $m 2>/dev/null
+    echo "disco: revisando $p"
+    e2fsck -fy $p >/dev/null 2>&1
+    tiene_journal || { echo "disco: agregando journal y extents (ext4)"; tune2fs -O has_journal,extent,uninit_bg,dir_index,huge_file $p >/dev/null; }
+    e2fsck -fy $p >/dev/null 2>&1
+    if crecer_particion; then
+      echo "disco: la partición ahora llega al final del disco; agrandando el sistema de archivos"
+      resize2fs $p >/dev/null 2>&1 || echo "disco: resize2fs no pudo agrandarlo"
+    fi
+    montar && df -h $m
+    ;;
+  *)
+    if mountpoint -q $m; then df -h $m; exit 0; fi
+    if [ ! -b $p ]; then
+      echo "disco: creando una partición en todo $d"
+      printf 'o\nn\np\n1\n\n\nw\n' | fdisk $d >/dev/null 2>&1
+      blockdev --rereadpt $d 2>/dev/null
+      sleep 1
+    fi
+    if ! montar; then
+      echo "disco: formateando $p como ext4 con journal (una sola vez)"
+      mke2fs -q -t ext4 -i 65536 -L mundo-x -E lazy_itable_init=1,lazy_journal_init=1 $p
+      montar
+    fi
+    df -h $m
+    ;;
+esac

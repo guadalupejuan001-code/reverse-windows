@@ -18,10 +18,10 @@ if [ -d /sys/class/net/eth0 ]; then
     && echo "red: eth0 $(ip -4 -o addr show eth0 | awk '{print $4}')" \
     || echo "red: eth0 sin respuesta de DHCP"
 fi
+# El tamaño de la terminal de Android llega por la red (10.0.2.2:5) y se aplica a ttyS0.
+tamano /dev/ttyS0
 # El disco NVMe se conserva entre arranques: si ya tiene sistema de archivos, se monta.
-if [ -b /dev/nvme0n1p1 ]; then
-  mount -t ext4 /dev/nvme0n1p1 /mnt/disco 2>/dev/null && echo "disco: /dev/nvme0n1p1 montado en /mnt/disco"
-fi
+disco montar
 cat /etc/banner
 # La pantalla (framebuffer EFI de la placa) tiene su propia shell en tty1,
 # con el teclado PS/2; la terminal serie sigue en ttyS0.

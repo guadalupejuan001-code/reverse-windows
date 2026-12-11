@@ -9,9 +9,17 @@ w=$(realpath "${1:?directorio de trabajo}")
 mkdir -p "$w"
 [ -d "$w/linux" ] || git clone --depth 1 --branch v6.18.67 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git "$w/linux"
 [ -d "$w/busybox" ] || git clone --depth 1 --branch 1_36_1 https://git.busybox.net/busybox "$w/busybox"
+[ -d "$w/e2fsprogs" ] || git clone --depth 1 --branch v1.47.2 https://github.com/tytso/e2fsprogs.git "$w/e2fsprogs"
 cp "$aqui/busybox.config" "$w/busybox/.config"
 gcc -static -Os -s -o "$aqui/rootfs/teclas-es" "$aqui/teclas-es.c"  # á ñ ¿ con AltGr en tty1
 gcc -static -O2 -s -o "$aqui/rootfs/tono" "$aqui/tono.c" -lm        # pitido por /dev/dsp (virtio-snd)
+gcc -static -O2 -s -o "$aqui/rootfs/tamano" "$aqui/tamano.c"         # tamaño de la terminal de Android
+# ext4 con journal: mke2fs, tune2fs, resize2fs y e2fsck estáticos.
+(cd "$w/e2fsprogs" && ./configure --disable-nls --disable-fuse2fs --disable-uuidd --disable-defrag \
+   --disable-debugfs --disable-imager --disable-elf-shlibs --enable-static LDFLAGS=-static >/dev/null &&
+ make -j"$(nproc)" libs >/dev/null && make -C misc mke2fs tune2fs >/dev/null && make -C resize resize2fs >/dev/null &&
+ make -C e2fsck e2fsck >/dev/null)
+for b in misc/mke2fs misc/tune2fs resize/resize2fs e2fsck/e2fsck; do strip -o "$aqui/rootfs/$(basename $b)" "$w/e2fsprogs/$b"; done
 as --32 -o "$w/hola32.o" "$aqui/hola32.S" && ld -m elf_i386 -s -o "$aqui/rootfs/hola32" "$w/hola32.o"  # 32 bits
 make -C "$w/busybox" -j"$(nproc)" busybox
 sed "s#BUSYBOX#$w/busybox/busybox#; s#ROOTFS#$aqui/rootfs#" "$aqui/initramfs.list.in" > "$w/initramfs.list"
