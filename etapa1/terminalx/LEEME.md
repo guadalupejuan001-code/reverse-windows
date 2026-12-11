@@ -44,3 +44,22 @@ COM1 como terminal de Android.
     8-48 kHz, mono o estéreo; en Android `TerminalAudio` lo saca por AudioTrack, que marca el
     ritmo. `/dev/snd/*` (ALSA) y `/dev/dsp` (OSS); `tono 440 1` toca un pitido.
   - Siguiente paso: aceleración 3D (virtio-gpu con virgl/venus hacia la GPU del teléfono).
+- Versión 6:
+  - Red: TCP con escalado de ventana (hasta 8 MB en vuelo; 64 MB en ~11 s) y retransmisión
+    (3 s, luego el doble, y tres ACK duplicados); ping a cualquier dirección por sockets ICMP
+    sin root; DNS por TCP; IPv4 e IPv6 fragmentados en los dos sentidos; puertos del teléfono
+    que entran a Linux (127.0.0.1: 2222→22, 4096, 3000, 5000, 8000, 8080).
+  - Disco: ext4 con journal en todo el disco (`disco`); `disco actualizar` pasa el ext2 viejo
+    (journal, extents, partición y sistema de archivos hasta el final). e2fsprogs 1.47.2.
+  - Terminal: el tamaño llega a Linux por UDP 10.0.2.2:5 (`tamano` lo aplica a ttyS0, también
+    al girar); caracteres anchos en 2 columnas; color de 24 bits exacto; ratón de xterm
+    (1000/1002/1003 y SGR 1006); pegado entre corchetes (2004).
+  - Arranque sin avisos: PM1_EN guarda GBL/PWRBTN/SLPBTN/RTC_EN y el 8042 dice "sin candado"
+    (`enable_pc_details`, solo en Terminal-X).
+  - Motor: el de Windows (Laplace actúa, ramas de Éter preparadas, identidad 4, ISO por
+    conectores). Medido en ARM64 real (Neoverse N2, 4 núcleos): prompt en 38 s con Éter
+    contra 47 s sin Éter; prueba de CPU 44 s contra 65 s; Éter traduce el 68 % de los pasos.
+    Laplace todavía no cierra ningún ciclo de Linux (0 %): el siguiente paso es enseñarle los
+    que Linux repite.
+  - virtio-snd: el estado de control se escribía antes de que la respuesta creciera (orden de
+    evaluación): en ARM64 rompía el montón. Corregido.

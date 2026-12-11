@@ -25,6 +25,22 @@ try:
                     fila[(ruta + '.' + k).strip('.')[-40:]] = v
                 buscar(v, ruta + '.' + k)
     buscar(d)
+    # Por qué no se tradujo el resto: las causas más grandes de retiro escalar, por familia.
+    filas = (d.get('mundo_x_state', {}).get('family_work', {}).get('scalar_fallback_by_family', {})
+             .get('rows', {}))
+    for familia, f in filas.items():
+        causas = sorted(((v, k) for k, v in f.get('by_cause', {}).items() if v), reverse=True)[:3]
+        fila['escalar_' + familia] = [f.get('retired')] + ['%s=%d' % (k, v) for v, k in causas]
+    a64 = d.get('ether_arm64', {})
+    for k in ('translated', 'executed_blocks', 'guest_steps', 'data_fallbacks', 'invalidated',
+              'unsupported_block_fallbacks', 'chain_steps', 'native_compile_ns'):
+        if k in a64:
+            fila['arm64_' + k] = a64[k]
+    lap = d.get('laplace', {})
+    fila['laplace_pasos'] = lap.get('steps')
+    fila['laplace_ciclos'] = lap.get('cycles')
+    fila['espera'] = lap.get('waiting')
+    fila['interpretados'] = [(o['opcode'], o['steps']) for o in d.get('interpreted_opcodes', {}).get('top', [])[:14]]
 except (OSError, ValueError) as e:
     fila['diagnostico'] = str(e)
 print('MOTOR', json.dumps(fila, ensure_ascii=False))
