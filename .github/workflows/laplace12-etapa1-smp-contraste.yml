@@ -1,0 +1,58 @@
+name: Etapa 1, contraste x86 de IPI y código preprocesado
+'on':
+  push:
+    branches:
+    - ci/laplace12-etapa1-retiro-validacion
+    paths:
+    - .github/workflows/laplace12-etapa1-smp-contraste.yml
+permissions:
+  contents: read
+  actions: read
+env:
+  SOURCE_ZIP_SHA256: 50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: 33b3c0c965f46ef9dc31724f7723924523e38786
+  MUNDO_X_108_SHA: dae1e9176a139d21f9725f48f712d7c536e4d8cd
+  PRIME_SHA: 3b8f4269dda2beefd94ca984e32cc3b55c9940c4
+  MUNDO_X_SHA: 65b56d9e9dd74f1ea256c88d4d960961098c70c5
+  APP_VERSION_CODE: '112'
+  APP_PACKAGE: com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa1.m112
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Verify and restore exact sources
+      shell: bash
+      run: 'bash etapa1/cierre/restore.sh
+
+        '
+    - name: Inspect the unchanged SMP guest with each locked pair
+      shell: bash
+      run: "set -euo pipefail\nbase=\"$RUNNER_TEMP/laplace-v11/Fuentes/Prime\"\nout=\"$RUNNER_TEMP/smp-evidence\"\nmkdir -p \"$out\"\ncd \"$base\"\nlscpu > \"$out/host.txt\"\nbuild_smp() {\n  label=$1\n  git -C deps/mundo-X checkout -q --detach \"$3\"\n\
+        \  git checkout -q --detach \"$2\"\n  python3 scripts/verify_deps.py\n  build=\"$RUNNER_TEMP/smp-$label\"\n  cmake -S . -B \"$build\" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \\\n    -DREVERSE_WINDOWS_RAM_BUS_BITS=512\
+        \ -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON -DREVERSE_WINDOWS_GLES_GUEST=OFF \\\n    -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON -DREVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=ON -DREVERSE_WINDOWS_VRAM_BUS512_BULK=ON\n  python3 - \"$build\" \"$out/$label\" <<'PY'\n\
+        import json,sys,shlex,subprocess\nfrom pathlib import Path\nbuild=Path(sys.argv[1])\nprefix=Path(sys.argv[2])\nentry=next(c for c in json.loads((build/'compile_commands.json').read_text()) if c['file'].endswith('/smp_guest_test.cpp'))\ncmd=shlex.split(entry['command'])\n\
+        prefix.with_suffix('.command').write_text(entry['command'])\ni=cmd.index('-o')\ndel cmd[i:i+2]\ncmd.remove('-c')\nwith prefix.with_suffix('.ii').open('wb') as f: subprocess.run(cmd+['-E','-P'], cwd=entry['directory'],stdout=f,check=True)\nPY\n\
+        \  cmake --build \"$build\" --parallel 4 --target reverse_windows_smp_guest_test\n  cp \"$build/reverse_windows_smp_guest_test\" \"$out/$label\"\n  sha256sum \"$out/$label\" \"$out/$label.ii\" | tee -a \"$out/hashes.txt\"\n}\nbuild_smp base 410e827d0cd5d14409ae297abdb8dd7c9f7418f9\
+        \ 0900f5cc563997d0ad2fc0d8811a417ba03a2198\nbuild_smp native 585cbf327daf82096daf01f211ba641313dc00c5 d19230a17b9cb43217041f7d319223f5ede9025f\nbuild_smp final bbfce9a9b0785eb4fd8bab3d74019a88040c35cc 4c993f90ec77b4443d66f6d26a287e78e9224024\n\
+        cd \"$out\"\ncmp base.ii native.ii\necho SAME_PREPROCESSED_UNIT | tee -a hashes.txt\nif cmp base native; then echo SAME_EXECUTABLE | tee -a hashes.txt; fi\npython3 - <<'PY'\nfrom pathlib import Path\nimport subprocess\nfailures=[]\nfor n in range(12):\n\
+        \    programs=['base','native','final']\n    programs=programs[n%3:]+programs[:n%3]\n    for program in programs:\n        run=subprocess.run(['./'+program],text=True,capture_output=True,timeout=40)\n        text=run.stdout+run.stderr\n       \
+        \ Path(f'{program}-{n}.log').write_text(text)\n        sample=[line for line in text.splitlines() if 'SMP_SCAN_LIVE_IRQ_PASS' in line]\n        if run.returncode or len(sample)!=1: failures.append([program,n,run.returncode,text[-250:]])\n     \
+        \   with Path('observations.txt').open('a') as f: print(program,n,run.returncode,sample,file=f)\nprint('SMP_FAILURES',failures)\nif failures: raise SystemExit(1)\nPY\n"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: smp-oracle
+        path: '${{ runner.temp }}/smp-evidence/*.txt
+
+          ${{ runner.temp }}/smp-evidence/*.log
+
+          ${{ runner.temp }}/smp-evidence/*.command'
+        if-no-files-found: error
+concurrency:
+  group: stage1-native-cierre-${{ github.ref }}
+  cancel-in-progress: true
