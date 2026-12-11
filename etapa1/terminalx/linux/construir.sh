@@ -1,0 +1,20 @@
+#!/bin/bash
+# Reconstruye terminal-x.iso: Linux 6.18.67 (stub EFI, initramfs con BusyBox 1.36.1
+# estático) dentro de una ISO con catálogo El Torito EFI, como las de Windows.
+# Uso: bash construir.sh DIRECTORIO_DE_TRABAJO   (necesita gcc, make, flex, bison,
+# libelf-dev, bc, dosfstools, mtools, python3-pycdlib)
+set -euo pipefail
+aqui=$(cd "$(dirname "$0")" && pwd)
+w=$(realpath "${1:?directorio de trabajo}")
+mkdir -p "$w"
+[ -d "$w/linux" ] || git clone --depth 1 --branch v6.18.67 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git "$w/linux"
+[ -d "$w/busybox" ] || git clone --depth 1 --branch 1_36_1 https://git.busybox.net/busybox "$w/busybox"
+cp "$aqui/busybox.config" "$w/busybox/.config"
+make -C "$w/busybox" -j"$(nproc)" busybox
+sed "s#BUSYBOX#$w/busybox/busybox#; s#ROOTFS#$aqui/rootfs#" "$aqui/initramfs.list.in" > "$w/initramfs.list"
+cp "$aqui/linux.config" "$w/linux/.config"
+"$w/linux/scripts/config" --file "$w/linux/.config" --set-str INITRAMFS_SOURCE "$w/initramfs.list"
+make -C "$w/linux" olddefconfig
+make -C "$w/linux" -j"$(nproc)" bzImage
+python3 "$aqui/hacer_iso.py" "$w/linux/arch/x86/boot/bzImage" "$w/terminal-x.iso"
+sha256sum "$w/terminal-x.iso"
