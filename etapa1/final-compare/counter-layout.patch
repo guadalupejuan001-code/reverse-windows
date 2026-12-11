@@ -1,0 +1,213 @@
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -921,8 +921,15 @@
+       decoded += other.decoded;
+     }
+   };
++  struct Stage1Counters {
++    std::uint64_t data_search_steps = 0, data_search_rule_steps = 0;  // disjoint dense and wholly rule-backed searches
++    std::uint64_t memory_multi_sum_steps = 0;  // subset of dense scans and ruled sums
++    std::uint64_t fixed_word_rmw_steps = 0;
++    ObservedPlanWork nonaffine_exit_work{}, outside_domain_work{};
++    std::uint64_t ordered_overlap_copy_steps = 0, ordered_gapped_store_steps = 0;
++    std::uint64_t ordered_layout_witnessed_steps = 0;  // union of these two tags
++  };
+   struct EvolutionStats {
+-    ObservedPlanWork nonaffine_exit_work{}, outside_domain_work{};
+     std::array<ShortLoopRejections, 2> short_loops{};  // register, memory
+     std::uint64_t compare_exit_batches = 0;   // loops answered for all rounds but the last
+     std::uint64_t compare_exit_steps = 0;     // instructions those answers stand for, not executed
+@@ -931,7 +938,6 @@
+     std::uint64_t not_fixed_step = 0;         // the registers met do not move by a fixed step
+     // Laplace 11: loops answered by a law the composer built from the laws of the instructions.
+     std::uint64_t composed_batches = 0, composed_steps = 0;
+-    std::uint64_t data_search_steps = 0, data_search_rule_steps = 0;  // disjoint dense and wholly rule-backed searches
+     std::uint64_t ordered_register_steps = 0;
+     // Subset of resolved work whose binary recurrence used an integer doubling or scaling.
+     std::uint64_t binary_doubling_steps = 0;
+@@ -940,10 +946,8 @@
+     std::array<std::uint64_t, std::size_t(mundo_x::laplace::Plan::Decline::Count)> composer_declined{};
+     // Laplace 11, memory: loops whose composed law reads and stores memory, made effective as regions.
+     std::uint64_t memory_batches = 0, memory_steps = 0;       // answers, and the instructions they stand for
+-    std::uint64_t memory_multi_sum_steps = 0;  // subset of dense scans and ruled sums
+     std::uint64_t memory_scan_steps = 0;  // subset of memory_steps used by the sum operator
+     std::uint64_t ordered_memory_steps = 0, memory_rule_sum_steps = 0;
+-    std::uint64_t fixed_word_rmw_steps = 0;
+     // Independent semantic tags on actual loop-body retirement. Several can apply to one step.
+     std::array<std::uint64_t, 3> memory_family_retired{}, memory_family_projected{}, memory_family_closed{};
+     std::array<std::uint64_t, 3> memory_family_specialized{};  // certified pre-existing operators, a subset of retired
+@@ -951,11 +955,13 @@
+     std::array<std::uint64_t, 2> few_rounds_exits{}, few_rounds_interrupted{}, few_rounds_pending{};
+     std::uint64_t memory_regions = 0, memory_fill_bytes = 0, memory_copy_bytes = 0;
+     std::uint64_t memory_whole_pages = 0;                     // pages given to the memory whole, not as bytes
+-    std::uint64_t ordered_overlap_copy_steps = 0, ordered_gapped_store_steps = 0;
+-    std::uint64_t ordered_layout_witnessed_steps = 0;  // union of these two tags
+     std::array<std::uint64_t, std::size_t(mundo_x::laplace::Plan::Decline::Count)> memory_declined{};
+   };
+   const EvolutionStats& evolution_stats() const noexcept { return evolution_stats_; }
++  struct EvolutionSnapshot : EvolutionStats, Stage1Counters {};
++  EvolutionSnapshot evolution_snapshot() const noexcept {
++    return {evolution_stats_, stage1_observation_.counters};
++  }
+   // Off: counting loops run round by round, as before Laplace 10.
+   void set_evolution_law(bool enabled) noexcept { evolution_law_ = enabled; }
+   bool evolution_law() const noexcept { return evolution_law_; }
+@@ -1388,6 +1394,7 @@
+     evolution_stats_ = {};
+     laplace_stats_ = {};
+     observed_loop_ = {};
++    stage1_observation_ = {};
+   }
+   const retirement::BatchTotals& batch_families() const noexcept { return batch_families_; }
+   const retirement::ScalarFallbackTotals& scalar_fallbacks() const noexcept { return scalar_fallbacks_; }
+@@ -2414,15 +2421,14 @@
+   }
+   // A full compiled plan supplies one first rejection. Subpart 4 observes
+   // only these two reasons; a decode or an attempted dispatch earns no work.
+-  using PlanGroup = ObservedPlanWork EvolutionStats::*;
++  using PlanGroup = ObservedPlanWork Stage1Counters::*;
+   static PlanGroup stage1_plan_group(mundo_x::laplace::Plan::Reject reason) noexcept {
+     using Reject = mundo_x::laplace::Plan::Reject;
+-    if (reason == Reject::NoExit) return &EvolutionStats::nonaffine_exit_work;
+-    if (reason == Reject::NoDomain) return &EvolutionStats::outside_domain_work;
++    if (reason == Reject::NoExit) return &Stage1Counters::nonaffine_exit_work;
++    if (reason == Reject::NoDomain) return &Stage1Counters::outside_domain_work;
+     return nullptr;
+   }
+   struct ObservedLoop {
+-    PlanGroup plan_group = nullptr;
+     bool active = false, long_mode = false, few_rounds = false, memory_decline = false;
+     unsigned length = 0, mask = 0, skip = 0;
+     std::uint16_t cs = 0;
+@@ -2457,12 +2463,12 @@
+       loop.cs = segments[CS];
+       loop.long_mode = is_long_mode();
+       loop.mask = 0;
+-      loop.plan_group = nullptr;
++      stage1_observation_.plan_group = nullptr;
+       loop.few_rounds = false;
+       std::copy_n(code, length, loop.bytes.begin());
+     }
+     loop.mask |= mask;
+-    if (plan_group) loop.plan_group = plan_group;
++    if (plan_group) stage1_observation_.plan_group = plan_group;
+     if (few && !loop.few_rounds) {
+       loop.few_rounds = true;
+       loop.memory_decline = with_memory;
+@@ -2502,8 +2508,8 @@
+           (!repeated || (offset == 0 && size == loop.length && steps % body_steps == 0)) &&
+           std::equal(code, code + size, loop.bytes.begin() + offset)) {
+         direct_mask |= loop.mask;
+-        if (loop.plan_group) {
+-          auto& group = evolution_stats_.*loop.plan_group;
++        if (stage1_observation_.plan_group) {
++          auto& group = stage1_observation_.counters.*stage1_observation_.plan_group;
+           group.*route += steps;
+         }
+         if (loop.few_rounds) {
+@@ -5004,6 +5010,10 @@
+   void extended();
+   bool try_adx(unsigned subopcode);
+   void execute(std::uint8_t op);
++  struct Stage1Observation {
++    Stage1Counters counters{};
++    PlanGroup plan_group = nullptr;
++  } stage1_observation_;
+ };
+ 
+ inline Cpu::SegmentCache Cpu::decode_descriptor(std::uint16_t selector, std::uint64_t raw) noexcept {
+--- a/pc-android/native/x86_memory_law.inc
++++ b/pc-android/native/x86_memory_law.inc
+@@ -437,9 +437,9 @@
+   const bool holes = separation > (committed - 1) * stores.front().bytes;
+   const bool overlap = first_overlap && first_overlap <= committed;
+   const auto steps = std::uint64_t(committed) * body_steps;
+-  if (holes) cpu.evolution_stats_.ordered_gapped_store_steps += steps;
+-  if (overlap) cpu.evolution_stats_.ordered_overlap_copy_steps += steps;
+-  if (holes || overlap) cpu.evolution_stats_.ordered_layout_witnessed_steps += steps;
++  if (holes) cpu.stage1_observation_.counters.ordered_gapped_store_steps += steps;
++  if (overlap) cpu.stage1_observation_.counters.ordered_overlap_copy_steps += steps;
++  if (holes || overlap) cpu.stage1_observation_.counters.ordered_layout_witnessed_steps += steps;
+ }
+ 
+ inline bool Cpu::OrderedLawMemory::commit(std::size_t count) {
+@@ -573,7 +573,7 @@
+     // the next canonical step, even if this makes our observed tail partial.
+     observed_loop_.next_retirement = instructions;
+   }
+-  if (plan_group) (evolution_stats_.*plan_group).ordered += projected;
++  if (plan_group) (stage1_observation_.counters.*plan_group).ordered += projected;
+   // The last round runs as written: it sets the flags, the temporaries and the branch.
+   for (unsigned i = 0; i < count; ++i)
+     if (step_observed(Fallback::CanonicalLawTail) != StepResult::Executed) break;
+@@ -583,11 +583,11 @@
+   if (ordered) {
+     (with_memory ? evolution_stats_.ordered_memory_steps : evolution_stats_.ordered_register_steps) += projected;
+   } else if (plan.searches_memory()) {
+-    (law_memory.search_closed ? evolution_stats_.data_search_rule_steps : evolution_stats_.data_search_steps) += projected;
++    (law_memory.search_closed ? stage1_observation_.counters.data_search_rule_steps : stage1_observation_.counters.data_search_steps) += projected;
+   } else if (plan.folds_fixed_word()) {
+-    evolution_stats_.fixed_word_rmw_steps += projected;
++    stage1_observation_.counters.fixed_word_rmw_steps += projected;
+   } else if (plan.scans_memory()) {
+-    if (plan.sums_multiple_registers()) evolution_stats_.memory_multi_sum_steps += projected;
++    if (plan.sums_multiple_registers()) stage1_observation_.counters.memory_multi_sum_steps += projected;
+     (law_memory.sum_closed ? evolution_stats_.memory_rule_sum_steps : evolution_stats_.memory_scan_steps) += projected;
+   }
+   if (plan.uses_binary_doubling()) evolution_stats_.binary_doubling_steps += projected;
+--- a/pc-android/native/tests/x86_memory_law_test.cpp
++++ b/pc-android/native/tests/x86_memory_law_test.cpp
+@@ -217,7 +217,7 @@
+ };
+ struct Result {
+   Outcome outcome;
+-  Cpu::EvolutionStats gained;  // what the law added in this run
++  Cpu::EvolutionSnapshot gained;  // what the law added in this run
+   std::uint64_t batches = 0, largest = 0;
+ };
+ // Runs the program in both machines: one instruction at a time in one, with the law asked at every loop head in the other.
+@@ -245,7 +245,7 @@
+   const auto reference = capture(slow, slow_start);
+ 
+   Result result;
+-  const auto before = fast.evolution_stats();
++  const auto before = fast.evolution_snapshot();
+   if (dispatch) {
+     require(reference.halted || reference.faulted, what + ": the reference did not finish");
+     for (unsigned turn = 0; !fast.halted && !fast.fault && turn < 1'000'000; ++turn)
+@@ -271,7 +271,7 @@
+     fast.step();
+   }
+   result.outcome = capture(fast, fast_start);
+-  const auto& after = fast.evolution_stats();
++  const auto& after = fast.evolution_snapshot();
+   result.gained.composed_batches = after.composed_batches - before.composed_batches;
+   result.gained.composed_steps = after.composed_steps - before.composed_steps;
+   result.gained.memory_batches = after.memory_batches - before.memory_batches;
+@@ -287,7 +287,7 @@
+   }
+   for (unsigned i = 0; i < after.few_rounds_retired.size(); ++i)
+     result.gained.few_rounds_retired[i] = after.few_rounds_retired[i] - before.few_rounds_retired[i];
+-  for (const auto field : {&Cpu::EvolutionStats::nonaffine_exit_work, &Cpu::EvolutionStats::outside_domain_work}) {
++  for (const auto field : {&Cpu::EvolutionSnapshot::nonaffine_exit_work, &Cpu::EvolutionSnapshot::outside_domain_work}) {
+     for (const auto route : {&Cpu::ObservedPlanWork::ordered, &Cpu::ObservedPlanWork::scalar,
+                              &Cpu::ObservedPlanWork::decoded, &Cpu::ObservedPlanWork::translated})
+       (result.gained.*field).*route = (after.*field).*route - (before.*field).*route;
+@@ -970,7 +970,7 @@
+     auto& fast = route_pair->fast.cpu;
+     auto& reference = route_pair->slow.cpu;
+     fast.enable_ether_arm64_blocks(native);
+-    const auto initial = fast.evolution_stats().nonaffine_exit_work;
++    const auto initial = fast.evolution_snapshot().nonaffine_exit_work;
+     require(fast.try_memory_law_batch(2) == 0 && fast.try_memory_law_batch(2) == 0,
+             "repeated under-budget probe unexpectedly executed");
+     unsigned from_decoder = 0, from_scalar = 0;
+@@ -985,7 +985,7 @@
+         require(reference.step() == StepResult::Executed, "plan coverage stepped past the reference loop");
+     }
+     fast.materialize_ether_flags();
+-    const auto& measured = fast.evolution_stats().nonaffine_exit_work;
++    const auto& measured = fast.evolution_snapshot().nonaffine_exit_work;
+     require(from_decoder && from_decoder + from_scalar == 63 * a.count &&
+             measured.ordered == initial.ordered && measured.scalar - initial.scalar == from_scalar &&
+             measured.decoded - initial.decoded == (native ? 0 : from_decoder) &&
