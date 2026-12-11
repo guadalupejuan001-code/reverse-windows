@@ -10,6 +10,7 @@ mkdir -p "$w"
 [ -d "$w/linux" ] || git clone --depth 1 --branch v6.18.67 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git "$w/linux"
 [ -d "$w/busybox" ] || git clone --depth 1 --branch 1_36_1 https://git.busybox.net/busybox "$w/busybox"
 cp "$aqui/busybox.config" "$w/busybox/.config"
+gcc -static -Os -s -o "$aqui/rootfs/teclas-es" "$aqui/teclas-es.c"  # á ñ ¿ con AltGr en tty1
 make -C "$w/busybox" -j"$(nproc)" busybox
 sed "s#BUSYBOX#$w/busybox/busybox#; s#ROOTFS#$aqui/rootfs#" "$aqui/initramfs.list.in" > "$w/initramfs.list"
 cp "$aqui/linux.config" "$w/linux/.config"

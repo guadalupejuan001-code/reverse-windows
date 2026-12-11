@@ -28,7 +28,7 @@ index 21c5de4..05cdb5c 100644
      }
      namespace 'com.reversewindows.android'
 diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
-index ca1204c..4f0f99c 100644
+index ca1204c..caa3ec0 100644
 --- a/android/app/src/main/AndroidManifest.xml
 +++ b/android/app/src/main/AndroidManifest.xml
 @@ -4,6 +4,8 @@
@@ -40,7 +40,7 @@ index ca1204c..4f0f99c 100644
  
      <application
          android:enableOnBackInvokedCallback="false"
-@@ -23,6 +25,15 @@
+@@ -23,6 +25,23 @@
                  <category android:name="android.intent.category.LAUNCHER" />
              </intent-filter>
          </activity>
@@ -53,6 +53,14 @@ index ca1204c..4f0f99c 100644
 +            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode"
 +            android:windowSoftInputMode="adjustResize|stateAlwaysVisible"
 +            android:exported="false" />
++        <service
++            android:name="com.reversewindows.android.TerminalService"
++            android:exported="false"
++            android:foregroundServiceType="specialUse"
++            android:stopWithTask="false">
++            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
++                android:value="Keeps the user's Linux virtual machine running while its terminal is in the background."/>
++        </service>
          <service
              android:name="com.reversewindows.android.VmService"
              android:exported="false"
@@ -831,10 +839,10 @@ index b849d3d..200eccd 100644
          jlong available, jlong threshold, jboolean low_memory, jboolean prime_ram,
 diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
 new file mode 100644
-index 0000000..cf139cb
+index 0000000..77e89ba
 --- /dev/null
 +++ b/android/app/src/main/cpp/terminal_native.cpp
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,253 @@
 +// JNI de Terminal-X. Arranca la ISO de Linux incluida en la APK sobre la placa
 +// completa de Prime (UEFI propio, APIC, HPET, PCI, NVMe) con COM1 encendido, y
 +// mueve bytes entre la terminal de Android y el puerto serie del invitado.
@@ -913,13 +921,23 @@ index 0000000..cf139cb
 +// Linux ve 4 GiB instalados: el perfil de diagnóstico de la 117, que deja la
 +// misma placa y el mismo mapa que Windows con menos RAM que inicializar.
 +constexpr std::uint64_t kLinuxRamBytes = 4ULL << 30;
++
++// As many x86 processors as the phone can run side by side: cores of two
++// threads each (2, 4 or 8 cores, the shapes the Prime board is built for), so
++// the logical processors never outnumber the phone's own cores.
++cosmic_pc::CpuTopology linux_topology(jint host_cores) {
++  const unsigned threads = Session::kPrimeCpuTopology.threads_per_core;
++  const unsigned host = host_cores > 0 ? unsigned(host_cores) : 2;
++  const unsigned cores = host >= 16 ? 8 : host >= 8 ? 4 : 2;
++  return {cores, threads};
++}
 +}  // namespace
 +
 +extern "C" {
 +
 +JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
 +    JNIEnv* env, jclass, jstring folder, jint iso_fd, jlong iso_bytes, jlong available, jlong threshold,
-+    jboolean low_memory, jintArray dns_servers) {
++    jboolean low_memory, jintArray dns_servers, jint host_cores) {
 +  return guarded<jlong>(env, 0, [&] {
 +    if (iso_fd < 0 || iso_bytes <= 0) throw std::invalid_argument("La ISO de Linux no se pudo abrir.");
 +    if (available < 0 || threshold < 0) throw std::invalid_argument("Android devolvió un perfil de RAM inválido.");
@@ -932,7 +950,7 @@ index 0000000..cf139cb
 +    auto machine = std::make_unique<Session>(
 +        disk, 0, Session::BootSource::UefiUsbInstaller, iso_fd, std::uint64_t(iso_bytes),
 +        profile, std::filesystem::path{}, dir / "linux-vram.rqvd", std::filesystem::path{},
-+        Session::kPrimeCpuTopology, true, Session::kPrimeCpuClock, create,
++        linux_topology(host_cores), true, Session::kPrimeCpuClock, create,
 +        Session::OpticalAccess::Direct, false, std::vector<std::uint8_t>{}, true);
 +    machine->enable_com1();
 +    machine->enable_open_bus();
@@ -1393,71 +1411,59 @@ index 97b3bb0..416bf35 100644
      static native void kdConnected(long handle, boolean connected);
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
 new file mode 100644
-index 0000000..856e95a
+index 0000000..69ce895
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,223 @@
 +package com.reversewindows.android;
 +
 +import android.app.Activity;
-+import android.app.ActivityManager;
++import android.content.ClipData;
++import android.content.ClipboardManager;
 +import android.content.Context;
++import android.content.Intent;
 +import android.graphics.Typeface;
++import android.os.Build;
 +import android.os.Bundle;
 +import android.os.Handler;
 +import android.os.Looper;
-+import android.os.ParcelFileDescriptor;
-+import android.os.SystemClock;
 +import android.util.TypedValue;
 +import android.view.Gravity;
 +import android.view.View;
++import android.view.WindowInsets;
 +import android.view.WindowManager;
 +import android.widget.Button;
++import android.widget.FrameLayout;
 +import android.widget.HorizontalScrollView;
 +import android.widget.LinearLayout;
 +import android.widget.TextView;
++import android.widget.Toast;
 +
-+import java.io.File;
-+import java.io.FileOutputStream;
-+import java.io.IOException;
-+import java.io.InputStream;
-+import java.io.OutputStream;
 +import java.nio.charset.StandardCharsets;
-+import java.util.concurrent.ConcurrentLinkedQueue;
-+import java.util.concurrent.locks.LockSupport;
 +
 +/**
-+ * Terminal-X: Linux x86-64 corriendo dentro de Mundo X, sobre la misma placa
-+ * que arranca Windows, con su consola serie COM1 como terminal.
++ * Terminal-X: la pantalla de la máquina Linux (TerminalMachine). Linux corre
++ * en su propio hilo con un servicio en primer plano; esta actividad solo lo
++ * muestra y le teclea, y al cerrarla Linux sigue vivo hasta APAGAR.
 + */
-+public final class TerminalActivity extends Activity {
-+    static final String ISO_ASSET = "linux/terminal-x.iso";
-+    static final String READY = "MUNDO_X_LINUX_USERSPACE_OK";
++public final class TerminalActivity extends Activity implements TerminalMachine.Listener {
 +    private static final int BG = 0xff000000, BAR = 0xff11161c, AMBER = 0xffffb000, DIM = 0xff8fa3ad;
 +
 +    private final Handler main = new Handler(Looper.getMainLooper());
-+    private final ConcurrentLinkedQueue<byte[]> input = new ConcurrentLinkedQueue<>();
-+    private final ConcurrentLinkedQueue<TerminalKeys.Event> keys = new ConcurrentLinkedQueue<>();
-+    private TerminalEmulator emulator;
++    private TerminalMachine machine;
 +    private TerminalView view;
 +    private TerminalScreen screen;
 +    private TextView status;
 +    private Button ctrl, alt, mode;
-+    // PANTALLA: se ve el framebuffer del invitado y el teclado va a su PS/2.
-+    private volatile boolean screenMode, screenFull = true;
-+    private Thread worker;
-+    private volatile boolean running;
++    private boolean screenMode;
 +    private volatile boolean redrawQueued;
 +
 +    @Override protected void onCreate(Bundle state) {
 +        super.onCreate(state);
 +        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-+        getWindow().setStatusBarColor(BG);
-+        getWindow().setNavigationBarColor(BAR);
++        machine = TerminalMachine.get();
 +
-+        emulator = new TerminalEmulator(80, 24);
-+        emulator.setReply(this::serial);  // answers to the guest always go to COM1
-+        view = new TerminalView(this, emulator, this::queue);
++        view = new TerminalView(this, machine.emulator, machine::type);
 +        view.setModifiersChanged(this::paintModifiers);
 +        screen = new TerminalScreen(this);
 +        screen.setVisibility(View.GONE);
@@ -1470,12 +1476,11 @@ index 0000000..856e95a
 +        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
 +        status.setSingleLine(true);
 +        status.setPadding(dp(8), dp(4), dp(8), dp(4));
-+        status.setText("Terminal-X · preparando Linux");
 +
 +        // The terminal keeps the focus (and the keyboard) under the screen view.
-+        android.widget.FrameLayout middle = new android.widget.FrameLayout(this);
-+        middle.addView(view, new android.widget.FrameLayout.LayoutParams(-1, -1));
-+        middle.addView(screen, new android.widget.FrameLayout.LayoutParams(-1, -1));
++        FrameLayout middle = new FrameLayout(this);
++        middle.addView(view, new FrameLayout.LayoutParams(-1, -1));
++        middle.addView(screen, new FrameLayout.LayoutParams(-1, -1));
 +
 +        LinearLayout root = new LinearLayout(this);
 +        root.setOrientation(LinearLayout.VERTICAL);
@@ -1487,56 +1492,85 @@ index 0000000..856e95a
 +        // keyboard; the content moves inside what the system leaves free.
 +        root.setOnApplyWindowInsetsListener((v, insets) -> {
 +            int left, top, right, bottom;
-+            if (android.os.Build.VERSION.SDK_INT >= 30) {
-+                android.graphics.Insets bars = insets.getInsets(android.view.WindowInsets.Type.systemBars()
-+                        | android.view.WindowInsets.Type.displayCutout());
-+                android.graphics.Insets ime = insets.getInsets(android.view.WindowInsets.Type.ime());
++            if (Build.VERSION.SDK_INT >= 30) {
++                android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars()
++                        | WindowInsets.Type.displayCutout());
++                android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
 +                left = bars.left; top = bars.top; right = bars.right; bottom = Math.max(bars.bottom, ime.bottom);
 +            } else {
 +                left = insets.getSystemWindowInsetLeft(); top = insets.getSystemWindowInsetTop();
 +                right = insets.getSystemWindowInsetRight(); bottom = insets.getSystemWindowInsetBottom();
 +            }
 +            v.setPadding(left, top, right, bottom);
-+            return android.os.Build.VERSION.SDK_INT >= 30 ? android.view.WindowInsets.CONSUMED : insets.consumeSystemWindowInsets();
++            return Build.VERSION.SDK_INT >= 30 ? WindowInsets.CONSUMED : insets.consumeSystemWindowInsets();
 +        });
 +        setContentView(root);
 +        root.requestApplyInsets();
 +        view.requestFocus();
 +
-+        running = true;
-+        worker = new Thread(this::runLinux, "Terminal-X");
-+        worker.start();
-+    }
-+
-+    /** Lo que se teclea: a COM1 en modo terminal, al teclado PS/2 en modo pantalla. */
-+    private void queue(byte[] bytes) {
-+        if (screenMode) {
-+            keys.addAll(TerminalKeys.translate(bytes));
-+            wake();
-+        } else {
-+            serial(bytes);
++        // The service keeps the process (and Linux) alive outside the app.
++        if (!machine.running()) {
++            Intent service = new Intent(this, TerminalService.class);
++            if (Build.VERSION.SDK_INT >= 26) startForegroundService(service);
++            else startService(service);
 +        }
++        machine.attach(this);
 +    }
 +
-+    /** Bytes para COM1; el hilo de Linux los entrega antes de su siguiente ventana. */
-+    private void serial(byte[] bytes) {
-+        input.add(bytes);
-+        wake();
++    @Override protected void onDestroy() {
++        machine.detach(this);
++        super.onDestroy();
 +    }
 +
-+    private void wake() {
-+        Thread t = worker;
-+        if (t != null) LockSupport.unpark(t);
++    // ------------------------------------------------------------ machine events
++    @Override public void output() {
++        if (redrawQueued) return;
++        redrawQueued = true;
++        main.postDelayed(() -> { redrawQueued = false; view.invalidate(); }, 16);
 +    }
 +
++    @Override public void status(String text) { main.post(() -> status.setText(text)); }
++
++    @Override public void video(int[] frame) { main.post(() -> screen.apply(frame)); }
++
++    @Override public void stopped() { output(); }
++
++    // ------------------------------------------------------------ keys
 +    private void toggleScreen() {
 +        screenMode = !screenMode;
-+        screenFull = true;
++        machine.setScreenMode(screenMode);
 +        screen.setVisibility(screenMode ? View.VISIBLE : View.GONE);
 +        mode.setText(screenMode ? "TERMINAL" : "PANTALLA");
 +        mode.setTextColor(screenMode ? AMBER : 0xffffffff);
 +        view.requestFocus();
-+        wake();
++    }
++
++    /** Pega el portapapeles como si se tecleara (a COM1 o al PS/2, según el modo). */
++    private void paste() {
++        ClipboardManager clip = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
++        ClipData data = clip == null ? null : clip.getPrimaryClip();
++        if (data == null || data.getItemCount() == 0) {
++            Toast.makeText(this, "El portapapeles está vacío", Toast.LENGTH_SHORT).show();
++            return;
++        }
++        CharSequence text = data.getItemAt(0).coerceToText(this);
++        if (text == null || text.length() == 0) return;
++        // Bracketed paste is not announced, so line breaks become Enter.
++        machine.type(text.toString().replace("\r\n", "\r").replace('\n', '\r').getBytes(StandardCharsets.UTF_8));
++    }
++
++    /** Copia lo que se ve en la terminal (con el historial que se haya desplazado). */
++    private void copy() {
++        ClipboardManager clip = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
++        if (clip == null) return;
++        String text = view.visibleText();
++        clip.setPrimaryClip(ClipData.newPlainText("Terminal-X", text));
++        Toast.makeText(this, "Copiada la pantalla (" + text.length() + " caracteres)", Toast.LENGTH_SHORT).show();
++    }
++
++    private void powerOff() {
++        startService(new Intent(this, TerminalService.class).setAction(TerminalService.STOP));
++        finish();
 +    }
 +
 +    private HorizontalScrollView extraKeys() {
@@ -1546,6 +1580,8 @@ index 0000000..856e95a
 +        mode = key("PANTALLA", v -> toggleScreen());
 +        row.addView(mode);
 +        row.addView(key("⌨", v -> view.showKeyboard()));
++        row.addView(key("PEGAR", v -> paste()));
++        row.addView(key("COPIAR", v -> copy()));
 +        row.addView(key("ESC", v -> view.sendSpecial("\u001b")));
 +        ctrl = key("CTRL", v -> view.toggleCtrl());
 +        row.addView(ctrl);
@@ -1562,6 +1598,9 @@ index 0000000..856e95a
 +        row.addView(key("END", v -> view.sendSpecial("\u001b[F")));
 +        row.addView(key("PGUP", v -> view.sendSpecial("\u001b[5~")));
 +        row.addView(key("PGDN", v -> view.sendSpecial("\u001b[6~")));
++        Button off = key("APAGAR", v -> powerOff());
++        off.setTextColor(0xffff6b6b);
++        row.addView(off);
 +        HorizontalScrollView scroll = new HorizontalScrollView(this);
 +        scroll.setHorizontalScrollBarEnabled(false);
 +        scroll.addView(row);
@@ -1597,182 +1636,6 @@ index 0000000..856e95a
 +
 +    private int dp(int v) {
 +        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
-+    }
-+
-+    private void say(String text) { main.post(() -> status.setText(text)); }
-+
-+    private void show(String text) {
-+        byte[] b = text.replace("\n", "\r\n").getBytes(StandardCharsets.UTF_8);
-+        emulator.write(b, 0, b.length);
-+        redraw();
-+    }
-+
-+    private void redraw() {
-+        if (redrawQueued) return;
-+        redrawQueued = true;
-+        main.postDelayed(() -> { redrawQueued = false; view.invalidate(); }, 16);
-+    }
-+
-+    /** Copia la ISO de la APK a los archivos de la app (una vez por versión instalada). */
-+    private File installIso() throws IOException {
-+        File dir = new File(getFilesDir(), "linux");
-+        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("No se pudo crear " + dir);
-+        File iso = new File(dir, "terminal-x.iso");
-+        File stamp = new File(dir, "terminal-x.version");
-+        String version;
-+        try {
-+            version = String.valueOf(getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime);
-+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
-+            version = "0";
-+        }
-+        if (iso.isFile() && stamp.isFile() && version.equals(read(stamp))) return iso;
-+        File part = new File(dir, "terminal-x.iso.part");
-+        try (InputStream in = getAssets().open(ISO_ASSET); OutputStream out = new FileOutputStream(part)) {
-+            byte[] buffer = new byte[1 << 16];
-+            for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
-+        }
-+        if (!part.renameTo(iso)) throw new IOException("No se pudo guardar la ISO de Linux.");
-+        try (OutputStream out = new FileOutputStream(stamp)) { out.write(version.getBytes(StandardCharsets.UTF_8)); }
-+        return iso;
-+    }
-+
-+    private static String read(File f) throws IOException {
-+        try (InputStream in = new java.io.FileInputStream(f)) {
-+            byte[] b = new byte[64];
-+            int n = in.read(b);
-+            return n > 0 ? new String(b, 0, n, StandardCharsets.UTF_8) : "";
-+        }
-+    }
-+
-+    private void runLinux() {
-+        ParcelFileDescriptor iso = null;
-+        long handle = 0;
-+        try {
-+            show("\u001b[38;5;214mTerminal-X\u001b[0m · Linux x86-64 dentro de Mundo X\n"
-+                    + "Placa Prime: UEFI propio, APIC, HPET, PCI, NVMe. Consola: COM1.\n\n");
-+            File file = installIso();
-+            iso = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
-+            File work = new File(getFilesDir(), "linux");
-+            new File(work, "linux-vram.rqvd").delete();
-+            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-+            ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
-+            am.getMemoryInfo(memory);
-+            final int[] dns = phoneDns();
-+            handle = TerminalNative.open(work.getAbsolutePath(), iso.getFd(), file.length(),
-+                    memory.availMem, memory.threshold, memory.lowMemory, dns);
-+            show("Máquina abierta (4 GiB). Red: virtio-net con NAT, " + dns.length
-+                    + " DNS del teléfono. Arrancando la ISO por UEFI...\n\n");
-+            loop(handle);
-+        } catch (Throwable error) {
-+            show("\n\u001b[31m[Terminal-X] " + error + "\u001b[0m\n");
-+            say("Terminal-X · error: " + error.getMessage());
-+        } finally {
-+            if (handle != 0) TerminalNative.close(handle);
-+            if (iso != null) try { iso.close(); } catch (IOException ignored) { }
-+        }
-+    }
-+
-+    /** DNS IPv4 de la red activa del teléfono, como enteros en orden de host. */
-+    private int[] phoneDns() {
-+        try {
-+            android.net.ConnectivityManager cm =
-+                    (android.net.ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
-+            android.net.Network network = cm == null ? null : cm.getActiveNetwork();
-+            android.net.LinkProperties link = network == null ? null : cm.getLinkProperties(network);
-+            if (link == null) return new int[0];
-+            java.util.ArrayList<Integer> out = new java.util.ArrayList<>();
-+            for (java.net.InetAddress a : link.getDnsServers()) {
-+                byte[] b = a.getAddress();
-+                if (b.length == 4)
-+                    out.add((b[0] & 0xff) << 24 | (b[1] & 0xff) << 16 | (b[2] & 0xff) << 8 | (b[3] & 0xff));
-+            }
-+            int[] result = new int[out.size()];
-+            for (int i = 0; i < result.length; i++) result[i] = out.get(i);
-+            return result;
-+        } catch (RuntimeException e) {
-+            return new int[0];
-+        }
-+    }
-+
-+    private void loop(long handle) {
-+        final byte[] buffer = new byte[4096];
-+        final long start = SystemClock.elapsedRealtime();
-+        long lastStatus = 0, lastScreen = 0;
-+        boolean ready = false;
-+        String tail = "";
-+        while (running) {
-+            for (byte[] b; (b = input.peek()) != null; ) {
-+                int taken = TerminalNative.offer(handle, b, 0, b.length);
-+                if (taken >= b.length) input.poll();
-+                else {
-+                    if (taken > 0) { input.poll(); input.add(java.util.Arrays.copyOfRange(b, taken, b.length)); }
-+                    break;
-+                }
-+            }
-+            // A few key events per window, so the PS/2 queue never overflows.
-+            for (int n = 0; n < 6; n++) {
-+                TerminalKeys.Event k = keys.poll();
-+                if (k == null) break;
-+                TerminalNative.key(handle, k.ascii, k.scan, k.down);
-+            }
-+            int result = TerminalNative.step(handle, 5_000_000L);
-+            long tick = SystemClock.elapsedRealtime();
-+            if (screenMode && tick - lastScreen >= 100) {
-+                lastScreen = tick;
-+                final int[] video = TerminalNative.video(handle, screenFull);
-+                screenFull = false;
-+                if (video != null) main.post(() -> screen.apply(video));
-+            }
-+            for (int n; (n = TerminalNative.drain(handle, buffer)) > 0; ) {
-+                emulator.write(buffer, 0, n);
-+                if (!ready) {
-+                    tail = tail + new String(buffer, 0, n, StandardCharsets.ISO_8859_1);
-+                    if (tail.contains(READY)) ready = true;
-+                    if (tail.length() > 256) tail = tail.substring(tail.length() - 64);
-+                }
-+                redraw();
-+            }
-+            long now = SystemClock.elapsedRealtime();
-+            if (now - lastStatus > 1000) {
-+                lastStatus = now;
-+                say(String.format(java.util.Locale.ROOT, "Terminal-X · %s · %d s · %,d M pasos",
-+                        ready ? "Linux listo" : "arrancando", (now - start) / 1000,
-+                        TerminalNative.steps(handle) / 1_000_000));
-+            }
-+            if (result == TerminalNative.FAULT || result == TerminalNative.HALTED) {
-+                String why = TerminalNative.diagnostic(handle);
-+                show("\n\u001b[31m[Terminal-X] la máquina se detuvo (estado " + result + ")\u001b[0m\n" + message(why) + "\n");
-+                say("Terminal-X · detenida");
-+                return;
-+            }
-+            if (result == TerminalNative.POWERED_OFF) {
-+                show("\n[Terminal-X] Linux se apagó.\n");
-+                say("Terminal-X · apagada");
-+                return;
-+            }
-+            // Con Linux en reposo el motor pide esperar: se duerme hasta entonces
-+            // o hasta que llegue una tecla.
-+            long wait = TerminalNative.delayNs(handle);
-+            if (wait > 0 && input.isEmpty() && keys.isEmpty()) LockSupport.parkNanos(Math.min(wait, 20_000_000L));
-+        }
-+    }
-+
-+    /** El campo machine.message del diagnóstico, sin depender de un lector JSON. */
-+    static String message(String json) {
-+        if (json == null) return "";
-+        int at = json.indexOf("\"message\":\"");
-+        if (at < 0) return json.length() > 600 ? json.substring(0, 600) : json;
-+        int from = at + 11, end = from;
-+        while (end < json.length() && !(json.charAt(end) == '"' && json.charAt(end - 1) != '\\')) end++;
-+        return json.substring(from, end);
-+    }
-+
-+    @Override protected void onDestroy() {
-+        running = false;
-+        if (worker != null) {
-+            try { worker.join(3000); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
-+        }
-+        super.onDestroy();
 +    }
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalEmulator.java b/android/app/src/main/java/com/reversewindows/android/TerminalEmulator.java
@@ -2246,10 +2109,10 @@ index 0000000..ce34091
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalKeys.java b/android/app/src/main/java/com/reversewindows/android/TerminalKeys.java
 new file mode 100644
-index 0000000..20c718f
+index 0000000..c640e17
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalKeys.java
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,118 @@
 +package com.reversewindows.android;
 +
 +import java.util.ArrayList;
@@ -2268,7 +2131,12 @@ index 0000000..20c718f
 +        Event(int ascii, int scan, boolean down) { this.ascii = ascii; this.scan = scan; this.down = down; }
 +    }
 +
-+    static final int SHIFT = 0x2a, CTRL = 0x1d;
++    static final int SHIFT = 0x2a, CTRL = 0x1d, ALTGR = 0xe038;
++    // Letras del español: AltGr + tecla (Shift + AltGr para la mayúscula). Linux
++    // las aprende con teclas-es, que el init corre en tty1 al arrancar.
++    private static final String ACCENTED_LOWER = "\u00e1\u00e9\u00ed\u00f3\u00fa\u00f1\u00fc\u00e7\u00bf\u00a1\u20ac\u00b0",  // áéíóúñüç¿¡€°
++            ACCENTED_UPPER = "\u00c1\u00c9\u00cd\u00d3\u00da\u00d1\u00dc\u00c7";  // ÁÉÍÓÚÑÜÇ
++    private static final int[] ACCENTED_KEY = {0x1e, 0x12, 0x17, 0x18, 0x16, 0x31, 0x15, 0x2e, 0x35, 0x02, 0x06, 0x0b};
 +    private static final int[] PLAIN = new int[128], SHIFTED = new int[128];
 +
 +    static {
@@ -2314,11 +2182,34 @@ index 0000000..20c718f
 +                tap(out, b, PLAIN['a' + b - 1], false, true);  // CTRL + letra
 +                continue;
 +            }
++            if (b >= 0xc0) {  // UTF-8: una letra del español, o nada
++                int need = b >= 0xf0 ? 3 : b >= 0xe0 ? 2 : 1;
++                int code = b & (0x3f >> need);
++                int j = i + 1;
++                for (; j <= i + need && j < bytes.length && (bytes[j] & 0xc0) == 0x80; j++)
++                    code = (code << 6) | (bytes[j] & 0x3f);
++                i = j - 1;
++                accented(out, code);
++                continue;
++            }
 +            if (b >= 128) continue;  // fuera de la distribución US
 +            if (PLAIN[b] != 0) tap(out, b, PLAIN[b], false, false);
 +            else if (SHIFTED[b] != 0) tap(out, b, SHIFTED[b], true, false);
 +        }
 +        return out;
++    }
++
++    private static void accented(List<Event> out, int code) {
++        int at = ACCENTED_LOWER.indexOf(code);
++        boolean upper = false;
++        if (at < 0) { at = ACCENTED_UPPER.indexOf(code); upper = true; }
++        if (at < 0) return;
++        out.add(new Event(0, ALTGR, true));
++        if (upper) out.add(new Event(0, SHIFT, true));
++        out.add(new Event(0, ACCENTED_KEY[at], true));
++        out.add(new Event(0, ACCENTED_KEY[at], false));
++        if (upper) out.add(new Event(0, SHIFT, false));
++        out.add(new Event(0, ALTGR, false));
 +    }
 +
 +    private static int arrow(byte c) {
@@ -2340,12 +2231,311 @@ index 0000000..20c718f
 +        if (shift) out.add(new Event(0, SHIFT, false));
 +    }
 +}
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
+new file mode 100644
+index 0000000..f127951
+--- /dev/null
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
+@@ -0,0 +1,293 @@
++package com.reversewindows.android;
++
++import android.app.ActivityManager;
++import android.content.Context;
++import android.os.ParcelFileDescriptor;
++import android.os.SystemClock;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++import java.util.concurrent.ConcurrentLinkedQueue;
++import java.util.concurrent.locks.LockSupport;
++
++/**
++ * La máquina Linux de Terminal-X, una por proceso. Vive aparte de la pantalla:
++ * la actividad se conecta y se desconecta, y un servicio en primer plano
++ * mantiene vivo el proceso, así Linux sigue corriendo fuera de la app o con
++ * la pantalla apagada hasta que se pulse APAGAR.
++ */
++final class TerminalMachine {
++    static final String ISO_ASSET = "linux/terminal-x.iso";
++    static final String READY = "MUNDO_X_LINUX_USERSPACE_OK";
++
++    /** Lo que la pantalla necesita saber; se llama desde el hilo de Linux. */
++    interface Listener {
++        void output();
++        void status(String text);
++        void video(int[] frame);
++        void stopped();
++    }
++
++    private static TerminalMachine instance;
++
++    static synchronized TerminalMachine get() {
++        if (instance == null) instance = new TerminalMachine();
++        return instance;
++    }
++
++    final TerminalEmulator emulator = new TerminalEmulator(80, 24);
++    private final ConcurrentLinkedQueue<byte[]> input = new ConcurrentLinkedQueue<>();
++    private final ConcurrentLinkedQueue<TerminalKeys.Event> keys = new ConcurrentLinkedQueue<>();
++    private volatile Listener listener;
++    private volatile Thread worker;
++    private volatile boolean running, screenMode, screenFull = true;
++    private volatile String lastStatus = "Terminal-X · preparando Linux";
++
++    private TerminalMachine() {
++        emulator.setReply(this::serial);  // answers to the guest always go to COM1
++    }
++
++    boolean running() { return running; }
++    String lastStatus() { return lastStatus; }
++
++    void attach(Listener l) {
++        listener = l;
++        screenFull = true;
++        l.status(lastStatus);
++        l.output();
++    }
++
++    void detach(Listener l) {
++        if (listener == l) listener = null;
++    }
++
++    void setScreenMode(boolean on) {
++        screenMode = on;
++        screenFull = true;
++        wake();
++    }
++
++    synchronized void start(Context app) {
++        if (running) return;
++        running = true;
++        Thread t = new Thread(() -> run(app), "Terminal-X");
++        worker = t;
++        t.start();
++    }
++
++    /** Apaga Linux y libera la máquina; la próxima apertura arranca de nuevo. */
++    void stop() {
++        running = false;
++        wake();
++        Thread t = worker;
++        if (t != null && t != Thread.currentThread()) {
++            try { t.join(5000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
++        }
++    }
++
++    /** Lo que se teclea: a COM1 en modo terminal, al teclado PS/2 en modo pantalla. */
++    void type(byte[] bytes) {
++        if (screenMode) {
++            keys.addAll(TerminalKeys.translate(bytes));
++            wake();
++        } else {
++            serial(bytes);
++        }
++    }
++
++    void serial(byte[] bytes) {
++        input.add(bytes);
++        wake();
++    }
++
++    private void wake() {
++        Thread t = worker;
++        if (t != null) LockSupport.unpark(t);
++    }
++
++    private void show(String text) {
++        byte[] b = text.replace("\n", "\r\n").getBytes(StandardCharsets.UTF_8);
++        emulator.write(b, 0, b.length);
++        Listener l = listener;
++        if (l != null) l.output();
++    }
++
++    private void say(String text) {
++        lastStatus = text;
++        Listener l = listener;
++        if (l != null) l.status(text);
++    }
++
++    /** Copia la ISO de la APK a los archivos de la app (una vez por versión instalada). */
++    private static File installIso(Context app) throws IOException {
++        File dir = new File(app.getFilesDir(), "linux");
++        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("No se pudo crear " + dir);
++        File iso = new File(dir, "terminal-x.iso");
++        File stamp = new File(dir, "terminal-x.version");
++        String version;
++        try {
++            version = String.valueOf(app.getPackageManager().getPackageInfo(app.getPackageName(), 0).lastUpdateTime);
++        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
++            version = "0";
++        }
++        if (iso.isFile() && stamp.isFile() && version.equals(read(stamp))) return iso;
++        File part = new File(dir, "terminal-x.iso.part");
++        try (InputStream in = app.getAssets().open(ISO_ASSET); OutputStream out = new FileOutputStream(part)) {
++            byte[] buffer = new byte[1 << 16];
++            for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
++        }
++        if (!part.renameTo(iso)) throw new IOException("No se pudo guardar la ISO de Linux.");
++        try (OutputStream out = new FileOutputStream(stamp)) { out.write(version.getBytes(StandardCharsets.UTF_8)); }
++        return iso;
++    }
++
++    private static String read(File f) throws IOException {
++        try (InputStream in = new FileInputStream(f)) {
++            byte[] b = new byte[64];
++            int n = in.read(b);
++            return n > 0 ? new String(b, 0, n, StandardCharsets.UTF_8) : "";
++        }
++    }
++
++    /** DNS IPv4 de la red activa del teléfono, como enteros en orden de host. */
++    private static int[] phoneDns(Context app) {
++        try {
++            android.net.ConnectivityManager cm =
++                    (android.net.ConnectivityManager) app.getSystemService(Context.CONNECTIVITY_SERVICE);
++            android.net.Network network = cm == null ? null : cm.getActiveNetwork();
++            android.net.LinkProperties link = network == null ? null : cm.getLinkProperties(network);
++            if (link == null) return new int[0];
++            java.util.ArrayList<Integer> out = new java.util.ArrayList<>();
++            for (java.net.InetAddress a : link.getDnsServers()) {
++                byte[] b = a.getAddress();
++                if (b.length == 4)
++                    out.add((b[0] & 0xff) << 24 | (b[1] & 0xff) << 16 | (b[2] & 0xff) << 8 | (b[3] & 0xff));
++            }
++            int[] result = new int[out.size()];
++            for (int i = 0; i < result.length; i++) result[i] = out.get(i);
++            return result;
++        } catch (RuntimeException e) {
++            return new int[0];
++        }
++    }
++
++    private void run(Context app) {
++        ParcelFileDescriptor iso = null;
++        long handle = 0;
++        try {
++            show("\u001b[38;5;214mTerminal-X\u001b[0m · Linux x86-64 dentro de Mundo X\n"
++                    + "Placa Prime: UEFI propio, APIC, HPET, PCI, NVMe. Consola: COM1.\n"
++                    + "Sigue corriendo fuera de la app; se apaga con APAGAR.\n\n");
++            File file = installIso(app);
++            iso = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
++            File work = new File(app.getFilesDir(), "linux");
++            new File(work, "linux-vram.rqvd").delete();
++            ActivityManager am = (ActivityManager) app.getSystemService(Context.ACTIVITY_SERVICE);
++            ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
++            am.getMemoryInfo(memory);
++            final int[] dns = phoneDns(app);
++            final int cores = Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors()));
++            handle = TerminalNative.open(work.getAbsolutePath(), iso.getFd(), file.length(),
++                    memory.availMem, memory.threshold, memory.lowMemory, dns, cores);
++            show("Máquina abierta: 4 GiB, " + cores + " núcleos x86, red virtio-net con NAT ("
++                    + dns.length + " DNS del teléfono). Arrancando la ISO por UEFI...\n\n");
++            loop(handle);
++        } catch (Throwable error) {
++            show("\n\u001b[31m[Terminal-X] " + error + "\u001b[0m\n");
++            say("Terminal-X · error: " + error.getMessage());
++        } finally {
++            if (handle != 0) TerminalNative.close(handle);
++            if (iso != null) try { iso.close(); } catch (IOException ignored) { }
++            running = false;
++            worker = null;
++            // Without Linux there is nothing to keep alive in the background.
++            try { app.stopService(new android.content.Intent(app, TerminalService.class)); }
++            catch (RuntimeException ignored) { }
++            Listener l = listener;
++            if (l != null) l.stopped();
++        }
++    }
++
++    private void loop(long handle) {
++        final byte[] buffer = new byte[4096];
++        final long start = SystemClock.elapsedRealtime();
++        long lastStatusAt = 0, lastScreen = 0;
++        boolean ready = false;
++        String tail = "";
++        while (running) {
++            for (byte[] b; (b = input.peek()) != null; ) {
++                int taken = TerminalNative.offer(handle, b, 0, b.length);
++                if (taken >= b.length) input.poll();
++                else {
++                    if (taken > 0) { input.poll(); input.add(java.util.Arrays.copyOfRange(b, taken, b.length)); }
++                    break;
++                }
++            }
++            // A few key events per window, so the PS/2 queue never overflows.
++            for (int n = 0; n < 6; n++) {
++                TerminalKeys.Event k = keys.poll();
++                if (k == null) break;
++                TerminalNative.key(handle, k.ascii, k.scan, k.down);
++            }
++            int result = TerminalNative.step(handle, 5_000_000L);
++            long tick = SystemClock.elapsedRealtime();
++            Listener l = listener;
++            if (screenMode && l != null && tick - lastScreen >= 100) {
++                lastScreen = tick;
++                final int[] video = TerminalNative.video(handle, screenFull);
++                screenFull = false;
++                if (video != null) l.video(video);
++            }
++            boolean wrote = false;
++            for (int n; (n = TerminalNative.drain(handle, buffer)) > 0; ) {
++                emulator.write(buffer, 0, n);
++                wrote = true;
++                if (!ready) {
++                    tail = tail + new String(buffer, 0, n, StandardCharsets.ISO_8859_1);
++                    if (tail.contains(READY)) ready = true;
++                    if (tail.length() > 256) tail = tail.substring(tail.length() - 64);
++                }
++            }
++            if (wrote && l != null) l.output();
++            if (tick - lastStatusAt > 1000) {
++                lastStatusAt = tick;
++                say(String.format(java.util.Locale.ROOT, "Terminal-X · %s · %d s · %,d M pasos",
++                        ready ? "Linux listo" : "arrancando", (tick - start) / 1000,
++                        TerminalNative.steps(handle) / 1_000_000));
++            }
++            if (result == TerminalNative.FAULT || result == TerminalNative.HALTED) {
++                String why = TerminalNative.diagnostic(handle);
++                show("\n\u001b[31m[Terminal-X] la máquina se detuvo (estado " + result + ")\u001b[0m\n"
++                        + message(why) + "\n");
++                say("Terminal-X · detenida");
++                return;
++            }
++            if (result == TerminalNative.POWERED_OFF) {
++                show("\n[Terminal-X] Linux se apagó.\n");
++                say("Terminal-X · apagada");
++                return;
++            }
++            // Con Linux en reposo el motor pide esperar: se duerme hasta entonces
++            // o hasta que llegue una tecla.
++            long wait = TerminalNative.delayNs(handle);
++            if (wait > 0 && input.isEmpty() && keys.isEmpty()) LockSupport.parkNanos(Math.min(wait, 20_000_000L));
++        }
++        show("\n[Terminal-X] apagada.\n");
++        say("Terminal-X · apagada");
++    }
++
++    /** El campo machine.message del diagnóstico, sin depender de un lector JSON. */
++    static String message(String json) {
++        if (json == null) return "";
++        int at = json.indexOf("\"message\":\"");
++        if (at < 0) return json.length() > 600 ? json.substring(0, 600) : json;
++        int from = at + 11, end = from;
++        while (end < json.length() && !(json.charAt(end) == '"' && json.charAt(end - 1) != '\\')) end++;
++        return json.substring(from, end);
++    }
++}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
 new file mode 100644
-index 0000000..2065e6f
+index 0000000..80d2d85
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,47 @@
 +package com.reversewindows.android;
 +
 +/** Puente a terminal_native.cpp: Linux en la placa de Prime con COM1 como terminal. */
@@ -2361,9 +2551,10 @@ index 0000000..2065e6f
 +    /**
 +     * Abre la máquina con la ISO ya abierta en isoFd; los archivos de trabajo van a folder.
 +     * dnsServers: los DNS IPv4 del teléfono (orden de red ya convertido a entero), para el NAT.
++     * hostCores: núcleos del teléfono; la placa recibe tantos procesadores x86 como quepan.
 +     */
 +    static native long open(String folder, int isoFd, long isoBytes, long availableBytes, long thresholdBytes,
-+                            boolean lowMemory, int[] dnsServers);
++                            boolean lowMemory, int[] dnsServers, int hostCores);
 +
 +    /** Corre una ventana del motor (1 a 8 ms) y devuelve el estado. */
 +    static native int step(long handle, long budgetNs);
@@ -2459,12 +2650,96 @@ index 0000000..8b2ea95
 +        canvas.drawBitmap(frame, null, target, paint);
 +    }
 +}
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalService.java b/android/app/src/main/java/com/reversewindows/android/TerminalService.java
+new file mode 100644
+index 0000000..84826bb
+--- /dev/null
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalService.java
+@@ -0,0 +1,78 @@
++package com.reversewindows.android;
++
++import android.app.Notification;
++import android.app.NotificationChannel;
++import android.app.NotificationManager;
++import android.app.PendingIntent;
++import android.app.Service;
++import android.content.Intent;
++import android.content.pm.ServiceInfo;
++import android.os.Build;
++import android.os.IBinder;
++import android.os.PowerManager;
++
++/**
++ * Mantiene vivo el proceso de Terminal-X mientras Linux corre: servicio en
++ * primer plano con su notificación y un wake lock parcial, para que siga
++ * trabajando fuera de la app o con la pantalla apagada.
++ */
++public final class TerminalService extends Service {
++    static final String STOP = "com.reversewindows.android.TERMINAL_STOP";
++    private static final String CHANNEL = "terminal-x";
++    private static final int NOTIFICATION = 0x7e41;
++    private PowerManager.WakeLock wake;
++
++    @Override public void onCreate() {
++        super.onCreate();
++        NotificationManager notifications = getSystemService(NotificationManager.class);
++        notifications.createNotificationChannel(new NotificationChannel(
++                CHANNEL, "Linux de Terminal-X", NotificationManager.IMPORTANCE_LOW));
++        PowerManager power = getSystemService(PowerManager.class);
++        if (power != null) {
++            wake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TerminalX:Linux");
++            wake.setReferenceCounted(false);
++        }
++    }
++
++    @Override public int onStartCommand(Intent intent, int flags, int startId) {
++        if (intent != null && STOP.equals(intent.getAction())) {
++            TerminalMachine.get().stop();
++            stopSelf();
++            return START_NOT_STICKY;
++        }
++        Notification notification = notification();
++        if (Build.VERSION.SDK_INT >= 34)
++            startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
++        else
++            startForeground(NOTIFICATION, notification);
++        if (wake != null && !wake.isHeld()) wake.acquire();
++        TerminalMachine.get().start(getApplicationContext());
++        return START_NOT_STICKY;
++    }
++
++    private Notification notification() {
++        PendingIntent open = PendingIntent.getActivity(this, 0,
++                new Intent(this, TerminalActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
++                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
++        PendingIntent stop = PendingIntent.getService(this, 1,
++                new Intent(this, TerminalService.class).setAction(STOP),
++                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
++        Notification.Builder builder = new Notification.Builder(this, CHANNEL)
++                .setSmallIcon(android.R.drawable.ic_menu_view)
++                .setContentTitle("Terminal-X")
++                .setContentText("Linux x86-64 corriendo en Mundo X")
++                .setContentIntent(open)
++                .setOngoing(true)
++                .setCategory(Notification.CATEGORY_SERVICE)
++                .addAction(new Notification.Action.Builder(null, "Apagar", stop).build());
++        if (Build.VERSION.SDK_INT >= 31) builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
++        return builder.build();
++    }
++
++    @Override public void onDestroy() {
++        if (wake != null && wake.isHeld()) wake.release();
++        super.onDestroy();
++    }
++
++    @Override public IBinder onBind(Intent intent) { return null; }
++}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalView.java b/android/app/src/main/java/com/reversewindows/android/TerminalView.java
 new file mode 100644
-index 0000000..ae1aeff
+index 0000000..c43e04c
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalView.java
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,277 @@
 +package com.reversewindows.android;
 +
 +import android.content.Context;
@@ -2539,6 +2814,24 @@ index 0000000..ae1aeff
 +    }
 +
 +    void setModifiersChanged(Runnable listener) { modifiersChanged = listener; }
++
++    /** El texto de las filas que se ven ahora (incluido el historial desplazado). */
++    String visibleText() {
++        final int cols = emulator.cols(), rows = emulator.rows();
++        final int back = Math.min(scrollBack, emulator.historySize());
++        char[] text = new char[cols];
++        int[] style = new int[cols];
++        StringBuilder out = new StringBuilder();
++        for (int r = 0; r < rows; r++) {
++            emulator.copyRow(r - back, text, style);
++            int end = cols;
++            while (end > 0 && text[end - 1] == ' ') end--;
++            out.append(text, 0, end).append('\n');
++        }
++        int end = out.length();
++        while (end > 0 && out.charAt(end - 1) == '\n') end--;
++        return out.substring(0, end);
++    }
 +    boolean ctrlArmed() { return ctrlArmed; }
 +    boolean altArmed() { return altArmed; }
 +    void toggleCtrl() { ctrlArmed = !ctrlArmed; if (modifiersChanged != null) modifiersChanged.run(); }
@@ -4508,10 +4801,10 @@ index 0000000..c12f706
 +}  // namespace reverse_windows
 diff --git a/tests/TerminalEmulatorTest.java b/tests/TerminalEmulatorTest.java
 new file mode 100644
-index 0000000..c66ba01
+index 0000000..76a0d1c
 --- /dev/null
 +++ b/tests/TerminalEmulatorTest.java
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,44 @@
 +package com.reversewindows.android;
 +
 +/** Pantalla de Terminal-X: texto, borrado de línea, color, UTF-8, respuesta a ESC[6n,
@@ -4547,6 +4840,12 @@ index 0000000..c66ba01
 +    check(k.size() == expected.length, "teclas PS/2: " + k.size());
 +    for (int i = 0; i < expected.length; i++)
 +      check(k.get(i).scan == expected[i][0] && k.get(i).down == (expected[i][1] == 1), "tecla PS/2 " + i);
++    // ñ y Á: AltGr (y Shift para la mayúscula) más la tecla.
++    java.util.List<TerminalKeys.Event> e = TerminalKeys.translate("\u00f1\u00c1".getBytes(StandardCharsets.UTF_8));
++    int[][] accents = {{0xe038,1},{0x31,1},{0x31,0},{0xe038,0},{0xe038,1},{0x2a,1},{0x1e,1},{0x1e,0},{0x2a,0},{0xe038,0}};
++    check(e.size() == accents.length, "acentos PS/2: " + e.size());
++    for (int i = 0; i < accents.length; i++)
++      check(e.get(i).scan == accents[i][0] && e.get(i).down == (accents[i][1] == 1), "acento PS/2 " + i);
 +    System.out.println("TERMINAL_EMULATOR_PASS");
 +  }
 +}
@@ -4638,10 +4937,10 @@ index 0000000..9911def
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
 new file mode 100644
-index 0000000..57efee6
+index 0000000..4fea037
 --- /dev/null
 +++ b/tests/linux_boot_probe.cpp
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,210 @@
 +// Arranca una ISO de Linux en la placa completa de Prime (UEFI, APIC, HPET,
 +// PCI), con COM1 encendido sin tocar el medio, y vuelca todo lo que el
 +// invitado escribe por el puerto serie. Uso:
@@ -4677,6 +4976,19 @@ index 0000000..57efee6
 +  static const std::string shifted[] = {"!@#$%^&*()_+", "QWERTYUIOP{}", "ASDFGHJKL:\"~", "|ZXCVBNM<>?"};
 +  static const unsigned first[] = {0x02, 0x10, 0x1e, 0x2b};
 +  for (const char* p = text; *p; ++p) {
++    // á é í ó ú ñ (UTF-8): AltGr + a e i o u n, as the app sends them.
++    if ((static_cast<unsigned char>(*p) == 0xc3) && p[1]) {
++      static const std::string accented = "\xa1\xa9\xad\xb3\xba\xb1";
++      static const unsigned keys[] = {0x1e, 0x12, 0x17, 0x18, 0x16, 0x31};
++      const auto at = accented.find(p[1]);
++      ++p;
++      if (at == std::string::npos) continue;
++      out.push_back({0xe038, true});
++      out.push_back({keys[at], true});
++      out.push_back({keys[at], false});
++      out.push_back({0xe038, false});
++      continue;
++    }
 +    unsigned code = 0;
 +    bool shift = false;
 +    if (*p == '|') code = 0x1c;
@@ -4718,8 +5030,11 @@ index 0000000..57efee6
 +  std::size_t ps2_next = 0;
 +  const Session::RamProfile ram{Session::kDefaultRamProfile.physical_bytes, 2560ULL << 20, Session::kPrimeRamBytes,
 +                                Session::RamRuleMode::Packed, 0};
++  // PROBE_CORES=N: N cores of two threads (the app's shape on an 8-core phone is 4).
++  auto topology = Session::kPrimeCpuTopology;
++  if (const char* cores = std::getenv("PROBE_CORES")) topology.cores = unsigned(std::stoul(cores));
 +  Session session(folder / "qssd.rqvd", 0, Session::BootSource::UefiUsbInstaller, iso, std::uint64_t(st.st_size), ram,
-+                  {}, folder / "vram.rqvd", {}, Session::kPrimeCpuTopology, true, Session::kPrimeCpuClock,
++                  {}, folder / "vram.rqvd", {}, topology, true, Session::kPrimeCpuClock,
 +                  Session::kPrimeQssdBytes, Session::OpticalAccess::Direct, false, {}, true);
 +  session.enable_com1();
 +  session.enable_open_bus();

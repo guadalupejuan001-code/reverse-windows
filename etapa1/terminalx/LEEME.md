@@ -26,4 +26,8 @@ COM1 como terminal de Android.
   descomprimir; con LZ4 Linux llega al prompt en ~205 millones en vez de ~1.408 millones.
 - `alpine` (dentro de Linux): instala Alpine x86_64 en el disco que se conserva y entra en él,
   para `apk add nodejs npm` y `npm i -g opencode-ai`.
+- Versión 4: Linux sigue corriendo fuera de la app (TerminalMachine + TerminalService en primer
+  plano con wake lock; se apaga con APAGAR o desde la notificación), PEGAR y COPIAR, 8
+  procesadores x86 en un teléfono de 8 núcleos (4 núcleos de 2 hilos; el kernel admite 16), y
+  á é í ó ú ñ ü ¿ ¡ en PANTALLA (AltGr + tecla, que `teclas-es` enseña a la consola tty1).
 - `probe_terminalx.py`: prueba en el emulador de Android.

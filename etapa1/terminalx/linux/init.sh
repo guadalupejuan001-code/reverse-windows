@@ -26,6 +26,7 @@ cat /etc/banner
 # La pantalla (framebuffer EFI de la placa) tiene su propia shell en tty1,
 # con el teclado PS/2; la terminal serie sigue en ttyS0.
 if [ -c /dev/tty1 ]; then
+  teclas-es /dev/tty1 2>/dev/null  # á é í ó ú ñ ü ¿ ¡ con AltGr, como los manda la app
   ( while true; do
       # tty1 is opened after setsid, so it becomes the shell's controlling terminal.
       setsid sh -c 'exec </dev/tty1 >/dev/tty1 2>&1; cat /etc/banner; exec sh -l'
