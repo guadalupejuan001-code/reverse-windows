@@ -1,0 +1,93 @@
+name: Etapa 1, contraste de identidad de llamadas en Android Clang O3
+'on':
+  push:
+    branches:
+    - ci/laplace12-etapa1-rendimiento-arm-ndk
+    paths:
+    - .github/workflows/laplace12-etapa1-ndk-identidad.yml
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Restore candidate sources
+      shell: bash
+      run: bash etapa1/cierre/restore.sh
+    - name: Compile arm64-v8a benchmarks with pinned Android Clang
+      shell: bash
+      run: "set -euo pipefail\ncd \"$RUNNER_TEMP/laplace-v11/Fuentes/Prime\"\nndk=\"$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin\"\nif [[ ! -x \"$ndk/aarch64-linux-android26-clang++\" ]]; then\n  \"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager\"\
+        \ 'ndk;27.2.12479018'\nfi\n\"$ndk/aarch64-linux-android26-clang++\" --version\nexport CXX=\"$ndk/aarch64-linux-android26-clang++\"\ndir=\"$GITHUB_WORKSPACE/etapa1/pruebas-arm\"\npython3 \"$dir/${{ matrix.kind }}-ndk.py\" --compile-ndk \"$RUNNER_TEMP/ndk\"\
+        \ --output \"$RUNNER_TEMP/unused.json\"\ncat \"$RUNNER_TEMP/ndk/manifest.json\"\n"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: ndk-binaries-${{ matrix.kind }}
+        retention-days: 1
+        path: ${{runner.temp}}/ndk
+        if-no-files-found: error
+    name: NDK 27.2 / ${{ matrix.kind }}
+    strategy:
+      fail-fast: false
+      matrix:
+        kind:
+        - call_identity
+  execute:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Restore candidate sources
+      shell: bash
+      run: bash etapa1/cierre/restore.sh
+    - uses: actions/download-artifact@v4
+      with:
+        name: ndk-binaries-${{ matrix.kind }}
+        path: ndk
+    - name: Run all matched pairs and validate the guest before timing
+      run: 'set -euo pipefail
+
+        cd "$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+
+        LC_ALL=C lscpu > "$RUNNER_TEMP/cpu.txt"
+
+        dir="$GITHUB_WORKSPACE/etapa1/pruebas-arm"
+
+        python3 "$dir/${{ matrix.kind }}-ndk.py" --run-ndk "$GITHUB_WORKSPACE/ndk" --trials 12 --output "$RUNNER_TEMP/${{ matrix.kind }}.json" | tee "$RUNNER_TEMP/${{ matrix.kind }}.log"
+
+        '
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: ndk-${{ matrix.kind }}-${{ matrix.replica }}
+        path: '${{runner.temp}}/${{ matrix.kind }}.json
+
+          ${{runner.temp}}/${{ matrix.kind }}.log
+
+          ${{runner.temp}}/cpu.txt'
+        if-no-files-found: error
+    name: ARM64 Bionic / ${{ matrix.kind }} / ${{ matrix.replica }}
+    strategy:
+      fail-fast: false
+      matrix:
+        kind:
+        - call_identity
+        replica:
+        - 1
+        - 2
+    if: always() && !cancelled()
+env:
+  SOURCE_ZIP_SHA256: 50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: 33b3c0c965f46ef9dc31724f7723924523e38786
+  MUNDO_X_108_SHA: dae1e9176a139d21f9725f48f712d7c536e4d8cd
+  PRIME_SHA: 3b8f4269dda2beefd94ca984e32cc3b55c9940c4
+  MUNDO_X_SHA: 65b56d9e9dd74f1ea256c88d4d960961098c70c5
+  APP_VERSION_CODE: '112'
+  APP_PACKAGE: com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa1.m112
