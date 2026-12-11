@@ -1,0 +1,38 @@
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -2153,6 +2153,10 @@
+   retirement::Counts scalar_families_{}, scalar_law_minimum_{};
+ 
+   using Fallback = retirement::ScalarFallback;
++ public:
++  // Benchmark control only. One binary executes all cost measurements.
++  static inline volatile unsigned fallback_cost_control = 0;
++ private:
+   retirement::ScalarFallbackTotals scalar_fallbacks_{};
+   // This latch belongs to one vCPU. Only a declined ordinary dispatch writes
+   // it. A probe, compiled hit, off-bus worker or projection cannot publish it.
+@@ -2167,6 +2171,7 @@
+ 
+   unsigned decline_scalar(Fallback reason, const std::uint8_t* bytes = nullptr, unsigned checked = 0,
+                           std::uint64_t physical = 0, std::uint64_t version = 0) noexcept {
++    if (fallback_cost_control == 1) return 0;
+     auto& p = pending_fallback_;
+     p.reason = reason;
+     p.sequence = instructions;
+@@ -2188,6 +2193,7 @@
+     if (reason == Fallback::NoOrdinaryAttempt) return source;
+     p.reason = Fallback::NoOrdinaryAttempt; // Consume on entry, even if this step later faults.
+     if (source == Fallback::CanonicalLawTail) return source;
++    if (fallback_cost_control == 2) return reason;
+     if (p.sequence != instructions || p.rip != eip ||
+         p.cs != segments[CS] || p.root != cr3 || p.long_mode != is_long_mode())
+       return Fallback::NoOrdinaryAttempt;
+@@ -2204,7 +2210,7 @@
+     const auto row = retirement::scalar_probe_row(family);
+     if (row == retirement::scalar_probe_families.size()) return;
+     if (reason != Fallback::NoOrdinaryAttempt && reason != Fallback::CanonicalLawTail &&
+-        pending_fallback_.checked &&
++        fallback_cost_control != 3 && pending_fallback_.checked &&
+         (pending_fallback_.checked < decoded_.size() ||
+          !std::equal(decoded_.begin(), decoded_.end(), pending_fallback_.bytes.begin())))
+       reason = Fallback::ChangedEvidence;
