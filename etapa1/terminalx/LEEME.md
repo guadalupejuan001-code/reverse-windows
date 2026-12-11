@@ -86,3 +86,15 @@ COM1 como terminal de Android.
     rápido al prompt que los carriles de trabajo que comparten el bus.
   - Nuevo diagnóstico `untranslated_forms`: qué instrucciones exactas no tradujo Éter (por
     sus primeros bytes) y por qué; medir_motor.py lo imprime como `no_traducidas`.
+- Después de la 8 (medido en ARM64, cada idea contra su variante apagada en la misma corrida):
+  - Bloques de Éter con memoria encadenados entre sí (Block::memory_chainable): correctos
+    (fuzz con 4 semillas, 0 diferencias, ~1 M de enlaces por semilla) pero neutros (±2 %):
+    la retirada dentro de la cadena cuesta lo que ahorra. Quedan apagados; PROBE_MEMCHAIN=on.
+  - Traducir saltos, CALL y RET sueltos: 22 % menos pasos interpretados, pero el arranque
+    fue 20 % más lento por las compilaciones. Revertido.
+  - Atajo de "rechazo ya conocido": prueba de CPU −5 %, arranque +6 %. Apagado;
+    PROBE_KNOWNDECLINE=on.
+  - Arreglado: el reconocedor de bucles contados con CALL volvió a funcionar (Éter ya
+    decodifica CALL dentro de sus bloques desde la versión 7).
+  - Las cadenas terminan en la dirección que vigila Laplace, para que pueda probar ciclos
+    que leen RAM.
