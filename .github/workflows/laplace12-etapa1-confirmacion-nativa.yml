@@ -1,0 +1,350 @@
+name: Etapa 1, candidato de cierre con piso de la 112
+'on':
+  push:
+    branches:
+    - ci/laplace12-etapa1-confirmacion-nativa
+permissions:
+  contents: read
+  actions: read
+env:
+  SOURCE_ZIP_SHA256: 50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: 33b3c0c965f46ef9dc31724f7723924523e38786
+  MUNDO_X_108_SHA: dae1e9176a139d21f9725f48f712d7c536e4d8cd
+  PRIME_SHA: 3b8f4269dda2beefd94ca984e32cc3b55c9940c4
+  MUNDO_X_SHA: 65b56d9e9dd74f1ea256c88d4d960961098c70c5
+  APP_VERSION_CODE: '112'
+  APP_PACKAGE: com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa1.m112
+jobs:
+  gates:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - runner: ubuntu-24.04-arm
+          arch: arm64
+          bus: 512
+        - runner: ubuntu-24.04-arm
+          arch: arm64
+          bus: 256
+        - runner: ubuntu-24.04
+          arch: x86
+          bus: 512
+    name: ${{ matrix.arch }} bus${{ matrix.bus }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Verify and restore exact sources
+      shell: bash
+      run: 'bash etapa1/cierre/restore.sh
+
+        '
+    - name: Build and test entire suite
+      shell: bash
+      run: "prime=\"$RUNNER_TEMP/laplace-v11/Fuentes/Prime\"\nb=\"$RUNNER_TEMP/gate-build\"\nflags=()\nif [[ '${{matrix.bus}}' == 512 ]]; then flags+=(-DREVERSE_WINDOWS_RAM_BUS512_BULK=ON -DREVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=ON\
+        \ -DREVERSE_WINDOWS_VRAM_BUS512_BULK=ON); fi\ncmake -S \"$prime\" -B \"$b\" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DREVERSE_WINDOWS_RAM_BUS_BITS=${{matrix.bus}} -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON\
+        \ -DREVERSE_WINDOWS_GLES_GUEST=OFF \"${flags[@]}\"\ncmake --build \"$b\" --parallel 4 > \"$RUNNER_TEMP/build.log\" 2>&1 || { tail -100 \"$RUNNER_TEMP/build.log\"; exit 1; }\nctest --test-dir \"$b\" --timeout 900 -j\
+        \ 4 --output-junit \"$RUNNER_TEMP/tests.xml\" > \"$RUNNER_TEMP/ctest.log\" 2>&1 || { tail -70 \"$RUNNER_TEMP/ctest.log\"; exit 1; }\nif [[ '${{matrix.arch}}' == x86 ]]; then\n  LC_ALL=C lscpu > \"$RUNNER_TEMP/lscpu.txt\"\
+        \n  B=\"$b\" bash etapa0/ronda.sh > \"$RUNNER_TEMP/ronda.stdout\"\n  tar -C \"$b\" -czf \"$RUNNER_TEMP/ronda-completa.tgz\" -T <(cd \"$b\" && ls run-reverse_windows_*.log)\n  python3 etapa0/siguiente/verificar-ronda.py\
+        \ \"$RUNNER_TEMP/ronda.stdout\"\nfi\nsuite_lane=\"${{matrix.arch}}-${{matrix.bus}}\"\nround=()\nif [[ \"${{matrix.arch}}\" == x86 ]]; then round+=(\"$RUNNER_TEMP/ronda.stdout\"); fi\nif [[ '${{matrix.arch}}' == arm64\
+        \ ]]; then\n  python3 etapa1/112/check-floor.py \"$suite_lane\" \"$RUNNER_TEMP/tests.xml\" | tee \"$RUNNER_TEMP/check-floor.txt\"\n  python3 etapa1/candidate-tests/check-floor.py \"$suite_lane\" \"$RUNNER_TEMP/tests.xml\"\
+        \ | tee -a \"$RUNNER_TEMP/check-floor.txt\"\n  python3 etapa1/cierre/check-held.py \"$suite_lane\" \"$RUNNER_TEMP/tests.xml\" | tee -a \"$RUNNER_TEMP/check-floor.txt\"\n  python3 etapa0/gate.py arm64 \"$RUNNER_TEMP/tests.xml\"\
+        \ | tee \"$RUNNER_TEMP/gate.txt\"\nfi\nif [[ '${{matrix.bus}}' == 512 ]]; then\n  python3 \"$prime/tests/rsa_guest/check_vectors.py\"\n  \"$b/reverse_windows_laplace_crypto_probe_test\" > \"$RUNNER_TEMP/rsa-host.json\"\
+        \n  python3 - \"$RUNNER_TEMP/rsa-host.json\" <<'PYTHON'\nimport json, sys\nresult = json.load(open(sys.argv[1]))\nrsa = next(case for case in result['cases'] if case['id'] == 'rsa2048_pkcs1_sha256')\nassert result['passed']\
+        \ == result['total'] == 11, result\nassert (rsa['accepted'], rsa['rejected'], rsa['joint_rows']) == (2, 6, 0), rsa\nassert rsa['laplace_rows'] > 0 and rsa['laplace_limbs'] > 0, rsa\nprint('PUBLIC_RSA_VECTORS_PASS accepted=2\
+        \ rejected=6')\nPYTHON\nfi\n"
+    - name: Check family and third-byte retirement against the real SHA guest
+      if: matrix.bus == 512
+      shell: bash
+      run: 'set -euo pipefail
+
+        export P="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+
+        tmp="$RUNNER_TEMP/sha-guest"
+
+        mkdir -p "$tmp"
+
+        curl --fail --silent --show-error --location --retry 3 --max-time 90 https://msdl.microsoft.com/download/symbols/ci.dll/95498201e9000/ci.dll -o "$tmp/ci.dll"
+
+        python3 etapa1/111/sha-fixture.py "$tmp/ci.dll" "$tmp/fixture"
+
+        bash etapa0/fastbuild.sh "$P/deps/mundo-X/pc-android/native/tests/x86_winload_sha_batch_test.cpp" "$tmp/test" -O2 -lz
+
+        "$tmp/test" "$tmp/fixture" | tee "$RUNNER_TEMP/sha-guest.log"
+
+        '
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: gates-${{matrix.arch}}-${{matrix.bus}}
+        path: '${{ runner.temp }}/gate.txt
+
+          ${{ runner.temp }}/check-floor.txt
+
+          ${{ runner.temp }}/ronda.stdout
+
+          ${{ runner.temp }}/ronda-completa.tgz
+
+          ${{ runner.temp }}/lscpu.txt
+
+          ${{ runner.temp }}/tests.xml
+
+          ${{ runner.temp }}/ctest.log
+
+          ${{ runner.temp }}/build.log
+
+          ${{ runner.temp }}/rsa-host.json
+
+          ${{ runner.temp }}/sha-guest.log
+
+
+          ${{ runner.temp }}/gate-build/prime-c02-boot-profile.json'
+  intel:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+        - ubuntu-24.04
+        - ubuntu-22.04
+        slot:
+        - 1
+        - 2
+    name: Intel oracle ${{matrix.runner}} ${{matrix.slot}}
+    runs-on: ${{matrix.runner}}
+    timeout-minutes: 20
+    steps:
+    - name: Detect a genuine Intel oracle before compiling
+      shell: bash
+      run: 'LC_ALL=C lscpu | tee "$RUNNER_TEMP/lscpu.txt"
+
+        if grep -Eq "^Vendor ID:[[:space:]]+GenuineIntel" "$RUNNER_TEMP/lscpu.txt"; then echo "eligible=yes" >> "$GITHUB_OUTPUT"; else echo "eligible=no" >> "$GITHUB_OUTPUT"; fi'
+      id: host
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+      if: steps.host.outputs.eligible == 'yes'
+    - name: Verify and restore exact sources
+      shell: bash
+      run: bash etapa1/cierre/restore.sh
+      if: steps.host.outputs.eligible == 'yes'
+    - name: Run 200000-case native Intel differential
+      shell: bash
+      run: 'set -euo pipefail
+
+        P="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+
+        b="$RUNNER_TEMP/gate-build"
+
+        cmake -S "$P" -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON -DREVERSE_WINDOWS_GLES_GUEST=OFF -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON
+        -DREVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=ON -DREVERSE_WINDOWS_VRAM_BUS512_BULK=ON
+
+        cmake --build "$b" --target reverse_windows_x86_native_fuzz_test --parallel 4
+
+        ctest --test-dir "$b" -R "^reverse_windows_x86_native_fuzz$" --output-junit "$RUNNER_TEMP/intel.xml" --output-on-failure
+
+        grep -E "cases=200000.*mismatches=0" "$RUNNER_TEMP/intel.xml"'
+      if: steps.host.outputs.eligible == 'yes'
+    - uses: actions/upload-artifact@v4
+      if: always() && steps.host.outputs.eligible == 'yes'
+      with:
+        name: native-intel-${{matrix.runner}}-${{matrix.slot}}
+        path: '${{runner.temp}}/intel.xml
+
+          ${{runner.temp}}/lscpu.txt'
+        if-no-files-found: error
+  audit-x86:
+    name: Entire x86 suite and original check floors
+    needs:
+    - gates
+    - intel
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/download-artifact@v4
+      with:
+        name: gates-x86-512
+        path: host
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: native-intel-*
+        path: oracles
+    - name: Audit full CTest and round evidence
+      shell: bash
+      run: 'set -euo pipefail
+
+        python3 etapa1/candidate-tests/merge-x86.py host oracles tests.xml
+
+        python3 etapa1/112/check-floor.py x86-512 tests.xml host/ronda.stdout | tee check-floor.txt
+
+        python3 etapa1/candidate-tests/check-floor.py x86-512 tests.xml host/ronda.stdout | tee -a check-floor.txt
+
+        python3 etapa1/cierre/check-held.py x86-512 tests.xml host/ronda.stdout | tee -a check-floor.txt
+
+        python3 etapa0/gate.py x86 tests.xml | tee gate.txt
+
+        python3 etapa0/siguiente/verificar-ronda.py host/ronda.stdout
+
+        '
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: gates-x86-verified
+        path: 'tests.xml
+
+          check-floor.txt
+
+          gate.txt
+
+          host/tests.xml
+
+          host/lscpu.txt
+
+          host/ronda.stdout
+
+          host/ronda-completa.tgz
+
+          oracles/'
+        if-no-files-found: error
+  early-arm:
+    name: Early ARM64 memory, families and boot checkpoints
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Verify and restore exact sources
+      shell: bash
+      run: bash etapa1/cierre/restore.sh
+    - name: Differential memory tests and checkpoint invariants
+      shell: bash
+      run: 'set -euo pipefail
+
+        P="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+
+        b="$RUNNER_TEMP/gate-build"
+
+        cmake -S "$P" -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON -DREVERSE_WINDOWS_GLES_GUEST=OFF -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON
+        -DREVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=ON -DREVERSE_WINDOWS_VRAM_BUS512_BULK=ON
+
+        cmake --build "$b" --parallel 3 --target reverse_windows_memory_law_test reverse_windows_laplace_family_diagnostic_test reverse_windows_boot_probe
+
+        ctest --test-dir "$b" -R ''^reverse_windows_(memory_law|laplace_family_diagnostic|prime_boot_profile)$'' --output-junit "$RUNNER_TEMP/early.xml" --output-on-failure
+
+        python3 - "$RUNNER_TEMP/early.xml" <<''CHECK''
+
+        import sys, xml.etree.ElementTree as ET
+
+        cases=ET.parse(sys.argv[1]).findall(''testcase'')
+
+        assert len(cases)==3 and all(x.get(''status'')==''run'' and x.find(''failure'') is None for x in cases)
+
+        for x in cases: print(x.get(''name''), x.findtext(''system-out'','''')[-380:])
+
+        CHECK'
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: early-arm64-memory-checkpoints
+        path: '${{runner.temp}}/early.xml
+
+          ${{runner.temp}}/gate-build/prime-c02-boot-profile.json'
+        if-no-files-found: error
+  mutation-controls:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Verify and restore exact sources
+      shell: bash
+      run: bash etapa1/cierre/restore.sh
+    - name: Run mutations against the differential
+      shell: bash
+      run: 'set -o pipefail
+
+        export P="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+
+        python3 etapa1/cierre/mutations.py etapa0/fastbuild.sh | tee "$RUNNER_TEMP/stage1-mutations.log"
+
+        '
+    - name: Verify four exact search mutations on the admitted memory region
+      shell: bash
+      run: 'set -euo pipefail
+
+        python3 etapa1/cierre/search-mutations.py "$RUNNER_TEMP/laplace-v11/Fuentes/Prime/deps/mundo-X" all | tee "$RUNNER_TEMP/search-mutations.log"'
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: stage1-mutations
+        path: '${{ runner.temp }}/stage1-mutations.log
+
+          ${{ runner.temp }}/search-mutations.log'
+  jit-measurement:
+    name: Selected and reference ARM64 paths
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Verify and restore exact sources
+      shell: bash
+      run: bash etapa1/cierre/restore.sh
+    - name: Measure before and after on the same ARM64 core
+      shell: bash
+      run: 'set -euo pipefail
+
+        cd "$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+
+        python3 experiments/jit-retirement-cost/run.py --reference-revision d56e456fe565475ae7b4fa842e57edcc28eea4b9 --output "$RUNNER_TEMP/jit-cost.json" | tee "$RUNNER_TEMP/jit-cost.log"
+
+        '
+    - name: Challenge provenance and generation accounting
+      shell: bash
+      run: 'set -euo pipefail
+
+        cd "$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+
+        python3 experiments/jit-retirement-cost/mutations.py | tee "$RUNNER_TEMP/jit-mutations.log"
+
+        '
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: jit-comparison-and-mutations
+        path: '${{ runner.temp }}/jit-cost.json
+
+          ${{ runner.temp }}/jit-cost.log
+
+          ${{ runner.temp }}/jit-mutations.log
+
+          '
+  worker-policies:
+    name: Java worker policies
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '21'
+    - name: Verify and restore exact sources
+      shell: bash
+      run: bash etapa1/cierre/restore.sh
+    - name: Java policies of the VM worker
+      shell: bash
+      run: "prime=\"$RUNNER_TEMP/laplace-v11/Fuentes/Prime\"\nsources=\"$prime/android/app/src/main/java/com/reversewindows/android\"\nmkdir -p \"$RUNNER_TEMP/worker-tests\"\njavac -d \"$RUNNER_TEMP/worker-tests\" \"$sources\"\
+        /{VmHostPacing,VmBusPolicy,VmHostCores,VmBootOptions}.java \\\n  \"$prime\"/tests/{VmHostPacingTest,VmBusPolicyTest,VmHostCoresTest,VmBootOptionsTest}.java\nfor test in VmHostPacingTest VmBusPolicyTest VmHostCoresTest\
+        \ VmBootOptionsTest; do\n  java -cp \"$RUNNER_TEMP/worker-tests\" \"com.reversewindows.android.$test\"\ndone\n"
+concurrency:
+  group: stage1-native-cierre-${{ github.ref }}
+  cancel-in-progress: true
