@@ -1,0 +1,48 @@
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -2162,10 +2162,14 @@
+     std::uint16_t cs = 0;
+     bool long_mode = false;
+     unsigned checked = 0;
+-    std::array<std::uint8_t, 15> bytes{};
++    // A decoded x86 instruction uses at most 15 bytes. The padded byte
++    // lets a full cache-entry prefix move in one fixed-width copy.
++    std::array<std::uint8_t, 16> bytes{};
+   } pending_fallback_;
+ 
+-  unsigned decline_scalar(Fallback reason, const std::uint8_t* bytes = nullptr, unsigned checked = 0,
++  unsigned decline_scalar(Fallback reason,
++                          const std::array<std::uint8_t, ether_arm64::Block::kMaxBytes>* bytes = nullptr,
++                          unsigned checked = 0,
+                           std::uint64_t physical = 0, std::uint64_t version = 0) noexcept {
+     auto& p = pending_fallback_;
+     p.reason = reason;
+@@ -2175,10 +2179,13 @@
+     p.root = cr3;
+     p.long_mode = is_long_mode();
+     p.epoch = memory.page_table_epoch();
+-    p.physical = physical;
+-    p.version = version;
+-    p.checked = std::min<unsigned>(checked, p.bytes.size());
+-    if (p.checked) std::copy_n(bytes, p.checked, p.bytes.begin());
++    p.checked = std::min<unsigned>(checked, 15);
++    static_assert(ether_arm64::Block::kMaxBytes >= 16);
++    if (p.checked) {
++      p.physical = physical;
++      p.version = version;
++      std::memcpy(p.bytes.data(), bytes->data(), p.bytes.size());
++    }
+     return 0;
+   }
+ 
+--- a/pc-android/native/x86_ether_arm64.inc
++++ b/pc-android/native/x86_ether_arm64.inc
+@@ -702,7 +702,7 @@
+   const auto decline = [&](Fallback reason, const ether_arm64::Cache::Entry* evidence = nullptr) {
+     if (projection_only) return 0U;
+     if (!evidence) return decline_scalar(reason);
+-    return decline_scalar(reason, evidence->bytes.data(), evidence->checked_bytes, evidence->physical,
++    return decline_scalar(reason, &evidence->bytes, evidence->checked_bytes, evidence->physical,
+                           evidence->code_version);
+   };
+   constexpr unsigned page_bytes = MemoryFabric::kPageSize;
