@@ -52,8 +52,8 @@ for line in subprocess.run(['adb', 'shell', 'dumpsys', 'activity', 'activities']
                            capture_output=True).stdout.splitlines():
     if 'mResumedActivity' in line or 'topResumedActivity' in line:
         print(line.strip(), flush=True)
-log = subprocess.run(['adb', 'logcat', '-d'], text=True, capture_output=True).stdout
-for line in log.splitlines():
+logcat = subprocess.run(['adb', 'logcat', '-d'], text=True, capture_output=True).stdout
+for line in logcat.splitlines():
     if 'TerminalX' in line or 'AndroidRuntime' in line or ('terminalx' in line and 'ActivityManager' in line):
         print('LOG', line[:300], flush=True)
 import base64
