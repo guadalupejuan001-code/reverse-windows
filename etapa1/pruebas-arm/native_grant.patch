@@ -1,0 +1,60 @@
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -1525,6 +1525,15 @@
+ 
+   StepResult step() { return step_observed(retirement::ScalarFallback::NoOrdinaryAttempt); }
+ 
++  // An unsampled final instruction enters the interpreter immediately. No
++  // scheduler, callback or device can intervene between this grant and step.
++  StepResult step_last_in_grant() {
++    if (!ether_arm64_block_candidate()) return step();
++    pending_fallback_.reason = Fallback::NoOrdinaryAttempt;
++    pending_fallback_.checked = 0;
++    return step_observed(Fallback::InsufficientGrant);
++  }
++
+  private:
+   StepResult step_observed(retirement::ScalarFallback source) {
+     const auto fallback = take_scalar_fallback(source);
+--- a/pc-android/native/x86_ether_arm64.inc
++++ b/pc-android/native/x86_ether_arm64.inc
+@@ -74,6 +74,8 @@
+         }
+       }
+     }
++    // Once the grant is spent there is no successor to hand to a specialized loop.
++    if (completed + 2 > limit) break;
+     if (bus || scan_loop_batch_candidate() || forward_copy_loop_batch_candidate() ||
+         wide_multiply_loop_batch_candidate() || rotate_xor_loop_batch_candidate() ||
+         affine_ram_rotate_loop_candidate() || pe_checksum_loop_batch_candidate()) break;
+@@ -883,7 +885,9 @@
+                                (!long_mode || mapping_epoch);
+     unsigned off_bus_ram_steps = 0;
+     if (private_frame) bus->unlock();
+-    auto outcome = active->run_state_vector(frame, round_limit);
++    // The cache builds both register projections and composed register plans
++    // only for repeating register blocks. Skip this probe for every other shape.
++    auto outcome = block.repeats && block.register_only ? active->run_state_vector(frame, round_limit) : 0U;
+     if (outcome) repetitions = round_limit;
+     else if (projection_only) return 0;
+     else if (private_ram) outcome = run_ether_ram_view(*active, frame, repetitions, *bus, off_bus_ram_steps);
+--- a/pc-android/native/pc_machine.hpp
++++ b/pc-android/native/pc_machine.hpp
+@@ -429,7 +429,7 @@
+           if(pause_yielded&&*pause_yielded)break;
+           continue;
+         }
+-      } else if (boot_acceleration_enabled_) {
++      } else if (boot_acceleration_enabled_ && sample) {
+         cpu.note_short_ether_grant();
+       }
+       const bool time_step=boot_scalar_hotspots_&&!cpu.halted&&boot_scalar_hotspots_->wants_sample();
+@@ -443,7 +443,7 @@
+         sample->add_steps(cpu.instructions-before,0);
+         sample->record(BootTimePart::Scalar,scalar_time);
+       } else {
+-        r=cpu.step();
++        r=boot_acceleration_enabled_ && budget-i==1 ? cpu.step_last_in_grant() : cpu.step();
+       }
+       if (pending_media_reference_) {
+         const auto transfer = *pending_media_reference_;
