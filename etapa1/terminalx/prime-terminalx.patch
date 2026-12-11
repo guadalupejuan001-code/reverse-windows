@@ -2564,10 +2564,10 @@ index 0000000..c640e17
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 new file mode 100644
-index 0000000..1ff3a33
+index 0000000..b35b99a
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,333 @@
 +package com.reversewindows.android;
 +
 +import android.app.ActivityManager;
@@ -2599,9 +2599,11 @@ index 0000000..1ff3a33
 +    static final String PREFS = "terminal-x", RESOLUTION = "resolucion";
 +    // The engine Windows gets: Laplace acts (closed cycles retire at once), Éter
 +    // prepares both sides of branches, the processor born today (invariant TSC,
-+    // fast REP MOVSB) and the ISO read through Éter's connectors.
++    // fast REP MOVSB) and the ISO read through Éter's connectors. Linux's
++    // processors run on one thread: measured on ARM64, 12-17 % faster to the
++    // prompt than worker lanes sharing the bus.
 +    static final int ENGINE = 2 /* Laplace act */ | 1 << 2 /* branches prepare */ | 4 << 4 /* identity */
-+            | 0x80 /* optical through Éter */;
++            | 0x80 /* optical through Éter */ | 0x200 /* one thread */;
 +
 +    static String resolution(Context context) {
 +        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(RESOLUTION, "1280x720");
@@ -3437,7 +3439,7 @@ index 0000000..6d00ec3
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index b080b5e..c3eb346 100644
+index b080b5e..0261bd0 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -3445,7 +3447,7 @@ index b080b5e..c3eb346 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "4c993f90ec77b4443d66f6d26a287e78e9224024",
-+      "commit": "2420d98be1af14135ffc1effeb74fc64cf4c46d3",
++      "commit": "ec0b8bc6447fdfbeac6aa5a4c84e0c138a4eb340",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-alpha-v1-laplace12-binary-scaling",
@@ -3472,7 +3474,7 @@ index ce2ecb8..49e6e17 100755
      mkdir -p "$package/jni-headers"
      "$jdk/bin/javac" --release 17 -encoding UTF-8 -cp "$android_jar" -d "$package/classes" \
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index 34c3eeb..907bb59 100644
+index 34c3eeb..98b4a03 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
 @@ -43,6 +43,7 @@
@@ -3514,7 +3516,7 @@ index 34c3eeb..907bb59 100644
      if (!expanded && backing >= 768 * MiB && Pc::max_ram_mib() >= 4096)
        physical = Pc::kLegacyPhysicalLimit;
      if (physical > std::numeric_limits<std::size_t>::max())
-@@ -1130,9 +1143,43 @@ class AndroidBootSession final {
+@@ -1130,9 +1143,45 @@ class AndroidBootSession final {
            << digits[(opcode >> 4) & 15] << digits[opcode & 15] << "\",\"steps\":" << steps[opcode] << '}';
      }
      out << "]}";
@@ -3528,14 +3530,16 @@ index 34c3eeb..907bb59 100644
 +    std::uint64_t dropped = 0;
 +    board_->inspect_configured_processors([&](const cosmic_pc::Cpu& cpu) {
 +      const auto& forms = cpu.untranslated_forms();
-+      for (const auto& slot : forms.slots) if (slot.key) merged[slot.key] += slot.steps;
-+      dropped += forms.dropped;
++      constexpr auto every = cosmic_pc::Cpu::UntranslatedForms::kSampleEvery;
++      for (const auto& slot : forms.slots) if (slot.key) merged[slot.key] += slot.steps * every;
++      dropped += forms.dropped * every;
 +    });
 +    std::vector<std::pair<std::uint64_t, std::uint64_t>> order(merged.begin(), merged.end());
 +    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
 +      return a.second != b.second ? a.second > b.second : a.first < b.first;
 +    });
-+    out << ",\"untranslated_forms\":{\"scope\":\"current_boot_all_processors\",\"dropped\":" << dropped
++    out << ",\"untranslated_forms\":{\"scope\":\"current_boot_all_processors\",\"sample_every\":"
++        << cosmic_pc::Cpu::UntranslatedForms::kSampleEvery << ",\"dropped\":" << dropped
 +        << ",\"top\":[";
 +    constexpr char digits[] = "0123456789abcdef";
 +    for (std::size_t i = 0; i < order.size() && i < 48; ++i) {
@@ -3558,7 +3562,7 @@ index 34c3eeb..907bb59 100644
    // Owner thread, after run() has joined its workers. At most once a second.
    void owner_housekeeping() noexcept {
      const auto now = bugcheck_detail::monotonic_ns();
-@@ -1226,6 +1273,7 @@ class AndroidBootSession final {
+@@ -1226,6 +1275,7 @@ class AndroidBootSession final {
      if (duration.count() <= 0 || duration > kMaxEngineWindow)
        throw std::invalid_argument("Ventana de ejecución fuera del intervalo admitido.");
      board_->enable_execution_target();
@@ -3566,7 +3570,7 @@ index 34c3eeb..907bb59 100644
      const auto routes_before = engine_routes();
      const auto restarts_before = restarts_;
      const auto start = Clock::now();
-@@ -1243,6 +1291,7 @@ class AndroidBootSession final {
+@@ -1243,6 +1293,7 @@ class AndroidBootSession final {
        engine_retired_ = retired;
        if (status != Step::Running || !progressed || retired >= engine_requested_) break;
      } while (Clock::now() < deadline);
@@ -3574,7 +3578,7 @@ index 34c3eeb..907bb59 100644
      engine_elapsed_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
      ++engine_windows_;
      engine_total_retired_ += engine_retired_;
-@@ -1463,6 +1512,8 @@ class AndroidBootSession final {
+@@ -1463,6 +1514,8 @@ class AndroidBootSession final {
          << ",\"cpu_mode\":\"" << pc_.cpu.mode_name() << "\",\"rip_hex\":\"" << rip.str()
          << "\",\"windows_ready\":" << (windows_boot_.ready() ? "true" : "false") << '}';
      if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
@@ -3583,7 +3587,7 @@ index 34c3eeb..907bb59 100644
      write_windows_boot(out,detailed);
      write_pci_config_evidence(out);
      const auto branch_evidence = board_->ether_branch_evidence();
-@@ -1530,6 +1581,46 @@ class AndroidBootSession final {
+@@ -1530,6 +1583,46 @@ class AndroidBootSession final {
      if(installer_media_) installer_media_->enable_kd_bcd();
      board_->enable_kd_serial();
    }
@@ -3630,7 +3634,7 @@ index 34c3eeb..907bb59 100644
    KdSerial& kd_serial(){
      auto* serial=board_->kd_serial();
      if(!serial)throw std::invalid_argument("COM1 KD no está activo.");
-@@ -2341,6 +2432,8 @@ class AndroidBootSession final {
+@@ -2341,6 +2434,8 @@ class AndroidBootSession final {
        gpu->write_json(out);
      }
      if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
@@ -3689,7 +3693,7 @@ index 94f6cbd..c3f3c7c 100644
      if(dsdt_pointer==dsdt_address && dsdt.size()>tpm2_address-dsdt_address)
        throw std::length_error("Single-processor ACPI namespace overlaps the TPM table");
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 9af99b9..7ac728f 100644
+index 9af99b9..b2da82f 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -13,6 +13,8 @@
@@ -3918,7 +3922,7 @@ index 9af99b9..7ac728f 100644
      steps = deadline_batch_limit(steps);
      // A masked PM event still latches status. An already-latched event
      // cannot create a second SCI before the guest clears its status.
-@@ -2192,12 +2264,15 @@ class PcMotherboardC06 {
+@@ -2192,18 +2264,23 @@ class PcMotherboardC06 {
  
    void attach_mmio(cosmic_pc::Cpu& cpu, LocalApic& apic) {
      cpu.mmio_claim_hook = [this](std::uint64_t address) {
@@ -3934,7 +3938,15 @@ index 9af99b9..7ac728f 100644
               (gpu_ && gpu_->claims(address)) || pci_mmio_claim(address) ||
               (prior_mmio_claim_ && prior_mmio_claim_(address));
      };
-@@ -2220,6 +2295,10 @@ class PcMotherboardC06 {
+     cpu.mmio_range_claim_hook = [this](std::uint64_t start, std::size_t length) {
+       return mmio_range_claim(start, length);
+     };
++    // The same certificate as below_mmio_claims(), answered inside the CPU.
++    cpu.mmio_range_claim_floor = prior_mmio_claim_ ? 0 : kMmioClaimFloor;
+     cpu.mmio_read_hook = [this, &apic](std::uint64_t address) {
+       if (HpetC06::owns(address)) return std::optional<std::uint8_t>(read_hpet(address, 1));
+       if (PrimePciEcam::owns(address) && pci_ecam_enabled())
+@@ -2220,6 +2297,10 @@ class PcMotherboardC06 {
          return std::optional<std::uint8_t>(qssd_ahci_->read_mmio(address, 1));
        if (installer_usb3_ && installer_usb3_->owns(address))
          return std::optional<std::uint8_t>(installer_usb3_->read_mmio(address, 1));
@@ -3945,7 +3957,7 @@ index 9af99b9..7ac728f 100644
        if (gpu_ && gpu_->claims(address)) {
          apic.cpu->note_guest_gpu_access();
          return std::optional<std::uint8_t>(gpu_->read(address));
-@@ -2258,6 +2337,14 @@ class PcMotherboardC06 {
+@@ -2258,6 +2339,14 @@ class PcMotherboardC06 {
          installer_usb3_->write_mmio(address, 1, value);
          return true;
        }
@@ -3960,7 +3972,7 @@ index 9af99b9..7ac728f 100644
        if (gpu_ && gpu_->claims(address)) {
          const bool accepted = gpu_->write(address, value);
          if (accepted) apic.cpu->note_guest_gpu_access();
-@@ -2285,6 +2372,10 @@ class PcMotherboardC06 {
+@@ -2285,6 +2374,10 @@ class PcMotherboardC06 {
          return std::optional<std::uint32_t>(qssd_ahci_->read_mmio(address, 4));
        if (installer_usb3_ && installer_usb3_->owns(address))
          return std::optional<std::uint32_t>(installer_usb3_->read_mmio(address, 4));
@@ -3971,7 +3983,7 @@ index 9af99b9..7ac728f 100644
        if (gpu_ && gpu_->claims(address)) {
          apic.cpu->note_guest_gpu_access();
          return std::optional<std::uint32_t>(gpu_->read32(address));
-@@ -2320,6 +2411,14 @@ class PcMotherboardC06 {
+@@ -2320,6 +2413,14 @@ class PcMotherboardC06 {
          installer_usb3_->write_mmio(address, 4, value);
          return true;
        }
@@ -3986,7 +3998,7 @@ index 9af99b9..7ac728f 100644
        if (gpu_ && gpu_->claims(address)) {
          if (gpu_->write32(address, value)) {
            apic.cpu->note_guest_gpu_access();
-@@ -2358,7 +2457,9 @@ class PcMotherboardC06 {
+@@ -2358,7 +2459,9 @@ class PcMotherboardC06 {
    bool gpu_can_decode_wide_mmio(std::uint64_t address) const noexcept {
      return gpu_ && !(installer_nvme_ && installer_nvme_->claims(address, 8)) &&
             !(qssd_ahci_ && qssd_ahci_->claims(address, 8)) &&
@@ -3997,7 +4009,15 @@ index 9af99b9..7ac728f 100644
    }
  
    bool needs_service(const LocalApic& apic) const noexcept {
-@@ -3579,11 +3680,38 @@ class PcMotherboardC06 {
+@@ -3468,6 +3571,7 @@ class PcMotherboardC06 {
+     pc_.cpu.pio_batch_transfer_hook=std::move(prior_pio_batch_transfer_);
+     pc_.cpu.mmio_claim_hook=std::move(prior_mmio_claim_);
+     pc_.cpu.mmio_range_claim_hook=std::move(prior_mmio_range_claim_);
++    pc_.cpu.mmio_range_claim_floor=0;
+     pc_.cpu.mmio_read_hook=std::move(prior_mmio_read_);
+     pc_.cpu.mmio_write_hook=std::move(prior_mmio_write_);
+     pc_.cpu.mmio_read32_hook=std::move(prior_mmio_read32_);
+@@ -3579,11 +3683,38 @@ class PcMotherboardC06 {
    }
  
    // Explicit opt-in before the first guest step; existing port path otherwise unchanged.
@@ -4036,7 +4056,7 @@ index 9af99b9..7ac728f 100644
    KdSerial* kd_serial() noexcept {return kd_serial_.get();}
    const KdSerial* kd_serial() const noexcept {return kd_serial_.get();}
  
-@@ -4087,7 +4215,8 @@ class PcMotherboardC06 {
+@@ -4087,7 +4218,8 @@ class PcMotherboardC06 {
    void enable_execution_target() {
      if (pc_.register_projection_limit_hook || prior_tick_ || prior_batch_limit_ || prior_batch_advance_) return;
      pc_.register_projection_limit_hook = [this](unsigned requested) {
@@ -4046,7 +4066,7 @@ index 9af99b9..7ac728f 100644
            pc_.cpu.x87_ferr_asserted() != ferr_was_asserted_) return 0U;
        // The proven loop has neither I/O nor RAM operands. With IF clear
        // device time can be sampled after applying its atomic register state.
-@@ -4537,8 +4666,9 @@ class PcMotherboardC06 {
+@@ -4537,8 +4669,9 @@ class PcMotherboardC06 {
    }
    void enable_ps2_keyboard(){keyboard_.emplace();install_firmware_input();}
    void install_firmware_input() {
@@ -4058,7 +4078,7 @@ index 9af99b9..7ac728f 100644
    }
    const TpmCrb* attached_tpm_crb() const noexcept { return tpm_crb_.get(); }
    void pointer(int dx,int dy,unsigned buttons){if(keyboard_)mouse_.input(dx,dy,buttons);}
-@@ -4600,6 +4730,50 @@ class PcMotherboardC06 {
+@@ -4600,6 +4733,50 @@ class PcMotherboardC06 {
    const QssdAhci* attached_qssd_ahci() const { return qssd_ahci_.get(); }
    const QssdNvme* attached_qssd_nvme() const {return qssd_nvme_ ? installer_nvme_.get() : nullptr;}
    const QssdUsb3Installer* attached_installer_usb3() const {return installer_usb3_.get();}

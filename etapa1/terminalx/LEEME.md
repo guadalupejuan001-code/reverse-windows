@@ -72,3 +72,17 @@ COM1 como terminal de Android.
     pasos traducidos, estado idéntico), fuzz diferencial con marcos y llamadas al azar (3
     semillas, 3 600 comparaciones, 0 diferencias), JIT_SAFETY (1 034 962 comprobaciones),
     LAPLACE_CYCLE, y las 38 de x86_ether_arm64_test.
+- Versión 8 (velocidad, medida con perf en el ARM64 de la CI):
+  - El intérprete ya no toma el candado de la RAM cuántica en cada instrucción cuando no hay
+    bytes ligados (4 operaciones de mutex por paso), lee la revisión cuántica sin llamada
+    virtual, responde "no es MMIO" sin preguntar a cada dispositivo por debajo de la apertura
+    PCI (0xe0000000) y lee los bytes 2.º en adelante de cada instrucción de una copia.
+    Sin Éter, Neoverse V3: prompt 52,4 s → 36,3 s; prueba 65,2 s → 47,5 s.
+  - Éter: la búsqueda del bloque (11 % del tiempo) usa una tabla de pistas directa y los
+    relojes de conjunto fuera de cada conjunto; el bloque decodificado se pide por adelantado.
+  - El plazo del temporizador TSC ya no hace una división de 128 bits por cada despacho
+    cuando el plazo cae fuera del turno.
+  - Los procesadores de Linux corren en un solo hilo (bit 0x200 del motor): 12-17 % más
+    rápido al prompt que los carriles de trabajo que comparten el bus.
+  - Nuevo diagnóstico `untranslated_forms`: qué instrucciones exactas no tradujo Éter (por
+    sus primeros bytes) y por qué; medir_motor.py lo imprime como `no_traducidas`.
