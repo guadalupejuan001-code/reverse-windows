@@ -33,7 +33,8 @@ try:
         fila['escalar_' + familia] = [f.get('retired')] + ['%s=%d' % (k, v) for v, k in causas]
     a64 = d.get('ether_arm64', {})
     for k in ('translated', 'executed_blocks', 'guest_steps', 'data_fallbacks', 'invalidated',
-              'unsupported_block_fallbacks', 'chain_steps', 'native_compile_ns'):
+              'unsupported_block_fallbacks', 'chain_steps', 'native_compile_ns', 'hits',
+              'code_version_hits', 'code_byte_checks', 'code_bytes_read', 'chain_dispatches', 'chain_links'):
         if k in a64:
             fila['arm64_' + k] = a64[k]
     lap = d.get('laplace', {})

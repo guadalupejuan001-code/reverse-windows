@@ -847,10 +847,10 @@ index b849d3d..200eccd 100644
          jlong available, jlong threshold, jboolean low_memory, jboolean prime_ram,
 diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
 new file mode 100644
-index 0000000..c1d489e
+index 0000000..0a41d51
 --- /dev/null
 +++ b/android/app/src/main/cpp/terminal_native.cpp
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,320 @@
 +// JNI de Terminal-X. Arranca la ISO de Linux incluida en la APK sobre la placa
 +// completa de Prime (UEFI propio, APIC, HPET, PCI, NVMe) con COM1 encendido, y
 +// mueve bytes entre la terminal de Android y el puerto serie del invitado.
@@ -967,7 +967,9 @@ index 0000000..c1d489e
 +    // The engine, as the app chose it (TerminalMachine.ENGINE_*): bits 0-1 Laplace
 +    // (0 off, 1 observe, 2 act), 2-3 Éter branches (0 off, 1 prepare, 2 live),
 +    // 4-6 processor identity, bit 7 the ISO through Éter's connectors, bit 8 no
-+    // Éter ARM64 blocks at all (diagnostics).
++    // Éter ARM64 blocks at all (diagnostics), bit 9 every processor on this
++    // thread (no worker lanes: Linux's processors mostly wait, and the shared
++    // bus costs more than the lanes give).
 +    using Laplace = cosmic_pc::Cpu::LaplaceCycleMode;
 +    using Branches = cosmic_pc::Cpu::EtherBranchMode;
 +    const unsigned e = unsigned(engine);
@@ -980,7 +982,7 @@ index 0000000..c1d489e
 +        disk, 0, Session::BootSource::UefiUsbInstaller, iso_fd, std::uint64_t(iso_bytes),
 +        profile, std::filesystem::path{}, dir / "linux-vram.rqvd", std::filesystem::path{},
 +        linux_topology(host_cores), true, Session::kPrimeCpuClock, create,
-+        optical, false, std::vector<std::uint8_t>{}, true,
++        optical, false, std::vector<std::uint8_t>{}, (e & 0x200U) == 0,
 +        reverse_windows::PcMotherboardC06::RtcClock::Standard, branches, laplace, identity);
 +    if (e & 0x100U) machine->disable_ether_blocks();
 +    machine->enable_com1();
@@ -3435,7 +3437,7 @@ index 0000000..6d00ec3
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index b080b5e..7437ca4 100644
+index b080b5e..c3eb346 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -3443,7 +3445,7 @@ index b080b5e..7437ca4 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "4c993f90ec77b4443d66f6d26a287e78e9224024",
-+      "commit": "35b95ca9f80d2e501e6b5a532af81529804e5aa1",
++      "commit": "2420d98be1af14135ffc1effeb74fc64cf4c46d3",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-alpha-v1-laplace12-binary-scaling",
@@ -3687,7 +3689,7 @@ index 94f6cbd..c3f3c7c 100644
      if(dsdt_pointer==dsdt_address && dsdt.size()>tpm2_address-dsdt_address)
        throw std::length_error("Single-processor ACPI namespace overlaps the TPM table");
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 9af99b9..bdd3b29 100644
+index 9af99b9..7ac728f 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -13,6 +13,8 @@
@@ -3877,7 +3879,22 @@ index 9af99b9..bdd3b29 100644
          (gpu_ && gpu_->claims(start,length)) ||
          (prior_mmio_claim_ && (!prior_mmio_range_claim_ || prior_mmio_range_claim_(start,length))));
    }
-@@ -2078,7 +2140,12 @@ class PcMotherboardC06 {
+@@ -1472,9 +1534,13 @@ class PcMotherboardC06 {
+     numerator.high -= numerator.low < remainder;
+     numerator.low -= remainder;
+     if (numerator.high >= tsc_cycles_per_second_) return steps;
+-    const auto duration = cosmic_pc::wide_integer::divide(numerator, tsc_cycles_per_second_);
+     constexpr std::uint64_t board_hz = cosmic_pc::PcMachine::kVirtualCyclesPerSecond;
+     const auto cap = active_clock_running_ ? (steps * ns_per_second + board_hz - 1) / board_hz : steps;
++    // floor(numerator / rate) >= cap exactly when numerator >= cap * rate: a
++    // deadline beyond this grant needs no long division (the usual case).
++    const auto bound = cosmic_pc::wide_integer::multiply(cap, tsc_cycles_per_second_);
++    if (numerator.high > bound.high || (numerator.high == bound.high && numerator.low >= bound.low)) return steps;
++    const auto duration = cosmic_pc::wide_integer::divide(numerator, tsc_cycles_per_second_);
+     if (duration.quotient >= cap) return steps;
+     auto units = duration.quotient + (duration.remainder != 0);
+     // Deterministic time converts to guest steps exactly. Active time uses
+@@ -2078,7 +2144,12 @@ class PcMotherboardC06 {
      // A held input can gain a destination after the guest enables or retargets its LAPIC.
      resample_rtc_level();
      if(sci_active_&&(io_redir_low_[AcpiC06::sci_irq]&0x8000U))deliver_sci();
@@ -3891,7 +3908,7 @@ index 9af99b9..bdd3b29 100644
        signal_isa_irq(1);
        keyboard_->mark_irq();
      }
-@@ -2123,7 +2190,8 @@ class PcMotherboardC06 {
+@@ -2123,7 +2194,8 @@ class PcMotherboardC06 {
  
    unsigned device_batch_limit(unsigned steps) const {
      if(prior_tick_ || powered_off_ || pc_.cpu.x87_ferr_asserted()!=ferr_was_asserted_ ||
@@ -3901,7 +3918,7 @@ index 9af99b9..bdd3b29 100644
      steps = deadline_batch_limit(steps);
      // A masked PM event still latches status. An already-latched event
      // cannot create a second SCI before the guest clears its status.
-@@ -2192,12 +2260,15 @@ class PcMotherboardC06 {
+@@ -2192,12 +2264,15 @@ class PcMotherboardC06 {
  
    void attach_mmio(cosmic_pc::Cpu& cpu, LocalApic& apic) {
      cpu.mmio_claim_hook = [this](std::uint64_t address) {
@@ -3917,7 +3934,7 @@ index 9af99b9..bdd3b29 100644
               (gpu_ && gpu_->claims(address)) || pci_mmio_claim(address) ||
               (prior_mmio_claim_ && prior_mmio_claim_(address));
      };
-@@ -2220,6 +2291,10 @@ class PcMotherboardC06 {
+@@ -2220,6 +2295,10 @@ class PcMotherboardC06 {
          return std::optional<std::uint8_t>(qssd_ahci_->read_mmio(address, 1));
        if (installer_usb3_ && installer_usb3_->owns(address))
          return std::optional<std::uint8_t>(installer_usb3_->read_mmio(address, 1));
@@ -3928,7 +3945,7 @@ index 9af99b9..bdd3b29 100644
        if (gpu_ && gpu_->claims(address)) {
          apic.cpu->note_guest_gpu_access();
          return std::optional<std::uint8_t>(gpu_->read(address));
-@@ -2258,6 +2333,14 @@ class PcMotherboardC06 {
+@@ -2258,6 +2337,14 @@ class PcMotherboardC06 {
          installer_usb3_->write_mmio(address, 1, value);
          return true;
        }
@@ -3943,7 +3960,7 @@ index 9af99b9..bdd3b29 100644
        if (gpu_ && gpu_->claims(address)) {
          const bool accepted = gpu_->write(address, value);
          if (accepted) apic.cpu->note_guest_gpu_access();
-@@ -2285,6 +2368,10 @@ class PcMotherboardC06 {
+@@ -2285,6 +2372,10 @@ class PcMotherboardC06 {
          return std::optional<std::uint32_t>(qssd_ahci_->read_mmio(address, 4));
        if (installer_usb3_ && installer_usb3_->owns(address))
          return std::optional<std::uint32_t>(installer_usb3_->read_mmio(address, 4));
@@ -3954,7 +3971,7 @@ index 9af99b9..bdd3b29 100644
        if (gpu_ && gpu_->claims(address)) {
          apic.cpu->note_guest_gpu_access();
          return std::optional<std::uint32_t>(gpu_->read32(address));
-@@ -2320,6 +2407,14 @@ class PcMotherboardC06 {
+@@ -2320,6 +2411,14 @@ class PcMotherboardC06 {
          installer_usb3_->write_mmio(address, 4, value);
          return true;
        }
@@ -3969,7 +3986,7 @@ index 9af99b9..bdd3b29 100644
        if (gpu_ && gpu_->claims(address)) {
          if (gpu_->write32(address, value)) {
            apic.cpu->note_guest_gpu_access();
-@@ -2358,7 +2453,9 @@ class PcMotherboardC06 {
+@@ -2358,7 +2457,9 @@ class PcMotherboardC06 {
    bool gpu_can_decode_wide_mmio(std::uint64_t address) const noexcept {
      return gpu_ && !(installer_nvme_ && installer_nvme_->claims(address, 8)) &&
             !(qssd_ahci_ && qssd_ahci_->claims(address, 8)) &&
@@ -3980,7 +3997,7 @@ index 9af99b9..bdd3b29 100644
    }
  
    bool needs_service(const LocalApic& apic) const noexcept {
-@@ -3579,11 +3676,38 @@ class PcMotherboardC06 {
+@@ -3579,11 +3680,38 @@ class PcMotherboardC06 {
    }
  
    // Explicit opt-in before the first guest step; existing port path otherwise unchanged.
@@ -4019,7 +4036,7 @@ index 9af99b9..bdd3b29 100644
    KdSerial* kd_serial() noexcept {return kd_serial_.get();}
    const KdSerial* kd_serial() const noexcept {return kd_serial_.get();}
  
-@@ -4087,7 +4211,8 @@ class PcMotherboardC06 {
+@@ -4087,7 +4215,8 @@ class PcMotherboardC06 {
    void enable_execution_target() {
      if (pc_.register_projection_limit_hook || prior_tick_ || prior_batch_limit_ || prior_batch_advance_) return;
      pc_.register_projection_limit_hook = [this](unsigned requested) {
@@ -4029,7 +4046,7 @@ index 9af99b9..bdd3b29 100644
            pc_.cpu.x87_ferr_asserted() != ferr_was_asserted_) return 0U;
        // The proven loop has neither I/O nor RAM operands. With IF clear
        // device time can be sampled after applying its atomic register state.
-@@ -4537,8 +4662,9 @@ class PcMotherboardC06 {
+@@ -4537,8 +4666,9 @@ class PcMotherboardC06 {
    }
    void enable_ps2_keyboard(){keyboard_.emplace();install_firmware_input();}
    void install_firmware_input() {
@@ -4041,7 +4058,7 @@ index 9af99b9..bdd3b29 100644
    }
    const TpmCrb* attached_tpm_crb() const noexcept { return tpm_crb_.get(); }
    void pointer(int dx,int dy,unsigned buttons){if(keyboard_)mouse_.input(dx,dy,buttons);}
-@@ -4600,6 +4726,50 @@ class PcMotherboardC06 {
+@@ -4600,6 +4730,50 @@ class PcMotherboardC06 {
    const QssdAhci* attached_qssd_ahci() const { return qssd_ahci_.get(); }
    const QssdNvme* attached_qssd_nvme() const {return qssd_nvme_ ? installer_nvme_.get() : nullptr;}
    const QssdUsb3Installer* attached_installer_usb3() const {return installer_usb3_.get();}
