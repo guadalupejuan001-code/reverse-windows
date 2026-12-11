@@ -2,7 +2,7 @@
 # Reconstruye terminal-x.iso: Linux 6.18.67 (stub EFI, initramfs con BusyBox 1.36.1
 # estático) dentro de una ISO con catálogo El Torito EFI, como las de Windows.
 # Uso: bash construir.sh DIRECTORIO_DE_TRABAJO   (necesita gcc, make, flex, bison,
-# libelf-dev, bc, dosfstools, mtools, python3-pycdlib)
+# libelf-dev, bc, lz4, dosfstools, mtools, python3-pycdlib)
 set -euo pipefail
 aqui=$(cd "$(dirname "$0")" && pwd)
 w=$(realpath "${1:?directorio de trabajo}")

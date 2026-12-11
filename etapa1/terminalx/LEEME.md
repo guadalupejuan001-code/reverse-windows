@@ -21,5 +21,9 @@ COM1 como terminal de Android.
   TCP y UDP como sockets normales de la app). `red/dns_prueba.py` es el DNS de la prueba de CI.
 - Pantalla: botón PANTALLA muestra el framebuffer del invitado (GOP del UEFI, efifb de Linux) y
   manda el teclado al PS/2; Linux tiene una shell en tty1 además de la de COM1.
-- `linux/`: ISO y todo lo necesario para reconstruirla (`construir.sh`).
+- `linux/`: ISO y todo lo necesario para reconstruirla (`construir.sh`). El núcleo va
+  comprimido con LZ4: con XZ el stub EFI gastaba ~1.200 millones de instrucciones solo en
+  descomprimir; con LZ4 Linux llega al prompt en ~205 millones en vez de ~1.408 millones.
+- `alpine` (dentro de Linux): instala Alpine x86_64 en el disco que se conserva y entra en él,
+  para `apk add nodejs npm` y `npm i -g opencode-ai`.
 - `probe_terminalx.py`: prueba en el emulador de Android.
