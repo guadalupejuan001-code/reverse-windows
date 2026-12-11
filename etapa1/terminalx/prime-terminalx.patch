@@ -6051,10 +6051,10 @@ index 0000000..9911def
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
 new file mode 100644
-index 0000000..9623058
+index 0000000..e64fdb6
 --- /dev/null
 +++ b/tests/linux_boot_probe.cpp
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,240 @@
 +// Arranca una ISO de Linux en la placa completa de Prime (UEFI, APIC, HPET,
 +// PCI), con COM1 encendido sin tocar el medio, y vuelca todo lo que el
 +// invitado escribe por el puerto serie. Uso:
@@ -6147,9 +6147,27 @@ index 0000000..9623058
 +  // PROBE_CORES=N: N cores of two threads (the app's shape on an 8-core phone is 4).
 +  auto topology = Session::kPrimeCpuTopology;
 +  if (const char* cores = std::getenv("PROBE_CORES")) topology.cores = unsigned(std::stoul(cores));
++  // The engine as Windows gets it, one switch at a time:
++  //   PROBE_LAPLACE=off|observe|act  PROBE_BRANCHES=off|prepare|live
++  //   PROBE_IDENTITY=0..4            PROBE_OPTICAL=direct|ether
++  const auto env = [](const char* name, const char* fallback) {
++    const char* v = std::getenv(name);
++    return std::string(v && *v ? v : fallback);
++  };
++  using Laplace = cosmic_pc::Cpu::LaplaceCycleMode;
++  using Branches = cosmic_pc::Cpu::EtherBranchMode;
++  const auto laplace_name = env("PROBE_LAPLACE", "off"), branch_name = env("PROBE_BRANCHES", "off");
++  const auto laplace = laplace_name == "act" ? Laplace::Act : laplace_name == "observe" ? Laplace::Observe : Laplace::Off;
++  const auto branches = branch_name == "live" ? Branches::Live : branch_name == "prepare" ? Branches::Prepare : Branches::Off;
++  const auto identity = reverse_windows::ProcessorIdentity::clamp(unsigned(std::stoul(env("PROBE_IDENTITY", "0"))));
++  const auto optical = env("PROBE_OPTICAL", "direct") == "ether" ? Session::OpticalAccess::EtherConnectors
++                                                                  : Session::OpticalAccess::Direct;
++  std::cerr << "[probe] motor: laplace=" << laplace_name << " ramas=" << branch_name << " identidad=" << identity
++            << " optico=" << env("PROBE_OPTICAL", "direct") << "\n";
 +  Session session(folder / "qssd.rqvd", 0, Session::BootSource::UefiUsbInstaller, iso, std::uint64_t(st.st_size), ram,
 +                  {}, folder / "vram.rqvd", {}, topology, true, Session::kPrimeCpuClock,
-+                  Session::kPrimeQssdBytes, Session::OpticalAccess::Direct, false, {}, true);
++                  Session::kPrimeQssdBytes, optical, false, {}, true,
++                  reverse_windows::PcMotherboardC06::RtcClock::Standard, branches, laplace, identity);
 +  session.enable_com1();
 +  session.enable_open_bus();
 +  session.declare_sse41();
@@ -6192,6 +6210,7 @@ index 0000000..9623058
 +  std::string seen;
 +  bool found = false;
 +  const auto start = std::chrono::steady_clock::now();
++  auto found_at = start;
 +  auto last_report = start;
 +  std::uint8_t buffer[4096];
 +  while (std::chrono::steady_clock::now() - start < std::chrono::seconds(seconds)) {
@@ -6207,7 +6226,9 @@ index 0000000..9623058
 +    }
 +    if (!found && !expected.empty() && seen.find(expected) != std::string::npos) {
 +      found = true;
-+      std::cerr << "\n[probe] encontrado \"" << expected << "\" en " << session.session_steps() << " pasos\n";
++      found_at = std::chrono::steady_clock::now();
++      std::cerr << "\n[probe] encontrado \"" << expected << "\" en " << session.session_steps() << " pasos, "
++                << std::chrono::duration<double>(found_at - start).count() << " s\n";
 +      if (input.empty()) break;
 +      for (auto& c : input) if (c == '|') c = '\r';
 +      com1.offer(reinterpret_cast<const std::uint8_t*>(input.data()), input.size());
@@ -6219,7 +6240,9 @@ index 0000000..9623058
 +      session.key(0, ps2[ps2_next].first, ps2[ps2_next].second);
 +    if (found && !answer.empty() && seen.find(answer, answer_from) != std::string::npos) {
 +      answered = true;
-+      std::cerr << "\n[probe] respuesta \"" << answer << "\" en " << session.session_steps() << " pasos\n";
++      std::cerr << "\n[probe] respuesta \"" << answer << "\" en " << session.session_steps() << " pasos, "
++                << std::chrono::duration<double>(std::chrono::steady_clock::now() - found_at).count()
++                << " s despues del prompt\n";
 +      break;
 +    }
 +    const auto now = std::chrono::steady_clock::now();
