@@ -1,0 +1,53 @@
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index 3d29382..8d29ef4 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -2732,8 +2732,9 @@ class Cpu {
+                                              unsigned budget, Dispatch&& dispatch);
+   const ether_arm64::Cache::Entry* cached_ether_arm64_work(EtherLoopAccess access, bool loop_only,
+                                                          std::uint64_t rip) const noexcept;
++  enum class EtherDispatch : std::uint8_t { Ordinary, Continuation, Projection };
+   unsigned retire_ether_arm64_block(unsigned budget, unsigned loop_budget, std::unique_lock<std::mutex>* bus,
+-                                    ether_arm64::ResidentReadPages& resident, bool projection_only = false,
++                                    ether_arm64::ResidentReadPages& resident, EtherDispatch dispatch,
+                                     EtherLoopWork::Clock::time_point deadline = EtherLoopWork::Clock::time_point::max());
+   struct EtherRamView;
+   unsigned run_ether_ram_view(const ether_arm64::Cache::Entry& entry, ether_arm64::Frame& frame,
+diff --git a/pc-android/native/x86_ether_arm64.inc b/pc-android/native/x86_ether_arm64.inc
+index 7738a16..569b83e 100644
+--- a/pc-android/native/x86_ether_arm64.inc
++++ b/pc-android/native/x86_ether_arm64.inc
+@@ -37,7 +37,8 @@ inline unsigned Cpu::try_ether_arm64_block(unsigned budget, std::unique_lock<std
+         continue;
+       }
+     }
+-    const auto retired = retire_ether_arm64_block(limit - completed, budget - completed, bus, resident, false,
++    const auto dispatch = completed ? EtherDispatch::Continuation : EtherDispatch::Ordinary;
++    const auto retired = retire_ether_arm64_block(limit - completed, budget - completed, bus, resident, dispatch,
+                                                   deadline);
+     if (!retired) {
+       // A chain which already retired work returns success to the scheduler.
+@@ -95,7 +96,7 @@ inline unsigned Cpu::try_register_projection(unsigned budget, EtherLoopWork::Clo
+ #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
+   if (ether_arm64_dispatch_ready()) {
+     ether_arm64::ResidentReadPages resident;
+-    if (const auto retired = retire_ether_arm64_block(std::min(budget, 64U), budget, nullptr, resident, true))
++    if (const auto retired = retire_ether_arm64_block(std::min(budget, 64U), budget, nullptr, resident, EtherDispatch::Projection))
+       return retired;
+   }
+ #endif
+@@ -695,10 +696,12 @@ inline unsigned Cpu::run_ether_ram_view(const ether_arm64::Cache::Entry& entry,
+ 
+ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_budget,
+                                              std::unique_lock<std::mutex>* bus,
+-                                             ether_arm64::ResidentReadPages& resident, bool projection_only,
++                                             ether_arm64::ResidentReadPages& resident, EtherDispatch dispatch,
+                                              EtherLoopWork::Clock::time_point deadline) {
++  const bool projection_only = dispatch == EtherDispatch::Projection;
+   const auto decline = [&](Fallback reason, const ether_arm64::Cache::Entry* evidence = nullptr) {
+-    if (projection_only) return 0U;
++    // The next scalar step only belongs to an ordinary dispatch with no progress.
++    if (dispatch != EtherDispatch::Ordinary) return 0U;
+     if (!evidence) return decline_scalar(reason);
+     return decline_scalar(reason, evidence->bytes.data(), evidence->checked_bytes, evidence->physical,
+                           evidence->code_version);
