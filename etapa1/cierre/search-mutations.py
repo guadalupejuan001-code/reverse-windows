@@ -17,6 +17,8 @@ mutations = {
                      'unaligned match across two physical pages: differs from single steps'),
     'rule-phase': ('const auto shift = unsigned(bus % 8) * 8;', 'const auto shift = 0U;',
                    'one search grant must stop at the matching phase of the second QRAM rule'),
+    'fixed-address': ('if (variant[load]) {', 'if (true) {',
+                      'fixed-address equality must keep its closed plan and avoid a search'),
 }
 
 def main():
@@ -30,24 +32,29 @@ def main():
         root = Path(tmp)
         native = root / 'pc-android' / 'native'
         shutil.copytree(source / 'pc-android' / 'native', native)
+        includes = root / 'native' / 'include'
+        shutil.copytree(source / 'native' / 'include', includes)
         probe = root / 'probe.cpp'
         probe.write_text('#define main complete_law_suite\n'
                          '#include "tests/x86_memory_law_test.cpp"\n#undef main\n'
                          'int main() { try { data_exit_searches(); } catch (const std::exception& e) {'
                          ' std::cerr << e.what() << "\\n"; return 5; } }\n')
-        unit = native / 'x86_memory_law.inc'
-        original = unit.read_text()
+        units = {native / 'x86_memory_law.inc', includes / 'mundo_x' / 'laplace' / 'plan.hpp'}
+        originals = {unit: unit.read_text() for unit in units}
         for name in names:
-            changed = original
+            changed = originals.copy()
             if name != 'control':
                 old, new, expected = mutations[name]
-                if original.count(old) != 1:
+                hits = [unit for unit in units if old in originals[unit]]
+                if len(hits) != 1 or originals[hits[0]].count(old) != 1:
                     raise RuntimeError(f'{name}: point of mutation is ambiguous')
-                changed = original.replace(old, new)
-            unit.write_text(changed)
+                unit = hits[0]
+                changed[unit] = originals[unit].replace(old, new)
+            for unit, content in changed.items():
+                unit.write_text(content)
             subprocess.run([os.environ.get('CXX','c++'), '-std=c++17','-O1','-DNDEBUG',
                             '-DMUNDO_X_PC_STATE_RAM=1','-DMUNDO_X_RAM_BUS_BITS=512',
-                            '-I', str(native), '-I', str(source/'native/include'), str(probe),
+                            '-I', str(native), '-I', str(includes), str(probe),
                             '-lz','-pthread','-o',str(root/'probe')], check=True)
             run = subprocess.run([str(root/'probe')], text=True, capture_output=True)
             output = (run.stdout+run.stderr).strip()
