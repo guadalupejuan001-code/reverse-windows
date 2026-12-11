@@ -3435,7 +3435,7 @@ index 0000000..6d00ec3
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index b080b5e..08fa905 100644
+index b080b5e..b20d975 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -3443,7 +3443,7 @@ index b080b5e..08fa905 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "4c993f90ec77b4443d66f6d26a287e78e9224024",
-+      "commit": "cb53f78a4fc3fa172ddbeacecfec781313e0d957",
++      "commit": "202aa242cc3f65cc77c7775738cebac27110c8f9",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-alpha-v1-laplace12-binary-scaling",
@@ -3635,7 +3635,7 @@ index 94f6cbd..c3f3c7c 100644
      if(dsdt_pointer==dsdt_address && dsdt.size()>tpm2_address-dsdt_address)
        throw std::length_error("Single-processor ACPI namespace overlaps the TPM table");
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 9af99b9..c20a8ce 100644
+index 9af99b9..bdd3b29 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -13,6 +13,8 @@
@@ -3796,7 +3796,27 @@ index 9af99b9..c20a8ce 100644
        update_sci();
        return true;
      }
-@@ -1253,6 +1301,8 @@ class PcMotherboardC06 {
+@@ -1242,7 +1290,19 @@ class PcMotherboardC06 {
+     return pc_.pci_mmio_reserved() && length && start < Pc::kPciMmioBase + Pc::kPciMmioBytes &&
+            (start >= Pc::kPciMmioBase || length > Pc::kPciMmioBase - start);
+   }
++  // Every device of this board decodes at or above the PCI aperture: the
++  // fixed windows are there and every BAR is confined to the aperture. Plain
++  // RAM below it is answered without asking each device in turn.
++  static constexpr std::uint64_t kMmioClaimFloor=cosmic_pc::PcMachine::kPciMmioBase;
++  bool below_mmio_claims(std::uint64_t start,std::size_t length) const noexcept {
++    return !prior_mmio_claim_ && start<kMmioClaimFloor && length<=kMmioClaimFloor-start;
++  }
+   bool mmio_range_claim(std::uint64_t start,std::size_t length) const {
++    static_assert(kLocalApic>=kMmioClaimFloor && kIoApic>=kMmioClaimFloor &&
++                  HpetC06::base>=kMmioClaimFloor && TpmCrb::base>=kMmioClaimFloor &&
++                  PrimePciEcam::base>=kMmioClaimFloor &&
++                  GuestGpuC08::pci_window_start>=kMmioClaimFloor);
++    if(below_mmio_claims(start,length))return false;
+     const auto overlaps=[&](std::uint64_t base){
+       return start<base+4096U && (start>=base || length>base-start);
+     };
+@@ -1253,6 +1313,8 @@ class PcMotherboardC06 {
          (installer_nvme_ && installer_nvme_->claims(start,length)) ||
          (qssd_ahci_ && qssd_ahci_->claims(start,length)) ||
          (installer_usb3_ && installer_usb3_->claims(start,length)) ||
@@ -3805,7 +3825,7 @@ index 9af99b9..c20a8ce 100644
          (gpu_ && gpu_->claims(start,length)) ||
          (prior_mmio_claim_ && (!prior_mmio_range_claim_ || prior_mmio_range_claim_(start,length))));
    }
-@@ -2078,7 +2128,12 @@ class PcMotherboardC06 {
+@@ -2078,7 +2140,12 @@ class PcMotherboardC06 {
      // A held input can gain a destination after the guest enables or retargets its LAPIC.
      resample_rtc_level();
      if(sci_active_&&(io_redir_low_[AcpiC06::sci_irq]&0x8000U))deliver_sci();
@@ -3819,7 +3839,7 @@ index 9af99b9..c20a8ce 100644
        signal_isa_irq(1);
        keyboard_->mark_irq();
      }
-@@ -2123,7 +2178,8 @@ class PcMotherboardC06 {
+@@ -2123,7 +2190,8 @@ class PcMotherboardC06 {
  
    unsigned device_batch_limit(unsigned steps) const {
      if(prior_tick_ || powered_off_ || pc_.cpu.x87_ferr_asserted()!=ferr_was_asserted_ ||
@@ -3829,7 +3849,14 @@ index 9af99b9..c20a8ce 100644
      steps = deadline_batch_limit(steps);
      // A masked PM event still latches status. An already-latched event
      // cannot create a second SCI before the guest clears its status.
-@@ -2198,6 +2254,8 @@ class PcMotherboardC06 {
+@@ -2192,12 +2260,15 @@ class PcMotherboardC06 {
+ 
+   void attach_mmio(cosmic_pc::Cpu& cpu, LocalApic& apic) {
+     cpu.mmio_claim_hook = [this](std::uint64_t address) {
++      if (below_mmio_claims(address, 1)) return false;
+       return HpetC06::owns(address) || mmio_claim(address) ||
+              (PrimePciEcam::owns(address) && pci_ecam_enabled()) ||
+              (tpm_crb_ && TpmCrb::owns(address)) ||
               (installer_nvme_ && installer_nvme_->owns(address)) ||
               (qssd_ahci_ && qssd_ahci_->owns(address)) ||
               (installer_usb3_ && installer_usb3_->owns(address)) ||
@@ -3838,7 +3865,7 @@ index 9af99b9..c20a8ce 100644
               (gpu_ && gpu_->claims(address)) || pci_mmio_claim(address) ||
               (prior_mmio_claim_ && prior_mmio_claim_(address));
      };
-@@ -2220,6 +2278,10 @@ class PcMotherboardC06 {
+@@ -2220,6 +2291,10 @@ class PcMotherboardC06 {
          return std::optional<std::uint8_t>(qssd_ahci_->read_mmio(address, 1));
        if (installer_usb3_ && installer_usb3_->owns(address))
          return std::optional<std::uint8_t>(installer_usb3_->read_mmio(address, 1));
@@ -3849,7 +3876,7 @@ index 9af99b9..c20a8ce 100644
        if (gpu_ && gpu_->claims(address)) {
          apic.cpu->note_guest_gpu_access();
          return std::optional<std::uint8_t>(gpu_->read(address));
-@@ -2258,6 +2320,14 @@ class PcMotherboardC06 {
+@@ -2258,6 +2333,14 @@ class PcMotherboardC06 {
          installer_usb3_->write_mmio(address, 1, value);
          return true;
        }
@@ -3864,7 +3891,7 @@ index 9af99b9..c20a8ce 100644
        if (gpu_ && gpu_->claims(address)) {
          const bool accepted = gpu_->write(address, value);
          if (accepted) apic.cpu->note_guest_gpu_access();
-@@ -2285,6 +2355,10 @@ class PcMotherboardC06 {
+@@ -2285,6 +2368,10 @@ class PcMotherboardC06 {
          return std::optional<std::uint32_t>(qssd_ahci_->read_mmio(address, 4));
        if (installer_usb3_ && installer_usb3_->owns(address))
          return std::optional<std::uint32_t>(installer_usb3_->read_mmio(address, 4));
@@ -3875,7 +3902,7 @@ index 9af99b9..c20a8ce 100644
        if (gpu_ && gpu_->claims(address)) {
          apic.cpu->note_guest_gpu_access();
          return std::optional<std::uint32_t>(gpu_->read32(address));
-@@ -2320,6 +2394,14 @@ class PcMotherboardC06 {
+@@ -2320,6 +2407,14 @@ class PcMotherboardC06 {
          installer_usb3_->write_mmio(address, 4, value);
          return true;
        }
@@ -3890,7 +3917,7 @@ index 9af99b9..c20a8ce 100644
        if (gpu_ && gpu_->claims(address)) {
          if (gpu_->write32(address, value)) {
            apic.cpu->note_guest_gpu_access();
-@@ -2358,7 +2440,9 @@ class PcMotherboardC06 {
+@@ -2358,7 +2453,9 @@ class PcMotherboardC06 {
    bool gpu_can_decode_wide_mmio(std::uint64_t address) const noexcept {
      return gpu_ && !(installer_nvme_ && installer_nvme_->claims(address, 8)) &&
             !(qssd_ahci_ && qssd_ahci_->claims(address, 8)) &&
@@ -3901,7 +3928,7 @@ index 9af99b9..c20a8ce 100644
    }
  
    bool needs_service(const LocalApic& apic) const noexcept {
-@@ -3579,11 +3663,38 @@ class PcMotherboardC06 {
+@@ -3579,11 +3676,38 @@ class PcMotherboardC06 {
    }
  
    // Explicit opt-in before the first guest step; existing port path otherwise unchanged.
@@ -3940,7 +3967,7 @@ index 9af99b9..c20a8ce 100644
    KdSerial* kd_serial() noexcept {return kd_serial_.get();}
    const KdSerial* kd_serial() const noexcept {return kd_serial_.get();}
  
-@@ -4087,7 +4198,8 @@ class PcMotherboardC06 {
+@@ -4087,7 +4211,8 @@ class PcMotherboardC06 {
    void enable_execution_target() {
      if (pc_.register_projection_limit_hook || prior_tick_ || prior_batch_limit_ || prior_batch_advance_) return;
      pc_.register_projection_limit_hook = [this](unsigned requested) {
@@ -3950,7 +3977,7 @@ index 9af99b9..c20a8ce 100644
            pc_.cpu.x87_ferr_asserted() != ferr_was_asserted_) return 0U;
        // The proven loop has neither I/O nor RAM operands. With IF clear
        // device time can be sampled after applying its atomic register state.
-@@ -4537,8 +4649,9 @@ class PcMotherboardC06 {
+@@ -4537,8 +4662,9 @@ class PcMotherboardC06 {
    }
    void enable_ps2_keyboard(){keyboard_.emplace();install_firmware_input();}
    void install_firmware_input() {
@@ -3962,7 +3989,7 @@ index 9af99b9..c20a8ce 100644
    }
    const TpmCrb* attached_tpm_crb() const noexcept { return tpm_crb_.get(); }
    void pointer(int dx,int dy,unsigned buttons){if(keyboard_)mouse_.input(dx,dy,buttons);}
-@@ -4600,6 +4713,50 @@ class PcMotherboardC06 {
+@@ -4600,6 +4726,50 @@ class PcMotherboardC06 {
    const QssdAhci* attached_qssd_ahci() const { return qssd_ahci_.get(); }
    const QssdNvme* attached_qssd_nvme() const {return qssd_nvme_ ? installer_nvme_.get() : nullptr;}
    const QssdUsb3Installer* attached_installer_usb3() const {return installer_usb3_.get();}
@@ -4152,6 +4179,33 @@ index c54a239..fd92be6 100644
    }
  };
  } // namespace reverse_windows
+diff --git a/src/pci_memory_bar.hpp b/src/pci_memory_bar.hpp
+index 8e23b2a..c297838 100644
+--- a/src/pci_memory_bar.hpp
++++ b/src/pci_memory_bar.hpp
+@@ -13,7 +13,12 @@ class PciMemoryBar {
+     std::uint32_t bits_, address_;
+ 
+ public:
+-    explicit constexpr PciMemoryBar(std::uint32_t address) noexcept : bits_(address & mask), address_(bits_) {}
++    // Like a guest write, an initial address outside the aperture decodes nothing.
++    explicit constexpr PciMemoryBar(std::uint32_t address) noexcept
++        : bits_(address & mask), address_(inside(bits_) ? bits_ : 0) {}
++    static constexpr bool inside(std::uint32_t base) noexcept {
++        return base >= 0xe0000000U && base <= 0xe2000000U - Size;
++    }
+ 
+     std::uint32_t address() const noexcept { return address_; }
+     std::uint32_t config() const noexcept { return bits_ == mask ? mask : address_; }
+@@ -31,7 +36,7 @@ public:
+         const auto prior = bits_;
+         bits_ = ((bits_ & ~lanes) | ((value << shift) & lanes)) & mask;
+         if (bits_ == mask) return prior != mask || width == 4; // Keep the last address in telemetry.
+-        address_ = bits_ >= 0xe0000000U && bits_ <= 0xe2000000U - Size ? bits_ : 0;
++        address_ = inside(bits_) ? bits_ : 0;
+         return false;
+     }
+ };
 diff --git a/src/qssd_uefi_entry.hpp b/src/qssd_uefi_entry.hpp
 index cb8eb29..95b241f 100644
 --- a/src/qssd_uefi_entry.hpp
@@ -4372,6 +4426,45 @@ index e069f1c..95c17a6 100644
      std::uint64_t locate_protocol(const Arguments& args) {
          Guid guid{};
          if (args.b || !can_store(args.c,8) || !load(args.a,guid.data(),guid.size())) return invalid;
+diff --git a/src/quantum_ram_authority.cpp b/src/quantum_ram_authority.cpp
+index 9e74c24..1039101 100644
+--- a/src/quantum_ram_authority.cpp
++++ b/src/quantum_ram_authority.cpp
+@@ -251,6 +251,20 @@ void QuantumRamAuthority::reset() noexcept {
+     impl_->revision.fetch_add(1, std::memory_order_release);
+ }
+ 
++// Binding needs an unpinned fabric, so a scope that starts without bindings
++// cannot store a quantum byte before it ends.
++bool QuantumRamAuthority::needs_write_scope() const noexcept {
++  return impl_->has_bindings.load(std::memory_order_acquire);
++}
++
++// revision() and the empty-index test of contains()/intersects(), lock-free.
++const std::atomic<std::uint64_t>* QuantumRamAuthority::revision_counter() const noexcept {
++  return &impl_->revision;
++}
++const std::atomic<bool>* QuantumRamAuthority::binding_flag() const noexcept {
++  return &impl_->has_bindings;
++}
++
+ void QuantumRamAuthority::begin_write_scope() noexcept {
+   std::lock_guard<std::mutex> lock(impl_->mutex);
+   ++impl_->scope_depth;
+diff --git a/src/quantum_ram_authority.hpp b/src/quantum_ram_authority.hpp
+index da68cf2..65adeb0 100644
+--- a/src/quantum_ram_authority.hpp
++++ b/src/quantum_ram_authority.hpp
+@@ -55,6 +55,9 @@ class QuantumRamAuthority final : public cosmic_pc::EtherStateRam::QuantumAuthor
+   std::size_t state_bytes() const noexcept override;
+   void reset() noexcept override;
+   void begin_write_scope() noexcept override;
++  bool needs_write_scope() const noexcept override;
++  const std::atomic<std::uint64_t>* revision_counter() const noexcept override;
++  const std::atomic<bool>* binding_flag() const noexcept override;
+   void commit_write_scope() noexcept override;
+   void end_write_scope() noexcept override;
+   bool restore_write_scope() noexcept override;
 diff --git a/src/user_net.hpp b/src/user_net.hpp
 new file mode 100644
 index 0000000..16abe83
