@@ -11,7 +11,7 @@ PERF=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)
 echo "perf=$PERF"; [ -n "$PERF" ] || exit 0
 sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 > /dev/null || true
 d="$RUNNER_TEMP/perf-run"; data="$RUNNER_TEMP/perf.data"
-PROBE_LAPLACE=off PROBE_CORES=4 PROBE_DNS=127.0.0.1:5353 timeout 1200 "$h" "$iso" "$d" 1100 "root@mundo-x" \
+PROBE_THREADS=off PROBE_LAPLACE=off PROBE_CORES=4 PROBE_DNS=127.0.0.1:5353 timeout 1200 "$h" "$iso" "$d" 1100 "root@mundo-x" \
   'i=0; while [ $i -lt 40000 ]; do i=$((i+1)); done; dd if=/dev/zero bs=1M count=64 of=/dev/null; md5sum /bin/busybox /bin/busybox; echo BENCH-$((6*7))|' \
   BENCH-42 > "$d.txt" 2> "$d.err" &
 until grep -aq "encontrado" "$d.err" 2>/dev/null || ! kill -0 $! 2>/dev/null; do sleep 0.5; done
