@@ -1,0 +1,27 @@
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -1654,15 +1654,20 @@
+         return op_index+n < decoded_.size() ? decoded_[op_index+n] : 256U;
+       };
+       const auto second=part(1), third=part(2);
+-      const auto family=unsigned(retirement::classify(op,second,third,part(3),
+-                                                     lock_prefix_,repeat_,source_long_mode));
++      // Direct and indirect CALL/RET are control transfers, including FF /2 and /3.
++      // None is a definite flag writer. Preserve LOCK classification and observe
++      // any actual flag change on a far transfer or privilege transition.
++      const bool call_return = retirement::call_or_return(op, second);
++      const auto family = unsigned(call_return && !lock_prefix_ ? retirement::Family::Control :
++          retirement::classify(op, second, third, part(3), lock_prefix_, repeat_, source_long_mode));
+       ++scalar_families_[family];
+       record_scalar_fallback(retirement::Family(family), fallback);
+       if (observed_loop_.active)
+         observe_loop_commit(before.eip, decoded_.data(), unsigned(decoded_.size()), 1, 1, source_long_mode,
+                             before.cr3, before.segments[CS], 0, &ObservedPlanWork::scalar);
+-      if (retirement::call_or_return(op, second)) ++scalar_contexts_.non_loop;
+-      if (before.eflags != eflags || retirement::definite_flag_writer(op, second, third, source_long_mode))
++      if (call_return) ++scalar_contexts_.non_loop;
++      if (before.eflags != eflags ||
++          (!call_return && retirement::definite_flag_writer(op, second, third, source_long_mode)))
+         ++scalar_contexts_.flags;
+       if (pending_gpu_access_) ++scalar_contexts_.gpu;
+       if (pending_ipi_command_ || op == 0xf4 || (op == 0x90 && repeat_ == 0xf3 && !(rex_ & 1)))
