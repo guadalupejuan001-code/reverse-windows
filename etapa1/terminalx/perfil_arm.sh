@@ -28,5 +28,7 @@ echo "=== PERF simbolos"; r --sort dso,symbol -g none --percent-limit 0.3 | head
 echo "=== PERF quien llama"
 r --sort symbol -g caller,0.5,callee,function,percent --max-stack 7 --percent-limit 1.2 | head -700
 echo "=== PERF lineas"
-"$PERF" annotate -i "$data" --stdio --percent-limit 2.5 2>/dev/null |
-  awk '/Percent \|/ {print "---", $0} $1+0 >= 0.35 {print}' | cut -c1-200 | head -500
+# -l: the source line of each hot instruction (the build carries -g1 line tables).
+"$PERF" annotate -i "$data" --stdio -l --percent-limit 2.5 2>/dev/null |
+  awk '/Percent \|/ {print "---", $0} $1+0 >= 0.5 && $2 !~ /^:/ {print}' | cut -c1-200 | head -300 || true
+exit 0

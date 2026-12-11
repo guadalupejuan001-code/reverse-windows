@@ -3435,7 +3435,7 @@ index 0000000..6d00ec3
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index b080b5e..b20d975 100644
+index b080b5e..7437ca4 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -3443,7 +3443,7 @@ index b080b5e..b20d975 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "4c993f90ec77b4443d66f6d26a287e78e9224024",
-+      "commit": "202aa242cc3f65cc77c7775738cebac27110c8f9",
++      "commit": "35b95ca9f80d2e501e6b5a532af81529804e5aa1",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-alpha-v1-laplace12-binary-scaling",
@@ -3470,10 +3470,18 @@ index ce2ecb8..49e6e17 100755
      mkdir -p "$package/jni-headers"
      "$jdk/bin/javac" --release 17 -encoding UTF-8 -cp "$android_jar" -d "$package/classes" \
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index 34c3eeb..094d328 100644
+index 34c3eeb..907bb59 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
-@@ -138,8 +138,14 @@ class AndroidBootSession final {
+@@ -43,6 +43,7 @@
+ #include <cstring>
+ #include <filesystem>
+ #include <limits>
++#include <map>
+ #include <memory>
+ #include <optional>
+ #include <ostream>
+@@ -138,8 +139,14 @@ class AndroidBootSession final {
    static constexpr std::uint64_t kMaxResidentBytes = 1024ULL * 1024 * 1024;
    static constexpr std::uint64_t kMinResidentBytes = 16ULL * 1024 * 1024;
  
@@ -3489,7 +3497,7 @@ index 34c3eeb..094d328 100644
      constexpr std::uint64_t MiB = 1024 * 1024;
      const auto headroom = available_bytes > low_threshold ? available_bytes - low_threshold : 0;
      using Pc = cosmic_pc::PcMachine;
-@@ -148,7 +154,13 @@ class AndroidBootSession final {
+@@ -148,7 +155,13 @@ class AndroidBootSession final {
                                                : headroom / 2);
      if (low_memory || backing < kMinResidentBytes)
        throw std::runtime_error("Android tiene poca RAM disponible para iniciar el equipo virtual.");
@@ -3504,7 +3512,51 @@ index 34c3eeb..094d328 100644
      if (!expanded && backing >= 768 * MiB && Pc::max_ram_mib() >= 4096)
        physical = Pc::kLegacyPhysicalLimit;
      if (physical > std::numeric_limits<std::size_t>::max())
-@@ -1226,6 +1238,7 @@ class AndroidBootSession final {
+@@ -1130,9 +1143,43 @@ class AndroidBootSession final {
+           << digits[(opcode >> 4) & 15] << digits[opcode & 15] << "\",\"steps\":" << steps[opcode] << '}';
+     }
+     out << "]}";
++    write_untranslated_forms(out);
+     return steps;
+   }
+ 
++  // Which exact instructions Éter declined, by cause, across all processors.
++  void write_untranslated_forms(std::ostream& out) const {
++    std::map<std::uint64_t, std::uint64_t> merged;
++    std::uint64_t dropped = 0;
++    board_->inspect_configured_processors([&](const cosmic_pc::Cpu& cpu) {
++      const auto& forms = cpu.untranslated_forms();
++      for (const auto& slot : forms.slots) if (slot.key) merged[slot.key] += slot.steps;
++      dropped += forms.dropped;
++    });
++    std::vector<std::pair<std::uint64_t, std::uint64_t>> order(merged.begin(), merged.end());
++    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
++      return a.second != b.second ? a.second > b.second : a.first < b.first;
++    });
++    out << ",\"untranslated_forms\":{\"scope\":\"current_boot_all_processors\",\"dropped\":" << dropped
++        << ",\"top\":[";
++    constexpr char digits[] = "0123456789abcdef";
++    for (std::size_t i = 0; i < order.size() && i < 48; ++i) {
++      const auto key = order[i].first;
++      const auto cause = unsigned(key >> 40) - 1, count = unsigned(key >> 32) & 0xffU;
++      std::string bytes;
++      for (unsigned b = 0; b < count; ++b) {
++        const auto value = unsigned(key >> (24 - 8 * b)) & 0xffU;
++        if (b) bytes += ' ';
++        bytes += digits[value >> 4];
++        bytes += digits[value & 15];
++      }
++      out << (i ? "," : "") << "{\"cause\":\""
++          << (cause < cosmic_pc::retirement::scalar_fallback_names.size() ? cosmic_pc::retirement::scalar_fallback_names[cause] : "?")
++          << "\",\"bytes\":\"" << bytes << "\",\"steps\":" << order[i].second << '}';
++    }
++    out << "]}";
++  }
++
+   // Owner thread, after run() has joined its workers. At most once a second.
+   void owner_housekeeping() noexcept {
+     const auto now = bugcheck_detail::monotonic_ns();
+@@ -1226,6 +1273,7 @@ class AndroidBootSession final {
      if (duration.count() <= 0 || duration > kMaxEngineWindow)
        throw std::invalid_argument("Ventana de ejecución fuera del intervalo admitido.");
      board_->enable_execution_target();
@@ -3512,7 +3564,7 @@ index 34c3eeb..094d328 100644
      const auto routes_before = engine_routes();
      const auto restarts_before = restarts_;
      const auto start = Clock::now();
-@@ -1243,6 +1256,7 @@ class AndroidBootSession final {
+@@ -1243,6 +1291,7 @@ class AndroidBootSession final {
        engine_retired_ = retired;
        if (status != Step::Running || !progressed || retired >= engine_requested_) break;
      } while (Clock::now() < deadline);
@@ -3520,7 +3572,7 @@ index 34c3eeb..094d328 100644
      engine_elapsed_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
      ++engine_windows_;
      engine_total_retired_ += engine_retired_;
-@@ -1463,6 +1477,8 @@ class AndroidBootSession final {
+@@ -1463,6 +1512,8 @@ class AndroidBootSession final {
          << ",\"cpu_mode\":\"" << pc_.cpu.mode_name() << "\",\"rip_hex\":\"" << rip.str()
          << "\",\"windows_ready\":" << (windows_boot_.ready() ? "true" : "false") << '}';
      if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
@@ -3529,7 +3581,7 @@ index 34c3eeb..094d328 100644
      write_windows_boot(out,detailed);
      write_pci_config_evidence(out);
      const auto branch_evidence = board_->ether_branch_evidence();
-@@ -1530,6 +1546,46 @@ class AndroidBootSession final {
+@@ -1530,6 +1581,46 @@ class AndroidBootSession final {
      if(installer_media_) installer_media_->enable_kd_bcd();
      board_->enable_kd_serial();
    }
@@ -3576,7 +3628,7 @@ index 34c3eeb..094d328 100644
    KdSerial& kd_serial(){
      auto* serial=board_->kd_serial();
      if(!serial)throw std::invalid_argument("COM1 KD no está activo.");
-@@ -2341,6 +2397,8 @@ class AndroidBootSession final {
+@@ -2341,6 +2432,8 @@ class AndroidBootSession final {
        gpu->write_json(out);
      }
      if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
@@ -6822,10 +6874,10 @@ index 0000000..9911def
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
 new file mode 100644
-index 0000000..38dccf2
+index 0000000..a25216c
 --- /dev/null
 +++ b/tests/linux_boot_probe.cpp
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,273 @@
 +// Arranca una ISO de Linux en la placa completa de Prime (UEFI, APIC, HPET,
 +// PCI), con COM1 encendido sin tocar el medio, y vuelca todo lo que el
 +// invitado escribe por el puerto serie. Uso:
@@ -6937,6 +6989,7 @@ index 0000000..38dccf2
 +  // The engine as Windows gets it, one switch at a time:
 +  //   PROBE_LAPLACE=off|observe|act  PROBE_BRANCHES=off|prepare|live
 +  //   PROBE_IDENTITY=0..4            PROBE_OPTICAL=direct|ether
++  //   PROBE_THREADS=off              every processor on the owner thread (no worker lanes)
 +  const auto env = [](const char* name, const char* fallback) {
 +    const char* v = std::getenv(name);
 +    return std::string(v && *v ? v : fallback);
@@ -6953,7 +7006,7 @@ index 0000000..38dccf2
 +            << " optico=" << env("PROBE_OPTICAL", "direct") << "\n";
 +  Session session(folder / "qssd.rqvd", 0, Session::BootSource::UefiUsbInstaller, iso, std::uint64_t(st.st_size), ram,
 +                  {}, folder / "vram.rqvd", {}, topology, true, Session::kPrimeCpuClock,
-+                  Session::kPrimeQssdBytes, optical, false, {}, true,
++                  Session::kPrimeQssdBytes, optical, false, {}, env("PROBE_THREADS", "on") != "off",
 +                  reverse_windows::PcMotherboardC06::RtcClock::Standard, branches, laplace, identity);
 +  session.enable_com1();
 +  session.enable_open_bus();

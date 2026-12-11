@@ -41,6 +41,11 @@ try:
     fila['laplace_ciclos'] = lap.get('cycles')
     fila['espera'] = lap.get('waiting')
     fila['interpretados'] = [(o['opcode'], o['steps']) for o in d.get('interpreted_opcodes', {}).get('top', [])[:14]]
+    # Qué instrucciones exactas no tradujo Éter (primeros bytes, prefijos incluidos) y por qué.
+    abrev = {'forma_inicial_no_decodificada': 'inicio', 'prefijo_rechazado_por_sufijo': 'sufijo',
+             'bloque_de_una_instruccion': 'sola'}
+    fila['no_traducidas'] = ['%s:%s=%d' % (abrev.get(f['cause'], f['cause']), f['bytes'], f['steps'])
+                             for f in d.get('untranslated_forms', {}).get('top', [])[:40]]
 except (OSError, ValueError) as e:
     fila['diagnostico'] = str(e)
 print('MOTOR', json.dumps(fila, ensure_ascii=False))
