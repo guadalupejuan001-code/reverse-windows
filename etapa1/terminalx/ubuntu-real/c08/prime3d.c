@@ -41,7 +41,7 @@ static void verify(void) {
     enum { w=96,h=96 };
     unsigned char first[w*h*4], next[w*h*4];
     const unsigned green=color(0,255,0),blue=color(0,0,255),red=color(255,0,0),black=color(0,0,0);
-    Vertex v[]={{-.45f,-.45f,-.4f,1,green},{.45f,-.45f,-.4f,1,green},{0,.45f,-.4f,1,green},
+    Vertex v[]={{-.45f,-.45f,.2f,1,green},{.45f,-.45f,.2f,1,green},{0,.45f,.2f,1,green},
         {-.95f,-.95f,.6f,1,red},{.95f,-.95f,.6f,1,red},{0,.95f,.6f,1,red}};
     struct prime_draw malformed={.vertices=(uintptr_t)v,.pixels=(uintptr_t)first,
         .width=w,.height=h,.capacity=sizeof(first),.count=4};
@@ -78,7 +78,7 @@ static void cube(const char *file) {
         float x=(i&1)?1:-1,y=(i&2)?1:-1,z=(i&4)?1:-1;
         float tx=.8f*x+.6f*z,tz=.8f*z-.6f*x;
         float ty=.8660254f*y-.5f*tz,depth=4.8f+.5f*y+.8660254f*tz;
-        pts[i]=(Vertex){2.32f*tx*h/w,2.32f*ty,1.2222222f*depth-2.2222222f,depth,0};
+        pts[i]=(Vertex){2.32f*tx*h/w,2.32f*ty,1.1111111f*depth-1.1111111f,depth,0};
     }
     for(int f=0;f<6;f++) for(int i=0;i<6;i++){
         v[6*f+i]=pts[faces[f][order[i]]]; v[6*f+i].rgba=colors[f];

@@ -23,6 +23,9 @@ grep -aEq '^TX_C08_PASS depth=1 repeated=1 changed=1 rejects=4 ' evidencia/serie
 grep -aEq '0x1b36:0xc083 +prime_c08' evidencia/serie.log
 grep -aEq '^TX_QRAM_PASS .*above_4GiB=[1-9]' evidencia/serie.log
 grep -aEq '^TX_VCPU_PASS mask=ffff ' evidencia/serie.log
+grep -aEq '^TX_FRAME_END' evidencia/serie.log
+grep -aEq '^TX_PYTHON_PASS ' evidencia/serie.log
+grep -aEq '^TX_C_TOOLCHAIN_PASS' evidencia/serie.log
 grep -aEq '^TX_GZIP_PASS' evidencia/serie.log
 grep -aEq '^OK-22' evidencia/serie.log
 grep -aEq '^CPU en línea  0-15[[:space:]]*$' evidencia/serie.log

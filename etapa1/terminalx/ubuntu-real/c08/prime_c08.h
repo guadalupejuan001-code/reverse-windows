@@ -7,7 +7,7 @@
 #define PRIME_C08_MAX_VERTICES 12288u
 #define PRIME_C08_MAX_WIDTH 1920u
 #define PRIME_C08_MAX_HEIGHT 1080u
-/* Clip x,y,z,w (IEEE754 binary32), then r,g,b,a. No physical addresses. */
+/* Clip x,y,z,w with 0 <= z <= w (IEEE754 binary32), then r,g,b,a. No physical addresses. */
 struct prime_vertex { __u32 xyzw[4], rgba; };
 struct prime_info {
     __u32 api, caps, max_vertices, max_width, max_height, mode_width, mode_height, reserved;
