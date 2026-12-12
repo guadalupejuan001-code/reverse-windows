@@ -3439,7 +3439,7 @@ index 0000000..6d00ec3
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index b080b5e..712f2b9 100644
+index b080b5e..8bcb743 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -3447,7 +3447,7 @@ index b080b5e..712f2b9 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "4c993f90ec77b4443d66f6d26a287e78e9224024",
-+      "commit": "d1fc9f7942babd00a73908f394d17cc4d80cb053",
++      "commit": "5758d5dea48a0885e9b9982fd82638bb401839ce",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-alpha-v1-laplace12-binary-scaling",
@@ -3693,7 +3693,7 @@ index 94f6cbd..c3f3c7c 100644
      if(dsdt_pointer==dsdt_address && dsdt.size()>tpm2_address-dsdt_address)
        throw std::length_error("Single-processor ACPI namespace overlaps the TPM table");
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 9af99b9..2746cd1 100644
+index 9af99b9..8cbc73a 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -13,6 +13,8 @@
@@ -4009,18 +4009,81 @@ index 9af99b9..2746cd1 100644
    }
  
    bool needs_service(const LocalApic& apic) const noexcept {
-@@ -2844,7 +2947,9 @@ class PcMotherboardC06 {
+@@ -2795,7 +2898,9 @@ class PcMotherboardC06 {
+       cpu.admit_user_execution_probe();
+       observe_guest_mode(cpu);
+       const auto remaining = budget - used;
+-      if (pc_.boot_acceleration_enabled() && cpu.rep_batch_candidate()) {
++      using Machine = cosmic_pc::PcMachine;
++      const auto off = Machine::disabled_batches();  // diagnosis only (PROBE_NOBATCH)
++      if (pc_.boot_acceleration_enabled() && !(off & Machine::kOffRep) && cpu.rep_batch_candidate()) {
+         if (const auto elements = cpu.try_rep_batch(secondary_batch_limit(apic, remaining))) {
+           secondary_rep_elements_ += elements;
+           secondary_rep_bytes_ += cpu.last_rep_batch_bytes();
+@@ -2803,20 +2908,22 @@ class PcMotherboardC06 {
+           continue;
+         }
+       }
+-      if (pc_.boot_acceleration_enabled() && cpu.pe_checksum_loop_batch_candidate()) {
++      if (pc_.boot_acceleration_enabled() && !(off & Machine::kOffChecksum) && cpu.pe_checksum_loop_batch_candidate()) {
+         if (const auto steps = cpu.try_pe_checksum_loop_batch(secondary_batch_limit(apic, remaining), deadline)) {
+           used += steps;
+           continue;
+         }
+       }
+-      if (pc_.boot_acceleration_enabled() && remaining >= cosmic_pc::Cpu::kMulxAdxChainSteps &&
++      if (pc_.boot_acceleration_enabled() && !(off & Machine::kOffMulx) && remaining >= cosmic_pc::Cpu::kMulxAdxChainSteps &&
+           cpu.mulx_adx_chain_candidate() && (!timed || Clock::now() < deadline)) {
+         if (const auto steps = cpu.try_mulx_adx_chain(secondary_batch_limit(apic, remaining))) {
+           used += steps;
+           continue;
+         }
+       }
+-      if (pc_.boot_acceleration_enabled() && grouped_loop_candidate(cpu)) {
++      constexpr unsigned grouped_off = Machine::kOffScan | Machine::kOffShift | Machine::kOffZero |
++                                       Machine::kOffCounter | Machine::kOffSha256;
++      if (pc_.boot_acceleration_enabled() && !(off & grouped_off) && grouped_loop_candidate(cpu)) {
+         constexpr auto budget_reject = unsigned(cosmic_pc::Cpu::CiMulSub32Stats::Reject::Budget);
+         const auto short_rows = cpu.ci_mulsub32_stats().rejects[budget_reject];
+         if (const auto steps = retire_secondary_loop(cpu, secondary_batch_limit(apic, remaining), deadline)) {
+@@ -2828,7 +2935,7 @@ class PcMotherboardC06 {
+       }
+       // Apply the same one-page XMM store coalescer as the boot CPU. Shared
+       // writes stay inside the scheduler's bus grant in threaded mode.
+-      if (pc_.boot_acceleration_enabled() && cpu.movntdq_store_batch_candidate()) {
++      if (pc_.boot_acceleration_enabled() && !(off & Machine::kOffMovntdq) && cpu.movntdq_store_batch_candidate()) {
+         if (const auto stores = cpu.try_movntdq_store_batch(secondary_batch_limit(apic, remaining))) {
+           ++secondary_store_batches_;
+           secondary_store_steps_ += stores;
+@@ -2838,13 +2945,16 @@ class PcMotherboardC06 {
+       }
+       // Laplace 11: a loop whose composed law reads and stores memory, made
+       // effective as regions inside this bus grant, like the store batch above.
+-      if (pc_.boot_acceleration_enabled() && cpu.memory_law_candidate()) {
++      if (pc_.boot_acceleration_enabled() && !(off & Machine::kOffMemoryLaw) && cpu.memory_law_candidate()) {
+         if (const auto law_steps = cpu.try_memory_law_batch(secondary_batch_limit(apic, remaining))) {
+           used += law_steps;
            continue;
          }
        }
 -      if (remaining > 1 && cpu.ether_arm64_block_candidate()) {
 +      // A block Éter already declined goes straight to the interpreter: no
 +      // dispatch, no device-time grant computed for it.
-+      if (remaining > 1 && cpu.ether_arm64_block_candidate() && !cpu.ether_arm64_known_decline()) {
++      if (remaining > 1 && !(off & Machine::kOffArm64) && cpu.ether_arm64_block_candidate() &&
++          !cpu.ether_arm64_known_decline()) {
          // A scheduler turn can span a local timer edge. Native blocks do not
          // poll the APIC internally, so bound their grant when IF is set.
          const auto limit = cpu.flag(cosmic_pc::Cpu::IF) ? secondary_batch_limit(apic, remaining) : remaining;
-@@ -3468,6 +3573,7 @@ class PcMotherboardC06 {
+@@ -2858,7 +2968,7 @@ class PcMotherboardC06 {
+       } else if (remaining == 1) {
+         cpu.note_short_ether_grant();
+       }
+-      if (pc_.boot_acceleration_enabled() && cpu.state_vector_batch_candidate() &&
++      if (pc_.boot_acceleration_enabled() && !(off & Machine::kOffStateVector) && cpu.state_vector_batch_candidate() &&
+           rejected_vector_ip != cpu.eip) {
+         const auto entry = cpu.eip;
+         if (const auto vector_steps = cpu.try_state_vector_batch(secondary_batch_limit(apic, remaining), deadline)) {
+@@ -3468,6 +3578,7 @@ class PcMotherboardC06 {
      pc_.cpu.pio_batch_transfer_hook=std::move(prior_pio_batch_transfer_);
      pc_.cpu.mmio_claim_hook=std::move(prior_mmio_claim_);
      pc_.cpu.mmio_range_claim_hook=std::move(prior_mmio_range_claim_);
@@ -4028,7 +4091,7 @@ index 9af99b9..2746cd1 100644
      pc_.cpu.mmio_read_hook=std::move(prior_mmio_read_);
      pc_.cpu.mmio_write_hook=std::move(prior_mmio_write_);
      pc_.cpu.mmio_read32_hook=std::move(prior_mmio_read32_);
-@@ -3579,11 +3685,38 @@ class PcMotherboardC06 {
+@@ -3579,11 +3690,38 @@ class PcMotherboardC06 {
    }
  
    // Explicit opt-in before the first guest step; existing port path otherwise unchanged.
@@ -4067,7 +4130,7 @@ index 9af99b9..2746cd1 100644
    KdSerial* kd_serial() noexcept {return kd_serial_.get();}
    const KdSerial* kd_serial() const noexcept {return kd_serial_.get();}
  
-@@ -4087,7 +4220,8 @@ class PcMotherboardC06 {
+@@ -4087,7 +4225,8 @@ class PcMotherboardC06 {
    void enable_execution_target() {
      if (pc_.register_projection_limit_hook || prior_tick_ || prior_batch_limit_ || prior_batch_advance_) return;
      pc_.register_projection_limit_hook = [this](unsigned requested) {
@@ -4077,7 +4140,7 @@ index 9af99b9..2746cd1 100644
            pc_.cpu.x87_ferr_asserted() != ferr_was_asserted_) return 0U;
        // The proven loop has neither I/O nor RAM operands. With IF clear
        // device time can be sampled after applying its atomic register state.
-@@ -4537,8 +4671,9 @@ class PcMotherboardC06 {
+@@ -4537,8 +4676,9 @@ class PcMotherboardC06 {
    }
    void enable_ps2_keyboard(){keyboard_.emplace();install_firmware_input();}
    void install_firmware_input() {
@@ -4089,7 +4152,7 @@ index 9af99b9..2746cd1 100644
    }
    const TpmCrb* attached_tpm_crb() const noexcept { return tpm_crb_.get(); }
    void pointer(int dx,int dy,unsigned buttons){if(keyboard_)mouse_.input(dx,dy,buttons);}
-@@ -4600,6 +4735,50 @@ class PcMotherboardC06 {
+@@ -4600,6 +4740,50 @@ class PcMotherboardC06 {
    const QssdAhci* attached_qssd_ahci() const { return qssd_ahci_.get(); }
    const QssdNvme* attached_qssd_nvme() const {return qssd_nvme_ ? installer_nvme_.get() : nullptr;}
    const QssdUsb3Installer* attached_installer_usb3() const {return installer_usb3_.get();}
@@ -6922,10 +6985,10 @@ index 0000000..9911def
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
 new file mode 100644
-index 0000000..9b76c30
+index 0000000..1ee1a73
 --- /dev/null
 +++ b/tests/linux_boot_probe.cpp
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,304 @@
 +// Arranca una ISO de Linux en la placa completa de Prime (UEFI, APIC, HPET,
 +// PCI), con COM1 encendido sin tocar el medio, y vuelca todo lo que el
 +// invitado escribe por el puerto serie. Uso:
@@ -7002,6 +7065,14 @@ index 0000000..9b76c30
 +  using Session = AndroidBootSession;
 +  const std::filesystem::path folder(argv[2]);
 +  if (!std::filesystem::create_directory(folder)) throw std::invalid_argument("El directorio debe ser nuevo.");
++  // PROBE_DISK=FOLDER: start from that folder's disk (qssd.rqvd), as a second boot of the same
++  // phone would. The copy keeps the original untouched.
++  if (const char* disk = std::getenv("PROBE_DISK")) {
++    for (const char* name : {"qssd.rqvd", "qssd.rqvd.uefi.rqvd"})
++      if (std::filesystem::exists(std::filesystem::path(disk) / name))
++        std::filesystem::copy_file(std::filesystem::path(disk) / name, folder / name);
++    std::cerr << "[probe] disco de " << disk << "\n";
++  }
 +  const int iso = ::open(argv[1], O_RDONLY | O_CLOEXEC);
 +  struct stat st {};
 +  if (iso < 0 || ::fstat(iso, &st) != 0) throw std::runtime_error("No se pudo abrir la ISO.");
@@ -7054,7 +7125,9 @@ index 0000000..9b76c30
 +            << " optico=" << env("PROBE_OPTICAL", "direct") << "\n";
 +  Session session(folder / "qssd.rqvd", 0, Session::BootSource::UefiUsbInstaller, iso, std::uint64_t(st.st_size), ram,
 +                  {}, folder / "vram.rqvd", {}, topology, true, Session::kPrimeCpuClock,
-+                  Session::kPrimeQssdBytes, optical, false, {}, env("PROBE_THREADS", "on") != "off",
++                  // An existing disk (PROBE_DISK) is opened, not created, as in the app.
++                  std::filesystem::exists(folder / "qssd.rqvd") ? 0 : Session::kPrimeQssdBytes, optical, false, {},
++                  env("PROBE_THREADS", "on") != "off",
 +                  reverse_windows::PcMotherboardC06::RtcClock::Standard, branches, laplace, identity);
 +  session.enable_com1();
 +  session.enable_open_bus();
@@ -7074,6 +7147,12 @@ index 0000000..9b76c30
 +  if (const auto chain = env("PROBE_CHAIN", ""); !chain.empty()) {
 +    cosmic_pc::Cpu::set_ether_chain_steps(unsigned(std::stoul(chain)));
 +    std::cerr << "[probe] cadena de Eter: " << cosmic_pc::Cpu::ether_chain_steps() << " pasos\n";
++  }
++  // PROBE_NOBATCH=MASK: batch operators to skip (PcMachine::BatchOff bits; 0xffff all).
++  if (const auto mask = env("PROBE_NOBATCH", ""); !mask.empty()) {
++    cosmic_pc::PcMachine::set_disabled_batches(unsigned(std::stoul(mask, nullptr, 0)));
++    std::cerr << "[probe] operadores por lotes apagados: 0x" << std::hex
++              << cosmic_pc::PcMachine::disabled_batches() << std::dec << "\n";
 +  }
 +  if (env("PROBE_ETHER", "on") == "off") {  // PROBE_ETHER=off: no translated ARM64 blocks
 +    session.disable_ether_blocks();

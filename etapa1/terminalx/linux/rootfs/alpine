@@ -1,34 +1,103 @@
 #!/bin/sh
-# Instala Alpine Linux x86_64 (musl, con su gestor apk) en el disco que se
-# conserva y entra en él. La primera vez descarga ~3 MB por la red virtual;
-# después solo entra. Dentro: apk add nodejs npm, y npm i -g opencode-ai.
-set -e
-disco >/dev/null
-R=/mnt/disco/alpine
-if [ ! -x "$R/bin/sh" ]; then
-  echo "buscando la última versión de Alpine..."
-  f=""
-  for B in https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64 \
-           http://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64; do
-    f=$(wget -q -O - "$B/latest-releases.yaml" | grep -o 'alpine-minirootfs-[0-9.]*-x86_64.tar.gz' | head -n 1) || true
-    [ -n "$f" ] && break
+# Alpine Linux completo (musl y su gestor de paquetes apk) sobre el kernel de
+# Terminal-X, guardado en el disco que se conserva entre arranques. Viene dentro
+# de la ISO: se instala sin red. La red solo hace falta para  apk add.
+#   alpine preparar   la primera vez lo instala; en cada arranque monta lo que
+#                     necesita y pone al día las herramientas de la máquina (init)
+#   alpine            entra en Alpine (las terminales entran solas al arrancar)
+#   alpine version    la versión instalada y la que trae la ISO
+T=/usr/share/terminal-x/alpine-minirootfs.tar.gz
+V=$(cat /usr/share/terminal-x/alpine-version 2>/dev/null)
+D=/mnt/disco/alpine
+RAM=/mnt/alpine-ram
+H=/opt/terminal-x
+
+raiz() {  # en el disco si está montado; si no, en RAM
+  if mountpoint -q /mnt/disco; then echo $D; else echo $RAM; fi
+}
+
+montar() {  # $1 tipo u "bind", $2 origen, $3 destino
+  mkdir -p "$3"
+  mountpoint -q "$3" && return 0
+  if [ "$1" = bind ]; then mount -o bind "$2" "$3"; else mount -t "$1" "$2" "$3"; fi
+}
+
+herramientas() {  # lo propio de la máquina, al final del PATH de Alpine
+  R=$1
+  # Una vez por ISO (el núcleo trae su número de compilación): leer un archivo
+  # chico en cada arranque cuesta mucho menos que comparar o copiar megas.
+  sello="$(cat /proc/version) alpine $V"
+  [ "$(cat "$R$H/.sello" 2>/dev/null)" = "$sello" ] && return 0
+  rm -rf "$R$H"
+  mkdir -p "$R$H/bin"
+  cp /bin/busybox "$R$H/busybox"
+  # Cada comando de la consola base (httpd, por ejemplo) sigue a mano en Alpine.
+  # Un solo proceso crea los ~400 enlaces; uno por enlace costaba 18 s al
+  # arrancar. Corre dentro de Alpine para que apunten a /opt/terminal-x/busybox
+  # (necesita /proc montado: preparar llama esto después de montar).
+  chroot "$R" $H/busybox --install -s $H/bin
+  for f in tono hola32 tamano teclas-es opencode-instalar; do
+    [ -f /bin/$f ] && cp -f /bin/$f "$R$H/bin/$f"
   done
-  [ -n "$f" ] || { echo "sin respuesta de dl-cdn.alpinelinux.org (¿hay red?)"; exit 1; }
-  echo "descargando $f"
-  wget -O /mnt/disco/minirootfs.tar.gz "$B/$f"
-  mkdir -p "$R"
-  tar -xzf /mnt/disco/minirootfs.tar.gz -C "$R"
-  rm -f /mnt/disco/minirootfs.tar.gz
-  echo "Alpine instalado en $R"
-fi
-cp /etc/resolv.conf "$R/etc/resolv.conf"
-cp /etc/hosts "$R/etc/hosts"
-for d in proc sys dev dev/pts tmp; do mkdir -p "$R/$d"; done
-mountpoint -q "$R/proc" || mount -t proc proc "$R/proc"
-mountpoint -q "$R/sys" || mount -t sysfs sys "$R/sys"
-mountpoint -q "$R/dev" || mount -t devtmpfs dev "$R/dev"
-mountpoint -q "$R/dev/pts" || mount -t devpts devpts "$R/dev/pts"
-mountpoint -q "$R/tmp" || mount -t tmpfs tmp "$R/tmp"
-echo "entrando en Alpine (sal con exit). Para OpenCode: apk add nodejs npm && npm i -g opencode-ai"
-exec chroot "$R" /usr/bin/env -i HOME=/root TERM="${TERM:-xterm-256color}" LANG=C.UTF-8 \
-  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -l
+  mkdir -p "$R/etc/profile.d"
+  cat > "$R/etc/profile.d/terminal-x.sh" <<'EOF'
+# Terminal-X: las herramientas de la máquina al final del PATH y el prompt de siempre.
+export PATH="$PATH:/opt/terminal-x/bin:/root/.opencode/bin"
+export TERM="${TERM:-xterm-256color}" LANG=C.UTF-8
+PS1='\[\e[38;5;214m\]root@\h\[\e[0m\]:\[\e[38;5;75m\]\w\[\e[0m\]\$ '
+alias ll='ls -la'
+[ "$PWD" = / ] && cd "$HOME"
+EOF
+  echo "$sello" > "$R$H/.sello"
+  sync  # que el sello llegue al disco aunque la app se cierre de golpe
+}
+
+preparar() {
+  # Un disco en blanco (sin partición) se prepara solo, una vez. Uno que ya
+  # tiene partición nunca se formatea aquí.
+  if ! mountpoint -q /mnt/disco && [ -b /dev/nvme0n1 ] && [ ! -b /dev/nvme0n1p1 ]; then
+    echo "disco: primera vez; preparándolo como ext4"
+    disco >/dev/null 2>&1 || echo "disco: no se pudo preparar"
+  fi
+  R=$(raiz)
+  if [ "$R" = $RAM ] && ! mountpoint -q $RAM; then
+    mkdir -p $RAM
+    mount -t tmpfs -o size=75% alpine $RAM
+    echo "alpine: sin disco, corre en RAM (lo que instales se pierde al apagar)"
+  fi
+  if [ ! -f "$R/etc/alpine-release" ]; then
+    echo "alpine: instalando Alpine $V en $R"
+    mkdir -p "$R"
+    tar -xzf $T -C "$R" || { echo "alpine: no se pudo instalar"; return 1; }
+    cp /etc/hosts "$R/etc/hosts"
+    echo mundo-x > "$R/etc/hostname"
+  fi
+  [ -f /etc/resolv.conf ] && cp /etc/resolv.conf "$R/etc/resolv.conf"
+  montar proc proc "$R/proc" &&
+  montar sysfs sys "$R/sys" &&
+  montar bind /dev "$R/dev" &&
+  montar bind /dev/pts "$R/dev/pts" &&
+  montar tmpfs shm "$R/dev/shm" &&
+  montar tmpfs tmp "$R/tmp" &&
+  montar tmpfs run "$R/run" &&
+  montar bind /lib/modules "$R/lib/modules" || { echo "alpine: no se pudo montar"; return 1; }
+  chmod 1777 "$R/tmp"
+  herramientas "$R"
+  echo "alpine: Alpine $(cat "$R/etc/alpine-release") listo en $R"
+}
+
+entrar() {
+  R=$(raiz)
+  if [ ! -f "$R/etc/alpine-release" ] || ! mountpoint -q "$R/proc"; then
+    preparar || return 1
+  fi
+  echo "Alpine Linux $(cat "$R/etc/alpine-release") · instala programas:  apk add <nombre>  ·  OpenCode:  opencode-instalar"
+  exec chroot "$R" /usr/bin/env -i HOME=/root TERM="${TERM:-xterm-256color}" LANG=C.UTF-8 SHELL=/bin/sh \
+    PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/sh -l
+}
+
+case "$1" in
+  preparar) preparar ;;
+  version) R=$(raiz); echo "instalado: $(cat "$R/etc/alpine-release" 2>/dev/null || echo ninguno) · en la ISO: $V" ;;
+  *) entrar ;;
+esac

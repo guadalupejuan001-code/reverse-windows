@@ -98,3 +98,29 @@ COM1 como terminal de Android.
     decodifica CALL dentro de sus bloques desde la versión 7).
   - Las cadenas terminan en la dirección que vigila Laplace, para que pueda probar ciclos
     que leen RAM.
+- Versión 9 (Linux completo: Alpine 3.25 y OpenCode):
+  - Alpine Linux 3.25.0 x86_64 (musl y su gestor de paquetes `apk`, con los repositorios
+    main y community) viene dentro de la ISO (minirootfs de 3,7 MB, sha512 comprobado contra
+    docker-alpine v3.25). Se instala sin red en el disco NVMe que se conserva, en
+    /mnt/disco/alpine; sin disco corre en RAM. Las terminales entran solas en Alpine
+    (`exit` vuelve a la consola base de busybox, `alpine` entra otra vez).
+  - El disco en blanco se prepara solo la primera vez (ext4 con journal en todo el disco);
+    un disco con partición nunca se formatea solo.
+  - Las herramientas de la máquina (hola32, tono, tamano, teclas-es, opencode-instalar y los
+    comandos de la consola base, como httpd) quedan al final del PATH de Alpine, en
+    /opt/terminal-x/bin; los módulos del núcleo se ven en /lib/modules (modprobe funciona).
+  - `opencode-instalar`: apk add bash curl libstdc++ ripgrep git y el instalador oficial
+    (opencode.ai/v2/install), que elige linux-x64-baseline-musl: esta CPU no tiene AVX2 y
+    Alpine usa musl. Descarga y desempaque van al disco, no a /tmp (RAM).
+  - Arranque con el disco (sonda x86, un hilo): hasta el prompt de Alpine 1,58 G pasos
+    (48 s del invitado) → 0,49 G (13 s). Dos causas: el hilo ext4lazyinit recorría los
+    ~15 000 grupos del disco de 1,8 TB en cada arranque (ahora no_prefetch_block_bitmaps y
+    noinit_itable), y los ~400 enlaces de las herramientas se creaban con un proceso cada uno
+    (18 s; ahora `busybox --install -s`, un proceso). La primera vez (formatear e instalar):
+    2,30 G → 1,26 G pasos.
+  - Lo escrito llega al disco en unos 7 s: journal cada 5 s (antes 30) y datos sucios a
+    los 5 s (antes 30 + 5). Medido: con lo anterior, de un archivo de 273 MB recién bajado
+    solo quedaban 64 MB en el disco al cortar la máquina. Android puede cerrar la app de golpe.
+  - CPU: 66h en CALL, RET y CALL/JMP indirectos de 64 bits se ignora, como en Intel (JMP y
+    Jcc ya lo hacían). OpenCode (Bun, musl) detenía la máquina en su primer acceso a TLS:
+    `66 48 FF 15` es la llamada a __tls_get_addr por la GOT. Prueba x86_branch_prefix_test.

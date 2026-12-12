@@ -11,6 +11,13 @@ mkdir -p "$w"
 [ -d "$w/busybox" ] || git clone --depth 1 --branch 1_36_1 https://git.busybox.net/busybox "$w/busybox"
 [ -d "$w/e2fsprogs" ] || git clone --depth 1 --branch v1.47.2 https://github.com/tytso/e2fsprogs.git "$w/e2fsprogs"
 cp "$aqui/busybox.config" "$w/busybox/.config"
+# Alpine Linux 3.25.0 x86_64 (el minirootfs oficial, publicado también en GitHub), que
+# la ISO instala en el disco: un Linux completo con apk sobre este kernel.
+[ -d "$w/docker-alpine" ] || git clone --depth 1 --branch v3.25 https://github.com/alpinelinux/docker-alpine "$w/docker-alpine"
+alpine_tgz="$w/docker-alpine/x86_64/alpine-minirootfs-3.25.0-x86_64.tar.gz"
+echo "9b9c3d16588f389158bd85c11ceabcc51da96ed47dd663fd2bd65d95b1e17220245a18c3776b4dbec00d2c2d0e18434bfe0f8f0a953ef3bca93144a21e1ab007  $alpine_tgz" | sha512sum -c -
+cp "$alpine_tgz" "$aqui/rootfs/alpine-minirootfs.tar.gz"
+echo 3.25.0 > "$aqui/rootfs/alpine-version"
 gcc -static -Os -s -o "$aqui/rootfs/teclas-es" "$aqui/teclas-es.c"  # á ñ ¿ con AltGr en tty1
 gcc -static -O2 -s -o "$aqui/rootfs/tono" "$aqui/tono.c" -lm        # pitido por /dev/dsp (virtio-snd)
 gcc -static -O2 -s -o "$aqui/rootfs/tamano" "$aqui/tamano.c"         # tamaño de la terminal de Android

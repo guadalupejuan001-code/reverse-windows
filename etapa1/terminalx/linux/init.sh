@@ -4,6 +4,10 @@
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 mount -t proc proc /proc
 mount -t sysfs sys /sys
+# Lo escrito llega al disco en unos 7 s (por omisión hasta 35 s): Android puede
+# cerrar la app de golpe y ext4 guarda los datos nuevos en RAM hasta escribirlos.
+echo 500 > /proc/sys/vm/dirty_expire_centisecs
+echo 200 > /proc/sys/vm/dirty_writeback_centisecs
 mount -t devtmpfs dev /dev 2>/dev/null
 mkdir -p /dev/pts /dev/shm /run /mnt/disco
 mount -t devpts devpts /dev/pts
@@ -22,6 +26,8 @@ fi
 tamano /dev/ttyS0
 # El disco NVMe se conserva entre arranques: si ya tiene sistema de archivos, se monta.
 disco montar
+# Alpine Linux completo (apk) en ese disco: se instala la primera vez desde la ISO.
+alpine preparar
 cat /etc/banner
 # La pantalla (framebuffer EFI de la placa) tiene su propia shell en tty1,
 # con el teclado PS/2; la terminal serie sigue en ttyS0.
@@ -29,11 +35,13 @@ if [ -c /dev/tty1 ]; then
   teclas-es /dev/tty1 2>/dev/null  # á é í ó ú ñ ü ¿ ¡ con AltGr, como los manda la app
   ( while true; do
       # tty1 is opened after setsid, so it becomes the shell's controlling terminal.
-      setsid sh -c 'exec </dev/tty1 >/dev/tty1 2>&1; cat /etc/banner; exec sh -l'
+      setsid sh -c 'exec </dev/tty1 >/dev/tty1 2>&1; cat /etc/banner; alpine; exec sh -l'
     done ) &
 fi
 echo "MUNDO_X_LINUX_USERSPACE_OK"
+# La terminal entra sola en Alpine. Si sales de Alpine (exit) quedas en la consola
+# base de Terminal-X (busybox); si sales de esa también, se vuelve a Alpine.
 while true; do
-  setsid cttyhack sh -l
+  setsid cttyhack sh -c 'alpine; echo "Consola base de Terminal-X (busybox). Escribe  alpine  para volver."; exec sh -l'
   echo "[init] la shell salio; abriendo otra"
 done
