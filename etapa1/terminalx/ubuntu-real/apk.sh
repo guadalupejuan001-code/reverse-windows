@@ -21,7 +21,7 @@ apk="$QRAM_APK_OUTPUT"
 "$tools/apksigner" verify --verbose --print-certs "$apk" > entrega/firma-publica.txt
 "$tools/zipalign" -c -P 16 4 "$apk"
 "$tools/aapt" dump badging "$apk" > entrega/manifest.txt
-grep -F "package: name='com.reversewindows.android.eter.terminalx.ubuntu' versionCode='2'" entrega/manifest.txt
+grep -F "package: name='com.reversewindows.android.eter.terminalx.ubuntu' versionCode='3'" entrega/manifest.txt
 grep -F "application-label:'Terminal-X Ubuntu'" entrega/manifest.txt
 grep -F 'TerminalActivity' entrega/manifest.txt
 unzip -p "$apk" assets/linux/terminal-x.iso | cmp - iso/ubuntu.iso

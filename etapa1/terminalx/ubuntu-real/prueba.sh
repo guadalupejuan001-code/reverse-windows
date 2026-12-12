@@ -29,7 +29,7 @@ import json,sys
 d=json.load(open(sys.argv[1]))
 r=d['ram_profile']
 c=d['cpu_topology']
-assert r['usable_bytes']==64*2**30 and r['memory_backend']=='qram-packed'
+assert r['usable_bytes']==64*2**30 and r['memory_backend']=='qram-seeded' and r['field_seeded'] and r['field_writes']
 assert r['ram_bus_width_bits']==512 and r['spill_mode']=='disabled'
 assert c['started']==c['logical_processors']==16
 assert d['qssd_nvme']['ready'] and d['qssd_nvme']['errors']==0

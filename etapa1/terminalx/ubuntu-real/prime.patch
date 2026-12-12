@@ -18,7 +18,7 @@ index f375b76..3f1c796 100644
    target_link_libraries(reverse_windows_lab_engine_test PRIVATE reverse_windows_component_headers)
    add_test(NAME reverse_windows_lab_engine COMMAND reverse_windows_lab_engine_test)
 diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
-index 0a41d51..6c091d3 100644
+index 0a41d51..040c19c 100644
 --- a/android/app/src/main/cpp/terminal_native.cpp
 +++ b/android/app/src/main/cpp/terminal_native.cpp
 @@ -82,34 +82,24 @@ std::shared_ptr<reverse_windows::AudioRing> audio_of(jlong handle) {
@@ -53,9 +53,10 @@ index 0a41d51..6c091d3 100644
      if (iso_fd < 0 || iso_bytes <= 0) throw std::invalid_argument("La ISO de Linux no se pudo abrir.");
      if (available < 0 || threshold < 0) throw std::invalid_argument("Android devolvió un perfil de RAM inválido.");
      const std::filesystem::path dir(utf8(env, folder));
-     auto profile = Session::ram_profile(std::uint64_t(available), std::uint64_t(threshold),
+-    auto profile = Session::ram_profile(std::uint64_t(available), std::uint64_t(threshold),
 -                                        low_memory == JNI_TRUE, true, 0, kLinuxRamBytes);
-+                                        low_memory == JNI_TRUE, true);
++    auto profile = Session::terminal_ram_profile(std::uint64_t(available), std::uint64_t(threshold),
++                                                 low_memory == JNI_TRUE);
      // El disco NVMe de Linux se conserva entre arranques: solo se crea la primera vez.
 -    const auto disk = dir / "linux-disco.rqvd";
 +    const auto disk = dir / "ubuntu-disco.rqvd";
@@ -98,19 +99,118 @@ index 0a41d51..6c091d3 100644
      machine->enable_network(std::move(net));
      auto terminal = std::make_shared<Terminal>();
      machine->enable_sound(terminal->audio);  // virtio-snd at PCI 00:08
+@@ -218,6 +213,18 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_steps(JNI
+   });
+ }
+ 
++JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_sampleRamPressure(
++    JNIEnv* env, jclass, jlong handle, jlong available, jlong threshold, jboolean low_memory) {
++  guarded<int>(env, 0, [&] {
++    if (available < 0 || threshold < 0) return 0;
++    with_terminal(handle, [&](Session& machine) {
++      machine.sample_ram_pressure(std::uint64_t(available), std::uint64_t(threshold), low_memory == JNI_TRUE);
++      machine.maintain_ram_budget();
++    });
++    return 1;
++  });
++}
++
+ JNIEXPORT jstring JNICALL Java_com_reversewindows_android_TerminalNative_diagnostic(
+     JNIEnv* env, jclass, jlong handle) {
+   return guarded<jstring>(env, nullptr, [&] {
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
-index 361b052..beed0dc 100644
+index 361b052..170590e 100644
 --- a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
-@@ -297,18 +297,18 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+@@ -152,6 +152,52 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+         main.post(() -> Toast.makeText(this, text, Toast.LENGTH_LONG).show());
+     }
+ 
++    @Override public void snapshot(String json) {
++        // Parse off the UI thread and work with the same immutable snapshot when exporting.
++        try {
++            org.json.JSONObject d = new org.json.JSONObject(json);
++            org.json.JSONObject ram = d.getJSONObject("ram_profile");
++            org.json.JSONObject cpu = d.getJSONObject("cpu_topology");
++            org.json.JSONObject lp = d.getJSONObject("laplace");
++            org.json.JSONObject stream = d.optJSONObject("laplace_stream");
++            org.json.JSONObject nvme = d.getJSONObject("qssd_nvme");
++            String summary = String.format(java.util.Locale.ROOT,
++                    "QRAM %d GiB · %s · bus %d bits\nCarga residente de QRAM  %,d MiB\n"
++                    + "vCPU iniciadas  %d de %d · hilos anfitriones  %d\n"
++                    + "QSSD %.2f TB · NVMe %s\n\nLaplace  %s · %,d pasos totales\n"
++                    + "Pasos por ciclos cerrados  %,d\nCopias periódicas  %,d bytes\n"
++                    + "Gzip  %,d compresiones · %,d descompresiones\n\n"
++                    + "El JSON incluye registros y datos de la sesión. Revísalo antes de compartirlo.",
++                    ram.getLong("usable_bytes") >>> 30, ram.getString("memory_backend"), ram.getInt("ram_bus_width_bits"),
++                    ram.getLong("resident_bytes") >>> 20, cpu.getInt("started"), cpu.getInt("logical_processors"),
++                    cpu.getInt("host_workers"), d.getJSONObject("disk").getLong("logical_bytes") / 1e12,
++                    nvme.getBoolean("ready") ? "listo" : "esperando al invitado", lp.getString("mode"),
++                    lp.getJSONObject("steps").getLong("phase"), lp.getJSONObject("steps").getLong("cycle_closed_form"),
++                    d.getJSONObject("laplace_periodic").getLong("bytes"),
++                    stream == null ? 0L : stream.optLong("gzip_ok"), stream == null ? 0L : stream.optLong("gunzip_ok"));
++            main.post(() -> {
++                if (isFinishing() || isDestroyed()) return;
++                new AlertDialog.Builder(this).setTitle("Máquina y Laplace").setMessage(summary)
++                        .setNegativeButton("Cerrar", null)
++                        .setPositiveButton("Guardar JSON", (dialog, which) -> saveSnapshot(json)).show();
++            });
++        } catch (org.json.JSONException e) { notice("Faltan datos del motor en el diagnóstico"); }
++    }
++
++    private void saveSnapshot(String json) {
++        TerminalDownloads downloads = new TerminalDownloads(getApplicationContext());
++        new Thread(() -> {
++            try {
++                byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
++                String name = "Terminal-X-Ubuntu-" + System.currentTimeMillis() + ".json";
++                String path = downloads.save(name, new java.io.ByteArrayInputStream(bytes), bytes.length);
++                notice("Diagnóstico guardado en " + path);
++            } catch (java.io.IOException | RuntimeException e) {
++                notice("No se pudo guardar el diagnóstico");
++            }
++        }, "Terminal-X-JSON").start();
++    }
++
+     // ------------------------------------------------------------ top bar
+     private LinearLayout topBar() {
+         LinearLayout bar = new LinearLayout(this);
+@@ -229,7 +275,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+     /** Abre OpenCode con  ia  (la primera vez lo instala). */
+     private void openCode() {
+         if (!machine.linuxReady()) {
+-            Toast.makeText(this, "Espera a que Linux termine de arrancar (arriba dice \"Linux listo\")",
++            Toast.makeText(this, "Espera hasta que arriba diga Ubuntu listo",
+                     Toast.LENGTH_LONG).show();
+             return;
+         }
+@@ -255,6 +301,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+         m.add(0, 5, 0, "Letra más chica");
+         if (screenMode) m.add(0, 6, 0, "Pantalla: ver completa");
+         m.add(0, 7, 0, "Resolución de Pantalla: " + TerminalMachine.resolution(this));
++        m.add(0, 10, 0, "Máquina y Laplace");
+         m.add(0, 8, 0, "Ayuda");
+         m.add(0, 9, 0, "Apagar Linux");
+         p.setOnMenuItemClickListener(item -> {
+@@ -271,6 +318,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+                             + "(Apagar Linux y abrir la app)", Toast.LENGTH_LONG).show();
+                     break;
+                 }
++                case 10: machine.requestSnapshot(); break;
+                 case 8: help(); break;
+                 case 9: confirmPowerOff(); break;
+                 default: return false;
+@@ -297,18 +345,19 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
  
      private void help() {
          new AlertDialog.Builder(this)
 -                .setTitle("Terminal-X")
 -                .setMessage("Linux x86-64 completo dentro de tu teléfono (Alpine, con apk).\n\n"
+-                        + "OpenCode (botón de arriba o  ia ): la IA que lee y cambia tu código. "
 +                .setTitle("Terminal-X Ubuntu")
 +                .setMessage("Ubuntu 24.04 LTS x86-64 · kernel de Ubuntu y systemd.\n\n"
-                         + "OpenCode (botón de arriba o  ia ): la IA que lee y cambia tu código. "
++                        + "Escribe maquina para ver los dispositivos de Linux. En ⋮ → Máquina y Laplace puedes guardar el diagnóstico de Prime.\n\n"
++                        + "OpenCode (botón de arriba o ia) lee y cambia tu código. "
                          + "Trabaja en ~/proyectos; la primera vez se instala sola.\n\n"
                          + "Tu código: git clone URL, o ⋮ → Subir archivos y luego  recibir  "
                          + "(quedan en ~/subidos).\n"
@@ -125,7 +225,7 @@ index 361b052..beed0dc 100644
                          + "Linux sigue corriendo aunque cierres la app, hasta ⋮ → Apagar Linux.")
                  .setPositiveButton("Listo", null)
                  .show();
-@@ -316,7 +316,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+@@ -316,7 +365,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
  
      private void confirmPowerOff() {
          new AlertDialog.Builder(this)
@@ -135,7 +235,7 @@ index 361b052..beed0dc 100644
                  .setNegativeButton("Cancelar", null)
                  .show();
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-index 54ef821..0d152d2 100644
+index 54ef821..bdd8f77 100644
 --- a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 @@ -23,15 +23,14 @@ import java.util.concurrent.locks.LockSupport;
@@ -157,7 +257,30 @@ index 54ef821..0d152d2 100644
      static final int ENGINE = 2 /* Laplace act */ | 1 << 2 /* branches prepare */ | 4 << 4 /* identity */
              | 0x80 /* optical through Éter */ | 0x200 /* one thread */;
  
-@@ -213,9 +212,9 @@ final class TerminalMachine {
+@@ -57,6 +56,7 @@ final class TerminalMachine {
+         void stopped();
+         /** Un aviso corto para el usuario (archivo recibido o guardado). */
+         default void notice(String text) { }
++        default void snapshot(String json) { }
+     }
+ 
+     private static TerminalMachine instance;
+@@ -75,6 +75,14 @@ final class TerminalMachine {
+     private volatile String lastStatus = "Preparando Linux";
+     private volatile TerminalFiles files;
+     private volatile boolean linuxReady;
++    private final java.util.concurrent.atomic.AtomicBoolean snapshotRequested =
++            new java.util.concurrent.atomic.AtomicBoolean();
++
++    void requestSnapshot() {
++        if (!running) { notice("La máquina está detenida"); return; }
++        snapshotRequested.set(true);
++        wake();
++    }
+ 
+     private TerminalMachine() {
+         emulator.setReply(this::serial);  // answers to the guest always go to COM1
+@@ -213,9 +221,9 @@ final class TerminalMachine {
          long handle = 0;
          TerminalAudio audio = null;
          try {
@@ -170,7 +293,7 @@ index 54ef821..0d152d2 100644
              File file = installIso(app);
              iso = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
              File work = new File(app.getFilesDir(), "linux");
-@@ -224,17 +223,14 @@ final class TerminalMachine {
+@@ -224,20 +232,17 @@ final class TerminalMachine {
              ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
              am.getMemoryInfo(memory);
              final int[] dns = phoneDns(app);
@@ -189,8 +312,47 @@ index 54ef821..0d152d2 100644
 +            show("Máquina abierta · QRAM de 64 GiB · 16 vCPU x86-64 (8 × 2) · pantalla " + screen
                      + ", red virtio-net con NAT (IPv4 e IPv6, " + dns.length + " DNS del teléfono), sonido virtio-snd."
                      + " Arrancando la ISO por UEFI...\n\n");
-             loop(handle);
-@@ -315,7 +311,7 @@ final class TerminalMachine {
+-            loop(handle);
++            loop(handle, am, memory);
+         } catch (Throwable error) {
+             show("\n\u001b[31m[Terminal-X] " + error + "\u001b[0m\n");
+             say("Error: " + error.getMessage());
+@@ -250,6 +255,7 @@ final class TerminalMachine {
+             if (iso != null) try { iso.close(); } catch (IOException ignored) { }
+             running = false;
+             linuxReady = false;
++            snapshotRequested.set(false);
+             worker = null;
+             // Without Linux there is nothing to keep alive in the background.
+             try { app.stopService(new android.content.Intent(app, TerminalService.class)); }
+@@ -259,7 +265,8 @@ final class TerminalMachine {
+         }
+     }
+ 
+-    private void loop(long handle) {
++    private void loop(long handle, ActivityManager am, ActivityManager.MemoryInfo memory) {
++        long sampledAt = SystemClock.elapsedRealtime();
+         final byte[] buffer = new byte[4096];
+         final long start = SystemClock.elapsedRealtime();
+         long lastStatusAt = 0, lastScreen = 0, lastSteps = 0;
+@@ -290,6 +297,16 @@ final class TerminalMachine {
+             int result = TerminalNative.step(handle, 5_000_000L);
+             long tick = SystemClock.elapsedRealtime();
+             Listener l = listener;
++            // Sample between windows. The guest RAM map stays at 64 GiB.
++            if (tick - sampledAt >= 5000) {
++                sampledAt = tick;
++                am.getMemoryInfo(memory);
++                TerminalNative.sampleRamPressure(handle, memory.availMem, memory.threshold, memory.lowMemory);
++            }
++            if (l != null && snapshotRequested.getAndSet(false)) {
++                try { l.snapshot(TerminalNative.diagnostic(handle)); }
++                catch (RuntimeException | OutOfMemoryError e) { notice("No se pudo leer el diagnóstico"); }
++            }
+             if (screenMode && l != null && tick - lastScreen >= 100) {
+                 lastScreen = tick;
+                 final int[] video = TerminalNative.video(handle, screenFull);
+@@ -315,7 +332,7 @@ final class TerminalMachine {
                  long secs = (tick - start) / 1000;
                  // Dos renglones para la barra de arriba: qué hace y qué tan rápido va.
                  say(String.format(java.util.Locale.ROOT, "%s · %d:%02d\n%.1f M/s · %,d M pasos",
@@ -200,7 +362,7 @@ index 54ef821..0d152d2 100644
              }
              if (result == TerminalNative.FAULT || result == TerminalNative.HALTED) {
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
-index 6c1f31e..4a2af79 100644
+index 6c1f31e..acc3193 100644
 --- a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
 @@ -13,12 +13,12 @@ final class TerminalNative {
@@ -218,6 +380,14 @@ index 6c1f31e..4a2af79 100644
  
      /** Corre una ventana del motor (1 a 8 ms) y devuelve el estado. */
      static native int step(long handle, long budgetNs);
+@@ -35,6 +35,7 @@ final class TerminalNative {
+     static native long delayNs(long handle);
+ 
+     static native String diagnostic(long handle);
++    static native void sampleRamPressure(long handle, long available, long threshold, boolean lowMemory);
+ 
+     /**
+      * Pantalla del invitado; null si no cambió. Formato: ancho, alto, número de
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
 index 5fd59a1..33d2b37 100644
 --- a/config/dependencies.lock.json
@@ -232,7 +402,7 @@ index 5fd59a1..33d2b37 100644
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-alpha-v1-laplace12-binary-scaling",
 diff --git a/config/integration-manifest.json b/config/integration-manifest.json
-index 0b6a180..2a5b01a 100644
+index 0b6a180..20ea9c3 100644
 --- a/config/integration-manifest.json
 +++ b/config/integration-manifest.json
 @@ -6,10 +6,10 @@
@@ -243,18 +413,34 @@ index 0b6a180..2a5b01a 100644
 -    "version_code": 112,
 -    "package_suffix": ".alpha1.laplace.prueba12.etapa1.m112",
 -    "label": "Windows Reverse Laplace 12 Etapa 1 (112)",
-+    "version_name": "1.0.0-terminalx.ubuntu.2",
-+    "version_code": 2,
++    "version_name": "1.0.0-terminalx.ubuntu.3",
++    "version_code": 3,
 +    "package_suffix": ".terminalx.ubuntu",
 +    "label": "Terminal-X Ubuntu",
      "base_revision": "0.8.0-esp.12.16-platform",
      "capabilities": [
        "acpi-pci-ecam",
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index 1bae1ca..0c9224e 100644
+index 1bae1ca..67fc14f 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
-@@ -1613,6 +1613,10 @@ class AndroidBootSession final {
+@@ -171,6 +171,15 @@ class AndroidBootSession final {
+     return profile;
+   }
+ 
++  // Same defaults as Prime's QRAM application: full topology is selected by the
++  // caller. Android headroom sets the resident budget, never the logical size.
++  static RamProfile terminal_ram_profile(std::uint64_t available, std::uint64_t threshold, bool low_memory) {
++    auto ram = ram_profile(available, threshold, low_memory, true);
++    ram.ram_rule_mode = RamRuleMode::Seeded;
++    ram.ram_seed = 0;
++    return ram;
++  }
++
+   void sample_ram_pressure(std::uint64_t available, std::uint64_t threshold, bool low_memory) {
+     const auto sampled_at = cosmic_pc::SparseRam::ReclaimClock::now();
+     const auto& memory = pc_.cpu.memory;
+@@ -1613,6 +1622,10 @@ class AndroidBootSession final {
    }
    // A virtio-net card (PCI 00:07) on a user-mode NAT: the guest is 10.0.2.15,
    // the host 10.0.2.2 and the DNS 10.0.2.3. Sockets are the app's own.
@@ -265,7 +451,7 @@ index 1bae1ca..0c9224e 100644
    void enable_network(UserNet::Options options = {}){
      if(guest_step_started_)throw std::invalid_argument("Activa la red antes del primer turno del invitado.");
      board_->enable_network(std::make_unique<UserNet>(std::move(options)));
-@@ -2099,6 +2103,7 @@ class AndroidBootSession final {
+@@ -2099,6 +2112,7 @@ class AndroidBootSession final {
      else out << "null";
      out << '}';
      write_laplace_ledger(out, laplace, execution.guest_steps, execution.ether_steps, batched_steps);
@@ -457,7 +643,7 @@ index 0000000..65176f1
 +};
 +} // namespace reverse_windows
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
-index e68603d..47a95e1 100644
+index e68603d..70c542d 100644
 --- a/tests/linux_boot_probe.cpp
 +++ b/tests/linux_boot_probe.cpp
 @@ -94,9 +94,14 @@ int main(int argc, char** argv) try {
@@ -466,7 +652,7 @@ index e68603d..47a95e1 100644
    std::size_t ps2_next = 0;
 +#if defined(REVERSE_WINDOWS_QRAM_PACKED)
 +  // Match TerminalNative.open. Simulated Android headroom limits resident pages only.
-+  const auto ram = Session::ram_profile(4096ULL << 20, 512ULL << 20, false, true);
++  const auto ram = Session::terminal_ram_profile(4096ULL << 20, 512ULL << 20, false);
 +#else
    const Session::RamProfile ram{Session::kDefaultRamProfile.physical_bytes, 2560ULL << 20, Session::kPrimeRamBytes,
                                  Session::RamRuleMode::Packed, 0};
