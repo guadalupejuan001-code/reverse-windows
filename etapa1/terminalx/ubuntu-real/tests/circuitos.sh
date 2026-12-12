@@ -32,6 +32,11 @@ g++ -I"$out/compat" "${base[@]}" -ffp-contract=off -fvisibility=hidden -I deps/R
 for src in "$mx"/native/src/{ether_transform,ether_neon}.cpp qram-lab/src/qram_prime_{probe,window}.cpp; do
     g++ "${flags[@]}" -c "$src" -o "$out/$(basename "$src" .cpp).o"
 done
+# The old packed profile compacts multi-page stores on a board scan. Keep
+# the original test intact and verify the contents again on both CPU ports.
+patch -s -o "$out/two.cpp" tests/qrambus_two_cpu_test.cpp < "$dir/qrambus.diff"
+g++ "${flags[@]}" "$out/two.cpp" -lz -o "$out/two"
+"$out/two"
 g++ "${flags[@]}" "$dir/tx-mmio.cpp" "$out"/*.o -lz -o "$out/bus"
 "$out/bus"
 g++ "${flags[@]}" -DREVERSE_WINDOWS_GLES_GUEST=1 -I deps/REVERSE-PC/src -I tests \
