@@ -147,3 +147,9 @@ COM1 como terminal de Android.
     ~/proyecto, "ctrl+p commands", 2.5.1). La primera vez tarda ~5 min en abrir (crea su
     base de datos de 75 migraciones); TerminalEmulatorTest cubre esas consultas.
   - Botón ⇧TAB (ESC [ Z) y Shift+Tab del teclado físico: OpenCode cambia de agente con eso.
+  - opencode-instalar descomprime con pigz (zlib) en vez del gunzip de busybox: medido con
+    valgrind sobre el paquete de OpenCode, 20 contra 57 instrucciones por byte de salida (el
+    paquete da 273 MB). En la CPU ARM de la CI la instalación costaba 25,7 G pasos (~50 min),
+    ~15,6 G de ellos en gunzip. Muestra el tiempo del invitado en cada etapa.
+  - Confirmado en ARM con internet real y la CPU arreglada: instalación completa, `opencode
+    --version` 3/3 y `--help` bien (antes 1/4).

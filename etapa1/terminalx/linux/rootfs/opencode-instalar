@@ -3,24 +3,40 @@
 # CPU no tiene AVX2: el instalador elige solo la versión baseline (en Alpine,
 # baseline-musl). Necesita red. Después: opencode (o  opencode --version).
 set -e
+t() { echo "  [$(cut -d' ' -f1 /proc/uptime) s] $*"; }
 if [ -f /etc/alpine-release ]; then
-  echo "1/2 paquetes de Alpine: bash curl ca-certificates libgcc libstdc++ ripgrep git"
-  apk add --no-progress bash curl ca-certificates libgcc libstdc++ ripgrep git
+  t "1/3 paquetes de Alpine: bash curl ca-certificates libgcc libstdc++ ripgrep git pigz"
+  apk add --no-progress bash curl ca-certificates libgcc libstdc++ ripgrep git pigz
 elif [ -f /etc/debian_version ]; then
-  echo "1/2 paquetes de Ubuntu: curl ca-certificates ripgrep git"
+  t "1/3 paquetes de Ubuntu: curl ca-certificates ripgrep git pigz"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -q
-  apt-get install -y -q --no-install-recommends curl ca-certificates ripgrep git
+  apt-get install -y -q --no-install-recommends curl ca-certificates ripgrep git pigz
 else
   echo "opencode-instalar va dentro de Alpine o de Ubuntu (escribe  alpine  o  ubuntu)"
   exit 1
 fi
-echo "2/2 OpenCode (opencode.ai/v2/install, unos 130 MB)"
 # La descarga y el desempaque van al disco, no a /tmp (que es RAM): así el
 # binario (270 MB) solo cambia de nombre al instalarse, sin copiarse otra vez.
 export TMPDIR=/root/.cache/opencode-instalar
-rm -rf "$TMPDIR" && mkdir -p "$TMPDIR"
-curl -fsSL https://opencode.ai/v2/install | bash -s -- --no-modify-path
+rm -rf "$TMPDIR" && mkdir -p "$TMPDIR/bin"
+# El instalador desempaca con  tar -xzf ARCHIVO -C DIR. pigz (zlib) descomprime
+# los 133 MB con ~3 veces menos instrucciones que el gunzip de busybox (medido:
+# 20 contra 57 por byte de salida), y en esta máquina cada instrucción cuenta.
+cat > "$TMPDIR/bin/tar" <<'X'
+#!/bin/sh
+if [ "$1" = "-xzf" ] && [ "$3" = "-C" ] && command -v pigz >/dev/null; then
+  pigz -dc "$2" | /bin/tar -xf - -C "$4"
+  exit
+fi
+exec /bin/tar "$@"
+X
+chmod 755 "$TMPDIR/bin/tar"
+t "2/3 instalador oficial (opencode.ai/v2/install): descarga unos 130 MB"
+curl -fsSL https://opencode.ai/v2/install -o "$TMPDIR/install.sh"
+PATH="$TMPDIR/bin:$PATH" bash "$TMPDIR/install.sh" --no-modify-path
 rm -rf "$TMPDIR"
 sync
+t "3/3 listo"
 echo "OpenCode instalado en /root/.opencode/bin (ya está en el PATH): escribe  opencode"
+echo "La primera vez que lo abras tarda unos minutos en preparar su base de datos."
