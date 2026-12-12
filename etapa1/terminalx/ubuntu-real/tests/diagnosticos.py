@@ -34,4 +34,10 @@ with tempfile.TemporaryDirectory() as temp:
     for item in [d,dict(last_machine_diagnostic=d),dict(last_machine_diagnostic=json.dumps(d))]:
         path.write_text(json.dumps(item))
         assert diagnostic(path)==d
+assert r['Cuadros devueltos por DMA'] is None
+d['guest_gpu'].update(hardware_reported=False,renderer='llvmpipe',laplace_frame_ok=6,frame_dma_completions=6)
+r=summary(d)
+assert r['Aceleración física declarada por el renderizador'] is False
+assert r['Cuadros por el puerto de Laplace']==r['Cuadros devueltos por DMA']==6
+assert '1b36:c083 | prime_c08' in '\n'.join(devices(pci.replace('sin-controlador','prime_c08')))
 print('TX_COMPARE_PASS')
