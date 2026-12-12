@@ -29,9 +29,8 @@ cmp datos cruce
 gzip -dc ref.gz > cruce
 cmp datos cruce
 echo TX_GZIP_PASS
-dest=$(mktemp /root/terminal-x-prueba.XXXXXX)
-echo prueba-64-16 >"$dest"
+dest=/root/tx-prueba
+(set -C; echo prueba-64-16 >"$dest")
 sync
 cat "$dest"
-rm -f "$dest"
 echo PRUEBA_CORRECTA
