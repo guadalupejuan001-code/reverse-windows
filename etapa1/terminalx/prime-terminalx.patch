@@ -1486,71 +1486,86 @@ index 97b3bb0..416bf35 100644
      static native void kdConnected(long handle, boolean connected);
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
 new file mode 100644
-index 0000000..cdaf71d
+index 0000000..361b052
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,512 @@
 +package com.reversewindows.android;
 +
 +import android.app.Activity;
++import android.app.AlertDialog;
 +import android.content.ClipData;
 +import android.content.ClipboardManager;
 +import android.content.Context;
 +import android.content.Intent;
++import android.content.SharedPreferences;
++import android.database.Cursor;
 +import android.graphics.Typeface;
++import android.graphics.drawable.GradientDrawable;
++import android.net.Uri;
 +import android.os.Build;
 +import android.os.Bundle;
 +import android.os.Handler;
 +import android.os.Looper;
++import android.provider.OpenableColumns;
++import android.text.TextUtils;
 +import android.util.TypedValue;
 +import android.view.Gravity;
++import android.view.Menu;
++import android.view.MotionEvent;
 +import android.view.View;
 +import android.view.WindowInsets;
 +import android.view.WindowManager;
 +import android.widget.Button;
 +import android.widget.FrameLayout;
-+import android.widget.HorizontalScrollView;
 +import android.widget.LinearLayout;
++import android.widget.PopupMenu;
 +import android.widget.TextView;
 +import android.widget.Toast;
 +
 +import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
 +
 +/**
 + * Terminal-X: la pantalla de la máquina Linux (TerminalMachine). Linux corre
 + * en su propio hilo con un servicio en primer plano; esta actividad solo lo
-+ * muestra y le teclea, y al cerrarla Linux sigue vivo hasta APAGAR.
++ * muestra y le teclea, y al cerrarla Linux sigue vivo hasta "Apagar Linux".
++ *
++ * Arriba: pestañas Terminal / Pantalla, el estado (velocidad en pasos por
++ * segundo), el botón OpenCode y el menú ⋮. Abajo: dos filas de teclas que
++ * caben sin desplazar (ESC, TAB, ⇧TAB, CTRL, ALT, flechas que se repiten al
++ * mantenerlas, inicio, fin, páginas).
 + */
 +public final class TerminalActivity extends Activity implements TerminalMachine.Listener {
-+    private static final int BG = 0xff000000, BAR = 0xff11161c, AMBER = 0xffffb000, DIM = 0xff8fa3ad;
++    private static final int BG = 0xff000000, BAR = 0xff11161c, KEY = 0xff1b232c, AMBER = 0xffffb000,
++            DIM = 0xff8fa3ad, WHITE = 0xffffffff;
++    private static final int PICK_FILES = 41;
++    private static final String TEXT_SP = "letra";
 +
 +    private final Handler main = new Handler(Looper.getMainLooper());
 +    private TerminalMachine machine;
 +    private TerminalView view;
 +    private TerminalScreen screen;
-+    private TextView status;
-+    private Button ctrl, alt, mode;
++    private TextView status, tabTerminal, tabScreen;
++    private Button ctrl, alt;
 +    private boolean screenMode;
 +    private volatile boolean redrawQueued;
++    private SharedPreferences prefs;
 +
 +    @Override protected void onCreate(Bundle state) {
 +        super.onCreate(state);
 +        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 +        machine = TerminalMachine.get();
++        prefs = getSharedPreferences(TerminalMachine.PREFS, MODE_PRIVATE);
 +
 +        view = new TerminalView(this, machine.emulator, machine::type);
 +        view.setModifiersChanged(this::paintModifiers);
++        view.setTextSp(prefs.getFloat(TEXT_SP, 12f));
++        view.setTextSizeChanged(() -> prefs.edit().putFloat(TEXT_SP, view.textSp()).apply());
++        view.setOnLongPress(this::clipboardMenu);
 +        screen = new TerminalScreen(this);
 +        screen.setVisibility(View.GONE);
-+        screen.setOnClickListener(v -> view.showKeyboard());
-+
-+        status = new TextView(this);
-+        status.setTextColor(DIM);
-+        status.setBackgroundColor(BAR);
-+        status.setTypeface(Typeface.MONOSPACE);
-+        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-+        status.setSingleLine(true);
-+        status.setPadding(dp(8), dp(4), dp(8), dp(4));
++        screen.setOnTap(() -> view.showKeyboard());
 +
 +        // The terminal keeps the focus (and the keyboard) under the screen view.
 +        FrameLayout middle = new FrameLayout(this);
@@ -1560,9 +1575,12 @@ index 0000000..cdaf71d
 +        LinearLayout root = new LinearLayout(this);
 +        root.setOrientation(LinearLayout.VERTICAL);
 +        root.setBackgroundColor(BG);
-+        root.addView(status, new LinearLayout.LayoutParams(-1, -2));
++        root.addView(topBar(), new LinearLayout.LayoutParams(-1, dp(44)));
 +        root.addView(middle, new LinearLayout.LayoutParams(-1, 0, 1f));
-+        root.addView(extraKeys(), new LinearLayout.LayoutParams(-1, dp(48)));
++        root.addView(keyRow(new String[]{"ESC", "⇧TAB", "/", "-", "~", "HOME", "↑", "END", "PGUP"}),
++                new LinearLayout.LayoutParams(-1, dp(42)));
++        root.addView(keyRow(new String[]{"TAB", "CTRL", "ALT", "|", "⌨", "←", "↓", "→", "PGDN"}),
++                new LinearLayout.LayoutParams(-1, dp(42)));
 +        // Android 15 draws apps under the status bar, the navigation bar and the
 +        // keyboard; the content moves inside what the system leaves free.
 +        root.setOnApplyWindowInsetsListener((v, insets) -> {
@@ -1582,6 +1600,11 @@ index 0000000..cdaf71d
 +        setContentView(root);
 +        root.requestApplyInsets();
 +        view.requestFocus();
++        // La primera vez, lo esencial en una pantalla (después queda en ⋮ → Ayuda).
++        if (!prefs.getBoolean("ayuda-11", false)) {
++            prefs.edit().putBoolean("ayuda-11", true).apply();
++            main.post(this::help);
++        }
 +
 +        // The service keeps the process (and Linux) alive outside the app. If
 +        // the system refuses it, Linux still starts here and runs while the
@@ -1617,16 +1640,244 @@ index 0000000..cdaf71d
 +
 +    @Override public void stopped() { output(); }
 +
-+    // ------------------------------------------------------------ keys
-+    private void toggleScreen() {
-+        screenMode = !screenMode;
-+        machine.setScreenMode(screenMode);
-+        screen.setVisibility(screenMode ? View.VISIBLE : View.GONE);
-+        mode.setText(screenMode ? "TERMINAL" : "PANTALLA");
-+        mode.setTextColor(screenMode ? AMBER : 0xffffffff);
-+        view.requestFocus();
++    @Override public void notice(String text) {
++        main.post(() -> Toast.makeText(this, text, Toast.LENGTH_LONG).show());
 +    }
 +
++    // ------------------------------------------------------------ top bar
++    private LinearLayout topBar() {
++        LinearLayout bar = new LinearLayout(this);
++        bar.setOrientation(LinearLayout.HORIZONTAL);
++        bar.setBackgroundColor(BAR);
++        bar.setGravity(Gravity.CENTER_VERTICAL);
++        tabTerminal = tab("Terminal", v -> setScreenMode(false));
++        tabScreen = tab("Pantalla", v -> setScreenMode(true));
++        bar.addView(tabTerminal, new LinearLayout.LayoutParams(-2, -1));
++        bar.addView(tabScreen, new LinearLayout.LayoutParams(-2, -1));
++        status = new TextView(this);
++        status.setTextColor(DIM);
++        status.setTypeface(Typeface.MONOSPACE);
++        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
++        status.setMaxLines(2);
++        status.setEllipsize(TextUtils.TruncateAt.END);
++        status.setGravity(Gravity.CENTER_VERTICAL);
++        status.setPadding(dp(8), 0, dp(4), 0);
++        bar.addView(status, new LinearLayout.LayoutParams(0, -1, 1f));
++        Button ia = new Button(this);
++        ia.setText("OpenCode");
++        ia.setAllCaps(false);
++        ia.setTextColor(0xff000000);
++        ia.setTypeface(Typeface.DEFAULT_BOLD);
++        ia.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
++        GradientDrawable pill = new GradientDrawable();
++        pill.setColor(AMBER);
++        pill.setCornerRadius(dp(16));
++        ia.setBackground(pill);
++        ia.setPadding(dp(12), 0, dp(12), 0);
++        ia.setMinWidth(0); ia.setMinimumWidth(0); ia.setMinHeight(0); ia.setMinimumHeight(0);
++        ia.setFocusable(false);
++        ia.setOnClickListener(v -> openCode());
++        LinearLayout.LayoutParams iaLp = new LinearLayout.LayoutParams(-2, dp(32));
++        iaLp.setMargins(dp(4), 0, dp(4), 0);
++        bar.addView(ia, iaLp);
++        Button more = flat("⋮", 20);
++        more.setOnClickListener(this::menu);
++        bar.addView(more, new LinearLayout.LayoutParams(dp(44), -1));
++        paintTabs();
++        return bar;
++    }
++
++    private TextView tab(String label, View.OnClickListener action) {
++        TextView t = new TextView(this);
++        t.setText(label);
++        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
++        t.setGravity(Gravity.CENTER);
++        t.setPadding(dp(12), 0, dp(12), 0);
++        t.setOnClickListener(action);
++        return t;
++    }
++
++    private void paintTabs() {
++        tabTerminal.setTextColor(screenMode ? DIM : AMBER);
++        tabTerminal.setTypeface(Typeface.DEFAULT, screenMode ? Typeface.NORMAL : Typeface.BOLD);
++        tabScreen.setTextColor(screenMode ? AMBER : DIM);
++        tabScreen.setTypeface(Typeface.DEFAULT, screenMode ? Typeface.BOLD : Typeface.NORMAL);
++    }
++
++    private void setScreenMode(boolean on) {
++        if (screenMode == on) return;
++        screenMode = on;
++        machine.setScreenMode(on);
++        screen.setVisibility(on ? View.VISIBLE : View.GONE);
++        paintTabs();
++        view.requestFocus();
++        if (on && prefs.getInt("ayuda-pantalla", 0) < 2) {
++            prefs.edit().putInt("ayuda-pantalla", prefs.getInt("ayuda-pantalla", 0) + 1).apply();
++            Toast.makeText(this, "Pantalla: dos dedos para ampliar, uno para mover, doble toque para ajustar",
++                    Toast.LENGTH_LONG).show();
++        }
++    }
++
++    /** Abre OpenCode con  ia  (la primera vez lo instala). */
++    private void openCode() {
++        if (!machine.linuxReady()) {
++            Toast.makeText(this, "Espera a que Linux termine de arrancar (arriba dice \"Linux listo\")",
++                    Toast.LENGTH_LONG).show();
++            return;
++        }
++        setScreenMode(false);
++        if (machine.emulator.alternateScreen()) {
++            Toast.makeText(this, "Ya hay un programa abierto en la terminal (OpenCode, vim, less...). "
++                    + "Ciérralo primero.", Toast.LENGTH_LONG).show();
++            return;
++        }
++        view.scrollToBottom();
++        view.type("ia\n");
++        view.showKeyboard();
++    }
++
++    // ------------------------------------------------------------ menu
++    private void menu(View anchor) {
++        PopupMenu p = new PopupMenu(this, anchor);
++        Menu m = p.getMenu();
++        m.add(0, 1, 0, "Subir archivos a Linux…");
++        m.add(0, 2, 0, "Pegar");
++        m.add(0, 3, 0, "Copiar lo que se ve");
++        m.add(0, 4, 0, "Letra más grande");
++        m.add(0, 5, 0, "Letra más chica");
++        if (screenMode) m.add(0, 6, 0, "Pantalla: ver completa");
++        m.add(0, 7, 0, "Resolución de Pantalla: " + TerminalMachine.resolution(this));
++        m.add(0, 8, 0, "Ayuda");
++        m.add(0, 9, 0, "Apagar Linux");
++        p.setOnMenuItemClickListener(item -> {
++            switch (item.getItemId()) {
++                case 1: pickFiles(); break;
++                case 2: paste(); break;
++                case 3: copy(); break;
++                case 4: textSize(1.15f); break;
++                case 5: textSize(1 / 1.15f); break;
++                case 6: screen.resetZoom(); break;
++                case 7: {
++                    String next = TerminalMachine.nextResolution(this);
++                    Toast.makeText(this, "Pantalla " + next + ": se aplica al volver a arrancar Linux "
++                            + "(Apagar Linux y abrir la app)", Toast.LENGTH_LONG).show();
++                    break;
++                }
++                case 8: help(); break;
++                case 9: confirmPowerOff(); break;
++                default: return false;
++            }
++            return true;
++        });
++        p.show();
++    }
++
++    private void textSize(float factor) {
++        view.setTextSp(view.textSp() * factor);
++        prefs.edit().putFloat(TEXT_SP, view.textSp()).apply();
++        Toast.makeText(this, machine.emulator.cols() + " columnas × " + machine.emulator.rows() + " filas",
++                Toast.LENGTH_SHORT).show();
++    }
++
++    private void clipboardMenu() {
++        new AlertDialog.Builder(this)
++                .setItems(new CharSequence[]{"Pegar", "Copiar lo que se ve"}, (d, which) -> {
++                    if (which == 0) paste(); else copy();
++                })
++                .show();
++    }
++
++    private void help() {
++        new AlertDialog.Builder(this)
++                .setTitle("Terminal-X")
++                .setMessage("Linux x86-64 completo dentro de tu teléfono (Alpine, con apk).\n\n"
++                        + "OpenCode (botón de arriba o  ia ): la IA que lee y cambia tu código. "
++                        + "Trabaja en ~/proyectos; la primera vez se instala sola.\n\n"
++                        + "Tu código: git clone URL, o ⋮ → Subir archivos y luego  recibir  "
++                        + "(quedan en ~/subidos).\n"
++                        + "De Linux al teléfono:  al-telefono ARCHIVO  (llega a Descargas/Terminal-X).\n"
++                        + "Programas:  apk add NOMBRE.  Ubuntu:  exit  y luego  ubuntu.\n\n"
++                        + "Terminal: dos dedos cambian la letra; arrastrar muestra lo anterior; "
++                        + "mantener el dedo pega o copia.\n"
++                        + "Pantalla: dos dedos amplían, un dedo mueve, doble toque ajusta.\n\n"
++                        + "Todo lo que instalas queda en el disco de la máquina y sigue ahí al volver a abrir. "
++                        + "Linux sigue corriendo aunque cierres la app, hasta ⋮ → Apagar Linux.")
++                .setPositiveButton("Listo", null)
++                .show();
++    }
++
++    private void confirmPowerOff() {
++        new AlertDialog.Builder(this)
++                .setMessage("¿Apagar Linux? Lo guardado en el disco se conserva; lo que esté corriendo se cierra.")
++                .setPositiveButton("Apagar", (d, w) -> powerOff())
++                .setNegativeButton("Cancelar", null)
++                .show();
++    }
++
++    // ------------------------------------------------------------ files
++    private void pickFiles() {
++        if (machine.files() == null) {
++            Toast.makeText(this, "Linux todavía no arrancó", Toast.LENGTH_SHORT).show();
++            return;
++        }
++        Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
++        pick.addCategory(Intent.CATEGORY_OPENABLE);
++        pick.setType("*/*");
++        pick.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
++        try {
++            startActivityForResult(pick, PICK_FILES);
++        } catch (RuntimeException e) {
++            Toast.makeText(this, "No hay selector de archivos: " + e.getMessage(), Toast.LENGTH_LONG).show();
++        }
++    }
++
++    @Override protected void onActivityResult(int request, int result, Intent data) {
++        super.onActivityResult(request, result, data);
++        if (request != PICK_FILES || result != RESULT_OK || data == null) return;
++        TerminalFiles gate = machine.files();
++        if (gate == null) return;
++        ArrayList<Uri> uris = new ArrayList<>();
++        if (data.getClipData() != null) {
++            for (int i = 0; i < data.getClipData().getItemCount(); i++) uris.add(data.getClipData().getItemAt(i).getUri());
++        } else if (data.getData() != null) {
++            uris.add(data.getData());
++        }
++        final android.content.ContentResolver resolver = getApplicationContext().getContentResolver();
++        StringBuilder names = new StringBuilder();
++        long total = 0;
++        for (Uri uri : uris) {
++            String name = "archivo";
++            long size = -1;
++            try (Cursor c = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE},
++                    null, null, null)) {
++                if (c != null && c.moveToFirst()) {
++                    if (!c.isNull(0)) name = c.getString(0);
++                    if (!c.isNull(1)) size = c.getLong(1);
++                }
++            } catch (RuntimeException ignored) { }
++            // Que el permiso de leerlo dure aunque Linux lo pida más tarde.
++            try { resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); }
++            catch (RuntimeException ignored) { }
++            String as = gate.offer(name, size, () -> resolver.openInputStream(uri));
++            names.append("  ").append(as).append(size >= 0 ? "  (" + TerminalMachine.kb(size) + ")" : "").append('\n');
++            if (size > 0) total += size;
++        }
++        if (uris.isEmpty()) return;
++        boolean busy = machine.emulator.alternateScreen() || !machine.linuxReady();
++        AlertDialog.Builder b = new AlertDialog.Builder(this)
++                .setTitle(uris.size() == 1 ? "1 archivo listo para Linux" : uris.size() + " archivos listos para Linux")
++                .setMessage(names + "\nEn Linux escribe  recibir  y quedan en ~/subidos "
++                        + "(o pídeselo a OpenCode). Esperan 30 minutos.")
++                .setNegativeButton("Después", null);
++        if (!busy) b.setPositiveButton("Traer ahora", (d, w) -> {
++            setScreenMode(false);
++            view.scrollToBottom();
++            view.type("recibir\n");
++        });
++        b.show();
++    }
++
++    // ------------------------------------------------------------ clipboard
 +    /** Pega el portapapeles como si se tecleara (a COM1 o al PS/2, según el modo). */
 +    private void paste() {
 +        ClipboardManager clip = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -1641,6 +1892,7 @@ index 0000000..cdaf71d
 +        // A program that asked for bracketed paste (2004) gets it whole; otherwise line breaks are Enter.
 +        if (machine.emulator.bracketedPaste()) pasted = "\u001b[200~" + pasted.replace("\u001b", "") + "\u001b[201~";
 +        else pasted = pasted.replace('\n', '\r');
++        view.scrollToBottom();
 +        machine.type(pasted.getBytes(StandardCharsets.UTF_8));
 +    }
 +
@@ -1650,7 +1902,7 @@ index 0000000..cdaf71d
 +        if (clip == null) return;
 +        String text = view.visibleText();
 +        clip.setPrimaryClip(ClipData.newPlainText("Terminal-X", text));
-+        Toast.makeText(this, "Copiada la pantalla (" + text.length() + " caracteres)", Toast.LENGTH_SHORT).show();
++        Toast.makeText(this, "Copiado (" + text.length() + " caracteres)", Toast.LENGTH_SHORT).show();
 +    }
 +
 +    private void powerOff() {
@@ -1658,72 +1910,90 @@ index 0000000..cdaf71d
 +        finish();
 +    }
 +
-+    private HorizontalScrollView extraKeys() {
++    // ------------------------------------------------------------ keys
++    private LinearLayout keyRow(String[] labels) {
 +        LinearLayout row = new LinearLayout(this);
 +        row.setOrientation(LinearLayout.HORIZONTAL);
 +        row.setBackgroundColor(BAR);
-+        mode = key("PANTALLA", v -> toggleScreen());
-+        row.addView(mode);
-+        row.addView(key("⌨", v -> view.showKeyboard()));
-+        Button res = key("RES " + TerminalMachine.resolution(this), null);
-+        res.setOnClickListener(v -> {
-+            String next = TerminalMachine.nextResolution(this);
-+            res.setText("RES " + next);
-+            Toast.makeText(this, "Pantalla " + next + ": se aplica al volver a arrancar Linux (APAGAR y abrir)",
-+                    Toast.LENGTH_LONG).show();
-+        });
-+        row.addView(res);
-+        row.addView(key("PEGAR", v -> paste()));
-+        row.addView(key("COPIAR", v -> copy()));
-+        row.addView(key("ESC", v -> view.sendSpecial("\u001b")));
-+        ctrl = key("CTRL", v -> view.toggleCtrl());
-+        row.addView(ctrl);
-+        alt = key("ALT", v -> view.toggleAlt());
-+        row.addView(alt);
-+        row.addView(key("TAB", v -> view.sendSpecial("\t")));
-+        row.addView(key("⇧TAB", v -> view.sendSpecial("\u001b[Z")));  // OpenCode: cambiar de agente
-+        row.addView(key("↑", v -> view.arrow('A')));
-+        row.addView(key("↓", v -> view.arrow('B')));
-+        row.addView(key("←", v -> view.arrow('D')));
-+        row.addView(key("→", v -> view.arrow('C')));
-+        for (String s : new String[]{"-", "/", "|", "~", "$", "*", ">", "&", ";"})
-+            row.addView(key(s, v -> view.type(s)));
-+        row.addView(key("HOME", v -> view.sendSpecial("\u001b[H")));
-+        row.addView(key("END", v -> view.sendSpecial("\u001b[F")));
-+        row.addView(key("PGUP", v -> view.sendSpecial("\u001b[5~")));
-+        row.addView(key("PGDN", v -> view.sendSpecial("\u001b[6~")));
-+        Button off = key("APAGAR", v -> powerOff());
-+        off.setTextColor(0xffff6b6b);
-+        row.addView(off);
-+        HorizontalScrollView scroll = new HorizontalScrollView(this);
-+        scroll.setHorizontalScrollBarEnabled(false);
-+        scroll.addView(row);
-+        return scroll;
++        for (String label : labels) {
++            Button b = flat(label, label.length() > 3 ? 12 : 15);
++            GradientDrawable bg = new GradientDrawable();
++            bg.setColor(KEY);
++            bg.setCornerRadius(dp(6));
++            b.setBackground(bg);
++            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1f);
++            lp.setMargins(dp(2), dp(3), dp(2), dp(3));
++            row.addView(b, lp);
++            bindKey(b, label);
++        }
++        return row;
 +    }
 +
-+    private Button key(String label, View.OnClickListener action) {
++    private void bindKey(Button b, String label) {
++        switch (label) {
++            case "ESC": b.setOnClickListener(v -> view.sendSpecial("\u001b")); break;
++            case "TAB": b.setOnClickListener(v -> view.sendSpecial("\t")); break;
++            case "⇧TAB": b.setOnClickListener(v -> view.sendSpecial("\u001b[Z")); break;  // OpenCode: cambiar de agente
++            case "CTRL": ctrl = b; b.setOnClickListener(v -> view.toggleCtrl()); break;
++            case "ALT": alt = b; b.setOnClickListener(v -> view.toggleAlt()); break;
++            case "⌨": b.setOnClickListener(v -> view.showKeyboard()); break;
++            case "HOME": b.setOnClickListener(v -> view.sendSpecial("\u001b[H")); break;
++            case "END": b.setOnClickListener(v -> view.sendSpecial("\u001b[F")); break;
++            case "PGUP": repeat(b, () -> view.sendSpecial("\u001b[5~")); break;
++            case "PGDN": repeat(b, () -> view.sendSpecial("\u001b[6~")); break;
++            case "↑": repeat(b, () -> view.arrow('A')); break;
++            case "↓": repeat(b, () -> view.arrow('B')); break;
++            case "←": repeat(b, () -> view.arrow('D')); break;
++            case "→": repeat(b, () -> view.arrow('C')); break;
++            default: b.setOnClickListener(v -> view.type(label)); break;
++        }
++    }
++
++    /** Una tecla que se repite mientras se mantiene (como en un teclado de PC). */
++    private void repeat(Button b, Runnable action) {
++        final Runnable[] tick = new Runnable[1];
++        tick[0] = () -> { action.run(); main.postDelayed(tick[0], 70); };
++        b.setOnTouchListener((v, e) -> {
++            switch (e.getActionMasked()) {
++                case MotionEvent.ACTION_DOWN:
++                    v.setPressed(true);
++                    action.run();
++                    main.postDelayed(tick[0], 400);
++                    return true;
++                case MotionEvent.ACTION_UP:
++                case MotionEvent.ACTION_CANCEL:
++                    v.setPressed(false);
++                    main.removeCallbacks(tick[0]);
++                    return true;
++                default:
++                    return true;
++            }
++        });
++    }
++
++    private Button flat(String label, int sp) {
 +        Button b = new Button(this);
 +        b.setText(label);
 +        b.setAllCaps(false);
-+        b.setTextColor(0xffffffff);
++        b.setTextColor(WHITE);
 +        b.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
++        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
 +        b.setBackgroundColor(BAR);
-+        b.setMinWidth(dp(48));
-+        b.setMinimumWidth(dp(48));
-+        b.setMinHeight(dp(48));
-+        b.setMinimumHeight(dp(48));
-+        b.setPadding(dp(10), 0, dp(10), 0);
++        b.setMinWidth(0);
++        b.setMinimumWidth(0);
++        b.setMinHeight(0);
++        b.setMinimumHeight(0);
++        b.setPadding(0, 0, 0, 0);
 +        b.setGravity(Gravity.CENTER);
 +        b.setFocusable(false);
-+        b.setOnClickListener(action);
++        b.setSingleLine(true);
 +        return b;
 +    }
 +
 +    private void paintModifiers() {
 +        main.post(() -> {
-+            ctrl.setTextColor(view.ctrlArmed() ? AMBER : 0xffffffff);
-+            alt.setTextColor(view.altArmed() ? AMBER : 0xffffffff);
++            ctrl.setTextColor(view.ctrlArmed() ? AMBER : WHITE);
++            alt.setTextColor(view.altArmed() ? AMBER : WHITE);
 +            view.invalidate();
 +        });
 +    }
@@ -1863,12 +2133,88 @@ index 0000000..5990101
 +        }
 +    }
 +}
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalDownloads.java b/android/app/src/main/java/com/reversewindows/android/TerminalDownloads.java
+new file mode 100644
+index 0000000..6712376
+--- /dev/null
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalDownloads.java
+@@ -0,0 +1,70 @@
++package com.reversewindows.android;
++
++import android.content.ContentResolver;
++import android.content.ContentValues;
++import android.content.Context;
++import android.net.Uri;
++import android.os.Build;
++import android.os.Environment;
++import android.provider.MediaStore;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++
++/**
++ * Dónde quedan los archivos que Linux manda con  al-telefono : en
++ * Descargas/Terminal-X (Android 10 o más nuevo, sin pedir permisos). En Android
++ * 8 y 9, en la carpeta de descargas propia de la app.
++ */
++final class TerminalDownloads implements TerminalFiles.Sink {
++    private final Context app;
++
++    TerminalDownloads(Context app) { this.app = app.getApplicationContext(); }
++
++    @Override public String save(String name, InputStream in, long length) throws IOException {
++        if (Build.VERSION.SDK_INT >= 29) {
++            ContentResolver r = app.getContentResolver();
++            ContentValues v = new ContentValues();
++            v.put(MediaStore.Downloads.DISPLAY_NAME, name);
++            v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Terminal-X");
++            v.put(MediaStore.Downloads.IS_PENDING, 1);
++            Uri uri = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
++            if (uri == null) throw new IOException("Android no dio dónde guardarlo");
++            boolean ok = false;
++            try (OutputStream out = r.openOutputStream(uri)) {
++                if (out == null) throw new IOException("Android no dejó escribir");
++                copy(in, out);
++                ok = true;
++            } finally {
++                if (ok) {
++                    v.clear();
++                    v.put(MediaStore.Downloads.IS_PENDING, 0);
++                    r.update(uri, v, null, null);
++                } else {
++                    r.delete(uri, null, null);  // nada de archivos a medias en Descargas
++                }
++            }
++            return "Descargas/Terminal-X/" + name;
++        }
++        File dir = app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
++        if (dir == null) dir = new File(app.getFilesDir(), "descargas");
++        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("no se pudo crear " + dir);
++        File f = new File(dir, name);
++        boolean ok = false;
++        try (OutputStream out = new FileOutputStream(f)) {
++            copy(in, out);
++            ok = true;
++        } finally {
++            if (!ok) f.delete();
++        }
++        return f.getAbsolutePath();
++    }
++
++    private static void copy(InputStream in, OutputStream out) throws IOException {
++        byte[] buf = new byte[64 * 1024];
++        for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
++    }
++}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalEmulator.java b/android/app/src/main/java/com/reversewindows/android/TerminalEmulator.java
 new file mode 100644
-index 0000000..8bcab0b
+index 0000000..5de2e71
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalEmulator.java
-@@ -0,0 +1,606 @@
+@@ -0,0 +1,760 @@
 +package com.reversewindows.android;
 +
 +import java.nio.charset.StandardCharsets;
@@ -1896,6 +2242,9 @@ index 0000000..8bcab0b
 +
 +    static final int DEFAULT_FG = 7, DEFAULT_BG = 0;
 +    private static final int BOLD = 1 << 24, INVERSE = 1 << 25, UNDERLINE = 1 << 26, WIDE_TAIL = 1 << 27;
++    // WRAPPED (en la última celda): la fila siguió sola en la de abajo, sin Enter.
++    // PAD: blanco de relleno porque un carácter ancho no cupo al final de la fila.
++    private static final int WRAPPED = 1 << 28, PAD = 1 << 29;
 +    private static final int COLOR = 0xfff;  // 0-255 paleta xterm, 256-4095 colores de 24 bits
 +    private static final int MAX_HISTORY = 3000;
 +
@@ -1915,6 +2264,7 @@ index 0000000..8bcab0b
 +    private int[][] mainText;
 +    private int[][] mainStyle;
 +    private int mainX, mainY;
++    private int historyFloor;  // las líneas del historial antes de esta quedaron detrás de un clear
 +
 +    // Decodificador de escapes y de UTF-8.
 +    // STRING: DCS, APC, PM y SOS (ESC P, ESC _, ESC ^, ESC X) hasta ST, sin dibujar nada.
@@ -1947,6 +2297,8 @@ index 0000000..8bcab0b
 +    synchronized int historySize() { return history.size(); }
 +    synchronized int mouseMode() { return mouseMode; }
 +    synchronized boolean bracketedPaste() { return bracketedPaste; }
++    /** Un programa de pantalla completa (OpenCode, vim, less, htop) está usando la pantalla alterna. */
++    synchronized boolean alternateScreen() { return mainText != null; }
 +
 +    /**
 +     * Lo que se manda al invitado por un evento de ratón en la celda (col, row),
@@ -1982,6 +2334,7 @@ index 0000000..8bcab0b
 +        int n = Math.min(outText.length, t.length);
 +        System.arraycopy(t, 0, outText, 0, n);
 +        System.arraycopy(s, 0, outStyle, 0, n);
++        for (int i = 0; i < n; i++) outStyle[i] &= ~(WRAPPED | PAD);
 +        if (n < outText.length) {
 +            Arrays.fill(outText, n, outText.length, ' ');
 +            Arrays.fill(outStyle, n, outStyle.length, blank());
@@ -2002,27 +2355,165 @@ index 0000000..8bcab0b
 +        newCols = Math.max(8, Math.min(newCols, 400));
 +        newRows = Math.max(4, Math.min(newRows, 200));
 +        if (newCols == cols && newRows == rows) return;
-+        int[][] nt = new int[newRows][newCols];
-+        int[][] ns = new int[newRows][newCols];
-+        // Si la pantalla se acorta, las filas de arriba pasan al historial.
-+        int shift = text == null ? 0 : Math.max(0, (y + 1) - newRows);
-+        for (int r = 0; r < shift; r++) pushHistory(text[r], style[r]);
-+        for (int r = 0; r < newRows; r++) {
-+            Arrays.fill(nt[r], ' ');
-+            Arrays.fill(ns[r], blankWith(DEFAULT_FG, DEFAULT_BG));
-+            int src = r + shift;
-+            if (text != null && src < rows) {
++        if (text == null) {
++            text = blankGrid(newRows, newCols); style = blankStyles(newRows, newCols);
++        } else if (mainText != null) {
++            // Pantalla alterna (OpenCode, vim, less, htop): se recorta o se rellena; el programa
++            // la vuelve a dibujar entera cuando Linux le avisa del tamaño nuevo (SIGWINCH).
++            Grid main = reflow(mainText, mainStyle, mainX, mainY, false, newCols, newRows);
++            mainText = main.text; mainStyle = main.style; mainX = main.x; mainY = main.y;
++            savedX = main.x; savedY = main.y;
++            int[][] nt = blankGrid(newRows, newCols), ns = blankStyles(newRows, newCols);
++            for (int r = 0; r < Math.min(rows, newRows); r++) {
 +                int n = Math.min(cols, newCols);
-+                System.arraycopy(text[src], 0, nt[r], 0, n);
-+                System.arraycopy(style[src], 0, ns[r], 0, n);
++                System.arraycopy(text[r], 0, nt[r], 0, n);
++                System.arraycopy(style[r], 0, ns[r], 0, n);
++            }
++            text = nt; style = ns;
++            x = Math.min(x, newCols - 1); y = Math.min(y, newRows - 1);
++            wrapPending = false;
++        } else {
++            // Pantalla normal: las líneas largas se vuelven a cortar al ancho nuevo (como en una
++            // PC), en la pantalla y en el historial; nada queda cortado por la derecha.
++            Grid g = reflow(text, style, x, y, wrapPending, newCols, newRows);
++            text = g.text; style = g.style; x = g.x; y = g.y; wrapPending = g.wrapPending;
++        }
++        cols = newCols; rows = newRows;
++        top = 0; bottom = rows - 1;
++        revision++;
++    }
++
++    private static final class Grid {
++        int[][] text, style;
++        int x, y;
++        boolean wrapPending;
++    }
++
++    private static int[][] blankGrid(int r, int c) {
++        int[][] g = new int[r][c];
++        for (int[] row : g) Arrays.fill(row, ' ');
++        return g;
++    }
++
++    private static int[][] blankStyles(int r, int c) {
++        int[][] g = new int[r][c];
++        for (int[] row : g) Arrays.fill(row, blankWith(DEFAULT_FG, DEFAULT_BG));
++        return g;
++    }
++
++    private static boolean blankCell(int t, int s) {
++        return (t == ' ' || (t == 0 && (s & WIDE_TAIL) == 0)) && ((s >> 12) & COLOR) == DEFAULT_BG
++                && (s & (INVERSE | UNDERLINE)) == 0;
++    }
++
++    /** Hasta dónde llega el texto de una fila (sin los blancos del final). */
++    private static int contentEnd(int[] t, int[] s) {
++        int end = t.length;
++        while (end > 0 && blankCell(t[end - 1], s[end - 1]) && (s[end - 1] & WRAPPED) == 0) end--;
++        return end;
++    }
++
++    /**
++     * Vuelve a cortar las líneas al ancho nuevo. Las filas que se cortaron solas al llegar
++     * al borde (marcadas WRAPPED) se unen en una línea lógica y se cortan otra vez; las que
++     * terminaron con Enter quedan como líneas aparte. El historial también se recorta, y si
++     * la pantalla crece, vuelven las líneas de arriba (salvo las que quedaron detrás de un
++     * clear). El cursor sigue en el mismo carácter.
++     */
++    private Grid reflow(int[][] gt, int[][] gs, int cx, int cy, boolean pending, int nc, int nr) {
++        int last = cy;
++        for (int r = gt.length - 1; r > cy; r--) {
++            if (contentEnd(gt[r], gs[r]) > 0) { last = r; break; }
++        }
++        ArrayList<Line> locked = new ArrayList<>(history.subList(0, historyFloor));
++        ArrayList<Line> active = new ArrayList<>(history.subList(historyFloor, history.size()));
++        int cursorPhys = active.size() + cy;
++        for (int r = 0; r <= last && r < gt.length; r++) active.add(new Line(gt[r], gs[r]));
++        int[] cur = new int[3];
++        ArrayList<Line> newLocked = rewrap(locked, nc, -1, 0, false, null);
++        ArrayList<Line> newActive = rewrap(active, nc, cursorPhys, cx, pending, cur);
++        int n = newActive.size();
++        int start = Math.max(0, n - nr);
++        if (cur[1] < start) start = cur[1];
++        history.clear();
++        history.addAll(newLocked);
++        historyFloor = newLocked.size();
++        history.addAll(newActive.subList(0, start));
++        while (history.size() > MAX_HISTORY) { history.remove(0); if (historyFloor > 0) historyFloor--; }
++        Grid g = new Grid();
++        g.text = blankGrid(nr, nc); g.style = blankStyles(nr, nc);
++        for (int r = 0; r < nr && start + r < n; r++) {
++            Line line = newActive.get(start + r);
++            g.text[r] = line.text; g.style[r] = line.style;
++        }
++        g.x = Math.min(cur[0], nc - 1);
++        g.y = clamp(cur[1] - start, 0, nr - 1);
++        g.wrapPending = cur[2] != 0;
++        return g;
++    }
++
++    /** Une las filas cortadas solas y las corta al ancho nc. cur recibe {x, fila, pendiente}. */
++    private static ArrayList<Line> rewrap(ArrayList<Line> lines, int nc, int cursorPhys, int cx,
++                                          boolean pending, int[] cur) {
++        ArrayList<Line> out = new ArrayList<>(lines.size());
++        int[] lt = new int[256], ls = new int[256];
++        int i = 0;
++        while (i < lines.size()) {
++            int len = 0, cursorOff = -1;
++            while (true) {
++                Line p = lines.get(i);
++                int w = p.text.length;
++                boolean wrapped = w > 0 && (p.style[w - 1] & WRAPPED) != 0 && i + 1 < lines.size();
++                int end = wrapped ? w : contentEnd(p.text, p.style);
++                if (i == cursorPhys) {
++                    int before = pending ? w : Math.min(cx, w - 1);
++                    int pads = 0;
++                    for (int c = 0; c < Math.min(before, w); c++) if ((p.style[c] & PAD) != 0) pads++;
++                    cursorOff = len + before - pads;
++                }
++                if (len + w > lt.length) {
++                    lt = Arrays.copyOf(lt, Math.max(lt.length * 2, len + w));
++                    ls = Arrays.copyOf(ls, lt.length);
++                }
++                for (int c = 0; c < end; c++) {
++                    if ((p.style[c] & PAD) != 0) continue;
++                    lt[len] = p.text[c]; ls[len] = p.style[c] & ~(WRAPPED | PAD); len++;
++                }
++                i++;
++                if (!wrapped) break;
++            }
++            if (cursorOff > len) {  // el cursor quedó después del texto (p. ej. tras el espacio del prompt)
++                if (cursorOff > lt.length) {
++                    lt = Arrays.copyOf(lt, cursorOff); ls = Arrays.copyOf(ls, cursorOff);
++                }
++                Arrays.fill(lt, len, cursorOff, ' ');
++                Arrays.fill(ls, len, cursorOff, blankWith(DEFAULT_FG, DEFAULT_BG));
++                len = cursorOff;
++            }
++            int pos = 0, col;
++            do {
++                int[] rt = new int[nc], rs = new int[nc];
++                Arrays.fill(rt, ' ');
++                Arrays.fill(rs, blankWith(DEFAULT_FG, DEFAULT_BG));
++                col = 0;
++                while (pos < len && col < nc) {
++                    boolean wide = pos + 1 < len && (ls[pos + 1] & WIDE_TAIL) != 0 && (ls[pos] & WIDE_TAIL) == 0;
++                    if (wide && col == nc - 1) { rs[col] |= PAD; col = nc; break; }
++                    if (cur != null && (pos == cursorOff || (wide && pos + 1 == cursorOff))) {
++                        cur[0] = col + (pos == cursorOff ? 0 : 1); cur[1] = out.size(); cur[2] = 0;
++                    }
++                    rt[col] = lt[pos]; rs[col] = ls[pos]; col++; pos++;
++                    if (wide) { rt[col] = lt[pos]; rs[col] = ls[pos]; col++; pos++; }
++                }
++                if (pos < len) rs[nc - 1] |= WRAPPED;
++                out.add(new Line(rt, rs));
++            } while (pos < len);
++            if (cursorOff == len && cur != null) {  // cursor al final de la línea
++                if (col >= nc && len > 0) { cur[0] = nc - 1; cur[1] = out.size() - 1; cur[2] = 1; }
++                else { cur[0] = col; cur[1] = out.size() - 1; cur[2] = 0; }
 +            }
 +        }
-+        text = nt; style = ns; cols = newCols; rows = newRows;
-+        y = Math.max(0, Math.min(y - shift, rows - 1));
-+        x = Math.min(x, cols - 1);
-+        top = 0; bottom = rows - 1; wrapPending = false;
-+        mainText = null; mainStyle = null;
-+        revision++;
++        return out;
 +    }
 +
 +    synchronized void write(byte[] data, int offset, int count) {
@@ -2293,13 +2784,14 @@ index 0000000..8bcab0b
 +        int w = width(c);
 +        if (w == 0) return;  // marcas combinantes y de formato: sin celda propia
 +        if (wrapPending) {
-+            if (autowrap) { x = 0; lineFeed(); }
++            if (autowrap) { style[y][cols - 1] |= WRAPPED; x = 0; lineFeed(); }
 +            wrapPending = false;
 +        }
 +        x = Math.min(x, cols - 1);
 +        if (w == 2 && x == cols - 1) {  // no cabe al final: pasa entero a la fila siguiente
-+            put(x, ' ', current());
-+            if (!autowrap) return;
++            if (!autowrap) { put(x, ' ', current()); return; }
++            put(x, ' ', current() | PAD);
++            style[y][cols - 1] |= WRAPPED;
 +            x = 0; lineFeed();
 +        }
 +        put(x, c, current());
@@ -2390,7 +2882,7 @@ index 0000000..8bcab0b
 +
 +    private void pushHistory(int[] t, int[] s) {
 +        history.add(new Line(t.clone(), s.clone()));
-+        while (history.size() > MAX_HISTORY) history.remove(0);
++        while (history.size() > MAX_HISTORY) { history.remove(0); if (historyFloor > 0) historyFloor--; }
 +    }
 +
 +    private void eraseDisplay(int how) {
@@ -2403,6 +2895,7 @@ index 0000000..8bcab0b
 +        } else {
 +            for (int r = 0; r < rows; r++) clearRow(r, 0, cols);
 +            if (how == 3) history.clear();
++            if (mainText == null) historyFloor = history.size();
 +        }
 +    }
 +
@@ -2421,22 +2914,28 @@ index 0000000..8bcab0b
 +    private void deleteChars(int n) {
 +        int cx = Math.min(x, cols - 1);
 +        n = Math.min(n, cols - cx);
++        int wrap = style[y][cols - 1] & WRAPPED;  // borrar letras no cambia si la fila sigue abajo
 +        System.arraycopy(text[y], cx + n, text[y], cx, cols - cx - n);
 +        System.arraycopy(style[y], cx + n, style[y], cx, cols - cx - n);
 +        clearRow(y, cols - n, cols);
++        style[y][cols - 1] = (style[y][cols - 1] & ~WRAPPED) | wrap;
 +    }
 +
 +    private void insertChars(int n) {
 +        int cx = Math.min(x, cols - 1);
 +        n = Math.min(n, cols - cx);
++        int wrap = style[y][cols - 1] & WRAPPED;
 +        System.arraycopy(text[y], cx, text[y], cx + n, cols - cx - n);
 +        System.arraycopy(style[y], cx, style[y], cx + n, cols - cx - n);
 +        clearRow(y, cx, cx + n);
++        style[y][cols - 1] = (style[y][cols - 1] & ~WRAPPED) | wrap;
 +    }
 +
 +    private void eraseChars(int n) {
 +        int cx = Math.min(x, cols - 1);
++        int wrap = style[y][cols - 1] & WRAPPED;
 +        clearRow(y, cx, Math.min(cols, cx + n));
++        style[y][cols - 1] = (style[y][cols - 1] & ~WRAPPED) | wrap;
 +    }
 +
 +    private void saveCursor() { savedX = x; savedY = y; savedFg = fg; savedBg = bg; savedFlags = flags; }
@@ -2451,6 +2950,7 @@ index 0000000..8bcab0b
 +        mouseMode = 0; sgrMouse = false; bracketedPaste = false;
 +        if (mainText != null) alternateScreen(false, false);
 +        for (int r = 0; r < rows; r++) clearRow(r, 0, cols);
++        historyFloor = history.size();
 +    }
 +
 +    private int current() { return (fg & COLOR) | (bg & COLOR) << 12 | flags; }
@@ -2473,6 +2973,271 @@ index 0000000..8bcab0b
 +            sb.append('\n');
 +        }
 +        return sb.toString();
++    }
++}
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalFiles.java b/android/app/src/main/java/com/reversewindows/android/TerminalFiles.java
+new file mode 100644
+index 0000000..05004d5
+--- /dev/null
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalFiles.java
+@@ -0,0 +1,259 @@
++package com.reversewindows.android;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.ServerSocket;
++import java.net.Socket;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Iterator;
++import java.util.LinkedHashMap;
++import java.util.Locale;
++import java.util.Map;
++
++/**
++ * Puerta de archivos entre el teléfono y Linux. Escucha en 127.0.0.1:5151 del
++ * teléfono, que dentro de Linux es 10.0.2.2:5151 (el NAT lleva la puerta al
++ * loopback del teléfono):
++ *
++ *   GET  /lista          lo elegido en "Subir archivos": "id TAB nombre TAB bytes" por línea
++ *   GET  /f/ID           el contenido de ese archivo (recibir lo baja a ~/subidos)
++ *   POST /bajar?n=NOMBRE un archivo de Linux para el teléfono (al-telefono)
++ *
++ * Lo ofrecido vence a los 30 minutos y sale de la lista una vez entregado
++ * completo. No depende de Android (se prueba en el anfitrión); dónde se guarda
++ * lo que llega lo decide {@link Sink}.
++ */
++final class TerminalFiles {
++    static final int PORT = 5151;
++    static final long OFFER_MILLIS = 30 * 60 * 1000L;
++    static final long MAX_UPLOAD = 4L << 30;  // 4 GiB por archivo hacia el teléfono
++
++    interface Source { InputStream open() throws IOException; }
++
++    interface Sink {
++        /** Guarda lo que manda Linux; devuelve dónde quedó, para mostrarlo. */
++        String save(String name, InputStream in, long length) throws IOException;
++    }
++
++    interface Events {
++        void delivered(String name, long bytes);  // Linux recibió un archivo del teléfono
++        void saved(String where, long bytes);      // el teléfono guardó un archivo de Linux
++    }
++
++    private static final class Offer {
++        final String id, name;
++        final long size, expires;
++        final Source source;
++        Offer(String id, String name, long size, Source source, long expires) {
++            this.id = id; this.name = name; this.size = size; this.source = source; this.expires = expires;
++        }
++    }
++
++    private final Sink sink;
++    private final LinkedHashMap<String, Offer> offers = new LinkedHashMap<>();
++    private volatile Events events;
++    private ServerSocket server;
++    private int nextId = 1;
++
++    TerminalFiles(Sink sink) { this.sink = sink; }
++
++    void setEvents(Events e) { events = e; }
++
++    /** Abre la puerta en 127.0.0.1 (solo el teléfono la ve). */
++    synchronized void start(int port) throws IOException {
++        if (server != null) return;
++        ServerSocket s = new ServerSocket();
++        s.setReuseAddress(true);
++        s.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 16);
++        server = s;
++        Thread t = new Thread(() -> accept(s), "terminal-x-archivos");
++        t.setDaemon(true);
++        t.start();
++    }
++
++    synchronized void stop() {
++        if (server == null) return;
++        try { server.close(); } catch (IOException ignored) { }
++        server = null;
++    }
++
++    /** Ofrece un archivo a Linux; devuelve el nombre con que llegará. */
++    synchronized String offer(String name, long size, Source source) {
++        prune();
++        String clean = cleanName(name);
++        String unique = clean;
++        for (int n = 2; nameTaken(unique); n++) {
++            int dot = clean.lastIndexOf('.');
++            unique = dot > 0 ? clean.substring(0, dot) + "-" + n + clean.substring(dot) : clean + "-" + n;
++        }
++        String id = Integer.toString(nextId++);
++        offers.put(id, new Offer(id, unique, size, source, System.currentTimeMillis() + OFFER_MILLIS));
++        return unique;
++    }
++
++    synchronized int pending() { prune(); return offers.size(); }
++
++    private boolean nameTaken(String n) {
++        for (Offer o : offers.values()) if (o.name.equals(n)) return true;
++        return false;
++    }
++
++    private void prune() {
++        long now = System.currentTimeMillis();
++        for (Iterator<Offer> i = offers.values().iterator(); i.hasNext(); ) if (i.next().expires < now) i.remove();
++    }
++
++    /** Letras (con acentos), cifras, punto, guion y guion bajo; lo demás, "_". */
++    static String cleanName(String name) {
++        if (name == null) name = "";
++        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
++        name = name.substring(slash + 1);
++        StringBuilder sb = new StringBuilder();
++        name.codePoints().forEach(c -> sb.appendCodePoint(
++                Character.isLetterOrDigit(c) || c == '.' || c == '-' || c == '_' ? c : '_'));
++        String s = sb.toString();
++        while (s.startsWith(".")) s = s.substring(1);
++        if (s.isEmpty()) s = "archivo";
++        if (s.length() > 120) s = s.substring(s.length() - 120);
++        return s;
++    }
++
++    private void accept(ServerSocket s) {
++        while (!s.isClosed()) {
++            final Socket c;
++            try { c = s.accept(); } catch (IOException e) { return; }
++            Thread t = new Thread(() -> serve(c), "terminal-x-archivo");
++            t.setDaemon(true);
++            t.start();
++        }
++    }
++
++    private void serve(Socket c) {
++        try (Socket socket = c) {
++            socket.setSoTimeout(120_000);
++            InputStream in = socket.getInputStream();
++            OutputStream out = socket.getOutputStream();
++            String head = readHead(in);
++            if (head == null) return;
++            String[] lines = head.split("\r\n");
++            String[] request = lines[0].split(" ");
++            if (request.length < 2) { reply(out, 400, "petición rara\n"); return; }
++            long length = -1;
++            for (int i = 1; i < lines.length; i++) {
++                String l = lines[i].toLowerCase(Locale.ROOT);
++                if (l.startsWith("content-length:")) {
++                    try { length = Long.parseLong(l.substring(15).trim()); } catch (NumberFormatException ignored) { }
++                }
++            }
++            String method = request[0], path = request[1];
++            if (method.equals("GET") && path.equals("/lista")) list(out);
++            else if (method.equals("GET") && path.startsWith("/f/")) send(out, path.substring(3));
++            else if (method.equals("POST") && path.startsWith("/bajar")) receive(in, out, path, length);
++            else reply(out, 404, "no existe\n");
++        } catch (IOException ignored) {
++            // Linux cortó la conexión: lo ofrecido sigue en la lista para otro intento.
++        }
++    }
++
++    /** Lee hasta la línea en blanco (8 KiB como mucho). */
++    private static String readHead(InputStream in) throws IOException {
++        ByteArrayOutputStream b = new ByteArrayOutputStream();
++        int state = 0;
++        while (b.size() < 8192) {
++            int x = in.read();
++            if (x < 0) return null;
++            b.write(x);
++            state = (x == '\r' && (state == 0 || state == 2)) ? state + 1
++                  : (x == '\n' && (state == 1 || state == 3)) ? state + 1 : 0;
++            if (state == 4) return b.toString(StandardCharsets.ISO_8859_1.name());
++        }
++        return null;
++    }
++
++    private void list(OutputStream out) throws IOException {
++        StringBuilder sb = new StringBuilder();
++        synchronized (this) {
++            prune();
++            for (Offer o : offers.values()) sb.append(o.id).append('\t').append(o.name).append('\t')
++                    .append(Math.max(0, o.size)).append('\n');
++        }
++        reply(out, 200, sb.toString());
++    }
++
++    private void send(OutputStream out, String id) throws IOException {
++        Offer o;
++        synchronized (this) { prune(); o = offers.get(id); }
++        if (o == null) { reply(out, 404, "ya no está (vence a los 30 minutos)\n"); return; }
++        long sent = 0;
++        try (InputStream src = o.source.open()) {
++            String head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
++                    + (o.size >= 0 ? "Content-Length: " + o.size + "\r\n" : "") + "Connection: close\r\n\r\n";
++            out.write(head.getBytes(StandardCharsets.US_ASCII));
++            byte[] buf = new byte[64 * 1024];
++            for (int n; (n = src.read(buf)) > 0; ) { out.write(buf, 0, n); sent += n; }
++            out.flush();
++        }
++        synchronized (this) { offers.remove(id); }
++        Events e = events;
++        if (e != null) e.delivered(o.name, sent);
++    }
++
++    private void receive(InputStream in, OutputStream out, String path, long length) throws IOException {
++        String name = "archivo";
++        int q = path.indexOf("?n=");
++        if (q >= 0) name = java.net.URLDecoder.decode(path.substring(q + 3), "UTF-8");
++        name = cleanName(name);
++        if (length < 0 || length > MAX_UPLOAD) { reply(out, 411, "falta el tamaño o pasa de 4 GiB\n"); return; }
++        String where;
++        try {
++            where = sink.save(name, new Limited(in, length), length);
++        } catch (IOException e) {
++            reply(out, 500, "al-telefono: no se pudo guardar: " + e.getMessage() + "\n");
++            return;
++        }
++        reply(out, 200, "  " + name + " -> " + where + "  (" + (length / 1024) + " KB)\n");
++        Events e = events;
++        if (e != null) e.saved(where, length);
++    }
++
++    private static void reply(OutputStream out, int code, String body) throws IOException {
++        byte[] b = body.getBytes(StandardCharsets.UTF_8);
++        String status = code == 200 ? "OK" : code == 404 ? "Not Found" : code == 411 ? "Length Required"
++                : code == 400 ? "Bad Request" : "Error";
++        String head = "HTTP/1.1 " + code + " " + status + "\r\nContent-Type: text/plain; charset=utf-8\r\n"
++                + "Content-Length: " + b.length + "\r\nConnection: close\r\n\r\n";
++        out.write(head.getBytes(StandardCharsets.US_ASCII));
++        out.write(b);
++        out.flush();
++    }
++
++    /** Lee exactamente length bytes del cuerpo; si Linux corta antes, es un error. */
++    private static final class Limited extends InputStream {
++        private final InputStream in;
++        private long left;
++        Limited(InputStream in, long left) { this.in = in; this.left = left; }
++        @Override public int read() throws IOException {
++            byte[] one = new byte[1];
++            return read(one, 0, 1) < 0 ? -1 : one[0] & 0xff;
++        }
++        @Override public int read(byte[] b, int off, int len) throws IOException {
++            if (left <= 0) return -1;
++            int n = in.read(b, off, (int) Math.min(len, left));
++            if (n < 0) throw new IOException("se cortó a falta de " + left + " bytes");
++            left -= n;
++            return n;
++        }
++    }
++
++    /** Para pruebas: lo ofrecido, por nombre. */
++    synchronized ArrayList<String> names() {
++        ArrayList<String> out = new ArrayList<>();
++        for (Map.Entry<String, Offer> e : offers.entrySet()) out.add(e.getValue().name);
++        return out;
 +    }
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalKeys.java b/android/app/src/main/java/com/reversewindows/android/TerminalKeys.java
@@ -2601,10 +3366,10 @@ index 0000000..c640e17
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 new file mode 100644
-index 0000000..b35b99a
+index 0000000..54ef821
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,379 @@
 +package com.reversewindows.android;
 +
 +import android.app.ActivityManager;
@@ -2662,6 +3427,8 @@ index 0000000..b35b99a
 +        void status(String text);
 +        void video(int[] frame);
 +        void stopped();
++        /** Un aviso corto para el usuario (archivo recibido o guardado). */
++        default void notice(String text) { }
 +    }
 +
 +    private static TerminalMachine instance;
@@ -2677,13 +3444,19 @@ index 0000000..b35b99a
 +    private volatile Listener listener;
 +    private volatile Thread worker;
 +    private volatile boolean running, screenMode, screenFull = true;
-+    private volatile String lastStatus = "Terminal-X · preparando Linux";
++    private volatile String lastStatus = "Preparando Linux";
++    private volatile TerminalFiles files;
++    private volatile boolean linuxReady;
 +
 +    private TerminalMachine() {
 +        emulator.setReply(this::serial);  // answers to the guest always go to COM1
 +    }
 +
 +    boolean running() { return running; }
++    /** Linux terminó de arrancar (ya hay consola para teclear comandos). */
++    boolean linuxReady() { return linuxReady; }
++    /** La puerta de archivos con Linux (null hasta que arranca la máquina). */
++    TerminalFiles files() { return files; }
 +    String lastStatus() { return lastStatus; }
 +
 +    void attach(Listener l) {
@@ -2814,7 +3587,7 @@ index 0000000..b35b99a
 +        try {
 +            show("\u001b[38;5;214mTerminal-X\u001b[0m · Linux x86-64 dentro de Mundo X\n"
 +                    + "Placa Prime: UEFI propio, APIC, HPET, PCI, NVMe. Consola: COM1.\n"
-+                    + "Sigue corriendo fuera de la app; se apaga con APAGAR.\n\n");
++                    + "Sigue corriendo fuera de la app; se apaga con ⋮ → Apagar Linux.\n\n");
 +            File file = installIso(app);
 +            iso = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
 +            File work = new File(app.getFilesDir(), "linux");
@@ -2832,18 +3605,23 @@ index 0000000..b35b99a
 +                    ENGINE);
 +            audio = new TerminalAudio(handle);
 +            audio.start();
++            openFiles(app);
 +            show("Máquina abierta: 4 GiB, " + processors + " procesadores x86, pantalla " + screen
 +                    + ", red virtio-net con NAT (IPv4 e IPv6, " + dns.length + " DNS del teléfono), sonido virtio-snd."
 +                    + " Arrancando la ISO por UEFI...\n\n");
 +            loop(handle);
 +        } catch (Throwable error) {
 +            show("\n\u001b[31m[Terminal-X] " + error + "\u001b[0m\n");
-+            say("Terminal-X · error: " + error.getMessage());
++            say("Error: " + error.getMessage());
 +        } finally {
++            TerminalFiles gate = files;
++            files = null;
++            if (gate != null) gate.stop();
 +            if (audio != null) audio.stop();
 +            if (handle != 0) TerminalNative.close(handle);
 +            if (iso != null) try { iso.close(); } catch (IOException ignored) { }
 +            running = false;
++            linuxReady = false;
 +            worker = null;
 +            // Without Linux there is nothing to keep alive in the background.
 +            try { app.stopService(new android.content.Intent(app, TerminalService.class)); }
@@ -2856,7 +3634,7 @@ index 0000000..b35b99a
 +    private void loop(long handle) {
 +        final byte[] buffer = new byte[4096];
 +        final long start = SystemClock.elapsedRealtime();
-+        long lastStatusAt = 0, lastScreen = 0;
++        long lastStatusAt = 0, lastScreen = 0, lastSteps = 0;
 +        int sentCols = 0, sentRows = 0;
 +        boolean ready = false;
 +        String tail = "";
@@ -2896,27 +3674,32 @@ index 0000000..b35b99a
 +                wrote = true;
 +                if (!ready) {
 +                    tail = tail + new String(buffer, 0, n, StandardCharsets.ISO_8859_1);
-+                    if (tail.contains(READY)) ready = true;
++                    if (tail.contains(READY)) { ready = true; linuxReady = true; }
 +                    if (tail.length() > 256) tail = tail.substring(tail.length() - 64);
 +                }
 +            }
 +            if (wrote && l != null) l.output();
 +            if (tick - lastStatusAt > 1000) {
++                long steps = TerminalNative.steps(handle);
++                double rate = lastStatusAt == 0 ? 0 : (steps - lastSteps) * 1000.0 / Math.max(1, tick - lastStatusAt);
 +                lastStatusAt = tick;
-+                say(String.format(java.util.Locale.ROOT, "Terminal-X · %s · %d s · %,d M pasos",
-+                        ready ? "Linux listo" : "arrancando", (tick - start) / 1000,
-+                        TerminalNative.steps(handle) / 1_000_000));
++                lastSteps = steps;
++                long secs = (tick - start) / 1000;
++                // Dos renglones para la barra de arriba: qué hace y qué tan rápido va.
++                say(String.format(java.util.Locale.ROOT, "%s · %d:%02d\n%.1f M/s · %,d M pasos",
++                        ready ? "Linux listo" : "Arrancando", secs / 60, secs % 60, rate / 1e6,
++                        steps / 1_000_000));
 +            }
 +            if (result == TerminalNative.FAULT || result == TerminalNative.HALTED) {
 +                String why = TerminalNative.diagnostic(handle);
 +                show("\n\u001b[31m[Terminal-X] la máquina se detuvo (estado " + result + ")\u001b[0m\n"
 +                        + message(why) + "\n");
-+                say("Terminal-X · detenida");
++                say("Detenida");
 +                return;
 +            }
 +            if (result == TerminalNative.POWERED_OFF) {
 +                show("\n[Terminal-X] Linux se apagó.\n");
-+                say("Terminal-X · apagada");
++                say("Apagada");
 +                return;
 +            }
 +            // Con Linux en reposo el motor pide esperar: se duerme hasta entonces
@@ -2925,7 +3708,35 @@ index 0000000..b35b99a
 +            if (wait > 0 && input.isEmpty() && keys.isEmpty()) LockSupport.parkNanos(Math.min(wait, 20_000_000L));
 +        }
 +        show("\n[Terminal-X] apagada.\n");
-+        say("Terminal-X · apagada");
++        say("Apagada");
++    }
++
++    /** La puerta de archivos: 10.0.2.2:5151 en Linux (recibir, al-telefono). */
++    private void openFiles(Context app) {
++        TerminalFiles gate = new TerminalFiles(new TerminalDownloads(app));
++        gate.setEvents(new TerminalFiles.Events() {
++            @Override public void delivered(String name, long bytes) {
++                notice("Linux recibió " + name + " (" + kb(bytes) + ")");
++            }
++            @Override public void saved(String where, long bytes) {
++                notice("Guardado en " + where + " (" + kb(bytes) + ")");
++            }
++        });
++        try {
++            gate.start(TerminalFiles.PORT);
++            files = gate;
++        } catch (IOException e) {
++            show("[Terminal-X] sin puerta de archivos (puerto " + TerminalFiles.PORT + "): " + e.getMessage() + "\n");
++        }
++    }
++
++    private void notice(String text) {
++        Listener l = listener;
++        if (l != null) l.notice(text);
++    }
++
++    static String kb(long bytes) {
++        return bytes >= 10L << 20 ? (bytes >> 20) + " MB" : Math.max(1, bytes >> 10) + " KB";
 +    }
 +
 +    /** El campo machine.message del diagnóstico, sin depender de un lector JSON. */
@@ -3004,38 +3815,82 @@ index 0000000..6c1f31e
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalScreen.java b/android/app/src/main/java/com/reversewindows/android/TerminalScreen.java
 new file mode 100644
-index 0000000..8b2ea95
+index 0000000..ba84461
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalScreen.java
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,141 @@
 +package com.reversewindows.android;
 +
 +import android.content.Context;
 +import android.graphics.Bitmap;
 +import android.graphics.Canvas;
 +import android.graphics.Paint;
-+import android.graphics.Rect;
++import android.graphics.RectF;
++import android.view.GestureDetector;
++import android.view.MotionEvent;
++import android.view.ScaleGestureDetector;
 +import android.view.View;
 +
 +/**
 + * La pantalla del invitado en Terminal-X: el framebuffer que Linux usa (el GOP
 + * del UEFI de Prime, efifb y su consola), el mismo camino de video que Windows.
 + * Recibe los rectángulos que cambian y los compone en un solo Bitmap.
++ *
++ * Se puede ampliar con dos dedos (hasta 8 veces), mover con un dedo y, con
++ * doble toque, alternar entre "toda la pantalla" y "ancho del teléfono".
++ * Un toque simple abre el teclado.
 + */
 +final class TerminalScreen extends View {
++    private static final float MAX_ZOOM = 8f;
 +    private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
-+    private final Rect target = new Rect();
++    private final RectF target = new RectF();
++    private final ScaleGestureDetector pinch;
++    private final GestureDetector gestures;
 +    private Bitmap frame;
 +    private int frames;
++    private float zoom = 1f, panX, panY;  // zoom sobre el ajuste; pan = esquina del cuadro en la vista
++    private Runnable tap;
 +
 +    TerminalScreen(Context context) {
 +        super(context);
 +        setBackgroundColor(0xff000000);
++        pinch = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
++            @Override public boolean onScale(ScaleGestureDetector d) {
++                zoomAround(zoom * d.getScaleFactor(), d.getFocusX(), d.getFocusY());
++                return true;
++            }
++        });
++        gestures = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
++            @Override public boolean onSingleTapConfirmed(MotionEvent e) {
++                if (tap != null) tap.run();
++                return true;
++            }
++            @Override public boolean onDoubleTap(MotionEvent e) {
++                if (frame == null) return true;
++                // Ajustado -> ancho del teléfono (o el doble si ya lo llena); ampliado -> ajustado.
++                float fitWidth = getWidth() / (frame.getWidth() * fit());
++                float next = zoom > 1.05f ? 1f : Math.max(2f, fitWidth);
++                zoomAround(next, e.getX(), e.getY());
++                return true;
++            }
++            @Override public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
++                panX -= dx; panY -= dy;
++                clampPan();
++                invalidate();
++                return true;
++            }
++        });
 +    }
++
++    void setOnTap(Runnable action) { tap = action; }
 +
 +    int frames() { return frames; }
 +    int frameWidth() { return frame == null ? 0 : frame.getWidth(); }
 +    int frameHeight() { return frame == null ? 0 : frame.getHeight(); }
++    float zoom() { return zoom; }
++
++    /** Vuelve a "toda la pantalla". */
++    void resetZoom() { zoom = 1f; clampPan(); invalidate(); }
 +
 +    /** Aplica un paquete de TerminalNative.video(); en el hilo de la interfaz. */
 +    void apply(int[] video) {
@@ -3045,6 +3900,8 @@ index 0000000..8b2ea95
 +        if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
 +            frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
 +            frame.eraseColor(0xff000000);
++            zoom = 1f;
++            clampPan();
 +        }
 +        int count = video[2], at = 3;
 +        for (int r = 0; r < count && at + 4 <= video.length; r++) {
@@ -3059,13 +3916,47 @@ index 0000000..8b2ea95
 +        invalidate();
 +    }
 +
++    /** Escala que hace caber el cuadro entero en la vista. */
++    private float fit() {
++        if (frame == null || getWidth() == 0 || getHeight() == 0) return 1f;
++        return Math.min(getWidth() / (float) frame.getWidth(), getHeight() / (float) frame.getHeight());
++    }
++
++    private void zoomAround(float next, float fx, float fy) {
++        if (frame == null) return;
++        next = Math.max(1f, Math.min(MAX_ZOOM, next));
++        float before = fit() * zoom, after = fit() * next;
++        // El punto del cuadro bajo los dedos se queda bajo los dedos.
++        float u = (fx - panX) / before, v = (fy - panY) / before;
++        zoom = next;
++        panX = fx - u * after;
++        panY = fy - v * after;
++        clampPan();
++        invalidate();
++    }
++
++    private void clampPan() {
++        if (frame == null) return;
++        float s = fit() * zoom;
++        float w = frame.getWidth() * s, h = frame.getHeight() * s;
++        panX = w <= getWidth() ? (getWidth() - w) / 2f : Math.max(getWidth() - w, Math.min(0f, panX));
++        panY = h <= getHeight() ? (getHeight() - h) / 2f : Math.max(getHeight() - h, Math.min(0f, panY));
++    }
++
++    @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) { clampPan(); }
++
++    @Override public boolean onTouchEvent(MotionEvent event) {
++        pinch.onTouchEvent(event);
++        if (!pinch.isInProgress()) gestures.onTouchEvent(event);
++        return true;
++    }
++
 +    @Override protected void onDraw(Canvas canvas) {
 +        if (frame == null) return;
-+        // Ajusta la pantalla del invitado sin deformarla.
-+        float scale = Math.min(getWidth() / (float) frame.getWidth(), getHeight() / (float) frame.getHeight());
-+        int w = Math.round(frame.getWidth() * scale), h = Math.round(frame.getHeight() * scale);
-+        int left = (getWidth() - w) / 2, top = (getHeight() - h) / 2;
-+        target.set(left, top, left + w, top + h);
++        float s = fit() * zoom;
++        target.set(panX, panY, panX + frame.getWidth() * s, panY + frame.getHeight() * s);
++        // De cerca se ven los píxeles tal cual (texto nítido); de lejos, suavizado.
++        paint.setFilterBitmap(s < 1.5f);
 +        canvas.drawBitmap(frame, null, target, paint);
 +    }
 +}
@@ -3160,10 +4051,10 @@ index 0000000..038eb6d
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalView.java b/android/app/src/main/java/com/reversewindows/android/TerminalView.java
 new file mode 100644
-index 0000000..a1b957f
+index 0000000..406d488
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalView.java
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,335 @@
 +package com.reversewindows.android;
 +
 +import android.content.Context;
@@ -3200,7 +4091,9 @@ index 0000000..a1b957f
 +    private final Paint fill = new Paint();
 +    private final ScaleGestureDetector scale;
 +    private final GestureDetector gestures;
-+    private float textSp = 13f, cellWidth, cellHeight, ascent;
++    static final float MIN_SP = 7f, MAX_SP = 32f;
++    private float textSp = 12f, cellWidth, cellHeight, ascent;
++    private Runnable longPress, textSizeChanged;
 +    private int scrollBack;
 +    private float scrollRemainder;
 +    private boolean ctrlArmed, altArmed;
@@ -3219,9 +4112,11 @@ index 0000000..a1b957f
 +        applyTextSize();
 +        scale = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
 +            @Override public boolean onScale(ScaleGestureDetector d) {
-+                float next = Math.max(7f, Math.min(32f, textSp * d.getScaleFactor()));
-+                if (Math.abs(next - textSp) > 0.05f) { textSp = next; applyTextSize(); fit(getWidth(), getHeight()); }
++                setTextSp(textSp * d.getScaleFactor());
 +                return true;
++            }
++            @Override public void onScaleEnd(ScaleGestureDetector d) {
++                if (textSizeChanged != null) textSizeChanged.run();
 +            }
 +        });
 +        gestures = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
@@ -3238,6 +4133,9 @@ index 0000000..a1b957f
 +                }
 +                showKeyboard();
 +                return true;
++            }
++            @Override public void onLongPress(MotionEvent e) {
++                if (longPress != null && !scale.isInProgress()) longPress.run();
 +            }
 +            @Override public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
 +                scrollRemainder += dy / cellHeight;
@@ -3259,6 +4157,23 @@ index 0000000..a1b957f
 +    }
 +
 +    void setModifiersChanged(Runnable listener) { modifiersChanged = listener; }
++    /** Mantener el dedo: el menú de pegar y copiar. */
++    void setOnLongPress(Runnable action) { longPress = action; }
++    /** Al terminar de cambiar la letra con dos dedos (para recordarla). */
++    void setTextSizeChanged(Runnable action) { textSizeChanged = action; }
++    float textSp() { return textSp; }
++
++    /** Tamaño de letra en sp (7 a 32): las columnas y filas se recalculan y Linux se entera. */
++    void setTextSp(float sp) {
++        float next = Math.max(MIN_SP, Math.min(MAX_SP, sp));
++        if (Math.abs(next - textSp) < 0.05f) return;
++        textSp = next;
++        applyTextSize();
++        fit(getWidth(), getHeight());
++    }
++
++    /** Vuelve al final (lo más nuevo) si estaba mirando el historial. */
++    void scrollToBottom() { scrollBack = 0; invalidate(); }
 +
 +    /** El texto de las filas que se ven ahora (incluido el historial desplazado). */
 +    String visibleText() {
@@ -4669,10 +5584,10 @@ index da68cf2..65adeb0 100644
    bool restore_write_scope() noexcept override;
 diff --git a/src/user_net.hpp b/src/user_net.hpp
 new file mode 100644
-index 0000000..16abe83
+index 0000000..6801fd2
 --- /dev/null
 +++ b/src/user_net.hpp
-@@ -0,0 +1,1114 @@
+@@ -0,0 +1,1118 @@
 +#pragma once
 +
 +// Red de usuario para el invitado (como la "slirp" de QEMU): una LAN virtual
@@ -5511,10 +6426,14 @@ index 0000000..16abe83
 +
 +  // Everything outstanding goes again from snd_una (the guest keeps what it
 +  // already has). The first wait is 3 s (an emulated guest can be slow to
-+  // answer), doubling to 30 s; after ten tries in a row the connection ends.
++  // answer), doubling to 30 s; after 30 tries in a row (about 13 minutes
++  // without an answer) the connection ends. On a phone the guest can stall
++  // for minutes (screen off, the system slowing the app, a long JIT pause):
++  // the old limit of 10 (about 4 minutes) could end a long download halfway.
++  static constexpr unsigned kMaxRetries = 30;
 +  void retransmit(TcpConn& c, Clock::time_point now, bool fast) {
 +    if (c.snd_una == c.snd_nxt) { c.rto_at = {}; return; }
-+    if (!fast && ++c.retries > 10) {
++    if (!fast && ++c.retries > kMaxRetries) {
 +      ++evidence_.tcp_timeouts;
 +      reset_guest(c.guest_ip, c.remote_ip, c.guest_port, c.remote_port, c.rcv_nxt);
 +      c.state = Tcp::Closed;
@@ -6858,10 +7777,10 @@ index 0000000..71907ed
 +}  // namespace reverse_windows
 diff --git a/tests/TerminalEmulatorTest.java b/tests/TerminalEmulatorTest.java
 new file mode 100644
-index 0000000..1cf3ac8
+index 0000000..8d80894
 --- /dev/null
 +++ b/tests/TerminalEmulatorTest.java
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,137 @@
 +package com.reversewindows.android;
 +
 +/** Pantalla de Terminal-X: texto, borrado de línea, color, UTF-8, respuesta a ESC[6n,
@@ -6943,7 +7862,117 @@ index 0000000..1cf3ac8
 +    q.write(probe, 0, probe.length);
 +    check(q.screenText().startsWith("abcd\n"), "consultas de opentui: " + q.screenText());
 +    check(qr.toString().equals("\u001b[?2004;2$y\u001b[?2026;0$y"), "DECRQM: " + qr);
++    // Cambio de tamaño con reacomodo (reflow): nada se corta por la derecha.
++    TerminalEmulator f = new TerminalEmulator(20, 6);
++    byte[] longLine = "root@mundo-x:~# echo abcdefghijklmnopqrstuvwxyz\r\nabcdefghijklmnopqrstuvwxyz\r\n# ".getBytes(StandardCharsets.US_ASCII);
++    f.write(longLine, 0, longLine.length);
++    f.resize(10, 6);  // más angosta: las líneas se vuelven a cortar, la de arriba pasa al historial
++    String all = joined(f);
++    check(all.contains("root@mundo-x:~# echo abcdefghijklmnopqrstuvwxyz") && all.contains("\nabcdefghijklmnopqrstuvwxyz\n"),
++          "reflow angosto: " + all);
++    check(f.cursorX() == 2 && f.screenText().split("\n")[f.cursorY()].equals("#"), "cursor tras reflow: " + f.cursorX() + "," + f.cursorY());
++    f.resize(60, 6);  // más ancha: vuelve a ser una línea por renglón y regresan las del historial
++    check(f.screenText().startsWith("root@mundo-x:~# echo abcdefghijklmnopqrstuvwxyz\nabcdefghijklmnopqrstuvwxyz\n#\n"),
++          "reflow ancho: " + f.screenText());
++    check(f.cursorX() == 2 && f.cursorY() == 2, "cursor ancho: " + f.cursorX() + "," + f.cursorY());
++    byte[] more = "z".getBytes(StandardCharsets.US_ASCII); f.write(more, 0, 1);
++    check(f.screenText().split("\n")[2].equals("# z"), "sigue escribiendo donde estaba: " + f.screenText());
++    // Pantalla alterna (OpenCode): cambiar de tamaño adentro no pierde la pantalla normal.
++    byte[] tui = "\u001b[?1049h\u001b[2J\u001b[HTUI".getBytes(StandardCharsets.US_ASCII);
++    f.write(tui, 0, tui.length);
++    f.resize(12, 5);
++    byte[] exit = "\u001b[?1049l".getBytes(StandardCharsets.US_ASCII);
++    f.write(exit, 0, exit.length);
++    check(joined(f).contains("root@mundo-x:~# echo abcdefghijklmnopqrstuvwxyz") && f.screenText().contains("# z"),
++          "salir de la alterna tras resize: " + joined(f));
++    // Teclado que aparece y desaparece: menos filas y otra vez más, sin perder nada.
++    TerminalEmulator kb = new TerminalEmulator(30, 8);
++    for (int i = 0; i < 8; i++) { byte[] l = ("l" + i + "\r\n").getBytes(); kb.write(l, 0, l.length); }
++    byte[] pr = "$ ".getBytes(); kb.write(pr, 0, pr.length);
++    kb.resize(30, 4); kb.resize(30, 8);
++    check(kb.screenText().equals("l1\nl2\nl3\nl4\nl5\nl6\nl7\n$\n") && kb.cursorY() == 7 && kb.cursorX() == 2,
++          "teclado arriba/abajo: " + kb.screenText());
++    // Tras un clear, agrandar no devuelve lo viejo encima del prompt.
++    byte[] clr = "\u001b[H\u001b[2J$ ".getBytes(); kb.write(clr, 0, clr.length);
++    kb.resize(30, 4); kb.resize(30, 10);
++    check(kb.screenText().startsWith("$\n") && kb.cursorY() == 0, "clear respetado: " + kb.screenText());
++    // Ancho al borde: al ensanchar, el relleno desaparece y el ideograma sigue a su línea.
++    TerminalEmulator wd = new TerminalEmulator(10, 4);
++    byte[] wt = "123456789\u4e2d!".getBytes(StandardCharsets.UTF_8); wd.write(wt, 0, wt.length);
++    wd.resize(20, 4);
++    check(wd.screenText().startsWith("123456789\u4e2d!\n"), "ancho reacomodado: " + wd.screenText());
 +    System.out.println("TERMINAL_EMULATOR_PASS");
++  }
++
++  /** Historial + pantalla, una fila por línea. */
++  static String joined(TerminalEmulator t) {
++    StringBuilder sb = new StringBuilder();
++    int cols = t.cols();
++    int[] c = new int[cols], s = new int[cols];
++    for (int r = -t.historySize(); r < t.rows(); r++) {
++      t.copyRow(r, c, s);
++      int end = cols; while (end > 0 && c[end - 1] == ' ') end--;
++      for (int i = 0; i < end; i++) if (c[i] != 0) sb.appendCodePoint(c[i]);
++      if (end < cols || r == t.rows() - 1) sb.append('\n');
++    }
++    return sb.toString();
++  }
++}
+diff --git a/tests/TerminalFilesTest.java b/tests/TerminalFilesTest.java
+new file mode 100644
+index 0000000..92e9e24
+--- /dev/null
++++ b/tests/TerminalFilesTest.java
+@@ -0,0 +1,51 @@
++package com.reversewindows.android;
++
++/** Puerta de archivos de Terminal-X: lista, entrega una vez, nombres limpios y archivos hacia el teléfono. */
++import java.io.*;
++import java.net.*;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.*;
++import java.util.Arrays;
++public final class TerminalFilesTest {
++  static void check(boolean ok, String what){ if(!ok) throw new AssertionError(what); }
++  static byte[] get(String url, int[] code) throws IOException {
++    HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
++    code[0] = c.getResponseCode();
++    try (InputStream in = code[0] < 400 ? c.getInputStream() : c.getErrorStream()) { return in.readAllBytes(); }
++  }
++  public static void main(String[] a) throws Exception {
++    int port = a.length > 0 ? Integer.parseInt(a[0]) : 15151;
++    Path dir = Files.createTempDirectory("tx-archivos");
++    TerminalFiles f = new TerminalFiles((name, in, len) -> {
++      Path p = dir.resolve(name); Files.copy(in, p, StandardCopyOption.REPLACE_EXISTING); return p.toString(); });
++    f.start(port);
++    byte[] data = new byte[3_000_001]; new java.util.Random(7).nextBytes(data);
++    check(f.offer("Mi Proyecto (final).zip", data.length, () -> new ByteArrayInputStream(data)).equals("Mi_Proyecto__final_.zip"), "nombre limpio");
++    check(f.offer("Mi Proyecto (final).zip", 3, () -> new ByteArrayInputStream("abc".getBytes())).equals("Mi_Proyecto__final_-2.zip"), "nombre único");
++    check(TerminalFiles.cleanName("../../etc/passwd").equals("passwd") && TerminalFiles.cleanName(".bashrc").equals("bashrc")
++          && TerminalFiles.cleanName("año ñ.txt").equals("año_ñ.txt"), "rutas y puntos");
++    int[] code = new int[1];
++    String list = new String(get("http://127.0.0.1:" + port + "/lista", code), StandardCharsets.UTF_8);
++    check(code[0] == 200 && list.equals("1\tMi_Proyecto__final_.zip\t3000001\n2\tMi_Proyecto__final_-2.zip\t3\n"), "lista: " + list);
++    byte[] got = get("http://127.0.0.1:" + port + "/f/1", code);
++    check(code[0] == 200 && Arrays.equals(got, data), "contenido");
++    check(f.pending() == 1, "se entrega una vez");
++    get("http://127.0.0.1:" + port + "/f/1", code);
++    check(code[0] == 404, "segunda vez: 404");
++    if (System.getenv("SOLO_SERVIR") != null) {  // para probar recibir y al-telefono con busybox
++      f.offer("prueba.bin", data.length, () -> new ByteArrayInputStream(data));
++      Files.write(dir.resolve("..").resolve("tx-esperado.bin"), data);
++      System.out.println("SIRVIENDO " + dir); System.out.flush();
++      Thread.sleep(Long.parseLong(System.getenv("SOLO_SERVIR")));
++      return;
++    }
++    HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/bajar?n=informe%20final.md").openConnection();
++    c.setDoOutput(true); c.setRequestMethod("POST"); c.setFixedLengthStreamingMode(data.length);
++    try (OutputStream o = c.getOutputStream()) { o.write(data); }
++    String r = new String(c.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
++    check(c.getResponseCode() == 200 && r.contains("informe_final.md"), "subida: " + r);
++    check(Arrays.equals(Files.readAllBytes(dir.resolve("informe_final.md")), data), "subida completa");
++    f.stop();
++    System.out.println("TERMINAL_FILES_PASS");
 +  }
 +}
 diff --git a/tests/android_boot_session_test.cpp b/tests/android_boot_session_test.cpp

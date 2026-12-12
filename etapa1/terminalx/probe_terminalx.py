@@ -10,8 +10,16 @@ app = os.environ['APP_PACKAGE']
 def adb(*args, timeout=60):
     return subprocess.check_output(['adb', *map(str, args)], text=True, timeout=timeout).strip()
 def nodes():
-    adb('shell', 'uiautomator', 'dump', '/sdcard/probe.xml')
-    return list(ET.fromstring(adb('exec-out', 'cat', '/sdcard/probe.xml')).iter('node'))
+    # uiautomator a veces muere en el emulador lento (código 137): se reintenta, y si no
+    # hay volcado esta vuelta no cuenta (no es un fallo de la app).
+    for _ in range(3):
+        try:
+            adb('shell', 'uiautomator', 'dump', '/sdcard/probe.xml', timeout=90)
+            return list(ET.fromstring(adb('exec-out', 'cat', '/sdcard/probe.xml')).iter('node'))
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ET.ParseError) as e:
+            print('uiautomator falló:', e, flush=True)
+            time.sleep(3)
+    return []
 def texts():
     return [n.get('text', '') for n in nodes()]
 def dismiss_anr():
@@ -28,10 +36,12 @@ def dismiss_anr():
         time.sleep(2)
         adb('shell', 'am', 'start', '-n', app + '/com.reversewindows.android.TerminalActivity')
     return found
+STATUS = ('Terminal-X', 'Preparando', 'Arrancando', 'Linux listo', 'Error', 'Detenida', 'Apagada')
 def status():
+    # La barra de arriba: "Arrancando · 0:42" y debajo "2.3 M/s · 98 M pasos".
     for t in texts():
-        if t.startswith('Terminal-X'):
-            return t
+        if t.startswith(STATUS) or 'M pasos' in t:
+            return t.replace('\n', ' · ')
     return ''
 def steps(s):
     m = re.search(r'([\d,.]+) M pasos', s)
@@ -51,7 +61,7 @@ for _ in range(48):
     s = status()
     log.append(s)
     print(s, flush=True)
-    assert 'error' not in s and 'detenida' not in s, s
+    assert 'error' not in s.lower() and 'detenida' not in s.lower(), s
     n = steps(s)
     if n >= 0:
         first = n if first < 0 else first

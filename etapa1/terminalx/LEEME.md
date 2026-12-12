@@ -153,3 +153,33 @@ COM1 como terminal de Android.
     ~15,6 G de ellos en gunzip. Muestra el tiempo del invitado en cada etapa.
   - Confirmado en ARM con internet real y la CPU arreglada: instalación completa, `opencode
     --version` 3/3 y `--help` bien (antes 1/4).
+- Versión 11 (para usarla a diario):
+  - La terminal se reacomoda al cambiar de tamaño (girar, teclado, letra): las líneas que se
+    cortaron solas al llegar al borde se vuelven a unir y a cortar al ancho nuevo, en la
+    pantalla y en el historial; el cursor sigue en el mismo carácter. Antes se recortaban por
+    la derecha y el texto se perdía. Con el teclado que aparece y desaparece no se pierde
+    nada; tras un `clear` no reaparece lo viejo. Cambiar de tamaño dentro de OpenCode (pantalla
+    alterna) ya no borra la pantalla normal. TerminalEmulatorTest cubre todo eso.
+  - Pantalla (framebuffer): dos dedos amplían hasta 8x alrededor de los dedos, un dedo mueve,
+    doble toque alterna entre ver completa y el ancho del teléfono; de cerca, píxeles nítidos.
+  - App rediseñada: pestañas Terminal / Pantalla, estado con la velocidad real (M pasos/s),
+    botón OpenCode (escribe `ia`), menú ⋮ (subir archivos, pegar, copiar, letra, resolución,
+    ayuda, apagar con confirmación), teclas en 2 filas de 9 que caben sin desplazar, flechas y
+    páginas que se repiten al mantenerlas, mantener el dedo en la terminal pega o copia, y la
+    letra elegida se recuerda.
+  - `ia [carpeta]`: abre OpenCode en ~/proyectos (la primera vez lo instala).
+  - Archivos entre el teléfono y Linux: la app abre una puerta en 127.0.0.1:5151 (en Linux,
+    10.0.2.2:5151). ⋮ → Subir archivos y luego `recibir` (quedan en ~/subidos);
+    `al-telefono ARCHIVO` deja el archivo en Descargas/Terminal-X (por el nc de busybox, binario
+    tal cual: el --post-file de wget corta en el primer byte 0). TerminalFilesTest.
+  - opencode-instalar baja el paquete del registro de npm con reintentos y reanudación
+    (`curl -C -`), comprueba su sha1 y solo entonces lo instala; si algo falla lo dice y no
+    imprime "instalado". Antes, con `curl | bash`, un corte de red (curl 55) terminaba igual en
+    "OpenCode instalado". Probado: descarga cortada a 40 MB que sigue, y archivo dañado que se
+    vuelve a bajar.
+  - NAT: una conexión TCP se cierra tras 30 reintentos sin respuesta (unos 13 min) en vez de
+    10 (unos 4 min); en el teléfono el invitado puede quedarse quieto varios minutos.
+  - Llave de firma fija (firma/terminal-x.p12, cifrada con AES-256; la contraseña es el
+    secreto ALPHA_KEYSTORE_PASSWORD): cada APK se instala encima de la anterior y el disco
+    virtual (Alpine, OpenCode, tu código) se conserva. Sin ese secreto se usa una llave
+    desechable como antes.

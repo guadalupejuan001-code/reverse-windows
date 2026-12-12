@@ -1,42 +1,92 @@
 #!/bin/sh
-# Instala OpenCode con su instalador oficial, dentro de Alpine o de Ubuntu. Esta
-# CPU no tiene AVX2: el instalador elige solo la versión baseline (en Alpine,
-# baseline-musl). Necesita red. Después: opencode (o  opencode --version).
+# Instala OpenCode dentro de Alpine o de Ubuntu. Baja el binario oficial del
+# registro de npm (el mismo que usa el instalador de opencode.ai), con
+# reintentos y reanudación si la red se corta, y comprueba su huella (sha1)
+# antes de instalarlo. Esta CPU no tiene AVX2: va la versión baseline (en
+# Alpine, baseline-musl). Necesita red. Después:  ia  (o  opencode).
 set -e
 t() { echo "  [$(cut -d' ' -f1 /proc/uptime) s] $*"; }
+falla() { echo "opencode-instalar: $*" >&2; echo "No quedó instalado. Vuelve a escribir  opencode-instalar  (sigue donde se quedó)." >&2; exit 1; }
+intentar() {  # intentar N comando...: repite si falla (la red del teléfono puede cortarse)
+  n=$1; shift; i=1
+  until "$@"; do
+    [ $i -ge $n ] && return 1
+    echo "  (falló; reintento $i de $((n - 1)) en 5 s)"; i=$((i + 1)); sleep 5
+  done
+}
+
 if [ -f /etc/alpine-release ]; then
-  t "1/3 paquetes de Alpine: bash curl ca-certificates libgcc libstdc++ ripgrep git pigz"
-  apk add --no-progress bash curl ca-certificates libgcc libstdc++ ripgrep git pigz
+  musl=-musl
+  t "1/4 paquetes de Alpine: bash curl ca-certificates libgcc libstdc++ ripgrep git pigz"
+  intentar 3 apk add --no-progress bash curl ca-certificates libgcc libstdc++ ripgrep git pigz ||
+    falla "apk no pudo bajar los paquetes (¿hay internet?)"
 elif [ -f /etc/debian_version ]; then
-  t "1/3 paquetes de Ubuntu: curl ca-certificates ripgrep git pigz"
+  musl=
+  t "1/4 paquetes de Ubuntu: curl ca-certificates ripgrep git pigz"
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -q
-  apt-get install -y -q --no-install-recommends curl ca-certificates ripgrep git pigz
+  intentar 3 apt-get update -q || falla "apt-get update falló (¿hay internet?)"
+  intentar 3 apt-get install -y -q --no-install-recommends curl ca-certificates ripgrep git pigz ||
+    falla "apt-get no pudo instalar los paquetes"
 else
   echo "opencode-instalar va dentro de Alpine o de Ubuntu (escribe  alpine  o  ubuntu)"
   exit 1
 fi
-# La descarga y el desempaque van al disco, no a /tmp (que es RAM): así el
-# binario (270 MB) solo cambia de nombre al instalarse, sin copiarse otra vez.
-export TMPDIR=/root/.cache/opencode-instalar
-rm -rf "$TMPDIR" && mkdir -p "$TMPDIR/bin"
-# El instalador desempaca con  tar -xzf ARCHIVO -C DIR. pigz (zlib) descomprime
-# los 133 MB con ~3 veces menos instrucciones que el gunzip de busybox (medido:
-# 20 contra 57 por byte de salida), y en esta máquina cada instrucción cuenta.
-cat > "$TMPDIR/bin/tar" <<'X'
-#!/bin/sh
-if [ "$1" = "-xzf" ] && [ "$3" = "-C" ] && command -v pigz >/dev/null; then
-  pigz -dc "$2" | /bin/tar -xf - -C "$4"
-  exit
-fi
-exec /bin/tar "$@"
-X
-chmod 755 "$TMPDIR/bin/tar"
-t "2/3 instalador oficial (opencode.ai/v2/install): descarga unos 130 MB"
-curl -fsSL https://opencode.ai/v2/install -o "$TMPDIR/install.sh"
-PATH="$TMPDIR/bin:$PATH" bash "$TMPDIR/install.sh" --no-modify-path
-rm -rf "$TMPDIR"
+
+base=; grep -qwi avx2 /proc/cpuinfo || base=-baseline
+target=linux-x64$base$musl
+# La descarga queda en el disco (no en /tmp, que es RAM) y se reanuda si se corta.
+W=/root/.cache/opencode-instalar
+mkdir -p "$W"
+
+t "2/4 versión más nueva de @opencode/cli-$target (registro de npm)"
+meta=$(curl -fsSL --connect-timeout 20 --retry 5 --retry-delay 5 --retry-all-errors \
+  "https://registry.npmjs.org/@opencode%2fcli-$target/latest") || meta=
+version=$(echo "$meta" | grep -o '"version":"[^"]*"' | head -1 | cut -d'"' -f4)
+sha=$(echo "$meta" | grep -o '"shasum":"[0-9a-f]*"' | head -1 | cut -d'"' -f4)
+url=$(echo "$meta" | grep -o '"tarball":"[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$version" ] && [ -n "$sha" ] && [ -n "$url" ] || falla "no se pudo leer la versión de OpenCode en registry.npmjs.org"
+f="$W/cli-$target-$version.tgz"
+
+t "3/4 descarga de OpenCode $version (unos 130 MB; si se corta, sigue)"
+bien() { [ -s "$f" ] && [ "$(sha1sum "$f" | cut -d' ' -f1)" = "$sha" ]; }
+tam() { if [ -f "$f" ]; then wc -c < "$f"; else echo 0; fi; }
+# Tamaño total: el servidor lo dice al pedir solo el primer byte (content-range: bytes 0-0/TOTAL).
+total=$(curl -fsL -r 0-0 -D - -o /dev/null --connect-timeout 20 "$url" 2>/dev/null | tr -d '\r' |
+  grep -i '^content-range:' | tail -1 | sed 's#.*/##' | tr -dc 0-9)
+# En el teléfono el servidor a veces corta a la mitad (curl 55): se sigue desde el byte
+# donde quedó mientras cada intento avance; se rinde tras 5 intentos seguidos sin avanzar.
+i=0; quieto=0
+until bien; do
+  i=$((i + 1))
+  [ $quieto -ge 5 ] && falla "la descarga dejó de avanzar ($(($(tam) / 1048576)) MB de $((${total:-0} / 1048576)))"
+  [ $i -gt 1 ] && echo "  (sigue: intento $i, lleva $(($(tam) / 1048576)) de $((${total:-0} / 1048576)) MB)"
+  # Completo (o de más) pero con otra huella: está dañado y se baja otra vez desde cero.
+  if [ -n "$total" ] && [ "$(tam)" -ge "$total" ]; then
+    echo "  (llegó dañado; se baja de nuevo)"; rm -f "$f"
+  fi
+  antes=$(tam)
+  # Sin --retry de curl: al reintentar volvería a bajar desde el byte del principio de
+  # esta llamada; este ciclo, en cambio, sigue siempre desde lo que ya está en el disco.
+  curl -fL --connect-timeout 20 --speed-limit 1024 --speed-time 120 -C - -o "$f" "$url" || true
+  if [ "$(tam)" -gt "$antes" ]; then quieto=0; else quieto=$((quieto + 1)); sleep $((quieto * 10)); fi
+done
+echo "  huella sha1 correcta: $sha"
+
+t "4/4 desempaque e instalación en /root/.opencode/bin"
+# pigz (zlib) descomprime con ~3 veces menos instrucciones que el gunzip de
+# busybox (medido: 20 contra 57 por byte de salida); aquí cada instrucción cuenta.
+rm -rf "$W/x" && mkdir -p "$W/x"
+if command -v pigz >/dev/null; then pigz -dc "$f" | tar -xf - -C "$W/x"; else tar -xzf "$f" -C "$W/x"; fi
+b="$W/x/package/bin/opencode"
+[ -s "$b" ] || falla "el paquete no trae package/bin/opencode"
+[ "$(head -c 4 "$b" | od -An -c | tr -d ' ')" = '177ELF' ] || falla "el binario bajado no es un programa de Linux"
+mkdir -p /root/.opencode/bin
+mv -f "$b" /root/.opencode/bin/opencode
+chmod 755 /root/.opencode/bin/opencode
+printf '#!/bin/sh\nexec "$(dirname "$0")/opencode" "$@"\n' > /root/.opencode/bin/opencode2
+chmod 755 /root/.opencode/bin/opencode2
+rm -rf "$W"
 sync
-t "3/3 listo"
-echo "OpenCode instalado en /root/.opencode/bin (ya está en el PATH): escribe  opencode"
-echo "La primera vez que lo abras tarda unos minutos en preparar su base de datos."
+t "listo"
+echo "OpenCode $version instalado en /root/.opencode/bin. Ábrelo con:  ia  (o  opencode)"
+echo "La primera vez tarda unos minutos en preparar su base de datos."
