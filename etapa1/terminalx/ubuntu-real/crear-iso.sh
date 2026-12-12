@@ -30,9 +30,15 @@ mkdir -p "$R/tmp/kernel"
 chroot "$R" chown _apt /tmp/kernel
 chroot "$R" sh -ec 'cd /tmp/kernel && apt-get -o Acquire::Retries=4 download "linux-image-$1" "linux-modules-$1" "linux-modules-extra-$1"' sh "$k"
 for pkg in "$R"/tmp/kernel/*.deb; do
-    dpkg-deb -x "$pkg" "$R"
+    dpkg-deb -x "$pkg" "$tmp/packages"
     sha256sum "$pkg" | sed 's|  .*/|  |' >> "$out/kernel.sha256"
 done
+# Los .deb del kernel usan lib/ o usr/lib/. Extraerlos directamente sobre
+# un sistema usrmerge puede sustituir el enlace /lib y romper el cargador.
+for m in "$tmp"/packages/{lib,usr/lib}/modules/"$k"; do
+    if [[ -d "$m" ]]; then mkdir -p "$R/lib/modules/$k"; cp -a "$m/." "$R/lib/modules/$k/"; fi
+done
+cp "$tmp/packages/boot/vmlinuz-$k" "$R/boot/"
 depmod -b "$R" "$k"
 mkdir -p "$T"/{EFI/BOOT,ubuntu,boot} "$B"/{bin,sbin,dev,sys,proc,run,rw,iso,lower,root,etc,ko}
 cp "$R/boot/vmlinuz-$k" "$T/EFI/BOOT/BOOTX64.EFI"
@@ -45,8 +51,9 @@ done
 cp -L "$R"/sbin/{mke2fs,blkid,switch_root} "$B/sbin/"
 cp "$R/etc/mke2fs.conf" "$B/etc/"
 while read -r f; do
-    install -D -m755 "$R$f" "$B$f"
-done < <(for tool in "$B"/sbin/*; do ldd "$tool"; done | awk '{for (i=1;i<=NF;i++) if ($i ~ /^\//) print $i}')
+    src=$(chroot "$R" readlink -f "$f")
+    install -D -m755 "$R$src" "$B$f"
+done < <(for tool in mke2fs blkid switch_root; do chroot "$R" /lib64/ld-linux-x86-64.so.2 --list /sbin/"$tool"; done | awk '{for (i=1;i<=NF;i++) if ($i ~ /^\//) print $i}')
 chroot "$B" /sbin/mke2fs -V
 chroot "$B" /sbin/blkid -V
 chroot "$B" /sbin/switch_root --version
