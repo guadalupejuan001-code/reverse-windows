@@ -1,0 +1,88 @@
+#!/bin/sh
+# Ubuntu (glibc y apt) sobre el núcleo de Terminal-X, en el disco que se conserva
+# (/mnt/disco/ubuntu). No viene en la ISO: se descarga la primera vez (unos 30 MB).
+#   ubuntu                  entra en Ubuntu (la primera vez lo instala)
+#   ubuntu instalar [URL]   lo descarga e instala; URL: carpeta con SHA256SUMS y el
+#                           .tar.gz (por omisión Ubuntu 24.04 base de cdimage.ubuntu.com)
+#   ubuntu preparar         monta lo que necesita (init lo llama si está instalado)
+#   ubuntu predeterminado si|no   que las terminales abran Ubuntu (si) o Alpine (no)
+D=/mnt/disco/ubuntu
+BASE=https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release
+A=/mnt/disco/alpine
+
+montar() {  # $1 tipo u "bind", $2 origen, $3 destino
+  mkdir -p "$3"
+  mountpoint -q "$3" && return 0
+  if [ "$1" = bind ]; then mount -o bind "$2" "$3"; else mount -t "$1" "$2" "$3"; fi
+}
+
+instalado() { [ -x "$D/bin/bash" ] && [ -f "$D/etc/os-release" ]; }
+
+# Las descargas van por el wget de Alpine (verifica los certificados HTTPS) y
+# quedan en su /tmp, que es RAM.
+bajar() {  # $1 URL, $2 archivo bajo /tmp/ubuntu de Alpine
+  chroot "$A" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin wget -q -T 30 -O "/tmp/ubuntu/$2" "$1"
+}
+
+instalar() {
+  if ! mountpoint -q /mnt/disco; then
+    echo "ubuntu: necesita el disco que se conserva (/mnt/disco); escribe  disco"; return 1
+  fi
+  [ -f "$A/etc/alpine-release" ] || alpine preparar >/dev/null || return 1
+  url=${1:-$BASE}
+  mkdir -p "$A/tmp/ubuntu"
+  echo "ubuntu: buscando la versión en $url"
+  bajar "$url/SHA256SUMS" SHA256SUMS || { echo "ubuntu: sin red o sin SHA256SUMS en $url"; return 1; }
+  linea=$(grep -E 'amd64(-root)?\.tar\.gz$' "$A/tmp/ubuntu/SHA256SUMS" | head -1)
+  archivo=$(echo "$linea" | awk '{print $2}' | tr -d '*')
+  suma=$(echo "$linea" | awk '{print $1}')
+  [ -n "$archivo" ] || { echo "ubuntu: SHA256SUMS no nombra un .tar.gz amd64"; return 1; }
+  echo "ubuntu: descargando $archivo"
+  bajar "$url/$archivo" base.tar.gz || { echo "ubuntu: la descarga falló"; return 1; }
+  echo "$suma  $A/tmp/ubuntu/base.tar.gz" | sha256sum -c -s || { echo "ubuntu: la suma SHA-256 no coincide"; return 1; }
+  echo "ubuntu: suma SHA-256 correcta; instalando en $D"
+  rm -rf "$D.nuevo" && mkdir -p "$D.nuevo"
+  tar -xzf "$A/tmp/ubuntu/base.tar.gz" -C "$D.nuevo" || { echo "ubuntu: no se pudo desempacar"; return 1; }
+  rm -rf "$A/tmp/ubuntu"
+  rm -rf "$D" && mv "$D.nuevo" "$D"
+  echo mundo-x > "$D/etc/hostname"
+  cp /etc/hosts "$D/etc/hosts"
+  echo ubuntu > "$D/etc/debian_chroot"
+  # apt baja con su usuario _apt; en este chroot basta root.
+  echo 'APT::Sandbox::User "root";' > "$D/etc/apt/apt.conf.d/99terminal-x"
+  touch "$D/.predeterminado"
+  sync
+  echo "ubuntu: listo ($(. "$D/etc/os-release"; echo "$PRETTY_NAME")); las terminales abren Ubuntu"
+}
+
+preparar() {
+  instalado || return 1
+  [ -f /etc/resolv.conf ] && cp /etc/resolv.conf "$D/etc/resolv.conf"
+  montar proc proc "$D/proc" &&
+  montar sysfs sys "$D/sys" &&
+  montar bind /dev "$D/dev" &&
+  montar bind /dev/pts "$D/dev/pts" &&
+  montar tmpfs shm "$D/dev/shm" &&
+  montar tmpfs tmp "$D/tmp" &&
+  montar tmpfs run "$D/run" &&
+  montar bind /lib/modules "$D/lib/modules" || { echo "ubuntu: no se pudo montar"; return 1; }
+  chmod 1777 "$D/tmp"
+  alpine herramientas "$D"
+}
+
+entrar() {
+  if ! instalado; then instalar || return 1; fi
+  mountpoint -q "$D/proc" || preparar || return 1
+  echo "$(. "$D/etc/os-release"; echo "$PRETTY_NAME") · instala programas:  apt update  y  apt install <nombre>  ·  OpenCode:  opencode-instalar  ·  Alpine:  exit  y luego  alpine"
+  exec chroot "$D" /usr/bin/env -i HOME=/root TERM="${TERM:-xterm-256color}" LANG=C.UTF-8 SHELL=/bin/bash \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -l
+}
+
+case "$1" in
+  instalar) shift; instalar "$@" ;;
+  preparar) instalado && preparar ;;
+  predeterminado)
+    instalado || { echo "ubuntu: no está instalado"; exit 1; }
+    if [ "$2" = no ]; then rm -f "$D/.predeterminado"; else touch "$D/.predeterminado"; fi ;;
+  *) entrar ;;
+esac

@@ -3439,7 +3439,7 @@ index 0000000..6d00ec3
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index b080b5e..8bcb743 100644
+index b080b5e..428410b 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -3447,7 +3447,7 @@ index b080b5e..8bcb743 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "4c993f90ec77b4443d66f6d26a287e78e9224024",
-+      "commit": "5758d5dea48a0885e9b9982fd82638bb401839ce",
++      "commit": "867d2fb08e4edced9aff529140cfbe12bb4ae23a",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-alpha-v1-laplace12-binary-scaling",
@@ -3474,7 +3474,7 @@ index ce2ecb8..49e6e17 100755
      mkdir -p "$package/jni-headers"
      "$jdk/bin/javac" --release 17 -encoding UTF-8 -cp "$android_jar" -d "$package/classes" \
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index 34c3eeb..98b4a03 100644
+index 34c3eeb..1bae1ca 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
 @@ -43,6 +43,7 @@
@@ -3587,7 +3587,7 @@ index 34c3eeb..98b4a03 100644
      write_windows_boot(out,detailed);
      write_pci_config_evidence(out);
      const auto branch_evidence = board_->ether_branch_evidence();
-@@ -1530,6 +1583,46 @@ class AndroidBootSession final {
+@@ -1530,6 +1583,48 @@ class AndroidBootSession final {
      if(installer_media_) installer_media_->enable_kd_bcd();
      board_->enable_kd_serial();
    }
@@ -3611,6 +3611,8 @@ index 34c3eeb..98b4a03 100644
 +  }
 +  // Command line for the image the firmware starts (UEFI LoadOptions); a
 +  // Linux EFI stub appends it to its built-in one, e.g. video=efifb:1280x720.
++  // Diagnosis only (PROBE_ORACLE): the boot processor itself.
++  cosmic_pc::Cpu& diagnostic_boot_cpu() noexcept { return pc_.cpu; }
 +  void set_boot_options(const std::string& options){
 +    if(guest_step_started_)throw std::invalid_argument("Las opciones de arranque van antes del primer turno.");
 +    if(!uefi_firmware_)throw std::invalid_argument("Esta sesión no arranca por UEFI.");
@@ -3634,7 +3636,7 @@ index 34c3eeb..98b4a03 100644
    KdSerial& kd_serial(){
      auto* serial=board_->kd_serial();
      if(!serial)throw std::invalid_argument("COM1 KD no está activo.");
-@@ -2341,6 +2434,8 @@ class AndroidBootSession final {
+@@ -2341,6 +2436,8 @@ class AndroidBootSession final {
        gpu->write_json(out);
      }
      if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
@@ -6985,10 +6987,10 @@ index 0000000..9911def
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
 new file mode 100644
-index 0000000..1ee1a73
+index 0000000..12af44c
 --- /dev/null
 +++ b/tests/linux_boot_probe.cpp
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,322 @@
 +// Arranca una ISO de Linux en la placa completa de Prime (UEFI, APIC, HPET,
 +// PCI), con COM1 encendido sin tocar el medio, y vuelca todo lo que el
 +// invitado escribe por el puerto serie. Uso:
@@ -6997,6 +6999,7 @@ index 0000000..1ee1a73
 +// es Enter), la escribe en COM1 cuando ESPERADO aparece; con RESPUESTA, sale
 +// con 0 cuando esa cadena aparece después, y sin ella sigue hasta el tiempo.
 +#include "../src/android_boot_session.hpp"
++#include "native_oracle.hpp"
 +
 +#include <fcntl.h>
 +#include <sys/stat.h>
@@ -7176,6 +7179,20 @@ index 0000000..1ee1a73
 +    unsigned columns = 0, rows = 0;
 +    if (std::sscanf(size, "%u %u", &columns, &rows) == 2) session.set_terminal_size(columns, rows);
 +  }
++#if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
++  // PROBE_ORACLE=oracle_child: ring-3 instructions also run on this processor (native_oracle.hpp).
++  std::unique_ptr<probe_oracle::Checker> oracle;
++  if (const char* child = std::getenv("PROBE_ORACLE")) {
++    const auto per_rip = unsigned(std::stoul(env("PROBE_ORACLE_PER_RIP", "3")));
++    auto& cpu = session.diagnostic_boot_cpu();
++    oracle = std::make_unique<probe_oracle::Checker>(cpu, child, (folder / "oracle.txt").string(), per_rip);
++    if (oracle->ok()) {
++      cpu.oracle_before_step = [o = oracle.get()](cosmic_pc::Cpu& c) { o->before(c); };
++      cpu.oracle_after_step = [o = oracle.get()](cosmic_pc::Cpu& c) { o->after(c); };
++      std::cerr << "[probe] oraculo nativo activo (" << per_rip << " por direccion)\n";
++    }
++  }
++#endif
 +  // virtio-snd: whatever the guest plays lands in sonido.raw (no pacing here).
 +  auto audio = std::make_shared<reverse_windows::AudioRing>();
 +  if (env("PROBE_SOUND", "on") != "off") session.enable_sound(audio);
@@ -7254,6 +7271,9 @@ index 0000000..1ee1a73
 +      break;
 +    }
 +  }
++#if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
++  if (oracle) oracle->summary(std::cerr);
++#endif
 +  std::ofstream(folder / "diagnostic.json") << session.diagnostic(false, true) << '\n';
 +  // The guest screen (UEFI GOP framebuffer, efifb and fbcon under Linux): the
 +  // video path Windows uses too. Rectangles are composed into one PPM image.
@@ -7293,6 +7313,479 @@ index 0000000..1ee1a73
 +  std::cerr << "error: " << error.what() << "\n";
 +  return 2;
 +}
+diff --git a/tests/native_oracle.hpp b/tests/native_oracle.hpp
+new file mode 100644
+index 0000000..b0acc90
+--- /dev/null
++++ b/tests/native_oracle.hpp
+@@ -0,0 +1,274 @@
++// PROBE_ORACLE=path/to/oracle_child: every guest instruction that starts in
++// 64-bit ring 3 (the first PROBE_ORACLE_PER_RIP times at each address) also
++// runs on this host's processor, at the guest's own addresses and from the
++// same registers and memory, single-stepped in a child process. Any other
++// result is written to oracle.txt in the probe folder. Diagnosis only: the
++// host must be x86-64 Linux; the guest runs about a thousand times slower.
++#pragma once
++#if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
++#include "oracle_shared.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <memory>
++#include <cstring>
++#include <fstream>
++#include <iomanip>
++#include <sstream>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include <fcntl.h>
++#include <signal.h>
++#include <sys/mman.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++namespace probe_oracle {
++
++class Native {
++ public:
++  oracle_shared* sh = nullptr;
++  bool start(const std::string& child) {
++    const int memfd = memfd_create("oracle", 0);
++    if (memfd < 0 || ftruncate(memfd, sizeof(oracle_shared)) != 0) return false;
++    void* p = mmap(nullptr, sizeof(oracle_shared), PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
++    if (p == MAP_FAILED) return false;
++    sh = static_cast<oracle_shared*>(p);
++    int to_child[2], from_child[2];
++    if (pipe(to_child) || pipe(from_child)) return false;
++    pid_ = fork();
++    if (pid_ == 0) {
++      // Through fresh high descriptors first: the three may already sit on 3-5.
++      const int shm = fcntl(memfd, F_DUPFD, 900), rq = fcntl(to_child[0], F_DUPFD, 900),
++                rs = fcntl(from_child[1], F_DUPFD, 900);
++      dup2(shm, ORACLE_SHM_FD); dup2(rq, ORACLE_REQ_FD); dup2(rs, ORACLE_RESP_FD);
++      for (int fd = 6; fd < 1024; ++fd) close(fd);
++      char* argv[] = {const_cast<char*>(child.c_str()), nullptr};
++      char* envp[] = {nullptr};
++      execve(child.c_str(), argv, envp);
++      _exit(127);
++    }
++    close(memfd); close(to_child[0]); close(from_child[1]);
++    req_ = to_child[1]; resp_ = from_child[0];
++    char b;
++    if (read(resp_, &b, 1) != 1 || sh->kind != ORACLE_READY) return false;
++    return true;
++  }
++  bool call() {
++    char b = 1;
++    if (write(req_, &b, 1) != 1) return false;
++    return read(resp_, &b, 1) == 1;
++  }
++ private:
++  pid_t pid_ = -1;
++  int req_ = -1, resp_ = -1;
++};
++
++class Checker {
++ public:
++  Checker(cosmic_pc::Cpu& cpu, const std::string& child, const std::string& log, unsigned per_rip)
++      : cpu_(cpu), per_rip_(per_rip), log_(log) {
++    ok_ = native_.start(child);
++    log_ << "oracle " << (ok_ ? "ready" : "failed to start") << " per_rip=" << per_rip << std::endl;
++  }
++  bool ok() const { return ok_; }
++  void before(cosmic_pc::Cpu& cpu) {
++    pending_ = false;
++    if (!ok_ || reported_ >= 60) return;
++    const auto rip = cpu.eip;
++    auto& count = seen_[rip];
++    if (count >= per_rip_) return;
++    ++count;
++    std::uint8_t code[16]{};
++    if (!read_linear(rip, code, 16) && !read_linear(rip, code, 4096 - unsigned(rip & 0xfff))) { ++skipped_; return; }
++    if (!eligible(code)) { ++excluded_; return; }
++    auto* sh = native_.sh;
++    for (unsigned i = 0; i < 16; ++i) sh->gpr[i] = cpu.regs[i];
++    sh->rip = rip; sh->rflags = cpu.eflags; sh->fs_base = cpu.fs_base; sh->gs_base = cpu.gs_base;
++    fx_image(cpu, sh->fx);
++    pages_.clear();
++    add_page(rip & ~0xfffULL);
++    if ((rip & 0xfff) > 4096 - 16) add_page((rip & ~0xfffULL) + 4096);
++    for (unsigned round = 0; round < ORACLE_MAX_PAGES; ++round) {
++      if (!send()) { ++skipped_; return; }
++      if (sh->kind == ORACLE_NEED_PAGE) {
++        const auto page = sh->fault_addr & ~0xfffULL;
++        if (std::find(pages_.begin(), pages_.end(), page) != pages_.end() || !add_page(page)) {
++          ++guest_absent_; return;  // the guest has no page there: the emulator must fault
++        }
++        continue;
++      }
++      if (sh->kind == ORACLE_CONFLICT) { ++conflicts_; return; }
++      native_fault_ = sh->kind == ORACLE_SIGNAL;
++      pending_ = true;
++      std::memcpy(code_, code, 16);
++      rip_ = rip;
++      for (unsigned i = 0; i < 16; ++i) in_gpr_[i] = cpu.regs[i];
++      in_flags_ = cpu.eflags;
++      return;
++    }
++    ++skipped_;
++  }
++  void after(cosmic_pc::Cpu& cpu) {
++    if (!pending_) return;
++    pending_ = false;
++    cpu.materialize_ether_flags();
++    auto* sh = native_.sh;
++    const bool emulator_left_user = !cpu.is_long_mode() || cpu.segments[cosmic_pc::Cpu::CS] != user_cs_(cpu) ||
++                                    cpu.eip >= 0x800000000000ULL;
++    if (native_fault_ || emulator_left_user) {
++      if (native_fault_ && emulator_left_user) { ++both_faulted_; return; }
++      if (emulator_left_user) { ++emulator_exception_; return; }  // demand paging, COW: not comparable
++      report("native signal " + std::to_string(sh->signo) + " code " + std::to_string(sh->sicode) +
++             " trap " + std::to_string(sh->trapno) + " but the emulator retired the instruction");
++      return;
++    }
++    ++checked_;
++    std::ostringstream d;
++    d << std::hex;
++    if (cpu.eip != sh->out_rip) d << " rip emu=" << cpu.eip << " cpu=" << sh->out_rip;
++    static const char* names[16]{"rax","rcx","rdx","rbx","rsp","rbp","rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15"};
++    for (unsigned i = 0; i < 16; ++i)
++      if (cpu.regs[i] != sh->out_gpr[i])
++        d << ' ' << names[i] << " emu=" << cpu.regs[i] << " cpu=" << sh->out_gpr[i] << " (in=" << in_gpr_[i] << ')';
++    for (unsigned i = 0; i < 16; ++i)
++      if (std::memcmp(cpu.xmm[i].data(), sh->out_fx + 160 + 16 * i, 16) != 0) {
++        d << " xmm" << std::dec << i << std::hex << " emu=" << hex(cpu.xmm[i].data(), 16) << " cpu=" << hex(sh->out_fx + 160 + 16 * i, 16);
++      }
++    std::uint32_t native_mxcsr; std::memcpy(&native_mxcsr, sh->out_fx + 24, 4);
++    if (cpu.mxcsr != native_mxcsr) d << " mxcsr emu=" << cpu.mxcsr << " cpu=" << native_mxcsr;
++    for (std::size_t i = 0; i < pages_.size(); ++i) {
++      std::uint8_t now[4096];
++      if (!read_linear(pages_[i], now, 4096)) continue;
++      for (unsigned b = 0; b < 4096; ++b)
++        if (now[b] != sh->page_out[i][b]) {
++          d << " mem@" << pages_[i] + b << " emu=" << hex(now + b, std::min(16U, 4096 - b))
++            << " cpu=" << hex(sh->page_out[i] + b, std::min(16U, 4096 - b));
++          break;
++        }
++    }
++    const auto mask = 0xcd5ULL;
++    const bool flags_differ = (cpu.eflags & mask) != (sh->out_rflags & mask);
++    if (d.str().empty()) {
++      if (flags_differ) {
++        ++flags_only_;
++        if (flags_reported_++ < 30) {
++          std::ostringstream f;
++          f << std::hex << " flags emu=" << (cpu.eflags & mask) << " cpu=" << (sh->out_rflags & mask) << " (in=" << (in_flags_ & mask) << ')';
++          log_ << "FLAGS rip=" << std::hex << rip_ << " [" << hex(code_, 15) << "]" << f.str() << std::endl;
++        }
++      }
++      return;
++    }
++    if (flags_differ) d << " flags emu=" << (cpu.eflags & mask) << " cpu=" << (sh->out_rflags & mask);
++    report(d.str());
++  }
++  void summary(std::ostream& out) const {
++    out << "[oracle] checked " << checked_ << ", mismatches " << reported_ << ", flags only " << flags_only_
++        << ", excluded " << excluded_ << ", conflicts " << conflicts_ << ", guest pages absent " << guest_absent_
++        << ", emulator exceptions " << emulator_exception_ << ", both faulted " << both_faulted_
++        << ", skipped " << skipped_ << ", addresses " << seen_.size() << "\n";
++  }
++ private:
++  static std::uint16_t user_cs_(const cosmic_pc::Cpu&) { return 0x33; }
++  static std::string hex(const std::uint8_t* p, unsigned n) {
++    std::ostringstream o; o << std::hex << std::setfill('0');
++    for (unsigned i = 0; i < n; ++i) o << std::setw(2) << unsigned(p[i]);
++    return o.str();
++  }
++  void report(const std::string& what) {
++    ++reported_;
++    log_ << "MISMATCH rip=" << std::hex << rip_ << " [" << hex(code_, 15) << "]" << what << std::dec << std::endl;
++  }
++  bool read_linear(std::uint64_t linear, std::uint8_t* out, unsigned bytes) {
++    if (!bytes || bytes > 4096 - (linear & 0xfff)) return false;
++    const auto physical = cpu_.firmware_ram_page(linear, bytes, false);
++    if (!physical) return false;
++    cpu_.memory.read_block(*physical, out, bytes);
++    return true;
++  }
++  bool add_page(std::uint64_t page) {
++    if (pages_.size() >= ORACLE_MAX_PAGES) return false;
++    auto* sh = native_.sh;
++    if (!read_linear(page, sh->page_in[pages_.size()], 4096)) return false;
++    pages_.push_back(page);
++    return true;
++  }
++  bool send() {
++    auto* sh = native_.sh;
++    sh->npages = unsigned(pages_.size());
++    for (std::size_t i = 0; i < pages_.size(); ++i) sh->page_addr[i] = pages_[i];
++    return native_.call();
++  }
++  static void fx_image(const cosmic_pc::Cpu& cpu, std::uint8_t* fx) {
++    std::memset(fx, 0, 512);
++    std::memcpy(fx + 0, &cpu.fpu_control, 2);
++    std::memcpy(fx + 2, &cpu.fpu_status, 2);
++    std::uint8_t abridged = 0;
++    for (unsigned i = 0; i < 8; ++i) if (((cpu.fpu_tags >> (2 * i)) & 3U) != 3U) abridged |= std::uint8_t(1U << i);
++    fx[4] = abridged;
++    std::memcpy(fx + 24, &cpu.mxcsr, 4);
++    const std::uint32_t mask = 0xffff; std::memcpy(fx + 28, &mask, 4);
++    const unsigned top = (cpu.fpu_status >> 11) & 7U;
++    for (unsigned i = 0; i < 8; ++i) std::memcpy(fx + 32 + 16 * i, cpu.x87[(top + i) & 7U].data(), 10);
++    for (unsigned i = 0; i < 16; ++i) std::memcpy(fx + 160 + 16 * i, cpu.xmm[i].data(), 16);
++  }
++  // Instructions whose result is this host's own (CPUID, time, randomness),
++  // that leave ring 3, change TF or segments, or repeat (string ops).
++  static bool eligible(const std::uint8_t* c) {
++    unsigned i = 0;
++    bool rep = false;
++    for (; i < 14; ++i) {
++      const auto b = c[i];
++      if (b == 0xf2 || b == 0xf3) { rep = true; continue; }
++      if (b == 0x66 || b == 0x67 || b == 0xf0 || b == 0x2e || b == 0x36 || b == 0x3e || b == 0x26 ||
++          b == 0x64 || b == 0x65 || (b >= 0x40 && b <= 0x4f)) continue;
++      break;
++    }
++    const auto op = c[i];
++    if (op == 0x0f) {
++      const auto b2 = c[i + 1];
++      switch (b2) {
++        case 0x00: case 0x01: case 0x05: case 0x07: case 0x0b: case 0x34: case 0x35: case 0x31: case 0x33:
++        case 0xa0: case 0xa1: case 0xa2: case 0xa8: case 0xa9: case 0x30: case 0x32: case 0x06: case 0x08:
++        case 0x09: case 0x20: case 0x21: case 0x22: case 0x23:
++          return false;
++        case 0xae: {
++          const auto m = c[i + 2]; const unsigned reg = (m >> 3) & 7;
++          if ((m >> 6) == 3) return reg >= 5 && !rep;   // fences; F3 forms are RD/WRFSBASE
++          return reg == 2 || reg == 3 || reg == 7;      // LDMXCSR, STMXCSR, CLFLUSH
++        }
++        case 0xc7: return ((c[i + 2] >> 6) != 3);       // CMPXCHG8B/16B; not RDRAND/RDSEED
++        default: return true;
++      }
++    }
++    switch (op) {
++      case 0xcc: case 0xcd: case 0xce: case 0xcf: case 0xf1: case 0xf4: case 0x9c: case 0x9d:
++      case 0x8c: case 0x8e: case 0xfa: case 0xfb: case 0x62: case 0xe4: case 0xe5: case 0xe6: case 0xe7:
++      case 0xec: case 0xed: case 0xee: case 0xef: case 0x6c: case 0x6d: case 0x6e: case 0x6f:
++      case 0x06: case 0x07: case 0x0e: case 0x16: case 0x17: case 0x1e: case 0x1f: case 0x27: case 0x2f:
++      case 0x37: case 0x3f: case 0x60: case 0x61: case 0x9a: case 0xc8: case 0xd4: case 0xd5: case 0xd6:
++      case 0xea:
++        return false;
++      case 0xa4: case 0xa5: case 0xa6: case 0xa7: case 0xaa: case 0xab: case 0xac: case 0xad: case 0xae: case 0xaf:
++        return !rep;
++      default: return true;
++    }
++  }
++  cosmic_pc::Cpu& cpu_;
++  Native native_;
++  bool ok_ = false, pending_ = false, native_fault_ = false;
++  unsigned per_rip_;
++  std::ofstream log_;
++  std::unordered_map<std::uint64_t, unsigned> seen_;
++  std::vector<std::uint64_t> pages_;
++  std::uint8_t code_[16]{};
++  std::uint64_t rip_ = 0, in_gpr_[16]{}, in_flags_ = 0;
++  std::uint64_t checked_ = 0, reported_ = 0, flags_only_ = 0, flags_reported_ = 0, excluded_ = 0, conflicts_ = 0;
++  std::uint64_t guest_absent_ = 0, emulator_exception_ = 0, both_faulted_ = 0, skipped_ = 0;
++};
++
++}  // namespace probe_oracle
++#endif
+diff --git a/tests/oracle_child.c b/tests/oracle_child.c
+new file mode 100644
+index 0000000..236914b
+--- /dev/null
++++ b/tests/oracle_child.c
+@@ -0,0 +1,146 @@
++// Native oracle: runs one x86-64 user instruction at the guest's own addresses
++// on this host's processor, single-stepped (TF), and reports the state after.
++// No libc: nothing of its own may sit where guest pages go. Linked at
++// 0x6fff00000000; every other mapping (stack, vdso) is removed at start.
++#define _GNU_SOURCE
++#include <stddef.h>
++#include <stdint.h>
++#include <signal.h>
++#include <ucontext.h>
++#include <asm/prctl.h>
++#include <sys/syscall.h>
++#include <sys/mman.h>
++#include "oracle_shared.h"
++
++static long sys(long n, long a, long b, long c, long d, long e, long f) {
++  long r;
++  register long r10 __asm__("r10") = d;
++  register long r8 __asm__("r8") = e;
++  register long r9 __asm__("r9") = f;
++  __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
++                   : "rcx", "r11", "memory");
++  return r;
++}
++static void copy(void* d, const void* s, unsigned long n) {
++  unsigned char* dd = d; const unsigned char* ss = s;
++  while (n--) *dd++ = *ss++;
++}
++
++static struct oracle_shared* sh;
++static uint64_t mapped[ORACLE_MAX_PAGES];
++static unsigned nmapped;
++static int running;
++static unsigned char altstack[65536] __attribute__((aligned(16)));
++
++// Kernel sigaction for rt_sigaction (no libc).
++struct ksigaction { void (*handler)(int, siginfo_t*, void*); unsigned long flags; void (*restorer)(void); uint64_t mask; };
++extern void oracle_restorer(void);
++__asm__(".text\n.globl oracle_restorer\noracle_restorer:\n mov $15, %eax\n syscall\n");
++
++static void unmap_all(void) {
++  for (unsigned i = 0; i < nmapped; ++i) sys(SYS_munmap, (long)mapped[i], 4096, 0, 0, 0, 0);
++  nmapped = 0;
++}
++
++static void wait_request(void) {
++  char b;
++  for (;;) {
++    const long r = sys(SYS_read, ORACLE_REQ_FD, (long)&b, 1, 0, 0, 0);
++    if (r == 1) return;
++    if (r != -4) sys(SYS_exit_group, 0, 0, 0, 0, 0, 0);  // the probe is gone (EOF or error, not EINTR)
++  }
++}
++static void answer(void) {
++  char b = 1;
++  sys(SYS_write, ORACLE_RESP_FD, (long)&b, 1, 0, 0, 0);
++}
++
++static const int order[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
++                              REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
++
++static void handler(int sig, siginfo_t* info, void* raw) {
++  ucontext_t* uc = raw;
++  greg_t* gr = uc->uc_mcontext.gregs;
++  unsigned char* fp = (unsigned char*)uc->uc_mcontext.fpregs;
++  if (running) {
++    running = 0;
++    sh->signo = sig; sh->sicode = info->si_code; sh->fault_addr = (uint64_t)info->si_addr;
++    sh->trapno = (uint64_t)gr[REG_TRAPNO]; sh->err = (uint64_t)gr[REG_ERR];
++    for (int i = 0; i < 16; ++i) sh->out_gpr[i] = (uint64_t)gr[order[i]];
++    sh->out_rip = (uint64_t)gr[REG_RIP];
++    sh->out_rflags = (uint64_t)gr[REG_EFL];
++    copy(sh->out_fx, fp, 512);
++    if (sig == SIGTRAP && info->si_code == TRAP_TRACE) sh->kind = ORACLE_DONE;
++    else if (sig == SIGSEGV && info->si_code == SEGV_MAPERR) sh->kind = ORACLE_NEED_PAGE;
++    else sh->kind = ORACLE_SIGNAL;
++    for (unsigned i = 0; i < nmapped; ++i) copy(sh->page_out[i], (void*)mapped[i], 4096);
++    answer();
++  }
++  for (;;) {
++    wait_request();
++    unmap_all();
++    int ok = 1;
++    for (unsigned i = 0; i < sh->npages && i < ORACLE_MAX_PAGES; ++i) {
++      long r = sys(SYS_mmap, (long)sh->page_addr[i], 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
++                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++      if (r != (long)sh->page_addr[i]) {
++        if (r > 0 && r != (long)sh->page_addr[i]) sys(SYS_munmap, r, 4096, 0, 0, 0, 0);
++        ok = 0; break;
++      }
++      mapped[nmapped++] = sh->page_addr[i];
++      copy((void*)sh->page_addr[i], sh->page_in[i], 4096);
++    }
++    if (!ok) { unmap_all(); sh->kind = ORACLE_CONFLICT; answer(); continue; }
++    sys(SYS_arch_prctl, ARCH_SET_FS, (long)sh->fs_base, 0, 0, 0, 0);
++    sys(SYS_arch_prctl, ARCH_SET_GS, (long)sh->gs_base, 0, 0, 0, 0);
++    for (int i = 0; i < 16; ++i) gr[order[i]] = (greg_t)sh->gpr[i];
++    gr[REG_RIP] = (greg_t)sh->rip;
++    gr[REG_EFL] = (greg_t)((sh->rflags & 0xcd5ULL) | 0x202ULL | 0x100ULL);  // arithmetic, DF; IF; TF
++    copy(fp, sh->fx, 512);
++    // XSAVE frame: the header's XSTATE_BV must name x87 and SSE to load them.
++    uint64_t* xstate_bv = (uint64_t*)(fp + 512);
++    *xstate_bv |= 3;
++    running = 1;
++    return;  // sigreturn loads the guest state; TF traps after one instruction
++  }
++}
++
++static void drop_foreign_mappings(void) {
++  // /proc/self/maps: remove everything outside 0x6ff000000000..0x700000000000.
++  static char buf[16384];
++  long fd = sys(SYS_open, (long)"/proc/self/maps", 0, 0, 0, 0, 0);
++  long n = 0, r;
++  while (fd >= 0 && (r = sys(SYS_read, fd, (long)buf + n, (long)sizeof(buf) - 1 - n, 0, 0, 0)) > 0) n += r;
++  if (fd >= 0) sys(SYS_close, fd, 0, 0, 0, 0, 0);
++  buf[n] = 0;
++  char* p = buf;
++  while (*p) {
++    uint64_t lo = 0, hi = 0;
++    while (*p && *p != '-') { lo = lo * 16 + (uint64_t)(*p <= '9' ? *p - '0' : (*p | 32) - 'a' + 10); ++p; }
++    if (*p) ++p;
++    while (*p && *p != ' ') { hi = hi * 16 + (uint64_t)(*p <= '9' ? *p - '0' : (*p | 32) - 'a' + 10); ++p; }
++    while (*p && *p != '\n') ++p;
++    if (*p) ++p;
++    if (hi <= 0x800000000000ULL && (lo < 0x6ff000000000ULL || lo >= 0x700000000000ULL))
++      sys(SYS_munmap, (long)lo, (long)(hi - lo), 0, 0, 0, 0);
++  }
++}
++
++void oracle_main(void) {
++  sh = (struct oracle_shared*)sys(SYS_mmap, (long)ORACLE_SHARED_ADDRESS, (long)sizeof(struct oracle_shared),
++                                  PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, ORACLE_SHM_FD, 0);
++  if ((uint64_t)sh != ORACLE_SHARED_ADDRESS) sys(SYS_exit_group, 3, 0, 0, 0, 0, 0);
++  stack_t ss = {.ss_sp = altstack, .ss_size = sizeof altstack, .ss_flags = 0};
++  sys(SYS_sigaltstack, (long)&ss, 0, 0, 0, 0, 0);
++  struct ksigaction sa = {handler, SA_SIGINFO | SA_ONSTACK | SA_NODEFER | 0x04000000 /*SA_RESTORER*/, oracle_restorer, 0};
++  for (int s = 1; s < 32; ++s)
++    if (s != SIGKILL && s != SIGSTOP) sys(SYS_rt_sigaction, s, (long)&sa, 0, 8, 0, 0);
++  sh->kind = ORACLE_READY;
++  answer();
++  // From here on only the alternate stack is used: the first trap enters the loop.
++  drop_foreign_mappings();
++  __asm__ volatile("int3");
++  for (;;) {}
++}
++
++__asm__(".text\n.globl _start\n_start:\n lea altstack+65536(%rip), %rsp\n call oracle_main\n");
+diff --git a/tests/oracle_shared.h b/tests/oracle_shared.h
+new file mode 100644
+index 0000000..fdd1b19
+--- /dev/null
++++ b/tests/oracle_shared.h
+@@ -0,0 +1,35 @@
++// Shared memory between the probe (parent) and the native oracle (child).
++// One guest instruction: the parent fills a request, the child runs the
++// instruction on this host's processor at the same addresses and answers.
++#pragma once
++#include <stdint.h>
++
++#define ORACLE_SHARED_ADDRESS 0x6ffe00000000ULL
++#define ORACLE_MAX_PAGES 16
++#define ORACLE_REQ_FD 4
++#define ORACLE_RESP_FD 5
++#define ORACLE_SHM_FD 3
++
++enum oracle_kind {
++  ORACLE_DONE = 0,        // single-step trap after one instruction
++  ORACLE_NEED_PAGE = 1,   // SIGSEGV on an unmapped page: si_addr
++  ORACLE_SIGNAL = 2,      // another signal (fault of the instruction)
++  ORACLE_CONFLICT = 3,    // a guest page collides with the oracle's own memory
++  ORACLE_READY = 4,       // the child is waiting for its first request
++};
++
++struct oracle_shared {
++  // request
++  uint64_t gpr[16];       // rax rcx rdx rbx rsp rbp rsi rdi r8..r15
++  uint64_t rip, rflags, fs_base, gs_base;
++  uint8_t fx[512] __attribute__((aligned(64)));
++  uint32_t npages, pad0;
++  uint64_t page_addr[ORACLE_MAX_PAGES];
++  uint8_t page_in[ORACLE_MAX_PAGES][4096] __attribute__((aligned(4096)));
++  // response
++  int32_t kind, signo, sicode, pad1;
++  uint64_t fault_addr, trapno, err;
++  uint64_t out_gpr[16], out_rip, out_rflags;
++  uint8_t out_fx[512] __attribute__((aligned(64)));
++  uint8_t page_out[ORACLE_MAX_PAGES][4096] __attribute__((aligned(4096)));
++};
 diff --git a/tools/laboratorio/cerrojo.S b/tools/laboratorio/cerrojo.S
 new file mode 100644
 index 0000000..edbf23a

@@ -124,3 +124,18 @@ COM1 como terminal de Android.
   - CPU: 66h en CALL, RET y CALL/JMP indirectos de 64 bits se ignora, como en Intel (JMP y
     Jcc ya lo hacían). OpenCode (Bun, musl) detenía la máquina en su primer acceso a TLS:
     `66 48 FF 15` es la llamada a __tls_get_addr por la GOT. Prueba x86_branch_prefix_test.
+  - CPU: PINSRB con registro de origen (`66 0F 3A 20 /r ib`) insertaba el byte de AH-BH en
+    vez del byte bajo de ESP-EDI (sin REX, los índices 4-7 se leían como registros de 8 bits).
+    Con eso Bun (OpenCode) armaba mal sus tablas y su JavaScript fallaba al arrancar
+    ("Invalid character '@'", "superclass prototype is not an object"), unas 2 de cada 3
+    veces según dónde caía la memoria. El fuzzer nativo ahora cubre PINSRB/D/Q, PEXTRB/W/D/Q,
+    EXTRACTPS e INSERTPS (10 diferencias antes, 0 después).
+  - Ubuntu (glibc, apt) a pedido: en la consola base, `ubuntu` lo descarga la primera vez
+    (Ubuntu 24.04 base de cdimage.ubuntu.com, por el wget de Alpine que verifica HTTPS, con su
+    SHA256SUMS), lo instala en /mnt/disco/ubuntu y desde entonces las terminales abren Ubuntu
+    (`ubuntu predeterminado no` vuelve a Alpine). `opencode-instalar` sirve en los dos.
+  - Oráculo nativo (diagnóstico, Prime tests/native_oracle.hpp, PROBE_ORACLE=oracle_child):
+    cada instrucción de anillo 3 corre también en el procesador del anfitrión, en un proceso
+    hijo, en las mismas direcciones y desde el mismo estado; las diferencias van a
+    oracle.txt. Con OpenCode: 870 983 instrucciones revisadas, 1 distinta (PINSRB); después
+    del arreglo, 1 614 842 revisadas y 0 distintas.

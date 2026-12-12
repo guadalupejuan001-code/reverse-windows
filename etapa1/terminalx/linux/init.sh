@@ -28,6 +28,7 @@ tamano /dev/ttyS0
 disco montar
 # Alpine Linux completo (apk) en ese disco: se instala la primera vez desde la ISO.
 alpine preparar
+ubuntu preparar 2>/dev/null
 cat /etc/banner
 # La pantalla (framebuffer EFI de la placa) tiene su propia shell en tty1,
 # con el teclado PS/2; la terminal serie sigue en ttyS0.
@@ -35,13 +36,13 @@ if [ -c /dev/tty1 ]; then
   teclas-es /dev/tty1 2>/dev/null  # á é í ó ú ñ ü ¿ ¡ con AltGr, como los manda la app
   ( while true; do
       # tty1 is opened after setsid, so it becomes the shell's controlling terminal.
-      setsid sh -c 'exec </dev/tty1 >/dev/tty1 2>&1; cat /etc/banner; alpine; exec sh -l'
+      setsid sh -c 'exec </dev/tty1 >/dev/tty1 2>&1; cat /etc/banner; terminal; exec sh -l'
     done ) &
 fi
 echo "MUNDO_X_LINUX_USERSPACE_OK"
 # La terminal entra sola en Alpine. Si sales de Alpine (exit) quedas en la consola
 # base de Terminal-X (busybox); si sales de esa también, se vuelve a Alpine.
 while true; do
-  setsid cttyhack sh -c 'alpine; echo "Consola base de Terminal-X (busybox). Escribe  alpine  para volver."; exec sh -l'
+  setsid cttyhack sh -c 'terminal; echo "Consola base de Terminal-X (busybox). Escribe  alpine  o  ubuntu  para entrar."; exec sh -l'
   echo "[init] la shell salio; abriendo otra"
 done
