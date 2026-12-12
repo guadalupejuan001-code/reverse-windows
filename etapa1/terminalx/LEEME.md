@@ -183,3 +183,13 @@ COM1 como terminal de Android.
     secreto ALPHA_KEYSTORE_PASSWORD): cada APK se instala encima de la anterior y el disco
     virtual (Alpine, OpenCode, tu código) se conserva. Sin ese secreto se usa una llave
     desechable como antes.
+- Director de Laplace (Mundo X, encendido por omisión, nivel 2): cuando Éter no puede traducir
+  una instrucción suelta, el intérprete la ejecuta dentro del mismo despacho y el código
+  traducido sigue, sin volver al planificador (sondeo de dispositivos y preguntas a cada ley)
+  por una sola instrucción. Vuelve igual tras tocar un dispositivo (contador nuevo de MMIO y
+  puertos), cambiar IF, HLT, PAUSE o un fallo; el nivel 2 rechaza E/S, interrupciones,
+  registros del sistema, MSR, saltos lejanos, cadenas REP y VEX (x86_director_form_test, 32
+  casos). Medido en ARM64 (Neoverse N2, motor del teléfono, un hilo, 2 rondas intercaladas,
+  md5 idéntico en las 6 corridas): apagado 7,38 / 6,49 M pasos/s (arranque / prueba); nivel 1
+  +1,8 % / +4,2 %; nivel 2 +6,6 % / +13,9 % (prueba de 57 s a 50 s). PROBE_DIRECTOR=off|on|amplio.
+- Ubuntu 24.04 real (kernel de Ubuntu y systemd) llega a la consola: ver ubuntu-real/LEEME.md.

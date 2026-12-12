@@ -1,0 +1,31 @@
+# initramfs-tools boot script (boot=terminalx): Ubuntu de solo lectura desde la
+# ISO (squashfs) con una capa en RAM encima (overlay), como un Ubuntu "live".
+mountroot() {
+  for m in isofs exfat vfat nls_utf8 nls_cp437 nls_iso8859_1 overlay loop usb-storage uas sd_mod sr_mod nvme; do
+    modprobe -q $m
+  done
+  mkdir -p /cdrom /lower /rw
+  found=
+  for i in $(seq 1 60); do
+    # La placa presenta la ISO como memoria USB con sus archivos en exFAT (como
+    # una memoria de instalación); en un lector de CD sería ISO 9660.
+    for d in /dev/sd* /dev/sr* /dev/nvme*n*; do
+      [ -b "$d" ] || continue
+      for t in exfat iso9660 vfat; do
+        mount -t $t -o ro "$d" /cdrom 2>/dev/null || continue
+        if [ -f /cdrom/ubuntu/rootfs.squashfs ]; then found="$d ($t)"; break 3; fi
+        umount /cdrom
+      done
+    done
+    sleep 0.5
+  done
+  [ -n "$found" ] || panic "terminalx: no encuentro la ISO con ubuntu/rootfs.squashfs"
+  echo "terminalx: ISO en $found"
+  mount -t squashfs -o ro,loop /cdrom/ubuntu/rootfs.squashfs /lower || panic "terminalx: squashfs"
+  mount -t tmpfs -o size=60% tmpfs /rw
+  mkdir -p /rw/upper /rw/work
+  mount -t overlay -o lowerdir=/lower,upperdir=/rw/upper,workdir=/rw/work overlay "${rootmnt}" || panic "terminalx: overlay"
+  mkdir -p "${rootmnt}/run/terminalx/iso" "${rootmnt}/run/terminalx/lower"
+  mount -n -o move /cdrom "${rootmnt}/run/terminalx/iso"
+  mount -n -o move /lower "${rootmnt}/run/terminalx/lower"
+}
