@@ -29,6 +29,7 @@ for name in terminalx-consola terminalx-pantalla; do
 done
 printf 'vm.dirty_expire_centisecs = 500\nvm.dirty_writeback_centisecs = 200\n' > "$R/etc/sysctl.d/90-terminalx.conf"
 mkdir -p "$R/usr/local/bin"
+install -m755 "$here/terminalx-maquina" "$R/usr/local/bin/maquina"
 for tool in recibir al-telefono ia opencode-instalar; do
     install -m755 "$here/../linux/rootfs/$tool" "$R/usr/local/bin/"
 done
@@ -43,7 +44,7 @@ export PATH="/root/.opencode/bin:$PATH"
 case "$(tty)" in
     /dev/ttyS0)
         tamano /dev/ttyS0 </dev/null >/dev/null 2>&1
-        echo 'Ubuntu 24.04 LTS en Mundo X · disco NVMe persistente · apt, ia, recibir'
+        echo 'Ubuntu 24.04 LTS en Mundo X · ejecuta maquina para ver CPU, memoria y dispositivos'
         PS1='root@mundo-x:\w# ' ;;
     /dev/tty1) teclas-es /dev/tty1 || true ;;
 esac

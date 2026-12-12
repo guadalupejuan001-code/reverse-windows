@@ -1,17 +1,77 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f375b76..3f1c796 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -240,6 +240,14 @@ if(BUILD_TESTING)
+     REVERSE_WINDOWS_SEEDED_ETHER=1)
+   target_compile_options(reverse_windows_linux_boot_probe_phone PRIVATE -frounding-math)
+   target_link_libraries(reverse_windows_linux_boot_probe_phone PRIVATE reverse_windows_component_headers)
++  add_executable(reverse_windows_linux_boot_probe_ubuntu tests/linux_boot_probe.cpp
++    qram-lab/src/qram_prime_probe.cpp qram-lab/src/qram_prime_window.cpp
++    "${REVERSE_MUNDO_X_ROOT}/native/src/ether_transform.cpp"
++    "${REVERSE_MUNDO_X_ROOT}/native/src/ether_neon.cpp")
++  target_compile_definitions(reverse_windows_linux_boot_probe_ubuntu PRIVATE MUNDO_X_PC_ETHER_NEXT=1
++    REVERSE_WINDOWS_QRAM_PACKED=1 REVERSE_WINDOWS_QRAM_ISO_REFERENCES=1 REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=1)
++  target_compile_options(reverse_windows_linux_boot_probe_ubuntu PRIVATE -frounding-math)
++  target_link_libraries(reverse_windows_linux_boot_probe_ubuntu PRIVATE reverse_windows_component_headers)
+   add_executable(reverse_windows_lab_engine_test tests/lab_engine_test.cpp)
+   target_link_libraries(reverse_windows_lab_engine_test PRIVATE reverse_windows_component_headers)
+   add_test(NAME reverse_windows_lab_engine COMMAND reverse_windows_lab_engine_test)
 diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
-index 0a41d51..351b513 100644
+index 0a41d51..6c091d3 100644
 --- a/android/app/src/main/cpp/terminal_native.cpp
 +++ b/android/app/src/main/cpp/terminal_native.cpp
-@@ -109,7 +109,7 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
+@@ -82,34 +82,24 @@ std::shared_ptr<reverse_windows::AudioRing> audio_of(jlong handle) {
+   return it->second->audio;
+ }
+ 
+-// Linux ve 4 GiB instalados: el perfil de diagnóstico de la 117, que deja la
+-// misma placa y el mismo mapa que Windows con menos RAM que inicializar.
+-constexpr std::uint64_t kLinuxRamBytes = 4ULL << 30;
+-
+-// As many x86 processors as the phone can run side by side: cores of two
+-// threads each (2, 4 or 8 cores, the shapes the Prime board is built for), so
+-// the logical processors never outnumber the phone's own cores.
+-cosmic_pc::CpuTopology linux_topology(jint host_cores) {
+-  const unsigned threads = Session::kPrimeCpuTopology.threads_per_core;
+-  const unsigned host = host_cores > 0 ? unsigned(host_cores) : 2;
+-  const unsigned cores = host >= 16 ? 8 : host >= 8 ? 4 : 2;
+-  return {cores, threads};
+-}
++// Keep the Terminal-X Ubuntu profile tied to the full Prime board.
++static_assert(Session::kPrimeRamBytes == (64ULL << 30));
++static_assert(Session::kPrimeCpuTopology.cores == 8 && Session::kPrimeCpuTopology.threads_per_core == 2);
+ }  // namespace
+ 
+ extern "C" {
+ 
+ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
+     JNIEnv* env, jclass, jstring folder, jint iso_fd, jlong iso_bytes, jlong available, jlong threshold,
+-    jboolean low_memory, jintArray dns_servers, jint host_cores, jstring boot_options, jint engine) {
++    jboolean low_memory, jintArray dns_servers, jstring boot_options, jint engine) {
+   return guarded<jlong>(env, 0, [&] {
+     if (iso_fd < 0 || iso_bytes <= 0) throw std::invalid_argument("La ISO de Linux no se pudo abrir.");
+     if (available < 0 || threshold < 0) throw std::invalid_argument("Android devolvió un perfil de RAM inválido.");
+     const std::filesystem::path dir(utf8(env, folder));
      auto profile = Session::ram_profile(std::uint64_t(available), std::uint64_t(threshold),
-                                         low_memory == JNI_TRUE, true, 0, kLinuxRamBytes);
+-                                        low_memory == JNI_TRUE, true, 0, kLinuxRamBytes);
++                                        low_memory == JNI_TRUE, true);
      // El disco NVMe de Linux se conserva entre arranques: solo se crea la primera vez.
 -    const auto disk = dir / "linux-disco.rqvd";
 +    const auto disk = dir / "ubuntu-disco.rqvd";
      const std::uint64_t create = std::filesystem::exists(disk) ? 0 : Session::kPrimeQssdBytes;
      // The engine, as the app chose it (TerminalMachine.ENGINE_*): bits 0-1 Laplace
      // (0 off, 1 observe, 2 act), 2-3 Éter branches (0 off, 1 prepare, 2 live),
-@@ -136,7 +136,14 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
+@@ -128,7 +118,7 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
+     auto machine = std::make_unique<Session>(
+         disk, 0, Session::BootSource::UefiUsbInstaller, iso_fd, std::uint64_t(iso_bytes),
+         profile, std::filesystem::path{}, dir / "linux-vram.rqvd", std::filesystem::path{},
+-        linux_topology(host_cores), true, Session::kPrimeCpuClock, create,
++        Session::kPrimeCpuTopology, true, Session::kPrimeCpuClock, create,
+         optical, false, std::vector<std::uint8_t>{}, (e & 0x200U) == 0,
+         reverse_windows::PcMotherboardC06::RtcClock::Standard, branches, laplace, identity);
+     if (e & 0x100U) machine->disable_ether_blocks();
+@@ -136,7 +126,14 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
      machine->enable_open_bus();
      machine->declare_sse41();
      machine->enable_pc_details();  // no ACPI or keylock warnings at boot
@@ -27,7 +87,7 @@ index 0a41d51..351b513 100644
      // The phone's own resolvers first (IPv4, host order), then public ones.
      reverse_windows::UserNet::Options net;
      std::vector<std::uint32_t> dns;
-@@ -148,9 +155,7 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
+@@ -148,9 +145,7 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
      }
      for (const auto fallback : net.dns) dns.push_back(fallback);
      net.dns = std::move(dns);
@@ -75,10 +135,10 @@ index 361b052..beed0dc 100644
                  .setNegativeButton("Cancelar", null)
                  .show();
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-index 54ef821..d6d01b0 100644
+index 54ef821..0d152d2 100644
 --- a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-@@ -23,7 +23,7 @@ import java.util.concurrent.locks.LockSupport;
+@@ -23,15 +23,14 @@ import java.util.concurrent.locks.LockSupport;
   */
  final class TerminalMachine {
      static final String ISO_ASSET = "linux/terminal-x.iso";
@@ -87,18 +147,50 @@ index 54ef821..d6d01b0 100644
      // GOP modes of Prime's UEFI; the Linux EFI stub picks one with video=efifb:WxH.
      static final String[] RESOLUTIONS = {"1024x768", "1280x720", "1920x1080", "2340x1080"};
      static final String PREFS = "terminal-x", RESOLUTION = "resolucion";
-@@ -213,8 +213,8 @@ final class TerminalMachine {
+     // The engine Windows gets: Laplace acts (closed cycles retire at once), Éter
+     // prepares both sides of branches, the processor born today (invariant TSC,
+-    // fast REP MOVSB) and the ISO read through Éter's connectors. Linux's
+-    // processors run on one thread: measured on ARM64, 12-17 % faster to the
+-    // prompt than worker lanes sharing the bus.
++    // fast REP MOVSB) and the ISO read through Éter's connectors. The 16 guest
++    // processors share a single execution thread and the stream service.
+     static final int ENGINE = 2 /* Laplace act */ | 1 << 2 /* branches prepare */ | 4 << 4 /* identity */
+             | 0x80 /* optical through Éter */ | 0x200 /* one thread */;
+ 
+@@ -213,9 +212,9 @@ final class TerminalMachine {
          long handle = 0;
          TerminalAudio audio = null;
          try {
 -            show("\u001b[38;5;214mTerminal-X\u001b[0m · Linux x86-64 dentro de Mundo X\n"
 -                    + "Placa Prime: UEFI propio, APIC, HPET, PCI, NVMe. Consola: COM1.\n"
+-                    + "Sigue corriendo fuera de la app; se apaga con ⋮ → Apagar Linux.\n\n");
 +            show("\u001b[38;5;214mTerminal-X\u001b[0m · Ubuntu 24.04 LTS x86-64 · Mundo X\n"
 +                    + "Prime UEFI · Laplace activo · Disco Ubuntu independiente\n"
-                     + "Sigue corriendo fuera de la app; se apaga con ⋮ → Apagar Linux.\n\n");
++                    + "Para guardar tus cambios, ejecuta sync antes de ⋮ → Apagar Linux.\n\n");
              File file = installIso(app);
              iso = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
-@@ -315,7 +315,7 @@ final class TerminalMachine {
+             File work = new File(app.getFilesDir(), "linux");
+@@ -224,17 +223,14 @@ final class TerminalMachine {
+             ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+             am.getMemoryInfo(memory);
+             final int[] dns = phoneDns(app);
+-            final int hostCores = Runtime.getRuntime().availableProcessors();
+-            // Same shape as terminal_native.cpp: 2, 4 or 8 cores of two threads.
+-            final int processors = 2 * (hostCores >= 16 ? 8 : hostCores >= 8 ? 4 : 2);
+             final String screen = resolution(app);
+             handle = TerminalNative.open(work.getAbsolutePath(), iso.getFd(), file.length(),
+-                    memory.availMem, memory.threshold, memory.lowMemory, dns, hostCores, "video=efifb:" + screen,
++                    memory.availMem, memory.threshold, memory.lowMemory, dns, "video=efifb:" + screen,
+                     ENGINE);
+             audio = new TerminalAudio(handle);
+             audio.start();
+             openFiles(app);
+-            show("Máquina abierta: 4 GiB, " + processors + " procesadores x86, pantalla " + screen
++            show("Máquina abierta · QRAM de 64 GiB · 16 vCPU x86-64 (8 × 2) · pantalla " + screen
+                     + ", red virtio-net con NAT (IPv4 e IPv6, " + dns.length + " DNS del teléfono), sonido virtio-snd."
+                     + " Arrancando la ISO por UEFI...\n\n");
+             loop(handle);
+@@ -315,7 +311,7 @@ final class TerminalMachine {
                  long secs = (tick - start) / 1000;
                  // Dos renglones para la barra de arriba: qué hace y qué tan rápido va.
                  say(String.format(java.util.Locale.ROOT, "%s · %d:%02d\n%.1f M/s · %,d M pasos",
@@ -107,6 +199,25 @@ index 54ef821..d6d01b0 100644
                          steps / 1_000_000));
              }
              if (result == TerminalNative.FAULT || result == TerminalNative.HALTED) {
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
+index 6c1f31e..4a2af79 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
+@@ -13,12 +13,12 @@ final class TerminalNative {
+     /**
+      * Abre la máquina con la ISO ya abierta en isoFd; los archivos de trabajo van a folder.
+      * dnsServers: los DNS IPv4 del teléfono (orden de red ya convertido a entero), para el NAT.
+-     * hostCores: núcleos del teléfono; la placa recibe tantos procesadores x86 como quepan.
++     * La placa mantiene sus 16 procesadores lógicos, independientemente de los núcleos del teléfono.
+      * bootOptions: se agrega a la línea de órdenes de Linux (UEFI LoadOptions), p. ej. la resolución.
+      * engine: Laplace, ramas de Éter, identidad del procesador y lectura de la ISO (TerminalMachine.ENGINE_*).
+      */
+     static native long open(String folder, int isoFd, long isoBytes, long availableBytes, long thresholdBytes,
+-                            boolean lowMemory, int[] dnsServers, int hostCores, String bootOptions, int engine);
++                            boolean lowMemory, int[] dnsServers, String bootOptions, int engine);
+ 
+     /** Corre una ventana del motor (1 a 8 ms) y devuelve el estado. */
+     static native int step(long handle, long budgetNs);
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
 index 5fd59a1..33d2b37 100644
 --- a/config/dependencies.lock.json
@@ -121,7 +232,7 @@ index 5fd59a1..33d2b37 100644
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-alpha-v1-laplace12-binary-scaling",
 diff --git a/config/integration-manifest.json b/config/integration-manifest.json
-index 0b6a180..7aa0066 100644
+index 0b6a180..2a5b01a 100644
 --- a/config/integration-manifest.json
 +++ b/config/integration-manifest.json
 @@ -6,10 +6,10 @@
@@ -132,8 +243,8 @@ index 0b6a180..7aa0066 100644
 -    "version_code": 112,
 -    "package_suffix": ".alpha1.laplace.prueba12.etapa1.m112",
 -    "label": "Windows Reverse Laplace 12 Etapa 1 (112)",
-+    "version_name": "1.0.0-terminalx.ubuntu.1",
-+    "version_code": 1,
++    "version_name": "1.0.0-terminalx.ubuntu.2",
++    "version_code": 2,
 +    "package_suffix": ".terminalx.ubuntu",
 +    "label": "Terminal-X Ubuntu",
      "base_revision": "0.8.0-esp.12.16-platform",
@@ -346,10 +457,26 @@ index 0000000..65176f1
 +};
 +} // namespace reverse_windows
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
-index e68603d..b8e4b9d 100644
+index e68603d..47a95e1 100644
 --- a/tests/linux_boot_probe.cpp
 +++ b/tests/linux_boot_probe.cpp
-@@ -139,6 +139,7 @@ int main(int argc, char** argv) try {
+@@ -94,9 +94,14 @@ int main(int argc, char** argv) try {
+   bool answered = false;
+   std::vector<std::pair<unsigned, bool>> ps2;
+   std::size_t ps2_next = 0;
++#if defined(REVERSE_WINDOWS_QRAM_PACKED)
++  // Match TerminalNative.open. Simulated Android headroom limits resident pages only.
++  const auto ram = Session::ram_profile(4096ULL << 20, 512ULL << 20, false, true);
++#else
+   const Session::RamProfile ram{Session::kDefaultRamProfile.physical_bytes, 2560ULL << 20, Session::kPrimeRamBytes,
+                                 Session::RamRuleMode::Packed, 0};
+-  // PROBE_CORES=N: N cores of two threads (the app's shape on an 8-core phone is 4).
++#endif
++  // PROBE_CORES=N is an explicit diagnostic override. Default: the full Prime board.
+   auto topology = Session::kPrimeCpuTopology;
+   if (const char* cores = std::getenv("PROBE_CORES")) topology.cores = unsigned(std::stoul(cores));
+   // PROBE_FORWARD=host:guest,...  ports the host reaches the guest on; PROBE_DROP=N loses every Nth frame.
+@@ -139,6 +144,7 @@ int main(int argc, char** argv) try {
                    std::filesystem::exists(folder / "qssd.rqvd") ? 0 : Session::kPrimeQssdBytes, optical, false, {},
                    env("PROBE_THREADS", "on") != "off",
                    reverse_windows::PcMotherboardC06::RtcClock::Standard, branches, laplace, identity);
@@ -357,3 +484,12 @@ index e68603d..b8e4b9d 100644
    session.enable_com1();
    session.enable_open_bus();
    session.declare_sse41();
+@@ -249,6 +255,8 @@ int main(int argc, char** argv) try {
+       log.flush();
+       seen.append(reinterpret_cast<const char*>(buffer), n);
+     }
++    if (seen.find("TX_ERROR ") != std::string::npos ||
++        seen.find("Kernel panic - not syncing") != std::string::npos) break;
+     if (!found && !expected.empty() && seen.find(expected) != std::string::npos) {
+       found = true;
+       found_at = std::chrono::steady_clock::now();
