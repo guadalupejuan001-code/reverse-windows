@@ -192,4 +192,4 @@ COM1 como terminal de Android.
   casos). Medido en ARM64 (Neoverse N2, motor del teléfono, un hilo, 2 rondas intercaladas,
   md5 idéntico en las 6 corridas): apagado 7,38 / 6,49 M pasos/s (arranque / prueba); nivel 1
   +1,8 % / +4,2 %; nivel 2 +6,6 % / +13,9 % (prueba de 57 s a 50 s). PROBE_DIRECTOR=off|on|amplio.
-- Ubuntu 24.04 real (kernel de Ubuntu y systemd) llega a la consola: ver ubuntu-real/LEEME.md.
+- Para la variante independiente con el kernel de Ubuntu, QRAM por semilla y 16 vCPU, consulta [Terminal-X Ubuntu](ubuntu-real/LEEME.md).

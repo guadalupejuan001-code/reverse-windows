@@ -1,34 +1,60 @@
-# Ubuntu 24.04 real dentro de Mundo X (nivel 2)
+# Terminal-X Ubuntu · Prime y Mundo X
 
-No es el Ubuntu "chroot" de Terminal-X (que usa el kernel de Terminal-X): aquí
-arranca el **kernel de Ubuntu** (6.8.0-31-generic) con **systemd**, como en una
-PC, por el UEFI de la placa Prime.
+Esta variante arranca Ubuntu 24.04 LTS amd64 con su kernel genérico, systemd y Bash. Se instala en Android ARM64 con el identificador `com.reversewindows.android.eter.terminalx.ubuntu`. Tiene su propia ISO y su propio QSSD. Conserva por separado Terminal X con Alpine y las aplicaciones de Windows.
 
-Probado (sonda x86 local, 12 dic 2026): entra solo como root en la serie,
-`systemctl is-system-running` = running, `systemd-analyze` = 3 min 31 s kernel
-+ 4 min 33 s espacio de usuario, red 10.0.2.15 (systemd-networkd), 8
-procesadores, 1,8 GB. ~17 000 M pasos hasta el prompt.
+## Primer arranque
 
-## Cómo se arma
-1. `debootstrap --variant=minbase noble rootfs` con: systemd-sysv udev kmod
-   linux-image-virtual initramfs-tools squashfs-tools iproute2 iputils-ping
-   ca-certificates procps less nano dbus. Agregar exfat.ko y nls_utf8.ko del
-   .deb linux-modules-extra del mismo kernel y correr depmod.
-2. `armar-rootfs.sh rootfs`: hostname, autologin, red DHCP, módulos y guion del
-   initramfs (`terminalx-boot`, boot=terminalx) y la consola de la serie
-   (`terminalx-consola.service`).
-3. Árbol de la ISO: `EFI/BOOT/BOOTX64.EFI` = vmlinuz (stub EFI del kernel),
-   `casper/initrd`, `ubuntu/rootfs.squashfs` (mksquashfs -comp zstd),
-   `boot/efiboot.img`; luego
-   `xorriso -as mkisofs -R -J -V UBUNTU_MUNDOX -e boot/efiboot.img -no-emul-boot -o ubuntu-stub.iso iso`.
-4. Arranque: `PROBE_CMDLINE='initrd=\casper\initrd boot=terminalx console=tty0 console=ttyS0,115200'`
-   (las opciones de arranque admiten 79 caracteres).
+1. Abre Terminal-X Ubuntu. El contador muestra el avance del motor. El primer inicio incluye el arranque del kernel, la creación del volumen en un QSSD nuevo y el inicio de los servicios.
+2. Espera a que aparezca `root@mundo-x:`. La consola local tiene privilegios de administrador. Ejecuta `maquina` para ver CPU en línea, memoria, discos, dispositivos PCI, controladores y red. Para consultar el arranque ejecuta `systemctl is-system-running` y `systemctl --failed`.
+3. En **⋮ → Máquina y Laplace** puedes leer los valores del motor antes de tener consola. **Guardar JSON** exporta una captura de ese instante a Descargas/Terminal-X en Android 10 o posterior. En versiones anteriores usa la carpeta de la aplicación. Revisa el archivo antes de compartirlo.
+4. Usa `apt update` para renovar los índices. `ia` intenta instalar y abrir OpenCode la primera vez que lo pides. Ambos necesitan red. Con **Subir archivos a Linux** y `recibir` puedes traer archivos del teléfono. `al-telefono ARCHIVO` los envía de vuelta.
+5. Para apagar desde Ubuntu, guarda tus documentos y ejecuta `sync` y `systemctl poweroff`. El botón **Apagar Linux** corta la ejecución. Si tienes que usarlo, ejecuta `sync` antes.
 
-## Lo que aprendimos
-- La placa presenta la ISO como memoria USB con sus archivos en **exFAT**: el
-  initramfs necesita exfat y nls_utf8.
-- `serial-getty@ttyS0` esperaba a `dev-ttyS0.device` y la consola nunca salía
-  (systemd llegaba a graphical.target igual): una unidad propia sin esa espera.
-- GRUB (`grub.cfg`) falla todavía al leer 0xFFFFFFFC tras varias lecturas de
-  bloque; queda anotado para el firmware (y para Windows). El stub EFI del
-  kernel arranca directo.
+El modo Pantalla muestra la salida gráfica de la consola. La imagen incluye un sistema de terminal. Instalar un escritorio o un controlador adicional es una tarea aparte.
+
+## Máquina y memoria
+
+La aplicación y la sonda de Ubuntu llaman a `AndroidBootSession::terminal_ram_profile`. Este perfil comparte la topología predeterminada de Prime, 8 núcleos con dos hilos cada uno. El motor puede intercalar las 16 vCPU en un mismo hilo anfitrión. Los hilos auxiliares y los trabajos paralelos se cuentan por separado. El número de núcleos del teléfono deja de limitar el número de vCPU que se presentan al invitado.
+
+| Dato | Cómo interpretarlo |
+| --- | --- |
+| `ram_profile.usable_bytes` | 68 719 476 736 bytes de QRAM lógica. La dirección física superior abarca también los huecos de la placa. |
+| `memory_backend`, `field_seeded`, `field_writes` | `qram-seeded`, semilla y escrituras activas. Semilla inicial cero. |
+| `ram_bus_width_bits`, `spill_mode` | Bus lógico de 512 bits y respaldo de RAM en disco desactivado. |
+| `resident_bytes`, `resident_budget_bytes` | Carga residente de QRAM y presupuesto condicionado por Android. Hay además metadatos, código, vídeo y memoria de la app. Pueden agotarse los recursos físicos antes que el espacio lógico. |
+| `cpu_topology.started` | Procesadores arrancados hasta el instante de la captura. Se comprueba además `/sys/devices/system/cpu/online` en Ubuntu. |
+| `cpu_topology.threaded_guest_steps` | Trabajo atribuido al despacho SMP con múltiples hilos anfitriones. |
+| `guest_gpu.logical_vram_bytes` | Capacidad anunciada por la GPU. Para distinguirla de la actividad real hay que consultar las escrituras de la GPU y el controlador asociado por Linux. |
+
+La aplicación consulta la memoria disponible en Android cada cinco segundos y ajusta el presupuesto residente entre ventanas de ejecución. El mapa de RAM del invitado queda fijo. El primer valor que muestra Linux en `Memory:` ya descuenta las reservas del kernel y las estructuras que describen sus páginas.
+
+## Ruta de arranque
+
+El firmware UEFI de Prime entra al stub EFI del kernel de Ubuntu en `EFI/BOOT/BOOTX64.EFI`. Se conserva el kernel distribuido por Ubuntu. El antiguo `grub.cfg` pertenece al experimento previo de arranque y queda fuera de la imagen.
+
+El instalador USB expone archivos de la ISO a través de xHCI. El initramfs carga módulos de la misma ABI del kernel y busca el sistema de archivos por su contenido. En la ruta exFAT se utiliza habitualmente `/dev/sda2`. El sistema base se monta en solo lectura desde SquashFS con Zstandard. Los cambios quedan en ext4 sobre el QSSD NVMe de 2 TB lógicos mediante OverlayFS.
+
+La aplicación indica `txfresh` para un disco recién creado o que aún conserva sólo la cabecera inicial. El initramfs exige además que el dispositivo carezca de particiones y que la comprobación de firmas con blkid devuelva el código de dispositivo sin identificar. Un error de montaje interrumpe el arranque y conserva el contenido. Este formato usa el disco completo. Mantén separado el disco GPT/NTFS de Windows.
+
+La contraseña de root está bloqueada. Dos servicios abren directamente Bash como root en la consola serie y en la pantalla local. Quien accede a la aplicación tiene privilegios de root dentro de la VM. La imagen usa NAT de salida, sin reenvío de SSH o puertos de desarrollo. El intercambio de archivos con Android es el canal de Terminal X. La instalación de Ubuntu usa el llavero del archivo de Ubuntu y APT.
+
+La compilación de prueba utiliza una identidad de firma Android del entorno de compilación. No requiere la contraseña ni el archivo de firma de la variante original. En ejecuciones independientes de CI la firma puede cambiar. Conserva una copia de tus archivos antes de sustituir una versión de prueba. Desinstalar la app elimina su disco privado.
+
+## Qué hace Laplace
+
+Laplace arranca en `act`. Éter prepara ramas y la placa utiliza los conectores de lectura de la ISO. Las leyes se aplican al trabajo admisible y conservan la ejecución ordinaria cuando no pueden demostrar la transformación.
+
+- En una copia REP MOVS solapada donde una escritura pasa a ser una lectura futura, la separación inicial determina el período. Si es un múltiplo del ancho de elemento, Laplace extiende el patrón dentro de la página y del presupuesto de instrucciones. Respeta el sentido de copia, los registros, los permisos y los límites de la memoria ordinaria. Los bytes y bloques aparecen en `laplace_periodic`.
+- En la terminal, `gzip -c`, `gzip -dc`, `gzip -cd` y esos filtros de `pigz` pueden pedir a Laplace una operación por bloques de hasta 64 KiB. El controlador de la VM usa zlib nativo. El invitado mantiene el acceso a archivos y tuberías. El protocolo comprueba las páginas, la dirección de la operación, la identidad del espacio de direcciones y la integridad de la trama gzip. Las otras opciones se entregan al ejecutable del sistema. Las cifras de `laplace_stream` cuentan operaciones y bytes. El kernel y SquashFS siguen usando sus propias rutinas para Zstandard.
+- `mundo_x_state.resolution.resolved_by_law_steps` mide pasos resueltos por las leyes registradas. El subconjunto `desglose_resolucion.sin_recorrer_confirmados` es una medida más estricta. Los pasos traducidos, los lotes, los ciclos cerrados, los bytes de flujo y los turnos cedidos tienen unidades o alcances diferentes. Sumarlos daría un porcentaje engañoso.
+
+Para comparar dos JSON de Prime utiliza `python3 comparar.py windows.json ubuntu.json`. La herramienta acepta el diagnóstico directo y la envoltura `last_machine_diagnostic` de Android. Los campos ausentes figuran como «sin dato». Para comparar rendimiento hay que repetir la misma carga y los mismos hitos en el mismo anfitrión.
+
+## Reproducción
+
+El flujo de trabajo se encuentra en `.github/workflows/terminal-x-ubuntu.yml`. Prepara una imagen Noble desde Ubuntu amd64, verifica dependencias, reconstruye Prime y Mundo X, ejecuta la sonda en ARM64 y crea la APK. La validación Android instala el paquete, comprueba el progreso y solicita su diagnóstico por la interfaz. La sonda independiente espera el prompt y comprueba el kernel, PID 1, las vCPU, el almacenamiento, la red y el flujo gzip.
+
+- `crear-iso.sh` y `armar-rootfs.sh` construyen el medio desde un árbol nuevo. Los índices de Ubuntu cambian. Cada entrega conserva las huellas y versiones de la imagen utilizada.
+- `restaurar.sh` aplica los parches a las revisiones de Terminal X fijadas en el flujo. La rama original y su archivo bundle se conservan intactos.
+- `tests/stream.cpp` prueba los límites del servicio con buffers simulados, tramas concatenadas, CRC inválido y truncamiento. El ensayo diferencial de REP está en `mundo-x.patch`, dentro de `x86_ether_rep_batch_test.cpp`.
+- `tests/control.sh SONDA ISO SALIDA` usa una carpeta nueva y un servidor de pruebas en la interfaz local. El invitado ejecuta `tests/vcpu.c` compilado para Linux x86-64 y coteja los resultados gzip con GNU gzip. El anfitrión de esta prueba debe producir ejecutables x86-64 estáticos. `tests/ensayo-alpine.sh` conserva el control inicial en Alpine.
