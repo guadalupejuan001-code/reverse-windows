@@ -58,7 +58,7 @@ index 8334447..99c3128 100644
      a20_alias();
      irq_checkpoint();
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index fff1b78..adf9cd3 100644
+index fff1b78..e53d7cd 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -611,6 +611,26 @@ class Cpu {
@@ -88,7 +88,59 @@ index fff1b78..adf9cd3 100644
  
    // Narrow observer for one ring-3 address. It runs when an instruction
    // executed in ring 0 retires and leaves this processor in 64-bit ring 3 at
-@@ -5965,16 +5985,34 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+@@ -666,6 +686,13 @@ class Cpu {
+   // Set by the owner of mmio_range_claim_hook: a span that ends at or below
+   // this bus address is one the hook certifies, without calling it. 0: always ask.
+   std::uint64_t mmio_range_claim_floor = 0;
++  // Exclusive upper bound supplied by the same MMIO owner. Zero leaves
++  // high addresses unclassified. Consult only after bus/A20 normalization.
++  std::uint64_t mmio_range_claim_ceiling = 0;
++  bool may_decode_device(std::uint64_t bus) const noexcept {
++    return bus >= mmio_range_claim_floor &&
++        (!mmio_range_claim_ceiling || bus < mmio_range_claim_ceiling);
++  }
+   std::function<std::optional<std::uint8_t>(std::uint64_t)> mmio_read_hook;
+   std::function<bool(std::uint64_t, std::uint8_t)> mmio_write_hook;
+   // The device must own the full aligned, A20-normalized span.
+@@ -1627,7 +1654,7 @@ class Cpu {
+   }
+   std::uint8_t read8(std::uint64_t address) const {
+     const auto bus=bus_address(address);
+-    if (mmio_claim_hook && mmio_claim_hook(bus)) {
++    if (mmio_claim_hook && may_decode_device(bus) && mmio_claim_hook(bus)) {
+       ++device_touches_;  // the Laplace director ends its run after any device access
+       const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
+       if (mmio_read_hook) {
+@@ -1643,7 +1670,7 @@ class Cpu {
+   std::uint64_t read64(std::uint64_t address) const { return read_physical(address, 8); }
+   void write8(std::uint64_t address, std::uint8_t value) {
+     const auto bus=bus_address(address);
+-    if (mmio_claim_hook && mmio_claim_hook(bus)) {
++    if (mmio_claim_hook && may_decode_device(bus) && mmio_claim_hook(bus)) {
+       ++device_touches_;  // the Laplace director ends its run after any device access
+       const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
+       if (!mmio_write_hook || !mmio_write_hook(bus,value))
+@@ -3061,7 +3088,8 @@ class Cpu {
+   unsigned physical_address_bits_;
+   std::uint64_t physical_page_mask_;
+   bool mmio_at(std::uint64_t address) const {
+-    return mmio_claim_hook && mmio_claim_hook(bus_address(address));
++    const auto bus=bus_address(address);
++    return mmio_claim_hook && may_decode_device(bus) && mmio_claim_hook(bus);
+   }
+   static std::uint64_t little_endian_word(const std::uint8_t* data, unsigned bytes) noexcept {
+     std::uint64_t result = 0;
+@@ -3136,7 +3164,8 @@ class Cpu {
+       return false;
+     }
+     if (mmio_claim_hook && (!mmio_range_claim_hook ||
+-        ((bus >= mmio_range_claim_floor || bytes > mmio_range_claim_floor - bus) &&
++        ((!mmio_range_claim_ceiling || bus < mmio_range_claim_ceiling) &&
++         (bus >= mmio_range_claim_floor || bytes > mmio_range_claim_floor - bus) &&
+          mmio_range_claim_hook(bus, bytes)))) {
+       if (why) *why = mmio_range_claim_hook ? RamProbeReject::Mmio : RamProbeReject::UnknownMmioRange;
+       return false;
+@@ -5965,16 +5994,34 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
        const auto src_physical = paged ? translate(src_linear, Access::Read, nullptr, true) : src_linear;
        if (!bulk_ram_range(src_physical, bytes)) return 0;
        const auto source = bus_address(src_physical);
@@ -129,7 +181,7 @@ index fff1b78..adf9cd3 100644
        if (overlapping) overlapping_rep_copy_bytes_ += bytes;
        put_index(ESI, src + (backward ? -std::uint64_t(bytes) : bytes));
      } else {
-@@ -7885,7 +7923,12 @@ inline void Cpu::extended() {
+@@ -7885,7 +7932,12 @@ inline void Cpu::extended() {
              (std::uint32_t(std::uint8_t(text[2])) << 16) |
              (std::uint32_t(std::uint8_t(text[3])) << 24);
        };

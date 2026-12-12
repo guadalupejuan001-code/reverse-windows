@@ -18,7 +18,7 @@ index f375b76..3f1c796 100644
    target_link_libraries(reverse_windows_lab_engine_test PRIVATE reverse_windows_component_headers)
    add_test(NAME reverse_windows_lab_engine COMMAND reverse_windows_lab_engine_test)
 diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
-index 0a41d51..040c19c 100644
+index 0a41d51..d76c372 100644
 --- a/android/app/src/main/cpp/terminal_native.cpp
 +++ b/android/app/src/main/cpp/terminal_native.cpp
 @@ -82,34 +82,24 @@ std::shared_ptr<reverse_windows::AudioRing> audio_of(jlong handle) {
@@ -79,7 +79,7 @@ index 0a41d51..040c19c 100644
 -    if (boot_options) machine->set_boot_options(utf8(env, boot_options));  // e.g. video=efifb:1280x720
 +    if ((e & 0x200U) != 0) machine->enable_laplace_stream();
 +    // Direct EFI entry. Keep the longest command line within the firmware's 79 UTF-16 units.
-+    std::string options = "initrd=\\initrd console=tty0 console=ttyS0,115200";
++    std::string options = "initrd=\\initrd quiet console=ttyS0,115200";
 +    if (boot_options) options += " " + utf8(env, boot_options);
 +    // A brand-new QSSD can be left at its pristine header if Android stopped
 +    // the VM before Linux started. Never infer freshness from a mount error.
@@ -119,10 +119,10 @@ index 0a41d51..040c19c 100644
      JNIEnv* env, jclass, jlong handle) {
    return guarded<jstring>(env, nullptr, [&] {
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
-index 361b052..170590e 100644
+index 361b052..0c3b520 100644
 --- a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
-@@ -152,6 +152,52 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+@@ -152,6 +152,59 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
          main.post(() -> Toast.makeText(this, text, Toast.LENGTH_LONG).show());
      }
  
@@ -133,6 +133,7 @@ index 361b052..170590e 100644
 +            org.json.JSONObject ram = d.getJSONObject("ram_profile");
 +            org.json.JSONObject cpu = d.getJSONObject("cpu_topology");
 +            org.json.JSONObject lp = d.getJSONObject("laplace");
++            org.json.JSONObject gpu = d.getJSONObject("guest_gpu");
 +            org.json.JSONObject stream = d.optJSONObject("laplace_stream");
 +            org.json.JSONObject nvme = d.getJSONObject("qssd_nvme");
 +            String summary = String.format(java.util.Locale.ROOT,
@@ -141,6 +142,9 @@ index 361b052..170590e 100644
 +                    + "QSSD %.2f TB · NVMe %s\n\nLaplace  %s · %,d pasos totales\n"
 +                    + "Pasos por ciclos cerrados  %,d\nCopias periódicas  %,d bytes\n"
 +                    + "Gzip  %,d compresiones · %,d descompresiones\n\n"
++                    + "GPU C08 · %,d cuadros DMA · %,d reutilizados\n"
++                    + "Puerto Laplace  %,d entregas · GPU  %,d errores\n"
++                    + "Motor  %s\n\n"
 +                    + "El JSON incluye registros y datos de la sesión. Revísalo antes de compartirlo.",
 +                    ram.getLong("usable_bytes") >>> 30, ram.getString("memory_backend"), ram.getInt("ram_bus_width_bits"),
 +                    ram.getLong("resident_bytes") >>> 20, cpu.getInt("started"), cpu.getInt("logical_processors"),
@@ -148,7 +152,10 @@ index 361b052..170590e 100644
 +                    nvme.getBoolean("ready") ? "listo" : "esperando al invitado", lp.getString("mode"),
 +                    lp.getJSONObject("steps").getLong("phase"), lp.getJSONObject("steps").getLong("cycle_closed_form"),
 +                    d.getJSONObject("laplace_periodic").getLong("bytes"),
-+                    stream == null ? 0L : stream.optLong("gzip_ok"), stream == null ? 0L : stream.optLong("gunzip_ok"));
++                    stream == null ? 0L : stream.optLong("gzip_ok"), stream == null ? 0L : stream.optLong("gunzip_ok"),
++                    gpu.optLong("frame_dma_completions"), gpu.optLong("replayed_frames"),
++                    gpu.optLong("laplace_frame_ok"), gpu.optLong("renderer_failures"),
++                    gpu.optString("renderer").isEmpty() ? "pendiente" : gpu.optString("renderer"));
 +            main.post(() -> {
 +                if (isFinishing() || isDestroyed()) return;
 +                new AlertDialog.Builder(this).setTitle("Máquina y Laplace").setMessage(summary)
@@ -175,16 +182,16 @@ index 361b052..170590e 100644
      // ------------------------------------------------------------ top bar
      private LinearLayout topBar() {
          LinearLayout bar = new LinearLayout(this);
-@@ -229,7 +275,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+@@ -229,7 +282,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
      /** Abre OpenCode con  ia  (la primera vez lo instala). */
      private void openCode() {
          if (!machine.linuxReady()) {
 -            Toast.makeText(this, "Espera a que Linux termine de arrancar (arriba dice \"Linux listo\")",
-+            Toast.makeText(this, "Espera hasta que arriba diga Ubuntu listo",
++            Toast.makeText(this, "Espera hasta que arriba diga Terminal lista",
                      Toast.LENGTH_LONG).show();
              return;
          }
-@@ -255,6 +301,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+@@ -255,6 +308,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
          m.add(0, 5, 0, "Letra más chica");
          if (screenMode) m.add(0, 6, 0, "Pantalla: ver completa");
          m.add(0, 7, 0, "Resolución de Pantalla: " + TerminalMachine.resolution(this));
@@ -192,7 +199,7 @@ index 361b052..170590e 100644
          m.add(0, 8, 0, "Ayuda");
          m.add(0, 9, 0, "Apagar Linux");
          p.setOnMenuItemClickListener(item -> {
-@@ -271,6 +318,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+@@ -271,6 +325,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
                              + "(Apagar Linux y abrir la app)", Toast.LENGTH_LONG).show();
                      break;
                  }
@@ -200,16 +207,16 @@ index 361b052..170590e 100644
                  case 8: help(); break;
                  case 9: confirmPowerOff(); break;
                  default: return false;
-@@ -297,18 +345,19 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+@@ -297,18 +352,19 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
  
      private void help() {
          new AlertDialog.Builder(this)
 -                .setTitle("Terminal-X")
 -                .setMessage("Linux x86-64 completo dentro de tu teléfono (Alpine, con apk).\n\n"
 -                        + "OpenCode (botón de arriba o  ia ): la IA que lee y cambia tu código. "
-+                .setTitle("Terminal-X Ubuntu")
++                .setTitle("Terminal-X Ubuntu C08")
 +                .setMessage("Ubuntu 24.04 LTS x86-64 · kernel de Ubuntu y systemd.\n\n"
-+                        + "Escribe maquina para ver los dispositivos de Linux. En ⋮ → Máquina y Laplace puedes guardar el diagnóstico de Prime.\n\n"
++                        + "Escribe maquina para ver los dispositivos. Usa prime3d para dibujar un cubo en la terminal y prime3d --prueba para comprobar los píxeles. En ⋮ → Máquina y Laplace puedes guardar el diagnóstico de Prime.\n\n"
 +                        + "OpenCode (botón de arriba o ia) lee y cambia tu código. "
                          + "Trabaja en ~/proyectos; la primera vez se instala sola.\n\n"
                          + "Tu código: git clone URL, o ⋮ → Subir archivos y luego  recibir  "
@@ -225,7 +232,7 @@ index 361b052..170590e 100644
                          + "Linux sigue corriendo aunque cierres la app, hasta ⋮ → Apagar Linux.")
                  .setPositiveButton("Listo", null)
                  .show();
-@@ -316,7 +365,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+@@ -316,7 +372,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
  
      private void confirmPowerOff() {
          new AlertDialog.Builder(this)
@@ -235,7 +242,7 @@ index 361b052..170590e 100644
                  .setNegativeButton("Cancelar", null)
                  .show();
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-index 54ef821..bdd8f77 100644
+index 54ef821..eced40b 100644
 --- a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 @@ -23,15 +23,14 @@ import java.util.concurrent.locks.LockSupport;
@@ -288,7 +295,7 @@ index 54ef821..bdd8f77 100644
 -                    + "Placa Prime: UEFI propio, APIC, HPET, PCI, NVMe. Consola: COM1.\n"
 -                    + "Sigue corriendo fuera de la app; se apaga con ⋮ → Apagar Linux.\n\n");
 +            show("\u001b[38;5;214mTerminal-X\u001b[0m · Ubuntu 24.04 LTS x86-64 · Mundo X\n"
-+                    + "Prime UEFI · Laplace activo · Disco Ubuntu independiente\n"
++                    + "Prime UEFI · C08 3D · Laplace activo · Disco independiente\n"
 +                    + "Para guardar tus cambios, ejecuta sync antes de ⋮ → Apagar Linux.\n\n");
              File file = installIso(app);
              iso = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
@@ -357,7 +364,7 @@ index 54ef821..bdd8f77 100644
                  // Dos renglones para la barra de arriba: qué hace y qué tan rápido va.
                  say(String.format(java.util.Locale.ROOT, "%s · %d:%02d\n%.1f M/s · %,d M pasos",
 -                        ready ? "Linux listo" : "Arrancando", secs / 60, secs % 60, rate / 1e6,
-+                        ready ? "Ubuntu listo" : "Arrancando Ubuntu", secs / 60, secs % 60, rate / 1e6,
++                        ready ? "Terminal lista" : "Arrancando Ubuntu", secs / 60, secs % 60, rate / 1e6,
                          steps / 1_000_000));
              }
              if (result == TerminalNative.FAULT || result == TerminalNative.HALTED) {
@@ -389,7 +396,7 @@ index 6c1f31e..acc3193 100644
      /**
       * Pantalla del invitado; null si no cambió. Formato: ancho, alto, número de
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index 5fd59a1..33d2b37 100644
+index 5fd59a1..f116fd5 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -397,12 +404,12 @@ index 5fd59a1..33d2b37 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "182ce4a7aad6b6d4bf7cf839daa7574a877b985d",
-+      "commit": "8939e63399d307e9259ff12958e48f8061fd3b97",
++      "commit": "284711885d23123805b140b153c4508157db22c9",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-alpha-v1-laplace12-binary-scaling",
 diff --git a/config/integration-manifest.json b/config/integration-manifest.json
-index 0b6a180..1f7d086 100644
+index 0b6a180..6459985 100644
 --- a/config/integration-manifest.json
 +++ b/config/integration-manifest.json
 @@ -6,10 +6,10 @@
@@ -413,15 +420,15 @@ index 0b6a180..1f7d086 100644
 -    "version_code": 112,
 -    "package_suffix": ".alpha1.laplace.prueba12.etapa1.m112",
 -    "label": "Windows Reverse Laplace 12 Etapa 1 (112)",
-+    "version_name": "1.0.0-terminalx.ubuntu.4",
-+    "version_code": 4,
-+    "package_suffix": ".terminalx.ubuntu",
-+    "label": "Terminal-X Ubuntu",
++    "version_name": "1.0.0-terminalx.ubuntu.5",
++    "version_code": 5,
++    "package_suffix": ".terminalx.ubuntu.c08",
++    "label": "Terminal-X Ubuntu C08",
      "base_revision": "0.8.0-esp.12.16-platform",
      "capabilities": [
        "acpi-pci-ecam",
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index 1bae1ca..67fc14f 100644
+index 1bae1ca..547a63a 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
 @@ -171,6 +171,15 @@ class AndroidBootSession final {
@@ -451,7 +458,16 @@ index 1bae1ca..67fc14f 100644
    void enable_network(UserNet::Options options = {}){
      if(guest_step_started_)throw std::invalid_argument("Activa la red antes del primer turno del invitado.");
      board_->enable_network(std::make_unique<UserNet>(std::move(options)));
-@@ -2099,6 +2112,7 @@ class AndroidBootSession final {
+@@ -1888,6 +1901,8 @@ class AndroidBootSession final {
+         << ",\"logical_processors\":" << topology.logical_processors()
+         << ",\"started\":" << board_->processors_started()
+         << ",\"host_workers\":" << board_->worker_count()
++        << ",\"mmio_start\":" << pc_.cpu.mmio_range_claim_floor
++        << ",\"mmio_end_exclusive\":" << pc_.cpu.mmio_range_claim_ceiling
+         << ",\"host_workers_capacity\":" << board_->host_workers_capacity()
+         << ",\"threaded_execution\":" << (board_->threaded_smp_enabled() ? "true" : "false")
+         << ",\"host_workers_last_dispatch\":" << threaded.last_workers
+@@ -2099,6 +2114,7 @@ class AndroidBootSession final {
      else out << "null";
      out << '}';
      write_laplace_ledger(out, laplace, execution.guest_steps, execution.ether_steps, batched_steps);
@@ -460,7 +476,7 @@ index 1bae1ca..67fc14f 100644
      write_processor_identity(out);
      write_state_domain(out, opcode_counts, execution.ether_steps, laplace.cycles.jumped_steps);
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 8cbc73a..7bf6c81 100644
+index 8cbc73a..f81bd58 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -15,6 +15,7 @@
@@ -479,7 +495,55 @@ index 8cbc73a..7bf6c81 100644
    unsigned worker_limit_ = kMaxProcessors;
    unsigned next_serial_cpu_ = 0, next_native_job_ = 0, next_threaded_job_ = 0;
    std::array<std::uint64_t, kMaxProcessors> paused_at_steps_{};
-@@ -3555,6 +3557,7 @@ class PcMotherboardC06 {
+@@ -1294,15 +1296,24 @@ class PcMotherboardC06 {
+   // fixed windows are there and every BAR is confined to the aperture. Plain
+   // RAM below it is answered without asking each device in turn.
+   static constexpr std::uint64_t kMmioClaimFloor=cosmic_pc::PcMachine::kPciMmioBase;
+-  bool below_mmio_claims(std::uint64_t start,std::size_t length) const noexcept {
+-    return !prior_mmio_claim_ && start<kMmioClaimFloor && length<=kMmioClaimFloor-start;
++  // All BARs are PCI32 and all fixed device apertures end within 4 GiB.
++  // A high-RAM span need not query PCI, APIC, timers or any of the devices.
++  static constexpr std::uint64_t kMmioClaimCeiling=cosmic_pc::PcMachine::kLegacyPhysicalLimit;
++  static_assert(PrimePciEcam::base+PrimePciEcam::bytes<=kMmioClaimCeiling &&
++                GuestGpuC08::pci_window_end<=kMmioClaimCeiling &&
++                kLocalApic+4096ULL<=kMmioClaimCeiling && kIoApic+4096ULL<=kMmioClaimCeiling &&
++                HpetC06::base+HpetC06::aperture<=kMmioClaimCeiling &&
++                TpmCrb::base+0x10000ULL<=kMmioClaimCeiling);
++  bool outside_mmio_claims(std::uint64_t start,std::size_t length) const noexcept {
++    return !prior_mmio_claim_ && ((start<kMmioClaimFloor && length<=kMmioClaimFloor-start) ||
++           (start>=kMmioClaimCeiling && length<=UINT64_MAX-start));
+   }
+   bool mmio_range_claim(std::uint64_t start,std::size_t length) const {
+     static_assert(kLocalApic>=kMmioClaimFloor && kIoApic>=kMmioClaimFloor &&
+                   HpetC06::base>=kMmioClaimFloor && TpmCrb::base>=kMmioClaimFloor &&
+                   PrimePciEcam::base>=kMmioClaimFloor &&
+                   GuestGpuC08::pci_window_start>=kMmioClaimFloor);
+-    if(below_mmio_claims(start,length))return false;
++    if(outside_mmio_claims(start,length))return false;
+     const auto overlaps=[&](std::uint64_t base){
+       return start<base+4096U && (start>=base || length>base-start);
+     };
+@@ -2264,7 +2275,7 @@ class PcMotherboardC06 {
+ 
+   void attach_mmio(cosmic_pc::Cpu& cpu, LocalApic& apic) {
+     cpu.mmio_claim_hook = [this](std::uint64_t address) {
+-      if (below_mmio_claims(address, 1)) return false;
++      if (outside_mmio_claims(address, 1)) return false;
+       return HpetC06::owns(address) || mmio_claim(address) ||
+              (PrimePciEcam::owns(address) && pci_ecam_enabled()) ||
+              (tpm_crb_ && TpmCrb::owns(address)) ||
+@@ -2279,8 +2290,9 @@ class PcMotherboardC06 {
+     cpu.mmio_range_claim_hook = [this](std::uint64_t start, std::size_t length) {
+       return mmio_range_claim(start, length);
+     };
+-    // The same certificate as below_mmio_claims(), answered inside the CPU.
++    // The same certificate as outside_mmio_claims(), answered inside the CPU.
+     cpu.mmio_range_claim_floor = prior_mmio_claim_ ? 0 : kMmioClaimFloor;
++    cpu.mmio_range_claim_ceiling = prior_mmio_claim_ ? 0 : kMmioClaimCeiling;
+     cpu.mmio_read_hook = [this, &apic](std::uint64_t address) {
+       if (HpetC06::owns(address)) return std::optional<std::uint8_t>(read_hpet(address, 1));
+       if (PrimePciEcam::owns(address) && pci_ecam_enabled())
+@@ -3555,6 +3567,7 @@ class PcMotherboardC06 {
      // Never leave a hook pointing at a destroyed motherboard instance.
      if (ether_branches_attached_) pc_.cpu.configure_ether_branches(cosmic_pc::Cpu::EtherBranchMode::Off);
      // The machine outlives this board; its processor keeps its own setting.
@@ -487,7 +551,23 @@ index 8cbc73a..7bf6c81 100644
      if (laplace_mode_attached_) pc_.cpu.set_laplace_cycle_mode(prior_laplace_mode_);
      if (evolution_law_attached_) pc_.cpu.set_evolution_law(prior_evolution_law_);
      if (law_composer_attached_) {
-@@ -4743,6 +4746,24 @@ class PcMotherboardC06 {
+@@ -3579,6 +3592,7 @@ class PcMotherboardC06 {
+     pc_.cpu.mmio_claim_hook=std::move(prior_mmio_claim_);
+     pc_.cpu.mmio_range_claim_hook=std::move(prior_mmio_range_claim_);
+     pc_.cpu.mmio_range_claim_floor=0;
++    pc_.cpu.mmio_range_claim_ceiling=0;
+     pc_.cpu.mmio_read_hook=std::move(prior_mmio_read_);
+     pc_.cpu.mmio_write_hook=std::move(prior_mmio_write_);
+     pc_.cpu.mmio_read32_hook=std::move(prior_mmio_read32_);
+@@ -3952,6 +3966,7 @@ class PcMotherboardC06 {
+       laplace_mode_attached_ = true;
+     }
+     laplace_cycle_mode_ = mode;
++    if (gpu_) gpu_->enable_laplace_frame(mode==cosmic_pc::Cpu::LaplaceCycleMode::Act);
+     for (unsigned id = 0; id < processor_count_; ++id) apics_[id].cpu->set_laplace_cycle_mode(mode);
+   }
+   cosmic_pc::Cpu::LaplaceCycleMode laplace_cycle_mode() const noexcept { return laplace_cycle_mode_; }
+@@ -4743,6 +4758,24 @@ class PcMotherboardC06 {
    // virtio-net (PCI 00:07) with a user-mode NAT: 10.0.2.15 behind 10.0.2.2.
    // Its frames, sockets and interrupts move only in service_network(), which
    // the owner calls between engine windows.
@@ -512,6 +592,121 @@ index 8cbc73a..7bf6c81 100644
    void enable_network(std::unique_ptr<UserNet> net){
      if(nic_) return;
      const auto read=[this](std::uint64_t address,std::uint8_t* dest,std::size_t bytes){
+diff --git a/src/c08_gpu_protocol.h b/src/c08_gpu_protocol.h
+index 8caa8da..effb696 100644
+--- a/src/c08_gpu_protocol.h
++++ b/src/c08_gpu_protocol.h
+@@ -1,6 +1,10 @@
+ #pragma once
++#ifdef __KERNEL__
++#include <linux/types.h>
++#else
+ #include <stddef.h>
+ #include <stdint.h>
++#endif
+ 
+ // Little-endian PCI command ABI shared by the guest package and the VM.
+ // Only a full doorbell write with the next ticket commits a command.
+@@ -59,7 +63,10 @@ enum RwGpuRegister {
+   RWGPU_REG_QUANTUM_MAX = 0x88, RWGPU_REG_QUANTUM_BASE_LO = 0x8c,
+   RWGPU_REG_QUANTUM_BASE_HI = 0x90, RWGPU_REG_QUANTUM_MAX_GATES = 0x94,
+   RWGPU_REG_MODE_PITCH = 0x98, RWGPU_REG_SCANOUT_FORMAT = 0x9c,
+-  RWGPU_REG_DISPLAY_OWNED = 0xa0
++  RWGPU_REG_DISPLAY_OWNED = 0xa0,
++  // A single 32-bit write carries the next ticket and requests DRAW_READBACK.
++  // Same state, validation, DMA and completion as the standard two writes.
++  RWGPU_REG_LAPLACE_FRAME = 0xa4
+ };
+ // UPLOAD, DOWNLOAD and COPY use OFFSET as source and AUX as destination.
+ // RAM addresses are physical and require PCI bus mastering. VRAM addresses
+@@ -112,7 +119,7 @@ enum RwGpuCaps {
+   RWGPU_CAP_DRAW_RAM = 64, RWGPU_CAP_COLOR_ALPHA = 128, RWGPU_CAP_DRAW_READBACK = 256,
+   RWGPU_CAP_WDDM_SCHEDULER = 512, RWGPU_CAP_QUANTUM_VRAM = 1024, RWGPU_CAP_QUANTUM_STATE = 2048,
+   RWGPU_CAP_ETHER_MASK = 4096, RWGPU_CAP_QUANTUM_BLOCK = 8192, RWGPU_CAP_EFFECTS = 16384,
+-  RWGPU_CAP_SCANOUT = 32768, RWGPU_CAP_PRESENT_RAM = 65536
++  RWGPU_CAP_SCANOUT = 32768, RWGPU_CAP_PRESENT_RAM = 65536, RWGPU_CAP_LAPLACE_FRAME = 131072
+ };
+ enum RwGpuScanoutFormat { RWGPU_SCANOUT_BGRX8888 = 1 };
+ enum RwGpuIrq { RWGPU_IRQ_COMPLETE = 1, RWGPU_IRQ_PREEMPT = 2, RWGPU_IRQ_FAULT = 4 };
+diff --git a/src/c08_guest_gpu.hpp b/src/c08_guest_gpu.hpp
+index 99d92e2..be57f24 100644
+--- a/src/c08_guest_gpu.hpp
++++ b/src/c08_guest_gpu.hpp
+@@ -56,6 +56,13 @@ class GuestGpuC08 {
+               std::shared_ptr<SmpWorkers> workers = {}, Clock clock = {})
+       : pc_(machine), memory_(vram, workers), quantum_state_(vram, std::move(workers)), msi_(std::move(msi)), clock_(std::move(clock)) {}
+ 
++  void enable_laplace_frame(bool enabled) noexcept {
++#ifdef REVERSE_WINDOWS_GLES_GUEST
++    laplace_frame_ = enabled;
++#else
++    (void)enabled;
++#endif
++  }
+   void reset(std::uint64_t board_tick = 0) noexcept {
+     release_display();
+     power_on_tick_ = board_tick;
+@@ -71,6 +78,7 @@ class GuestGpuC08 {
+     bar_ = RWGPU_BAR_DEFAULT;
+     scanout_bar_ = RWGPU_SCANOUT_BAR_DEFAULT;
+     mmio_writes_ = framebuffer_mmio_writes_ = 0;
++    laplace_frame_requests_=laplace_frame_ok_=0;
+     params_.fill(0);
+     direct_params_.fill(0);
+     status_ = RWGPU_IDLE;
+@@ -240,7 +248,8 @@ class GuestGpuC08 {
+     }
+     const auto reg = offset & ~3u;
+     if (!command_register(reg) && !direct_register(reg) &&
+-        reg != RWGPU_REG_IRQ_ACK && reg != RWGPU_REG_ENGINE_RESET) {
++        reg != RWGPU_REG_IRQ_ACK && reg != RWGPU_REG_ENGINE_RESET &&
++        reg != RWGPU_REG_LAPLACE_FRAME) {
+       pending_ = {};
+       return true;
+     }
+@@ -297,7 +306,10 @@ class GuestGpuC08 {
+         << ",\"baseline_bytes\":" << bus.baseline_bytes << '}';
+     const auto parallel = parallel_io_stats();
+     const auto cycles = clock_ ? clock_() : 0;
+-    out << ",\"gpu_mmio_writes\":" << mmio_writes_
++    out << ",\"laplace_frame_enabled\":" << (laplace_frame_ ? "true" : "false")
++        << ",\"laplace_frame_requests\":" << laplace_frame_requests_
++        << ",\"laplace_frame_ok\":" << laplace_frame_ok_
++        << ",\"gpu_mmio_writes\":" << mmio_writes_
+         << ",\"gpu_framebuffer_mmio_writes\":" << framebuffer_mmio_writes_
+         << ",\"display\":{\"owned\":" << (scanout_.owned() ? "true" : "false")
+         << ",\"width\":" << scanout_.width() << ",\"height\":" << scanout_.height()
+@@ -520,6 +532,8 @@ class GuestGpuC08 {
+   std::uint32_t status_ = RWGPU_IDLE, completed_ = 0;
+   std::uint64_t pci_id_reads_ = 0, bar_magic_reads_ = 0;
+   std::uint64_t mmio_writes_ = 0, framebuffer_mmio_writes_ = 0;
++  bool laplace_frame_ = false;
++  std::uint64_t laplace_frame_requests_ = 0, laplace_frame_ok_ = 0;
+   std::uint32_t alpha_draw_ticket_ = 0;
+   std::uint32_t msi_address_ = 0;
+   std::uint16_t msi_data_ = 0;
+@@ -547,7 +561,12 @@ class GuestGpuC08 {
+     return reg >= RWGPU_REG_AUX_LO && reg <= RWGPU_REG_LENGTH_HI;
+   }
+   void commit_register(unsigned reg, std::uint32_t value) {
+-    if (reg == RWGPU_REG_DOORBELL) dispatch(value);
++    if (reg == RWGPU_REG_LAPLACE_FRAME && laplace_frame_) {
++      ++laplace_frame_requests_;
++      params_.back()=value;
++      dispatch(RWGPU_DRAW_READBACK);
++      if (status_==RWGPU_OK) ++laplace_frame_ok_;
++    } else if (reg == RWGPU_REG_DOORBELL) dispatch(value);
+     else if (reg == RWGPU_REG_IRQ_ACK) irq_status_ &= ~value;
+     else if (reg == RWGPU_REG_ENGINE_RESET) { if (value == 1) reset_engine(); }
+     else if (command_register(reg)) params_[(reg - RWGPU_REG_OFFSET_LO) / 4] = value;
+@@ -567,6 +586,7 @@ class GuestGpuC08 {
+         return RWGPU_CAP_VRAM | RWGPU_CAP_DIRECT_VRAM | RWGPU_CAP_SUM_INDICES | RWGPU_CAP_QUANTUM_VRAM |
+                RWGPU_CAP_QUANTUM_STATE | RWGPU_CAP_QUANTUM_BLOCK | RWGPU_CAP_SCANOUT | RWGPU_CAP_PRESENT_RAM
+ #ifdef REVERSE_WINDOWS_GLES_GUEST
++            | (laplace_frame_ ? unsigned(RWGPU_CAP_LAPLACE_FRAME) : 0U)
+             | RWGPU_CAP_ETHER_MASK | RWGPU_CAP_TRIANGLES | RWGPU_CAP_DRAW_VRAM | RWGPU_CAP_COLOR_DMA |
+               RWGPU_CAP_DRAW_RAM | RWGPU_CAP_COLOR_ALPHA | RWGPU_CAP_DRAW_READBACK | RWGPU_CAP_EFFECTS |
+               (msi_ ? RWGPU_CAP_WDDM_SCHEDULER : 0)
 diff --git a/src/laplace_stream.hpp b/src/laplace_stream.hpp
 new file mode 100644
 index 0000000..65176f1

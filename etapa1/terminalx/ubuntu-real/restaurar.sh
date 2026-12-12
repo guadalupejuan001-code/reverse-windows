@@ -21,9 +21,11 @@ u="$t/ubuntu-real"
 git -C deps/mundo-X apply --index "$u/mundo-x.patch"
 GIT_AUTHOR_DATE=2026-12-12T12:00:00Z GIT_COMMITTER_DATE=2026-12-12T12:00:00Z \
   git -C deps/mundo-X -c commit.gpgsign=false commit -qm 'Mundo X: regla periodica REP y canal de usuario de Laplace'
-test "$(git -C deps/mundo-X rev-parse HEAD)" = 8939e63399d307e9259ff12958e48f8061fd3b97
+test "$(git -C deps/mundo-X rev-parse HEAD)" = 284711885d23123805b140b153c4508157db22c9
 test -z "$(git -C deps/mundo-X status --porcelain)"
 git apply --index "$u/prime.patch"
+# La imagen del invitado toma la misma ABI PCI que compila la placa.
+if [[ ${TX_HEADERS_ONLY:-0} == 1 ]]; then exit 0; fi
 # Variante: la pantalla inicial es la terminal, con su icono y la ISO de Linux.
 python3 - android/app/src/main/AndroidManifest.xml <<'PY'
 import sys

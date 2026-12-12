@@ -39,6 +39,17 @@ for m in "$tmp"/packages/{lib,usr/lib}/modules/"$k"; do
     if [[ -d "$m" ]]; then mkdir -p "$R/lib/modules/$k"; cp -a "$m/." "$R/lib/modules/$k/"; fi
 done
 cp "$tmp/packages/boot/vmlinuz-$k" "$R/boot/"
+# El núcleo y sus encabezados deben corresponder exactamente.
+apt-get -q -y --no-install-recommends install "linux-headers-$k" build-essential
+mkdir "$tmp/c08"
+cp "$here"/c08/{Makefile,prime_c08.c,prime_c08.h} "$tmp/c08/"
+cp "${2:?árbol restaurado de Prime}/src/c08_gpu_protocol.h" "$tmp/c08/"
+make -C "/lib/modules/$k/build" M="$tmp/c08" modules
+test "$(modinfo -F vermagic "$tmp/c08/prime_c08.ko" | cut -d' ' -f1)" = "$k"
+strip --strip-debug "$tmp/c08/prime_c08.ko"
+modinfo "$tmp/c08/prime_c08.ko" | grep -E '^(alias|description|name|vermagic|license):' > "$out/c08.txt"
+(cd "$tmp/c08" && sha256sum prime_c08.ko c08_gpu_protocol.h >> "$out/c08.txt")
+install -Dm644 "$tmp/c08/prime_c08.ko" "$R/lib/modules/$k/extra/prime_c08.ko"
 depmod -b "$R" "$k"
 mkdir -p "$T"/{EFI/BOOT,ubuntu,boot} "$B"/{bin,sbin,dev,sys,proc,run,rw,iso,lower,root,etc,ko}
 cp "$R/boot/vmlinuz-$k" "$T/EFI/BOOT/BOOTX64.EFI"
@@ -62,7 +73,7 @@ mknod -m 600 "$B/dev/console" c 5 1
 mknod -m 666 "$B/dev/null" c 1 3
 # Sólo los controladores de esta placa. Resolver dependencias en orden y descomprimir una vez.
 for m in xhci_pci usb_storage uas sd_mod sr_mod scsi_mod nvme loop exfat nls_utf8 nls_cp437 nls_iso8859_1 \
-         isofs vfat squashfs overlay ext4 virtio_pci virtio_net; do
+         isofs vfat squashfs overlay ext4 virtio_pci virtio_net prime_c08; do
     if ! chroot "$R" modprobe -S "$k" --show-depends "$m" >> "$tmp/deps"; then
         case "$m" in uas|sr_mod|isofs|vfat|nls_cp437|nls_iso8859_1) echo "opcional $m" ;; *) exit 1 ;; esac
     fi
@@ -94,7 +105,7 @@ chroot "$R" modprobe -S "$k" --show-depends autofs4 || chroot "$R" modprobe -S "
 bash "$here/armar-rootfs.sh" "$R"
 rm -rf "$R/tmp/kernel" "$R"/boot/* "$R"/var/lib/apt/lists/* "$R"/var/cache/apt/archives/*.deb
 chroot "$R" dpkg-query -W > "$out/paquetes.tsv"
-mksquashfs "$R" "$T/ubuntu/rootfs.squashfs" -noappend -comp zstd -Xcompression-level 5 -no-progress -processors 3
+mksquashfs "$R" "$T/ubuntu/rootfs.squashfs" -noappend -comp lz4 -Xhc -no-progress -processors 3
 mkfs.fat -C -n MUNDOXEFI "$T/boot/efiboot.img" 24576
 mmd -i "$T/boot/efiboot.img" ::/EFI ::/EFI/BOOT
 mcopy -i "$T/boot/efiboot.img" "$T/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/

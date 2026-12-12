@@ -45,6 +45,14 @@ def validate(d):
     expect(d['uefi_boot']['exited_boot_services'], 'UEFI')
     expect(d['hal_observed']['work_clock']['steps_per_second'] == 128000000, 'reloj de trabajo')
     storage(d)
+    expect(c.get('mmio_end_exclusive') == 1 << 32 and c.get('mmio_start') == 0xe0000000, 'mapa MMIO')
+    gpu=d['guest_gpu']
+    expect(gpu['pci']['memory_enabled'] and gpu['pci']['bus_master_enabled'], 'PCI C08')
+    expect(gpu['laplace_frame_enabled'] and gpu['laplace_frame_ok'] >= 5, 'puerto de Laplace')
+    expect(gpu['frame_dma_completions'] >= 5 and gpu['backend_frames'] >= 3 and
+           gpu['replayed_frames'] >= 1 and gpu['renderer'] and not gpu['renderer_failures'], 'dibujos C08')
+    expect(d['laplace_periodic']['bytes'] > 0, 'copia solapada')
+    print('TX_GPU_PASS',gpu['renderer'],gpu['frame_dma_completions'],gpu['replayed_frames'])
     expect(d['network']['rx_frames'] > 0 and d['network']['tx_frames'] > 0, 'NAT')
     expect(d['laplace']['mode'] == 'act', 'modo de Laplace')
     stream = d['laplace_stream']

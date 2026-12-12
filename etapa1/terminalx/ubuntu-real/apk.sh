@@ -21,12 +21,12 @@ apk="$QRAM_APK_OUTPUT"
 "$tools/apksigner" verify --verbose --print-certs "$apk" > entrega/firma-publica.txt
 "$tools/zipalign" -c -P 16 4 "$apk"
 "$tools/aapt" dump badging "$apk" > entrega/manifest.txt
-grep -F "package: name='com.reversewindows.android.eter.terminalx.ubuntu' versionCode='4'" entrega/manifest.txt
-grep -F "application-label:'Terminal-X Ubuntu'" entrega/manifest.txt
+grep -F "package: name='com.reversewindows.android.eter.terminalx.ubuntu.c08' versionCode='5'" entrega/manifest.txt
+grep -F "application-label:'Terminal-X Ubuntu C08'" entrega/manifest.txt
 grep -F 'TerminalActivity' entrega/manifest.txt
 unzip -p "$apk" assets/linux/terminal-x.iso | cmp - iso/ubuntu.iso
 unzip -p "$apk" assets/integration-manifest.json > entrega/integration-manifest.json
 unzip -p "$apk" assets/dependencies.lock.json > entrega/dependencies.lock.json
-cp iso/{kernel.sha256,paquetes.tsv} entrega/
+cp iso/{kernel.sha256,paquetes.tsv,c08.txt} entrega/
 cp iso/SHA256SUMS entrega/ISO.sha256
 (cd entrega && sha256sum *.apk | tee SHA256SUMS)
