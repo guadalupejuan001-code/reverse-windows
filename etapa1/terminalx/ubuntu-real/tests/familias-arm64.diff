@@ -1,0 +1,77 @@
+--- a/tests/laplace_family_diagnostic_test.cpp
++++ b/tests/laplace_family_diagnostic_test.cpp
+@@ -59,0 +60,41 @@
++// Run the forms from the original fallback test in the same level-2,
++// serialized dispatch as Terminal-X. Compare every retirement with the
++// unaccelerated guest, including the stack effects of CALL and RET.
++static void director_family_differential() {
++#if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++  require(Cpu::laplace_director_level() == 2, "terminal director was not active");
++  unsigned directed = 0, translated = 0;
++  auto compare = [&](std::initializer_list<std::uint8_t> code) {
++    auto machine = guest(), reference = guest();
++    auto& cpu = machine->cpu;
++    auto& peer = reference->cpu;
++    for (auto* c : {&cpu, &peer}) {
++      c->eip = entry;
++      c->regs[Cpu::ESP] = 0x18000;
++      c->write64(0x18000, entry + code.size());
++      c->memory.write_block(entry, code.begin(), code.size());
++      c->memory.write_byte(entry + code.size(), 0xf4);
++    }
++    cpu.enable_ether_arm64_blocks(true);
++    const auto done = cpu.try_ether_arm64_block(64);
++    require(done && done <= 2 && cpu.last_director_steps() <= done,
++            "serialized director did not execute the sample");
++    directed += cpu.last_director_steps();
++    translated += done - cpu.last_director_steps();
++    for (unsigned i=0;i<done;++i)
++      require(peer.step() == StepResult::Executed,"director control retirement");
++    cpu.materialize_ether_flags();
++    require(!cpu.fault && !peer.fault && cpu.eip == peer.eip && cpu.regs == peer.regs &&
++            cpu.eflags == peer.eflags && cpu.instructions == peer.instructions &&
++            cpu.read64(0x17ff8) == peer.read64(0x17ff8) && cpu.read64(0x18000) == peer.read64(0x18000),
++            "director altered architectural state");
++  };
++  compare({0xe8,0,0,0,0});
++  compare({0x66,0x0f,0x38,0xf6,0xc1});
++  compare({0x89,0xd8,0x66,0x0f,0x38,0xf6,0xc1});
++  compare({0x89,0xd8,0xc3});
++  require(directed && translated, "both director and translation are required");
++  std::cout<<"TX_DIRECTOR_FAMILY_PASS directed="<<directed<<" translated="<<translated<<'\n';
++#endif
++}
++
+@@ -60,0 +102 @@
++  director_family_differential();
+@@ -105,0 +148,7 @@
++  // The level-2 director can consume these instructions in a serialized
++  // dispatch. The shared-bus scheduler must leave them to the caller.
++  auto shared_dispatch = [&](unsigned grant) {
++    std::mutex bus;
++    std::unique_lock<std::mutex> lock(bus);
++    return cpu.try_ether_arm64_block(grant, &lock);
++  };
+@@ -108 +157 @@
+-    require(cpu.try_ether_arm64_block(grant) == 0, "fixture unexpectedly translated");
++    require(shared_dispatch(grant) == 0, "fixture unexpectedly translated");
+@@ -112 +161,7 @@
+-  prepare({0xe8, 0, 0, 0, 0});
++  // CALL rel32 and plain RET are now decoded. RET imm16 is still an
++  // explicit control boundary. Use a valid initialized stack.
++  for (auto* c : {&cpu, &peer}) {
++    c->regs[Cpu::ESP] = 0x18000;
++    c->write64(0x18000,entry);
++  }
++  prepare({0xc2,0,0});
+@@ -118 +173 @@
+-  prepare({0x89,0xd8,0xc3});
++  prepare({0x89,0xd8,0xf4});
+@@ -123 +178 @@
+-  require(cpu.try_ether_arm64_block(64) == 0, "missing pending suffix rejection");
++  require(shared_dispatch(64) == 0, "missing pending suffix rejection");
+@@ -129,2 +184,2 @@
+-  prepare({0x89,0xd8,0xc3});
+-  require(cpu.try_ether_arm64_block(64) == 0, "missing pending singleton rejection");
++  prepare({0x89,0xd8,0xf4});
++  require(shared_dispatch(64) == 0, "missing pending singleton rejection");

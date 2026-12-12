@@ -9,6 +9,7 @@ on:
       - etapa1/terminalx/ubuntu-real/tests/tx-c08.cpp
       - etapa1/terminalx/ubuntu-real/tests/qrambus.diff
       - etapa1/terminalx/ubuntu-real/tests/fin-de-bucle.diff
+      - etapa1/terminalx/ubuntu-real/tests/familias-arm64.diff
       - etapa1/terminalx/ubuntu-real/tests/escenarios-arm64.sh
   workflow_dispatch:
 permissions:
@@ -24,7 +25,13 @@ env:
 jobs:
   circuitos:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 38
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        grupo: [familias, placa, leyes, memoria]
+    env:
+      GRUPO: ${{ matrix.grupo }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,10 +44,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y libegl-dev libgles-dev libgl1-mesa-dri
       - name: Verificar las conexiones de CPU, QRAM y GPU
+        if: matrix.grupo == 'placa'
         run: |
           set -eo pipefail
           bash "$TX/tests/circuitos.sh" "$RUNNER_TEMP/laplace-v11/Fuentes/Prime" | tee evidencia/placa.txt
       - name: Ejecutar Laplace y las pruebas de regresión en el motor ARM64
+        if: matrix.grupo != 'placa'
         run: |
           set -eo pipefail
           prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
@@ -51,9 +60,12 @@ jobs:
             -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=OFF -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON \
             -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=128000000 -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 \
             -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512
-          tests=(laplace_board x86_laplace_cycle smp_memory_order x86_ether_rep_batch x86_ether_seeded_reads
-                 laplace_composer law_composer evolution_law memory_law zero_region zero_fill_burst
-                 laplace_family_diagnostic qram_qssd_seed_dma prime_gpu_guest)
+          case "$GRUPO" in
+            familias) tests=(laplace_family_diagnostic laplace_board x86_laplace_cycle smp_memory_order) ;;
+            leyes) tests=(laplace_composer evolution_law law_composer x86_ether_rep_batch) ;;
+            memoria) tests=(x86_ether_seeded_reads memory_law zero_region zero_fill_burst qram_qssd_seed_dma prime_gpu_guest) ;;
+            *) exit 2 ;;
+          esac
           targets=()
           for t in "${tests[@]}"; do targets+=("reverse_windows_${t}_test"); done
           cmake --build "$RUNNER_TEMP/host" --parallel 3 --target "${targets[@]}"
@@ -66,6 +78,6 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: terminalx-placa-arm64
+          name: terminalx-arm64-${{ matrix.grupo }}
           path: evidencia/
           retention-days: 10

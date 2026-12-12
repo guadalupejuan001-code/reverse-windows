@@ -28,3 +28,15 @@ for name in ('x86_evolution_law_test.cpp', 'x86_law_composer_test.cpp'):
 cmake.write_text(s)
 PY
 git -C "$mx" diff --exit-code HEAD -- pc-android/native native
+# Separar las operaciones que puede resolver el director de las que el
+# planificador con el bus compartido tiene que devolver al intérprete.
+patch -s -o "$out/laplace_family_diagnostic_test.cpp" "$prime/tests/laplace_family_diagnostic_test.cpp" < "$here/familias-arm64.diff"
+if ! grep -q 'tests/terminalx/laplace_family_diagnostic_test.cpp' "$prime/CMakeLists.txt"; then
+    cat >> "$prime/CMakeLists.txt" <<'CMAKE'
+
+if(BUILD_TESTING)
+  set_property(TARGET reverse_windows_laplace_family_diagnostic_test PROPERTY SOURCES
+               tests/terminalx/laplace_family_diagnostic_test.cpp)
+endif()
+CMAKE
+fi
