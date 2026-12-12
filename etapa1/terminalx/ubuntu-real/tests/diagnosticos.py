@@ -36,7 +36,11 @@ with tempfile.TemporaryDirectory() as temp:
         assert diagnostic(path)==d
 assert r['Cuadros devueltos por DMA'] is None
 d['guest_gpu'].update(hardware_reported=False,renderer='llvmpipe',laplace_frame_ok=6,frame_dma_completions=6)
+d['machine']={'graphics_3d_ready':False}
+d['guest_gpu']['renderer_ready_at_power_on']=True
 r=summary(d)
+assert r['3D del vídeo base de PcMachine (campo fijo)'] is False
+assert r['Renderizador C08 preparado al encender'] is True
 assert r['Aceleración física declarada por el renderizador'] is False
 assert r['Cuadros por el puerto de Laplace']==r['Cuadros devueltos por DMA']==6
 assert '1b36:c083 | prime_c08' in '\n'.join(devices(pci.replace('sin-controlador','prime_c08')))
