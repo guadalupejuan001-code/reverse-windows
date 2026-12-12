@@ -28,7 +28,8 @@ def dismiss_anr():
     found = False
     for n in nodes():
         # "Listo" cierra la ayuda que la app muestra la primera vez (tapa la barra de estado).
-        if n.get('text', '') in ('Wait', 'Esperar', 'Listo'):
+        # El tema de Android escribe los botones en mayúsculas ("LISTO", "WAIT").
+        if n.get('text', '').strip().lower() in ('wait', 'esperar', 'listo'):
             b = re.findall(r'\d+', n.get('bounds', ''))
             if len(b) == 4:
                 adb('shell', 'input', 'tap', (int(b[0]) + int(b[2])) // 2, (int(b[1]) + int(b[3])) // 2)
