@@ -14,16 +14,20 @@ for err in sorted(glob.glob(os.path.join(tmp, 'm-director-*.err'))):
     for linea in out.splitlines():
         if linea.startswith('MOTOR '):
             filas.append(json.loads(linea[6:]))
-print('%-14s %9s %9s %9s %9s %12s %s' % ('config', 'prompt_s', 'prompt', 'prueba_s', 'prueba', 'director', 'md5'))
+print('%-18s %9s %9s %9s %9s %12s %12s %s' % ('config', 'prompt_s', 'prompt', 'prueba_s', 'prueba', 'director',
+                                               'amplio', 'md5'))
 for f in filas:
-    print('%-14s %9s %9s %9s %9s %12s %s' % (f['config'], f.get('prompt_s'), f.get('prompt_Mps'), f.get('prueba_s'),
-          f.get('prueba_Mps'), f.get('arm64_director_steps'), f.get('md5')))
+    print('%-18s %9s %9s %9s %9s %12s %12s %s' % (f['config'], f.get('prompt_s'), f.get('prompt_Mps'), f.get('prueba_s'),
+          f.get('prueba_Mps'), f.get('arm64_director_steps'), f.get('arm64_director_wide_steps'), f.get('md5')))
 def media(prefijo, campo):
     v = [f[campo] for f in filas if f['config'].startswith(prefijo) and f.get(campo)]
     return sum(v) / len(v) if v else None
 for campo in ('prompt_Mps', 'prueba_Mps'):
-    no, si = media('director-no', campo), media('director-si', campo)
-    if no and si:
-        print('DIRECTOR %s: apagado %.2f, encendido %.2f M pasos/s -> %+.1f %%' % (campo, no, si, 100 * (si / no - 1)))
+    no = media('director-no', campo)
+    for nivel in ('director-si', 'director-amplio'):
+        si = media(nivel, campo)
+        if no and si:
+            print('DIRECTOR %s %s: apagado %.2f, con director %.2f M pasos/s -> %+.1f %%'
+                  % (nivel, campo, no, si, 100 * (si / no - 1)))
 md5 = {f.get('md5') for f in filas}
 print('MISMA_SALIDA' if len(md5) == 1 and None not in md5 else 'SALIDA_DISTINTA %s' % md5)

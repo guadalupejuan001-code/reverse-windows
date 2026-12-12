@@ -19,6 +19,54 @@ env:
   APP_VERSION_CODE: '112'
   APP_PACKAGE: com.reversewindows.android.eter.terminalx
 jobs:
+  director-ab:
+    name: 'Director de Laplace: A/B en ARM64'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Verify and restore exact sources
+      shell: bash
+      run: "bash etapa1/cierre/restore.sh\ncd \"$RUNNER_TEMP/laplace-v11/Fuentes/Prime\"\nset -euo pipefail\ntest \"$(git rev-parse HEAD)\" = bbfce9a9b0785eb4fd8bab3d74019a88040c35cc\ntest -z \"$(git status\
+        \ --porcelain)\"\nexport GIT_AUTHOR_NAME=\"Terminal-X\" GIT_AUTHOR_EMAIL=\"terminal-x@example.invalid\"\nexport GIT_COMMITTER_NAME=\"$GIT_AUTHOR_NAME\" GIT_COMMITTER_EMAIL=\"$GIT_AUTHOR_EMAIL\"\n\
+        t=\"$GITHUB_WORKSPACE/etapa1/terminalx\"\necho \"4212cba77ff5a3d9be1ef3bd67caf4f97d577505b95b86a81cf0a5843a702394  $t/prime-terminalx.patch\" | sha256sum -c -\necho \"e3ce060eaf094d562f3dc588c6a11da30f49919fb8199b5f6886f6a4cee5819a\
+        \  $t/mundo-x-terminalx.bundle\" | sha256sum -c -\necho \"56f6f4c047e7ea10b5ff13d5a012c9707f019328bfa8237421ab9fc9226911ed  $t/linux/terminal-x.iso\" | sha256sum -c -\ngit apply --index \"$t/prime-terminalx.patch\"\
+        \ngit -c commit.gpgsign=false commit -q -m \"Terminal-X: Linux en la placa de Prime con COM1 como terminal\"\n# Mundo X de Terminal-X: ENDBR64 y NOP de pista, #GP de MSR ausente, bus abierto opcional,\
+        \ SSE4.1.\ngit -C deps/mundo-X bundle verify \"$t/mundo-x-terminalx.bundle\"\ngit -C deps/mundo-X fetch --no-tags \"$t/mundo-x-terminalx.bundle\" refs/heads/terminal-x\ngit -C deps/mundo-X checkout\
+        \ --quiet --detach FETCH_HEAD\ntest \"$(git -C deps/mundo-X rev-parse HEAD)\" = a7a46798c63d9d914e42ca2377b8130a1124b9d3\ntest -z \"$(git -C deps/mundo-X status --porcelain)\"\n# Variante: la pantalla\
+        \ inicial es la terminal, con su icono y la ISO de Linux.\npython3 - android/app/src/main/AndroidManifest.xml <<'PY'\nimport sys\nfrom pathlib import Path\np=Path(sys.argv[1]); s=p.read_text()\n\
+        f=\"\"\"            <intent-filter>\n                <action android:name=\"android.intent.action.MAIN\" />\n                <category android:name=\"android.intent.category.LAUNCHER\" />\n    \
+        \        </intent-filter>\n\"\"\"\nassert s.count(f)==1\ns=s.replace(f,\"\")\nold='            android:windowSoftInputMode=\"adjustResize|stateAlwaysVisible\"\\n            android:exported=\"false\"\
+        \ />\\n'\nassert s.count(old)==1\nnew=old.replace('android:exported=\"false\" />', 'android:exported=\"true\">\\n'+f+'        </activity>')\ns=s.replace(old,new); p.write_text(s)\nPY\nfor d in mdpi\
+        \ hdpi xhdpi xxhdpi xxxhdpi; do cp \"$t/iconos/terminal/mipmap-$d/\"*.png \"android/app/src/main/res/mipmap-$d/\"; done\nmkdir -p android/app/src/main/assets/linux\ncp \"$t/linux/terminal-x.iso\"\
+        \ android/app/src/main/assets/linux/terminal-x.iso\ngit add -A && git add -f android/app/src/main/assets/linux/terminal-x.iso\ngit -c commit.gpgsign=false commit -q -m \"Terminal-X: pantalla inicial,\
+        \ icono e ISO de Linux\"\ntest -z \"$(git status --porcelain)\"\ngit log --oneline -3\npython3 scripts/verify_deps.py\ngit rev-parse HEAD > \"$RUNNER_TEMP/prime-head.txt\"\n"
+    - name: Director apagado, nivel 1 y amplio, intercalados
+      shell: bash
+      run: "set -euo pipefail\nsudo apt-get install -y cmake ninja-build zlib1g-dev\nprime=\"$RUNNER_TEMP/laplace-v11/Fuentes/Prime\"\ncmake -S \"$prime\" -B \"$RUNNER_TEMP/host\" -G Ninja -DCMAKE_BUILD_TYPE=Release\
+        \ -DBUILD_TESTING=ON -DREVERSE_WINDOWS_GLES_GUEST=OFF -DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=OFF -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON\
+        \ -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512 -DCMAKE_CXX_FLAGS=-g1\n\
+        cmake --build \"$RUNNER_TEMP/host\" --parallel 4 --target reverse_windows_linux_boot_probe reverse_windows_linux_boot_probe_phone\niso=\"$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso\"\
+        \nulimit -c 0\nexport ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:symbolize=1\nmkdir -p \"$RUNNER_TEMP/web\" && echo hola-red-virtual > \"$RUNNER_TEMP/web/hola.txt\"\n(cd \"$RUNNER_TEMP/web\" &&\
+        \ python3 -m http.server 8000 --bind 127.0.0.1 > \"$RUNNER_TEMP/web.log\" 2>&1 &)\n(python3 \"$GITHUB_WORKSPACE/etapa1/terminalx/red/dns_prueba.py\" 5353 > \"$RUNNER_TEMP/dns.log\" 2>&1 &)\nsleep\
+        \ 1\nnproc; grep -m1 -i \"model name\\|CPU part\" /proc/cpuinfo || true\n# Primera vez (como al abrir la app la primera vez): disco en blanco -> ext4 y Alpine 3.25 desde la ISO.\nlisto=\"$RUNNER_TEMP/disco-listo\"\
+        \nPROBE_CORES=4 PROBE_DNS=127.0.0.1:5353 PROBE_THREADS=off PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether timeout 2400 \"$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_phone\"\
+        \ \"$iso\" \"$listo\" 2300 \"root@mundo-x\" 'cat /etc/alpine-release; cat /proc/uptime; echo LISTO-$((6*7))|' LISTO-42 > \"$listo.txt\" 2> \"$listo.err\" || { tail -c 3000 \"$listo.txt\"; tail -30\
+        \ \"$listo.err\"; exit 1; }\necho \"primera vez:\"; grep \"encontrado\\|respuesta\" \"$listo.err\"; tr -d \"\\r\" < \"$listo.txt\" | grep -a \"disco:\\|alpine:\\|^3.25\"\n# Cada configuración: arranque\
+        \ hasta el prompt (con el disco ya preparado) y una prueba de CPU\n# (bucle de shell, 32 MB, md5).\nmedir() {\n  name=$1; bin=$2; shift 2\n  d=\"$RUNNER_TEMP/m-$name\"\n  env \"$@\" PROBE_DISK=\"\
+        $listo\" PROBE_CORES=4 PROBE_DNS=127.0.0.1:5353 timeout 2400 \"$bin\" \"$iso\" \"$d\" 2300 \"root@mundo-x\" 'cat /sys/devices/system/clocksource/clocksource0/current_clocksource; i=0; while [ $i\
+        \ -lt 20000 ]; do i=$((i+1)); done; dd if=/dev/zero bs=1M count=32 of=/dev/null; md5sum /bin/busybox; echo BENCH-$((6*7))|' BENCH-42 > \"$d.txt\" 2> \"$d.err\" || true\n  tail -25 \"$d.err\"; tail\
+        \ -c 1500 \"$d.txt\" || true\n  grep -a \"clocksource\\|^tsc\\|^hpet\\|real\\|copied\" \"$d.txt\" | tail -4 || true\n  python3 \"$GITHUB_WORKSPACE/etapa1/terminalx/medir_motor.py\" \"$name\" \"\
+        $d.err\" \"$d/diagnostic.json\" || true\n}\nh=\"$RUNNER_TEMP/host/reverse_windows_linux_boot_probe\"\nmedir director-no-1 \"$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_phone\" PROBE_LAPLACE=act\
+        \ PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether PROBE_THREADS=off PROBE_DIRECTOR=off\nmedir director-si-1 \"$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_phone\" PROBE_LAPLACE=act\
+        \ PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether PROBE_THREADS=off PROBE_DIRECTOR=on\nmedir director-amplio-1 \"$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_phone\" PROBE_LAPLACE=act\
+        \ PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether PROBE_THREADS=off PROBE_DIRECTOR=amplio\nmedir director-no-2 \"$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_phone\" PROBE_LAPLACE=act\
+        \ PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether PROBE_THREADS=off PROBE_DIRECTOR=off\nmedir director-si-2 \"$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_phone\" PROBE_LAPLACE=act\
+        \ PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether PROBE_THREADS=off PROBE_DIRECTOR=on\nmedir director-amplio-2 \"$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_phone\" PROBE_LAPLACE=act\
+        \ PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether PROBE_THREADS=off PROBE_DIRECTOR=amplio\n# Resumen: velocidad (M pasos/s) del arranque y de la prueba, y que la salida sea la misma.\n\
+        python3 \"$GITHUB_WORKSPACE/etapa1/terminalx/comparar_director.py\" \"$RUNNER_TEMP\""
   linux-arm64:
     name: 'Linux en ARM64: Éter y Laplace'
     runs-on: ubuntu-24.04-arm
@@ -31,11 +79,11 @@ jobs:
       shell: bash
       run: "bash etapa1/cierre/restore.sh\ncd \"$RUNNER_TEMP/laplace-v11/Fuentes/Prime\"\nset -euo pipefail\ntest \"$(git rev-parse HEAD)\" = bbfce9a9b0785eb4fd8bab3d74019a88040c35cc\ntest -z \"$(git status\
         \ --porcelain)\"\nexport GIT_AUTHOR_NAME=\"Terminal-X\" GIT_AUTHOR_EMAIL=\"terminal-x@example.invalid\"\nexport GIT_COMMITTER_NAME=\"$GIT_AUTHOR_NAME\" GIT_COMMITTER_EMAIL=\"$GIT_AUTHOR_EMAIL\"\n\
-        t=\"$GITHUB_WORKSPACE/etapa1/terminalx\"\necho \"bb1e8f52e44d260ae9fccf4427b8371024c51e307b636f1881521e66961cfec6  $t/prime-terminalx.patch\" | sha256sum -c -\necho \"6de48b5dc2736a71878cfc174ccdc6fc66346fb2d1f774499da9b5e69aae1e4b\
+        t=\"$GITHUB_WORKSPACE/etapa1/terminalx\"\necho \"4212cba77ff5a3d9be1ef3bd67caf4f97d577505b95b86a81cf0a5843a702394  $t/prime-terminalx.patch\" | sha256sum -c -\necho \"e3ce060eaf094d562f3dc588c6a11da30f49919fb8199b5f6886f6a4cee5819a\
         \  $t/mundo-x-terminalx.bundle\" | sha256sum -c -\necho \"56f6f4c047e7ea10b5ff13d5a012c9707f019328bfa8237421ab9fc9226911ed  $t/linux/terminal-x.iso\" | sha256sum -c -\ngit apply --index \"$t/prime-terminalx.patch\"\
         \ngit -c commit.gpgsign=false commit -q -m \"Terminal-X: Linux en la placa de Prime con COM1 como terminal\"\n# Mundo X de Terminal-X: ENDBR64 y NOP de pista, #GP de MSR ausente, bus abierto opcional,\
         \ SSE4.1.\ngit -C deps/mundo-X bundle verify \"$t/mundo-x-terminalx.bundle\"\ngit -C deps/mundo-X fetch --no-tags \"$t/mundo-x-terminalx.bundle\" refs/heads/terminal-x\ngit -C deps/mundo-X checkout\
-        \ --quiet --detach FETCH_HEAD\ntest \"$(git -C deps/mundo-X rev-parse HEAD)\" = 37985a61d754e3071c4cb321762b05eede15a9a6\ntest -z \"$(git -C deps/mundo-X status --porcelain)\"\n# Variante: la pantalla\
+        \ --quiet --detach FETCH_HEAD\ntest \"$(git -C deps/mundo-X rev-parse HEAD)\" = a7a46798c63d9d914e42ca2377b8130a1124b9d3\ntest -z \"$(git -C deps/mundo-X status --porcelain)\"\n# Variante: la pantalla\
         \ inicial es la terminal, con su icono y la ISO de Linux.\npython3 - android/app/src/main/AndroidManifest.xml <<'PY'\nimport sys\nfrom pathlib import Path\np=Path(sys.argv[1]); s=p.read_text()\n\
         f=\"\"\"            <intent-filter>\n                <action android:name=\"android.intent.action.MAIN\" />\n                <category android:name=\"android.intent.category.LAUNCHER\" />\n    \
         \        </intent-filter>\n\"\"\"\nassert s.count(f)==1\ns=s.replace(f,\"\")\nold='            android:windowSoftInputMode=\"adjustResize|stateAlwaysVisible\"\\n            android:exported=\"false\"\
@@ -59,12 +107,7 @@ jobs:
         $listo\" PROBE_CORES=4 PROBE_DNS=127.0.0.1:5353 timeout 2400 \"$bin\" \"$iso\" \"$d\" 2300 \"root@mundo-x\" 'cat /sys/devices/system/clocksource/clocksource0/current_clocksource; i=0; while [ $i\
         \ -lt 20000 ]; do i=$((i+1)); done; dd if=/dev/zero bs=1M count=32 of=/dev/null; md5sum /bin/busybox; echo BENCH-$((6*7))|' BENCH-42 > \"$d.txt\" 2> \"$d.err\" || true\n  tail -25 \"$d.err\"; tail\
         \ -c 1500 \"$d.txt\" || true\n  grep -a \"clocksource\\|^tsc\\|^hpet\\|real\\|copied\" \"$d.txt\" | tail -4 || true\n  python3 \"$GITHUB_WORKSPACE/etapa1/terminalx/medir_motor.py\" \"$name\" \"\
-        $d.err\" \"$d/diagnostic.json\" || true\n}\nh=\"$RUNNER_TEMP/host/reverse_windows_linux_boot_probe\"\nmedir director-no-1 \"$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_phone\" PROBE_LAPLACE=act\
-        \ PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether PROBE_THREADS=off PROBE_DIRECTOR=off\nmedir director-si-1 \"$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_phone\" PROBE_LAPLACE=act\
-        \ PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether PROBE_THREADS=off PROBE_DIRECTOR=on\nmedir director-no-2 \"$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_phone\" PROBE_LAPLACE=act\
-        \ PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether PROBE_THREADS=off PROBE_DIRECTOR=off\nmedir director-si-2 \"$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_phone\" PROBE_LAPLACE=act\
-        \ PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether PROBE_THREADS=off PROBE_DIRECTOR=on\n# Resumen: velocidad (M pasos/s) del arranque y de la prueba, y que la salida sea la misma.\npython3\
-        \ \"$GITHUB_WORKSPACE/etapa1/terminalx/comparar_director.py\" \"$RUNNER_TEMP\""
+        $d.err\" \"$d/diagnostic.json\" || true\n}\nh=\"$RUNNER_TEMP/host/reverse_windows_linux_boot_probe\""
     - name: Perfil del anfitrion (perf)
       shell: bash
       run: PROBE_DISK="$RUNNER_TEMP/disco-listo" bash "$GITHUB_WORKSPACE/etapa1/terminalx/perfil_arm.sh" "$RUNNER_TEMP/host/reverse_windows_linux_boot_probe" "$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso"

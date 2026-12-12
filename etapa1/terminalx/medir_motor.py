@@ -46,7 +46,7 @@ try:
     for k in ('translated', 'executed_blocks', 'guest_steps', 'data_fallbacks', 'invalidated',
               'unsupported_block_fallbacks', 'chain_steps', 'native_compile_ns', 'hits',
               'code_version_hits', 'code_byte_checks', 'code_bytes_read', 'chain_dispatches', 'chain_links',
-              'director_steps', 'director_device_stops', 'director_state_stops'):
+              'director_steps', 'director_device_stops', 'director_state_stops', 'director_wide_steps'):
         if k in a64:
             fila['arm64_' + k] = a64[k]
     lap = d.get('laplace', {})
