@@ -1,36 +1,48 @@
-#!/bin/bash
-# Prepara el Ubuntu 24.04 de debootstrap para arrancar en la placa de Mundo X.
-set -e
-R=$1
-echo mundo-x > $R/etc/hostname
-printf '127.0.0.1 localhost\n127.0.1.1 mundo-x\n::1 localhost ip6-localhost\n' > $R/etc/hosts
-printf 'nameserver 10.0.2.3\n' > $R/etc/resolv.conf.terminalx
-# Consola: entra sola como root en la serie (ttyS0, la terminal de la app) y en tty1.
-for u in serial-getty@ttyS0 getty@tty1; do
-  mkdir -p $R/etc/systemd/system/$u.service.d
-  cat > $R/etc/systemd/system/$u.service.d/autologin.conf <<'X'
-[Service]
-ExecStart=
-ExecStart=-/sbin/agetty --autologin root --noclear --keep-baud 115200,38400,9600 %I $TERM
-X
+#!/usr/bin/env bash
+# Se ejecuta como root en un árbol de debootstrap nuevo, sin montar /dev del anfitrión.
+set -euo pipefail
+R=$(realpath -e "${1:?rootfs de Ubuntu}")
+here=$(cd "$(dirname "$0")" && pwd)
+[[ "$R" != / && -f "$R/etc/lsb-release" ]]
+grep -qx DISTRIB_CODENAME=noble "$R/etc/lsb-release"
+echo mundo-x > "$R/etc/hostname"
+printf '127.0.0.1 localhost\n127.0.1.1 mundo-x\n::1 localhost ip6-localhost\n' > "$R/etc/hosts"
+rm -f "$R/etc/resolv.conf"
+echo 'nameserver 10.0.2.3' > "$R/etc/resolv.conf"
+# Contraseña bloqueada. Sólo las TTY locales abren la shell, sin servidor remoto.
+chroot "$R" passwd -l root
+chroot "$R" passwd -S root | grep '^root L '
+units="$R/etc/systemd/system"
+mkdir -p "$units/multi-user.target.wants" "$R/etc/systemd/network" "$R/etc/sysctl.d"
+printf '[Match]\nName=e*\n\n[Network]\nDHCP=ipv4\n' > "$R/etc/systemd/network/20-tx.network"
+ln -sf /usr/lib/systemd/system/systemd-networkd.service "$units/multi-user.target.wants/"
+ln -sf /usr/lib/systemd/system/multi-user.target "$units/default.target"
+for name in serial-getty@ttyS0 getty@tty1 systemd-networkd-wait-online apt-daily apt-daily-upgrade; do
+    ln -sf /dev/null "$units/$name.service"
 done
-# Red: DHCP en la tarjeta virtio (10.0.2.15) con systemd-networkd; DNS del NAT.
-mkdir -p $R/etc/systemd/network
-printf '[Match]\nName=e*\n\n[Network]\nDHCP=yes\n' > $R/etc/systemd/network/20-red.network
-ln -sf /lib/systemd/system/systemd-networkd.service $R/etc/systemd/system/multi-user.target.wants/systemd-networkd.service
-ln -sf resolv.conf.terminalx $R/etc/resolv.conf
-passwd -R $R -d root >/dev/null
-# initramfs: el guion de arranque desde la ISO y sus módulos.
-install -m 0755 $(dirname $0)/terminalx-boot $R/etc/initramfs-tools/scripts/terminalx
-printf 'isofs\noverlay\nloop\nusb-storage\nuas\nsd_mod\nsr_mod\nnvme\n' >> $R/etc/initramfs-tools/modules
-sed -i 's/^COMPRESS=.*/COMPRESS=zstd/' $R/etc/initramfs-tools/initramfs.conf
-for m in proc sys dev; do mountpoint -q $R/$m || mount --bind /$m $R/$m; done
-chroot $R update-initramfs -c -k all 2>&1 | tail -2 || chroot $R update-initramfs -u -k all 2>&1 | tail -2
-for m in dev sys proc; do umount $R/$m; done
-ls -la $R/boot/
-# La serie con una unidad propia (terminalx-consola.service) que no espera a dev-ttyS0.device:
-# con serial-getty@ttyS0 systemd llegaba a graphical.target y la consola nunca aparecía.
-# (La unidad se copia de files/terminalx-consola.service.)
-install -m 0644 $(dirname $0)/terminalx-consola.service $R/etc/systemd/system/terminalx-consola.service
-ln -sf /etc/systemd/system/terminalx-consola.service $R/etc/systemd/system/multi-user.target.wants/terminalx-consola.service
-ln -sf /dev/null $R/etc/systemd/system/serial-getty@ttyS0.service
+for name in apt-daily apt-daily-upgrade; do ln -sf /dev/null "$units/$name.timer"; done
+install -m644 "$here/terminalx-consola.service" "$units/"
+sed 's/serial-getty@ttyS0/getty@tty1/g;s/ttyS0/tty1/g;s/xterm-256color/linux/g' \
+    "$here/terminalx-consola.service" > "$units/terminalx-pantalla.service"
+for name in terminalx-consola terminalx-pantalla; do
+    ln -sf "/etc/systemd/system/$name.service" "$units/multi-user.target.wants/"
+done
+printf 'vm.dirty_expire_centisecs = 500\nvm.dirty_writeback_centisecs = 200\n' > "$R/etc/sysctl.d/90-terminalx.conf"
+mkdir -p "$R/usr/local/bin"
+for tool in recibir al-telefono ia opencode-instalar; do
+    install -m755 "$here/../linux/rootfs/$tool" "$R/usr/local/bin/"
+done
+for tool in tamano teclas-es; do gcc -Os -o "$R/usr/local/bin/$tool" "$here/../linux/$tool.c"; done
+cat > "$R/etc/profile.d/terminal-x.sh" <<'PROFILE'
+export PATH="/root/.opencode/bin:$PATH"
+case "$(tty)" in
+    /dev/ttyS0)
+        tamano /dev/ttyS0 </dev/null >/dev/null 2>&1
+        echo 'Ubuntu 24.04 LTS en Mundo X · disco NVMe persistente · apt, ia, recibir'
+        PS1='root@mundo-x:\w# ' ;;
+    /dev/tty1) teclas-es /dev/tty1 || true ;;
+esac
+PROFILE
+: > "$R/etc/machine-id"
+rm -f "$R/var/lib/dbus/machine-id" "$R/var/lib/systemd/random-seed" "$R/usr/sbin/policy-rc.d"
+ln -s /etc/machine-id "$R/var/lib/dbus/machine-id"

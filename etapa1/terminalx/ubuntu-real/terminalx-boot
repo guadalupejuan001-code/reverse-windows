@@ -1,31 +1,55 @@
-# initramfs-tools boot script (boot=terminalx): Ubuntu de solo lectura desde la
-# ISO (squashfs) con una capa en RAM encima (overlay), como un Ubuntu "live".
-mountroot() {
-  for m in isofs exfat vfat nls_utf8 nls_cp437 nls_iso8859_1 overlay loop usb-storage uas sd_mod sr_mod nvme; do
-    modprobe -q $m
-  done
-  mkdir -p /cdrom /lower /rw
-  found=
-  for i in $(seq 1 60); do
-    # La placa presenta la ISO como memoria USB con sus archivos en exFAT (como
-    # una memoria de instalación); en un lector de CD sería ISO 9660.
-    for d in /dev/sd* /dev/sr* /dev/nvme*n*; do
-      [ -b "$d" ] || continue
-      for t in exfat iso9660 vfat; do
-        mount -t $t -o ro "$d" /cdrom 2>/dev/null || continue
-        if [ -f /cdrom/ubuntu/rootfs.squashfs ]; then found="$d ($t)"; break 3; fi
-        umount /cdrom
-      done
-    done
-    sleep 0.5
-  done
-  [ -n "$found" ] || panic "terminalx: no encuentro la ISO con ubuntu/rootfs.squashfs"
-  echo "terminalx: ISO en $found"
-  mount -t squashfs -o ro,loop /cdrom/ubuntu/rootfs.squashfs /lower || panic "terminalx: squashfs"
-  mount -t tmpfs -o size=60% tmpfs /rw
-  mkdir -p /rw/upper /rw/work
-  mount -t overlay -o lowerdir=/lower,upperdir=/rw/upper,workdir=/rw/work overlay "${rootmnt}" || panic "terminalx: overlay"
-  mkdir -p "${rootmnt}/run/terminalx/iso" "${rootmnt}/run/terminalx/lower"
-  mount -n -o move /cdrom "${rootmnt}/run/terminalx/iso"
-  mount -n -o move /lower "${rootmnt}/run/terminalx/lower"
+#!/bin/busybox sh
+# El stub EFI de Ubuntu ejecuta este initramfs. /dev/nvme0n1 es exclusivo de
+# la variante Ubuntu. Sólo la aplicación puede indicar que acaba de crearlo.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+fail() {
+    echo "TX_ERROR $*" >/dev/console
+    exec sh </dev/console >/dev/console 2>&1
 }
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "TX_INIT kernel=$(uname -r)"
+while read -r m; do
+    insmod "$m" || echo "TX_MODULE $m"
+done </modules
+media=
+n=0
+while [ "$n" -lt 60 ]; do
+    for d in /dev/sd* /dev/sr*; do
+        [ -b "$d" ] || continue
+        for t in exfat iso9660 vfat; do
+            mount -t "$t" -o ro "$d" /iso 2>/dev/null || continue
+            if [ -f /iso/ubuntu/rootfs.squashfs ]; then media="$d $t"; break 3; fi
+            umount /iso
+        done
+    done
+    sleep 1
+    n=$((n+1))
+done
+[ -n "$media" ] || fail "no aparece el medio de Ubuntu"
+echo "TX_MEDIA $media"
+losetup /dev/loop0 /iso/ubuntu/rootfs.squashfs || fail loop
+mount -t squashfs -o ro /dev/loop0 /lower || fail squashfs
+disk=/dev/nvme0n1
+[ -b "$disk" ] || fail "falta el disco NVMe"
+case " $(cat /proc/cmdline) " in
+    *" txfresh "*)
+        # Sólo en el primer arranque de un QSSD creado vacío. Nunca al fallar un montaje.
+        [ ! -e "${disk}p1" ] && [ -z "$(blkid "$disk")" ] || fail "el disco ya tiene datos"
+        /sbin/mke2fs -q -F -t ext4 -b 4096 -i 1048576 -J size=32 -L TXUBUNTU \
+            -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 "$disk" || fail mkfs
+        sync ;;
+esac
+mount -t ext4 -o noinit_itable,noatime "$disk" /rw || fail "no se pudo montar el disco, se conservan sus datos"
+mkdir -p /rw/upper /rw/work
+mount -t overlay -o lowerdir=/lower,upperdir=/rw/upper,workdir=/rw/work overlay /root || fail overlay
+echo "TX_DISK $disk ext4"
+mkdir -p /root/run
+mount -t tmpfs -o mode=755 tmpfs /root/run || fail tmpfs
+for p in iso lower rw; do
+    mkdir -p "/root/run/tx/$p"
+    mount -o move "/$p" "/root/run/tx/$p" || fail "move $p"
+done
+for p in sys proc dev; do mount -o move "/$p" "/root/$p" || fail "move $p"; done
+exec switch_root /root /sbin/init
