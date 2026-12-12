@@ -27,6 +27,7 @@ k=$(chroot "$R" apt-cache depends linux-image-virtual | sed -nE 's/.*Depends: li
 [[ "$k" == 6.8.*-generic ]]
 echo "Ubuntu $k"
 mkdir -p "$R/tmp/kernel"
+chroot "$R" chown _apt /tmp/kernel
 chroot "$R" sh -ec 'cd /tmp/kernel && apt-get -o Acquire::Retries=4 download "linux-image-$1" "linux-modules-$1" "linux-modules-extra-$1"' sh "$k"
 for pkg in "$R"/tmp/kernel/*.deb; do
     dpkg-deb -x "$pkg" "$R"
@@ -36,17 +37,19 @@ depmod -b "$R" "$k"
 mkdir -p "$T"/{EFI/BOOT,ubuntu,boot} "$B"/{bin,sbin,dev,sys,proc,run,rw,iso,lower,root,etc,ko}
 cp "$R/boot/vmlinuz-$k" "$T/EFI/BOOT/BOOTX64.EFI"
 cp "$R/bin/busybox" "$B/bin/"
-for a in sh mount umount insmod uname cat sleep mkdir losetup sync blkid switch_root; do
-    "$B/bin/busybox" --list > "$tmp/applets"
+"$B/bin/busybox" --list > "$tmp/applets"
+for a in sh mount umount insmod uname cat sleep mkdir losetup sync; do
     grep -qx "$a" "$tmp/applets" || { echo "falta busybox $a"; exit 1; }
     ln -s busybox "$B/bin/$a"
 done
-cp -L "$R/sbin/mke2fs" "$B/sbin/"
+cp -L "$R"/sbin/{mke2fs,blkid,switch_root} "$B/sbin/"
 cp "$R/etc/mke2fs.conf" "$B/etc/"
 while read -r f; do
     install -D -m755 "$R$f" "$B$f"
-done < <(ldd "$B/sbin/mke2fs" | awk '{for (i=1;i<=NF;i++) if ($i ~ /^\//) print $i}')
+done < <(ldd "$B"/sbin/* | awk '{for (i=1;i<=NF;i++) if ($i ~ /^\//) print $i}')
 chroot "$B" /sbin/mke2fs -V
+chroot "$B" /sbin/blkid -V
+chroot "$B" /sbin/switch_root --version
 install -m755 "$here/terminalx-boot" "$B/init"
 mknod -m 600 "$B/dev/console" c 5 1
 mknod -m 666 "$B/dev/null" c 1 3
@@ -66,6 +69,17 @@ awk '$1=="insmod" && !seen[$2]++ {print $2}' "$tmp/deps" | while read -r f; do
 done
 # CPIO sin comprimir, con los módulos ya materializados. Nada de zstd en el camino EFI.
 (cd "$B" && find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc > "$T/initrd")
+# Mantener en el live sólo los módulos de la placa y las utilidades de la terminal.
+for m in snd_virtio virtio_snd drm virtio_gpu evdev psmouse i8042 atkbd tun bridge veth fuse binfmt_misc udf; do
+    chroot "$R" modprobe -S "$k" --show-depends "$m" >> "$tmp/deps" 2>/dev/null || true
+done
+mkdir "$tmp/ko"
+awk '$1=="insmod" && !seen[$2]++ {print $2}' "$tmp/deps" | while read -r f; do
+    install -D -m644 "$R$f" "$tmp/ko/${f#*/$k/}"
+done
+rm -rf "$R/lib/modules/$k/kernel"
+mv "$tmp/ko/kernel" "$R/lib/modules/$k/"
+depmod -b "$R" "$k"
 bash "$here/armar-rootfs.sh" "$R"
 rm -rf "$R/tmp/kernel" "$R"/boot/* "$R"/var/lib/apt/lists/* "$R"/var/cache/apt/archives/*.deb
 chroot "$R" dpkg-query -W > "$out/paquetes.tsv"
