@@ -1,0 +1,359 @@
+diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
+index 0a41d51..351b513 100644
+--- a/android/app/src/main/cpp/terminal_native.cpp
++++ b/android/app/src/main/cpp/terminal_native.cpp
+@@ -109,7 +109,7 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
+     auto profile = Session::ram_profile(std::uint64_t(available), std::uint64_t(threshold),
+                                         low_memory == JNI_TRUE, true, 0, kLinuxRamBytes);
+     // El disco NVMe de Linux se conserva entre arranques: solo se crea la primera vez.
+-    const auto disk = dir / "linux-disco.rqvd";
++    const auto disk = dir / "ubuntu-disco.rqvd";
+     const std::uint64_t create = std::filesystem::exists(disk) ? 0 : Session::kPrimeQssdBytes;
+     // The engine, as the app chose it (TerminalMachine.ENGINE_*): bits 0-1 Laplace
+     // (0 off, 1 observe, 2 act), 2-3 Éter branches (0 off, 1 prepare, 2 live),
+@@ -136,7 +136,14 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
+     machine->enable_open_bus();
+     machine->declare_sse41();
+     machine->enable_pc_details();  // no ACPI or keylock warnings at boot
+-    if (boot_options) machine->set_boot_options(utf8(env, boot_options));  // e.g. video=efifb:1280x720
++    if ((e & 0x200U) != 0) machine->enable_laplace_stream();
++    // Direct EFI entry. Keep the longest command line within the firmware's 79 UTF-16 units.
++    std::string options = "initrd=\\initrd console=tty0 console=ttyS0,115200";
++    if (boot_options) options += " " + utf8(env, boot_options);
++    // A brand-new QSSD can be left at its pristine header if Android stopped
++    // the VM before Linux started. Never infer freshness from a mount error.
++    if (create || std::filesystem::file_size(disk) == 64) options += " txfresh";
++    machine->set_boot_options(options);
+     // The phone's own resolvers first (IPv4, host order), then public ones.
+     reverse_windows::UserNet::Options net;
+     std::vector<std::uint32_t> dns;
+@@ -148,9 +155,7 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
+     }
+     for (const auto fallback : net.dns) dns.push_back(fallback);
+     net.dns = std::move(dns);
+-    // Programs in Linux reachable from the phone at 127.0.0.1: ssh, OpenCode's
+-    // server and the usual development ports.
+-    net.forwards = {{2222, 22}, {4096, 4096}, {3000, 3000}, {5000, 5000}, {8000, 8000}, {8080, 8080}};
++    // Ubuntu starts with outbound NAT only. No forwarded SSH or development ports.
+     machine->enable_network(std::move(net));
+     auto terminal = std::make_shared<Terminal>();
+     machine->enable_sound(terminal->audio);  // virtio-snd at PCI 00:08
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
+index 361b052..beed0dc 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
+@@ -297,18 +297,18 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+ 
+     private void help() {
+         new AlertDialog.Builder(this)
+-                .setTitle("Terminal-X")
+-                .setMessage("Linux x86-64 completo dentro de tu teléfono (Alpine, con apk).\n\n"
++                .setTitle("Terminal-X Ubuntu")
++                .setMessage("Ubuntu 24.04 LTS x86-64 · kernel de Ubuntu y systemd.\n\n"
+                         + "OpenCode (botón de arriba o  ia ): la IA que lee y cambia tu código. "
+                         + "Trabaja en ~/proyectos; la primera vez se instala sola.\n\n"
+                         + "Tu código: git clone URL, o ⋮ → Subir archivos y luego  recibir  "
+                         + "(quedan en ~/subidos).\n"
+                         + "De Linux al teléfono:  al-telefono ARCHIVO  (llega a Descargas/Terminal-X).\n"
+-                        + "Programas:  apk add NOMBRE.  Ubuntu:  exit  y luego  ubuntu.\n\n"
++                        + "Instala programas con apt update y apt install NOMBRE.\n\n"
+                         + "Terminal: dos dedos cambian la letra; arrastrar muestra lo anterior; "
+                         + "mantener el dedo pega o copia.\n"
+                         + "Pantalla: dos dedos amplían, un dedo mueve, doble toque ajusta.\n\n"
+-                        + "Todo lo que instalas queda en el disco de la máquina y sigue ahí al volver a abrir. "
++                        + "Ubuntu usa un disco propio. Escribe sync antes de cerrar para guardar los últimos cambios. "
+                         + "Linux sigue corriendo aunque cierres la app, hasta ⋮ → Apagar Linux.")
+                 .setPositiveButton("Listo", null)
+                 .show();
+@@ -316,7 +316,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+ 
+     private void confirmPowerOff() {
+         new AlertDialog.Builder(this)
+-                .setMessage("¿Apagar Linux? Lo guardado en el disco se conserva; lo que esté corriendo se cierra.")
++                .setMessage("¿Detener Ubuntu? Se cerrarán los procesos. Si tienes cambios recientes, vuelve a la consola y ejecuta sync antes de detenerlo.")
+                 .setPositiveButton("Apagar", (d, w) -> powerOff())
+                 .setNegativeButton("Cancelar", null)
+                 .show();
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
+index 54ef821..d6d01b0 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
+@@ -23,7 +23,7 @@ import java.util.concurrent.locks.LockSupport;
+  */
+ final class TerminalMachine {
+     static final String ISO_ASSET = "linux/terminal-x.iso";
+-    static final String READY = "MUNDO_X_LINUX_USERSPACE_OK";
++    static final String READY = "root@mundo-x:";
+     // GOP modes of Prime's UEFI; the Linux EFI stub picks one with video=efifb:WxH.
+     static final String[] RESOLUTIONS = {"1024x768", "1280x720", "1920x1080", "2340x1080"};
+     static final String PREFS = "terminal-x", RESOLUTION = "resolucion";
+@@ -213,8 +213,8 @@ final class TerminalMachine {
+         long handle = 0;
+         TerminalAudio audio = null;
+         try {
+-            show("\u001b[38;5;214mTerminal-X\u001b[0m · Linux x86-64 dentro de Mundo X\n"
+-                    + "Placa Prime: UEFI propio, APIC, HPET, PCI, NVMe. Consola: COM1.\n"
++            show("\u001b[38;5;214mTerminal-X\u001b[0m · Ubuntu 24.04 LTS x86-64 · Mundo X\n"
++                    + "Prime UEFI · Laplace activo · Disco Ubuntu independiente\n"
+                     + "Sigue corriendo fuera de la app; se apaga con ⋮ → Apagar Linux.\n\n");
+             File file = installIso(app);
+             iso = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
+@@ -315,7 +315,7 @@ final class TerminalMachine {
+                 long secs = (tick - start) / 1000;
+                 // Dos renglones para la barra de arriba: qué hace y qué tan rápido va.
+                 say(String.format(java.util.Locale.ROOT, "%s · %d:%02d\n%.1f M/s · %,d M pasos",
+-                        ready ? "Linux listo" : "Arrancando", secs / 60, secs % 60, rate / 1e6,
++                        ready ? "Ubuntu listo" : "Arrancando Ubuntu", secs / 60, secs % 60, rate / 1e6,
+                         steps / 1_000_000));
+             }
+             if (result == TerminalNative.FAULT || result == TerminalNative.HALTED) {
+diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
+index 5fd59a1..33d2b37 100644
+--- a/config/dependencies.lock.json
++++ b/config/dependencies.lock.json
+@@ -6,7 +6,7 @@
+     {
+       "key": "mundo_x",
+       "repository": "guadalupejuan001-code/mundo-X",
+-      "commit": "182ce4a7aad6b6d4bf7cf839daa7574a877b985d",
++      "commit": "8939e63399d307e9259ff12958e48f8061fd3b97",
+       "checkout": "deps/mundo-X",
+       "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
+       "status": "candidate-alpha-v1-laplace12-binary-scaling",
+diff --git a/config/integration-manifest.json b/config/integration-manifest.json
+index 0b6a180..7aa0066 100644
+--- a/config/integration-manifest.json
++++ b/config/integration-manifest.json
+@@ -6,10 +6,10 @@
+   "version_code": 5,
+   "application_id": "com.reversewindows.android.eter",
+   "qram_release": {
+-    "version_name": "1.0.0-alpha.1-laplace.12-etapa.1.2",
+-    "version_code": 112,
+-    "package_suffix": ".alpha1.laplace.prueba12.etapa1.m112",
+-    "label": "Windows Reverse Laplace 12 Etapa 1 (112)",
++    "version_name": "1.0.0-terminalx.ubuntu.1",
++    "version_code": 1,
++    "package_suffix": ".terminalx.ubuntu",
++    "label": "Terminal-X Ubuntu",
+     "base_revision": "0.8.0-esp.12.16-platform",
+     "capabilities": [
+       "acpi-pci-ecam",
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index 1bae1ca..0c9224e 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -1613,6 +1613,10 @@ class AndroidBootSession final {
+   }
+   // A virtio-net card (PCI 00:07) on a user-mode NAT: the guest is 10.0.2.15,
+   // the host 10.0.2.2 and the DNS 10.0.2.3. Sockets are the app's own.
++  void enable_laplace_stream(){
++    if (guest_step_started_) throw std::logic_error("Laplace debe configurarse antes de arrancar");
++    board_->enable_laplace_stream();
++  }
+   void enable_network(UserNet::Options options = {}){
+     if(guest_step_started_)throw std::invalid_argument("Activa la red antes del primer turno del invitado.");
+     board_->enable_network(std::make_unique<UserNet>(std::move(options)));
+@@ -2099,6 +2103,7 @@ class AndroidBootSession final {
+     else out << "null";
+     out << '}';
+     write_laplace_ledger(out, laplace, execution.guest_steps, execution.ether_steps, batched_steps);
++    board_->write_laplace_transfer_stats(out);
+     const auto opcode_counts = write_interpreted_opcodes(out);
+     write_processor_identity(out);
+     write_state_domain(out, opcode_counts, execution.ether_steps, laplace.cycles.jumped_steps);
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index 8cbc73a..7bf6c81 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -15,6 +15,7 @@
+ #include "qssd_usb3_installer.hpp"
+ #include "virtio_net.hpp"
+ #include "virtio_sound.hpp"
++#include "laplace_stream.hpp"
+ #include "ether_x86_sessions.hpp"
+ #include "hpet_c06.hpp"
+ #include "infinite_core_smp.hpp"
+@@ -619,6 +620,7 @@ class PcMotherboardC06 {
+   static constexpr unsigned kCausalHorizonPolls = 1024;
+   cosmic_pc::Cpu::LaplaceCycleMode prior_laplace_mode_ = cosmic_pc::Cpu::LaplaceCycleMode::Off;
+   bool laplace_mode_attached_ = false;
++  std::unique_ptr<LaplaceStream> laplace_stream_;
+   unsigned worker_limit_ = kMaxProcessors;
+   unsigned next_serial_cpu_ = 0, next_native_job_ = 0, next_threaded_job_ = 0;
+   std::array<std::uint64_t, kMaxProcessors> paused_at_steps_{};
+@@ -3555,6 +3557,7 @@ class PcMotherboardC06 {
+     // Never leave a hook pointing at a destroyed motherboard instance.
+     if (ether_branches_attached_) pc_.cpu.configure_ether_branches(cosmic_pc::Cpu::EtherBranchMode::Off);
+     // The machine outlives this board; its processor keeps its own setting.
++    if (laplace_stream_) pc_.cpu.laplace_request={};
+     if (laplace_mode_attached_) pc_.cpu.set_laplace_cycle_mode(prior_laplace_mode_);
+     if (evolution_law_attached_) pc_.cpu.set_evolution_law(prior_evolution_law_);
+     if (law_composer_attached_) {
+@@ -4743,6 +4746,24 @@ class PcMotherboardC06 {
+   // virtio-net (PCI 00:07) with a user-mode NAT: 10.0.2.15 behind 10.0.2.2.
+   // Its frames, sockets and interrupts move only in service_network(), which
+   // the owner calls between engine windows.
++  // The Terminal-X profile executes all vCPUs on the owner thread.
++  void enable_laplace_stream(){
++    if (laplace_stream_ || laplace_cycle_mode_!=cosmic_pc::Cpu::LaplaceCycleMode::Act) return;
++    laplace_stream_=std::make_unique<LaplaceStream>();
++    for(unsigned i=0;i<processor_count_;++i)
++      apics_[i].cpu->laplace_request=[this](cosmic_pc::Cpu& c,std::uint32_t op){
++        return laplace_stream_->request(c,op);
++      };
++  }
++  void write_laplace_transfer_stats(std::ostream& out) const {
++    std::uint64_t bytes=0,blocks=0;
++    for(unsigned i=0;i<processor_count_;++i){
++      bytes+=apics_[i].cpu->laplace_periodic_bytes;
++      blocks+=apics_[i].cpu->laplace_periodic_blocks;
++    }
++    out << ",\"laplace_periodic\":{\"blocks\":" << blocks << ",\"bytes\":" << bytes << '}';
++    if (laplace_stream_) laplace_stream_->diagnostic(out);
++  }
+   void enable_network(std::unique_ptr<UserNet> net){
+     if(nic_) return;
+     const auto read=[this](std::uint64_t address,std::uint8_t* dest,std::size_t bytes){
+diff --git a/src/laplace_stream.hpp b/src/laplace_stream.hpp
+new file mode 100644
+index 0000000..65176f1
+--- /dev/null
++++ b/src/laplace_stream.hpp
+@@ -0,0 +1,124 @@
++#pragma once
++// A bounded paravirtual request, never an inference about an arbitrary guest
++// instruction stream. Each transfer validates all 4 KiB mappings before use.
++// The buffers and zlib state belong to one VM. No host files or sockets.
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <memory>
++#include <ostream>
++#include <zlib.h>
++
++namespace reverse_windows {
++class LaplaceStream {
++  static constexpr unsigned size=65536, pages=size/4096;
++  static constexpr std::uint32_t magic=0x4c505831;
++  using Reply=std::array<std::uint32_t,4>;
++  struct Stream {
++    z_stream z{};
++    bool compress=false, initialized=false, member_done=false;
++    std::uint64_t owner=0,last=0;
++    std::uint32_t id=0;
++    ~Stream() { if(initialized) { if(compress) deflateEnd(&z); else inflateEnd(&z); } }
++    bool start(bool encode) {
++      compress=encode;
++      const int rc=compress ? deflateInit2(&z,6,Z_DEFLATED,15+16,8,Z_DEFAULT_STRATEGY)
++                            : inflateInit2(&z,15+16);
++      return initialized=(rc==Z_OK);
++    }
++  };
++  std::array<std::unique_ptr<Stream>,4> slots_{};
++  std::array<std::uint8_t,size> input_{}, output_{};
++  std::uint64_t count_=0, rejected_=0, encoded_=0, decoded_=0, in_=0, out_=0;
++  std::uint32_t next_=0;
++
++  Reply reject(std::uint32_t status) {
++    ++rejected_;
++    return {status,0,0,0};
++  }
++ public:
++  // EAX=magic, ECX=1 gzip / 2 gunzip [+0x100 EOF], EBX=handle (0 starts).
++  // EDX=input bytes. RSI points to input. RDI points to distinct, page-aligned output.
++  // Return EAX=magic, EBX=handle (0 finished), ECX=consumed, EDX=produced.
++  template<class Cpu> Reply request(Cpu& cpu,std::uint32_t op) {
++    if (!op) return {magic,1,size,0};
++    const bool encode=(op&255)==1, eof=op&0x100;
++    const auto n=std::uint32_t(cpu.regs[Cpu::EDX]), id=std::uint32_t(cpu.regs[Cpu::EBX]);
++    if ((op&~0x100U)!=1 && (op&~0x100U)!=2) return reject(1);
++    if (n>size || (eof ? n!=0 : n==0)) return reject(1);
++    const auto src=cpu.regs[Cpu::ESI], dst=cpu.regs[Cpu::EDI];
++    if (src>(1ULL<<47)-n || dst>(1ULL<<47)-size || (dst&4095)) return reject(2);
++    std::array<std::uint64_t,pages> to{};
++    for (unsigned i=0;i<pages;++i) {
++      auto p=cpu.laplace_user_page(dst+4096*i,true);
++      if (!p) return reject(2);
++      if (std::find(to.begin(),to.begin()+i,*p)!=to.begin()+i) return reject(1);
++      to[i]=*p;
++    }
++    for (unsigned i=0;i<n;) {
++      const unsigned offset=unsigned((src+i)&4095);
++      const auto bytes=std::min(4096-offset,n-i);
++      const auto p=cpu.laplace_user_page(src+i-offset,false);
++      if (!p) return reject(2);
++      if (std::find(to.begin(),to.end(),*p)!=to.end()) return reject(1);
++      if (!cpu.try_read_ram_block(*p+offset,input_.data()+i,bytes)) return reject(2);
++      i+=bytes;
++    }
++    const auto owner=cpu.cr3 & ~std::uint64_t(4095);
++    auto it=slots_.begin();
++    if (id) {
++      it=std::find_if(slots_.begin(),slots_.end(),[&](auto& s){
++        return s && s->id==id && s->owner==owner && s->compress==encode;
++      });
++      if (it==slots_.end()) return reject(3);
++    } else {
++      it=std::min_element(slots_.begin(),slots_.end(),[](auto& a,auto& b){
++        return (a ? a->last : 0)<(b ? b->last : 0);
++      });
++      auto fresh=std::make_unique<Stream>();
++      if(!fresh->start(encode)) return reject(4);
++      fresh->owner=owner;
++      do { fresh->id=++next_; } while(!fresh->id);
++      *it=std::move(fresh);
++    }
++    auto& s=**it;
++    s.last=++count_;
++    auto fail=[&](){ it->reset(); return reject(4); };
++    unsigned consumed=0,produced=0;
++    bool done=false;
++    if (!encode && s.member_done && eof) {
++      done=true;
++    } else {
++      if (!encode && s.member_done) {
++        if (inflateReset(&s.z)!=Z_OK) return fail();
++        s.member_done=false;
++      }
++      s.z.next_in=input_.data(); s.z.avail_in=n;
++      s.z.next_out=output_.data(); s.z.avail_out=size;
++      const int rc=encode ? deflate(&s.z,eof?Z_FINISH:Z_NO_FLUSH) : inflate(&s.z,Z_NO_FLUSH);
++      consumed=n-s.z.avail_in;
++      produced=size-s.z.avail_out;
++      if (rc!=Z_OK && rc!=Z_STREAM_END) return fail();
++      if (rc==Z_STREAM_END) {
++        if (encode) done=true;
++        else { s.member_done=true; done=eof; }
++      }
++      if (!done && !consumed && !produced) return fail();
++    }
++    for(unsigned i=0;i<produced;i+=4096)
++      if(!cpu.try_write_ram_block(to[i/4096],output_.data()+i,std::min(4096U,produced-i))) return fail();
++    in_+=consumed; out_+=produced;
++    auto handle=s.id;
++    if(done) {
++      if(encode) ++encoded_; else ++decoded_;
++      it->reset(); handle=0;
++    }
++    return {magic,handle,consumed,produced};
++  }
++  void diagnostic(std::ostream& out) const {
++    out << ",\"laplace_stream\":{\"calls\":" << count_ << ",\"rejected\":" << rejected_
++        << ",\"gzip_ok\":" << encoded_ << ",\"gunzip_ok\":" << decoded_
++        << ",\"input_bytes\":" << in_ << ",\"output_bytes\":" << out_ << '}';
++  }
++};
++} // namespace reverse_windows
+diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
+index e68603d..b8e4b9d 100644
+--- a/tests/linux_boot_probe.cpp
++++ b/tests/linux_boot_probe.cpp
+@@ -139,6 +139,7 @@ int main(int argc, char** argv) try {
+                   std::filesystem::exists(folder / "qssd.rqvd") ? 0 : Session::kPrimeQssdBytes, optical, false, {},
+                   env("PROBE_THREADS", "on") != "off",
+                   reverse_windows::PcMotherboardC06::RtcClock::Standard, branches, laplace, identity);
++  if (env("PROBE_THREADS","on")=="off" && env("PROBE_STREAM","on")=="on") session.enable_laplace_stream();
+   session.enable_com1();
+   session.enable_open_bus();
+   session.declare_sse41();

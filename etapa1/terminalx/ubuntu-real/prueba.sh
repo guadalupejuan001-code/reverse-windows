@@ -10,7 +10,7 @@ cmake --build "$RUNNER_TEMP/host" --parallel 3 --target reverse_windows_linux_bo
 export PROBE_CORES=4 PROBE_THREADS=off PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether
 export PROBE_CMDLINE='initrd=\initrd console=tty0 console=ttyS0,115200 video=efifb:1280x720 txfresh'
 mkdir -p evidencia
-cmd='uname -r; cat /etc/os-release; cat /proc/1/comm; systemctl is-system-running --wait; ip -4 addr; df -h /; cat /sys/devices/system/cpu/online; echo TX-$((7*6)) > /root/tx-prueba; sync; cat /root/tx-prueba|'
+cmd='echo; uname -r; cat /etc/os-release; cat /proc/1/comm; timeout 200 systemctl is-system-running --wait; ip -4 addr; df -h /; cat /sys/devices/system/cpu/online; passwd -S root; laplace-gzip --laplace && gzip -c /etc/os-release > /tmp/t.gz && gzip -dc /tmp/t.gz > /tmp/o && cmp /etc/os-release /tmp/o && echo OK-$((2*11)); echo TX-$((7*6)) > /root/tx-prueba; sync; cat /root/tx-prueba|'
 timeout 8500 "$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_phone" iso/ubuntu.iso "$RUNNER_TEMP/prueba" 8400 \
   'root@mundo-x:' "$cmd" TX-42 2> >(tee evidencia/motor.log >&2) | tee evidencia/serie.log
 grep -aEq '^6\.8\..*-generic' evidencia/serie.log
@@ -18,3 +18,14 @@ grep -aEq '^ID=ubuntu' evidencia/serie.log
 grep -aEq '^systemd[[:space:]]*$' evidencia/serie.log
 grep -aEq '^TX_DISK /dev/nvme0n1 ext4' evidencia/serie.log
 grep -aEq '^TX-42' evidencia/serie.log
+grep -aEq '^OK-22' evidencia/serie.log
+grep -aEq '^root L ' evidencia/serie.log
+grep -aEq '^running[[:space:]]*$' evidencia/serie.log
+grep -aEq 'inet 10[.]0[.]2[.]15/' evidencia/serie.log
+python3 - "$RUNNER_TEMP/prueba/diagnostic.json" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1]))
+assert d['laplace']['mode']=='act'
+assert d['laplace_stream']['gzip_ok']>0 and d['laplace_stream']['gunzip_ok']>0
+print('UBUNTU_LAPLACE_PASS',d['laplace_stream'],d['laplace_periodic'])
+PY

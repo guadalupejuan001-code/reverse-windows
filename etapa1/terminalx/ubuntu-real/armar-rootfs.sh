@@ -33,6 +33,11 @@ for tool in recibir al-telefono ia opencode-instalar; do
     install -m755 "$here/../linux/rootfs/$tool" "$R/usr/local/bin/"
 done
 for tool in tamano teclas-es; do gcc -Os -o "$R/usr/local/bin/$tool" "$here/../linux/$tool.c"; done
+gcc -O2 -Wall -Wextra -Werror -o "$R/usr/local/bin/laplace-gzip" "$here/laplace-gzip.c"
+for cmd in gzip pigz; do ln -sf laplace-gzip "$R/usr/local/bin/$cmd"; done
+# Conservar crc/truncamiento como error del instalador incluso al extraer por tubería.
+sed -i '1c#!/bin/bash' "$R/usr/local/bin/opencode-instalar"
+sed -i '2i set -o pipefail' "$R/usr/local/bin/opencode-instalar"
 cat > "$R/etc/profile.d/terminal-x.sh" <<'PROFILE'
 export PATH="/root/.opencode/bin:$PATH"
 case "$(tty)" in

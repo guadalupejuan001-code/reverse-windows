@@ -1,0 +1,145 @@
+diff --git a/pc-android/native/tests/x86_ether_rep_batch_test.cpp b/pc-android/native/tests/x86_ether_rep_batch_test.cpp
+index 8334447..99c3128 100644
+--- a/pc-android/native/tests/x86_ether_rep_batch_test.cpp
++++ b/pc-android/native/tests/x86_ether_rep_batch_test.cpp
+@@ -75,6 +75,46 @@ void real_copy() {
+   }
+ }
+ 
++void periodic_overlap() {
++  unsigned cases=0, hit=0;
++  Cpu a, b;
++  for (bool backward:{false,true}) for (unsigned width:{1U,2U,4U})
++  for (unsigned gap:{1U,2U,3U,4U,7U,12U,32U,63U,128U,511U})
++  for (unsigned grant:{3U,31U,103U,511U}) for(unsigned offset:{128U,3977U}) {
++    constexpr unsigned count=521;
++    std::array<std::uint8_t,8192> initial{},expected{},actual{};
++    for (unsigned i=0;i<initial.size();++i) initial[i]=std::uint8_t((i*37+i/23+gap)^0xb7);
++    for(auto* cpu:{&a,&b}) {
++      cpu->reset(0,0x7c00);
++      cpu->memory.write_block(0x2000,initial.data(),initial.size());
++      if(width==1) emit(*cpu,0x7c00,{0xf3,0xa4,0xf4});
++      if(width==2) emit(*cpu,0x7c00,{0xf3,0xa5,0xf4});
++      if(width==4) emit(*cpu,0x7c00,{0x66,0xf3,0xa5,0xf4});
++      auto start=0x2000+offset+(backward ? (count-1)*width : 0);
++      cpu->regs[Cpu::ESI]=start+(backward ? gap : 0);
++      cpu->regs[Cpu::EDI]=start+(backward ? 0 : gap);
++      cpu->regs[Cpu::ECX]=count;
++      cpu->set_flag(Cpu::DF,backward);
++      cpu->set_flag(Cpu::CF,true);
++    }
++    b.set_laplace_cycle_mode(Cpu::LaplaceCycleMode::Act);
++    auto before=b.laplace_periodic_bytes;
++    run_rep(a,1);
++    run_rep(b,grant);
++    a.memory.read_block(0x2000,expected.data(),expected.size());
++    b.memory.read_block(0x2000,actual.data(),actual.size());
++    require(expected==actual && a.regs==b.regs && a.eflags==b.eflags && a.eip==b.eip &&
++            a.instructions==b.instructions,"periodic projection disagrees with REP");
++    if (b.laplace_periodic_bytes!=before) {
++      require(gap%width==0,"unaligned recurrence must decline");
++      ++hit;
++    }
++    ++cases;
++  }
++  require(hit>=100,"missing periodic coverage");
++  std::cout << "LAPLACE_PERIODIC_PASS cases=" << cases << " projected=" << hit << "\n";
++}
++
+ void overlap_in_safe_direction() {
+   constexpr unsigned elements = 128, width = 2, gap = 13;
+   constexpr std::uint64_t address = 0x2800;
+@@ -456,6 +496,7 @@ int main() {
+   try {
+     real_copy();
+     overlap_in_safe_direction();
++    periodic_overlap();
+     restart_and_fallback();
+     a20_alias();
+     irq_checkpoint();
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index fff1b78..adf9cd3 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -611,6 +611,26 @@ class Cpu {
+     std::uint32_t leaf, subleaf, eax, ebx, ecx, edx;
+   };
+   std::function<void(const CpuidTrace&)> cpuid_trace_hook;
++  // Private software leaf. Installed only for a guest with the matching
++  // user-space client. A CPUID observer never participates in execution.
++  using LaplaceReply = std::array<std::uint32_t,4>;
++  std::function<LaplaceReply(Cpu&,std::uint32_t)> laplace_request;
++  std::uint64_t laplace_periodic_bytes = 0, laplace_periodic_blocks = 0;
++  std::optional<std::uint64_t> laplace_user_page(std::uint64_t linear, bool write) {
++    if (cpl()!=3 || supervisor_internal_ || !is_long_mode() || !(cr0 & 0x80000000U) ||
++        !a20_enabled || (linear & 4095) || linear >= (1ULL<<47) || (dr7_ & 255U) ||
++        (mmio_claim_hook && !mmio_range_claim_hook)) return std::nullopt;
++    try {
++      // Require an ordinary, already touched page, including the dirty bit
++      // on output. The client faults in any lazy/COW page itself.
++      bool ordinary=false;
++      auto physical=translate(linear,write ? Access::Write : Access::Read,&ordinary,true);
++      if (!ordinary || physical==UINT64_MAX || !bulk_ram_range(physical,4096) ||
++          memory.intersects_quantum_bytes(physical,4096) ||
++          (write && memory.may_touch_page_tables(physical,4096))) return std::nullopt;
++      return physical;
++    } catch (const Trap&) { return std::nullopt; }
++  }
+ 
+   // Narrow observer for one ring-3 address. It runs when an instruction
+   // executed in ring 0 retires and leaves this processor in 64-bit ring 3 at
+@@ -5965,16 +5985,34 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+       const auto src_physical = paged ? translate(src_linear, Access::Read, nullptr, true) : src_linear;
+       if (!bulk_ram_range(src_physical, bytes)) return 0;
+       const auto source = bus_address(src_physical);
+-      // A snapshot is exact only when stores cannot clobber a later source
+-      // element. A forward copy may overlap toward lower addresses and a
+-      // backward copy toward higher ones.
+       const bool overlapping = overlaps(target, bytes, source, bytes);
+-      if (overlapping && (target == source || (backward ? target < source : target > source) ||
+-          (dr7_ & 0xffU) || memory.intersects_quantum_bytes(source, bytes) ||
++      if (overlapping && (target == source || (dr7_ & 0xffU) ||
++          memory.intersects_quantum_bytes(source, bytes) ||
+           memory.intersects_quantum_bytes(target, bytes))) return 0;
+       if (paged && memory.may_touch_page_tables(target, bytes)) return 0;
+-      if (mundo_x::ether_next::copy_ram_block(memory, source, target, bytes))
++      if (overlapping && (backward ? target < source : target > source)) {
++        // A write becomes a future read, as in an LZ back-reference. When
++        // the gap is an integral number of elements, the first gap bytes
++        // determine the entire result. For DF=1 the seed is at the high end.
++        const auto gap = unsigned(backward ? source-target : target-source);
++        if (laplace_mode_!=LaplaceCycleMode::Act || gap%width_bytes ||
++            bytes>page_bytes-source%page_bytes) return 0;
++        std::array<std::uint8_t,MemoryFabric::kPageSize> result;
++        const unsigned start = backward ? bytes-gap : 0;
++        memory.read_block(source+start,result.data()+start,gap);
++        for (unsigned filled=gap; filled<bytes;) {
++          const unsigned n=std::min(filled,bytes-filled);
++          const unsigned to=backward ? bytes-filled-n : filled;
++          const unsigned from=backward ? bytes-n : 0;
++          std::memcpy(result.data()+to,result.data()+from,n);
++          filled+=n;
++        }
++        memory.write_block(target,result.data(),bytes);
++        laplace_periodic_bytes+=bytes;
++        ++laplace_periodic_blocks;
++      } else if (mundo_x::ether_next::copy_ram_block(memory, source, target, bytes)) {
+         last_rep_direct_page_copy_bytes_ = bytes;
++      }
+       if (overlapping) overlapping_rep_copy_bytes_ += bytes;
+       put_index(ESI, src + (backward ? -std::uint64_t(bytes) : bytes));
+     } else {
+@@ -7885,7 +7923,12 @@ inline void Cpu::extended() {
+             (std::uint32_t(std::uint8_t(text[2])) << 16) |
+             (std::uint32_t(std::uint8_t(text[3])) << 24);
+       };
+-      if(leaf==0) {
++      if (requested_leaf==0x4c505831U && laplace_request && laplace_mode_==LaplaceCycleMode::Act &&
++          cpl()==3 && is_long_mode() && !supervisor_internal_ && (cr0 & 0x80000000U)) {
++        ++device_touches_;
++        auto reply=laplace_request(*this,subleaf);
++        eax=reply[0]; ebx=reply[1]; ecx=reply[2]; edx=reply[3];
++      } else if(leaf==0) {
+         eax=max_basic;
+         const auto* vendor=cpuid_vendor();
+         ebx=word(vendor);edx=word(vendor+4);ecx=word(vendor+8);

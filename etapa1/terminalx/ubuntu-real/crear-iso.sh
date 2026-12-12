@@ -21,7 +21,7 @@ printf 'deb %s noble main universe\ndeb %s noble-updates main universe\ndeb http
     "$mirror" "$mirror" > "$R/etc/apt/sources.list"
 chroot "$R" apt-get -o Acquire::Retries=4 update -qq
 chroot "$R" apt-get -o Acquire::Retries=4 install --no-install-recommends -y -qq systemd-sysv udev kmod \
-    iproute2 iputils-ping procps less nano dbus e2fsprogs busybox-static wget curl git pigz ripgrep unzip libstdc++6
+    iproute2 iputils-ping diffutils procps less nano dbus e2fsprogs busybox-static wget curl git pigz ripgrep unzip libstdc++6
 # Paquetes de una sola ABI, verificados por APT. No se instala GRUB ni un cargador alternativo.
 k=$(chroot "$R" apt-cache depends linux-image-virtual | sed -nE 's/.*Depends: linux-image-([0-9.]+-[0-9]+-generic)$/\1/p' | head -1)
 [[ "$k" == 6.8.*-generic ]]
