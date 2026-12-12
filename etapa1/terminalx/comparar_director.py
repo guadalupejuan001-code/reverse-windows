@@ -29,5 +29,10 @@ for campo in ('prompt_Mps', 'prueba_Mps'):
         if no and si:
             print('DIRECTOR %s %s: apagado %.2f, con director %.2f M pasos/s -> %+.1f %%'
                   % (nivel, campo, no, si, 100 * (si / no - 1)))
+# OpenCode: el tiempo de dos 'opencode --version' (la prueba) con el director apagado y amplio.
+for campo in ('prueba_s', 'prueba_Mps'):
+    no, si = media('director-oc-no', campo), media('director-oc-amplio', campo)
+    if no and si:
+        print('OPENCODE %s: apagado %.2f, amplio %.2f -> %+.1f %%' % (campo, no, si, 100 * (si / no - 1)))
 md5 = {f.get('md5') for f in filas}
 print('MISMA_SALIDA' if len(md5) == 1 and None not in md5 else 'SALIDA_DISTINTA %s' % md5)
