@@ -79,7 +79,7 @@ done
 # CPIO sin comprimir, con los módulos ya materializados. Nada de zstd en el camino EFI.
 (cd "$B" && find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc > "$T/initrd")
 # Mantener en el live sólo los módulos de la placa y las utilidades de la terminal.
-for m in snd_virtio virtio_snd drm virtio_gpu evdev psmouse i8042 atkbd tun bridge veth fuse binfmt_misc udf; do
+for m in autofs autofs4 configfs tpm_crb tpm_tis dm_mod efi_pstore snd_virtio virtio_snd drm virtio_gpu evdev psmouse i8042 atkbd tun bridge veth fuse binfmt_misc udf; do
     chroot "$R" modprobe -S "$k" --show-depends "$m" >> "$tmp/deps" 2>/dev/null || true
 done
 mkdir "$tmp/ko"
@@ -89,6 +89,8 @@ done
 rm -rf "$R/lib/modules/$k/kernel"
 mv "$tmp/ko/kernel" "$R/lib/modules/$k/"
 depmod -b "$R" "$k"
+# systemd consulta autofs4 al crear las unidades de montaje bajo demanda.
+chroot "$R" modprobe -S "$k" --show-depends autofs4 || chroot "$R" modprobe -S "$k" --show-depends autofs
 bash "$here/armar-rootfs.sh" "$R"
 rm -rf "$R/tmp/kernel" "$R"/boot/* "$R"/var/lib/apt/lists/* "$R"/var/cache/apt/archives/*.deb
 chroot "$R" dpkg-query -W > "$out/paquetes.tsv"

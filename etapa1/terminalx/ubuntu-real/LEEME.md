@@ -28,6 +28,8 @@ La aplicación y la sonda de Ubuntu llaman a `AndroidBootSession::terminal_ram_p
 
 La aplicación consulta la memoria disponible en Android cada cinco segundos y ajusta el presupuesto residente entre ventanas de ejecución. El mapa de RAM del invitado queda fijo. El primer valor que muestra Linux en `Memory:` ya descuenta las reservas del kernel y las estructuras que describen sus páginas.
 
+En Ubuntu 4 la cuota del reloj tras ExitBootServices es de 128 millones de pasos agregados por segundo virtual mientras hay trabajo. Esto da a las 16 vCPU más oportunidades para avanzar entre vencimientos. Es una regla de tiempo del invitado. El rendimiento del teléfono se mide con pasos por segundo real y tiempo transcurrido hasta el mismo hito.
+
 ## Ruta de arranque
 
 El firmware UEFI de Prime entra al stub EFI del kernel de Ubuntu en `EFI/BOOT/BOOTX64.EFI`. Se conserva el kernel distribuido por Ubuntu. El antiguo `grub.cfg` pertenece al experimento previo de arranque y queda fuera de la imagen.
@@ -35,6 +37,8 @@ El firmware UEFI de Prime entra al stub EFI del kernel de Ubuntu en `EFI/BOOT/BO
 El instalador USB expone archivos de la ISO a través de xHCI. El initramfs carga módulos de la misma ABI del kernel y busca el sistema de archivos por su contenido. En la ruta exFAT se utiliza habitualmente `/dev/sda2`. El sistema base se monta en solo lectura desde SquashFS con Zstandard. Los cambios quedan en ext4 sobre el QSSD NVMe de 2 TB lógicos mediante OverlayFS.
 
 La aplicación indica `txfresh` para un disco recién creado o que aún conserva sólo la cabecera inicial. El initramfs exige además que el dispositivo carezca de particiones y que la comprobación de firmas con blkid devuelva el código de dispositivo sin identificar. Un error de montaje interrumpe el arranque y conserva el contenido. Este formato usa el disco completo. Mantén separado el disco GPT/NTFS de Windows.
+
+En la placa actual, Ubuntu 6.8 consulta dos funciones ausentes del QSSD por la cola administrativa. Son Security Receive con protocolo 1, página 1, y la identificación CNS 6. Las respuestas negativas quedan en `qssd_nvme.rejected_commands` y cuentan en `errors`. El validador distingue esas dos consultas por todos los campos registrados y exige que los accesos a datos se completen, haya escrituras confirmadas y el historial esté íntegro. Rechaza otras órdenes fallidas, duplicados y errores de la cola de datos.
 
 La contraseña de root está bloqueada. Dos servicios abren directamente Bash como root en la consola serie y en la pantalla local. Quien accede a la aplicación tiene privilegios de root dentro de la VM. La imagen usa NAT de salida, sin reenvío de SSH o puertos de desarrollo. El intercambio de archivos con Android es el canal de Terminal X. La instalación de Ubuntu usa el llavero del archivo de Ubuntu y APT.
 

@@ -7,7 +7,7 @@ export QRAM_RAM_BUS512_BULK=ON QRAM_VRAM_BUS512_BULK=ON
 export QRAM_ETHER_BULK_RULE_READ=ON QRAM_ETHER_DENSE_WRITE_REUSE=ON QRAM_QSSD_READ_EXTENTS=ON QRAM_QSSD_REPEAT_HASH=OFF
 export QRAM_NVME_PRP_SCRATCH=ON QRAM_GPU_CONTIGUOUS_COPY=OFF QRAM_GPU_RESIDENT_PRESENT=ON
 export QRAM_QSSD_DIGEST8=ON QRAM_GPU_READ_VIEW=ON QRAM_GPU_WRITE_VIEW=ON
-export QRAM_WORK_CLOCK_STEPS_PER_SECOND=32000000 QRAM_CI_MULSUB32_HOOK=ON QRAM_JIT_CACHE_BUDGET_MIB=512
+export QRAM_WORK_CLOCK_STEPS_PER_SECOND=128000000 QRAM_CI_MULSUB32_HOOK=ON QRAM_JIT_CACHE_BUDGET_MIB=512
 export QRAM_ZERO_FILL_BURST_PAGES=64 QRAM_WORK_CLOCK_TURN_STEPS=512
 export QRAM_BUILD_DIR="$RUNNER_TEMP/android-ubuntu"
 mkdir -p entrega
@@ -21,7 +21,7 @@ apk="$QRAM_APK_OUTPUT"
 "$tools/apksigner" verify --verbose --print-certs "$apk" > entrega/firma-publica.txt
 "$tools/zipalign" -c -P 16 4 "$apk"
 "$tools/aapt" dump badging "$apk" > entrega/manifest.txt
-grep -F "package: name='com.reversewindows.android.eter.terminalx.ubuntu' versionCode='3'" entrega/manifest.txt
+grep -F "package: name='com.reversewindows.android.eter.terminalx.ubuntu' versionCode='4'" entrega/manifest.txt
 grep -F "application-label:'Terminal-X Ubuntu'" entrega/manifest.txt
 grep -F 'TerminalActivity' entrega/manifest.txt
 unzip -p "$apk" assets/linux/terminal-x.iso | cmp - iso/ubuntu.iso

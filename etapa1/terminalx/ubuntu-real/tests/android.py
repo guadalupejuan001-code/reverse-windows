@@ -46,6 +46,7 @@ assert r['ram_bus_width_bits'] == 512 and r['spill_mode'] == 'disabled'
 assert (c['cores'], c['threads_per_core'], c['logical_processors']) == (8, 2, 16)
 assert lp['mode'] == 'act' and lp['steps']['phase'] > 0
 assert d['disk']['logical_bytes'] == 2_000_000_000_000
+assert d['hal_observed']['work_clock']['configured_steps_per_second'] == 128000000
 assert d['qssd_nvme']['attached'] and 'laplace_stream' in d
 print('TERMINALX_ANDROID_PROFILE_PASS', r['usable_bytes'], c['logical_processors'],
       lp['mode'], lp['steps']['phase'])
