@@ -10,7 +10,18 @@ prueba = re.search(r'respuesta .* en (\d+) pasos, ([\d.]+) s despues', texto)
 fila = {'config': nombre,
         'prompt_s': float(prompt.group(2)) if prompt else None,
         'prompt_Mpasos': int(prompt.group(1)) // 1_000_000 if prompt else None,
-        'prueba_s': float(prueba.group(2)) if prueba else None}
+        'prueba_s': float(prueba.group(2)) if prueba else None,
+        # La respuesta cuenta los pasos de toda la sesión: la prueba es lo que va del prompt a ella.
+        'prueba_Mpasos': (int(prueba.group(1)) - int(prompt.group(1))) // 1_000_000 if prueba and prompt else None}
+# Velocidad real de cada tramo: millones de pasos x86 por segundo de reloj.
+if prompt:
+    fila['prompt_Mps'] = round(int(prompt.group(1)) / 1e6 / float(prompt.group(2)), 2)
+if prueba and prompt:
+    fila['prueba_Mps'] = round((int(prueba.group(1)) - int(prompt.group(1))) / 1e6 / float(prueba.group(2)), 2)
+# La salida de la prueba (para comparar que dos motores den lo mismo).
+md5 = re.findall(r'^([0-9a-f]{32})  /bin/busybox', open(err.replace('.err', '.txt'), errors='replace').read(), re.M)
+if md5:
+    fila['md5'] = md5[-1][:12]
 try:
     d = json.load(open(diag))
     c = d.get('ether_coverage', {})
@@ -34,7 +45,8 @@ try:
     a64 = d.get('ether_arm64', {})
     for k in ('translated', 'executed_blocks', 'guest_steps', 'data_fallbacks', 'invalidated',
               'unsupported_block_fallbacks', 'chain_steps', 'native_compile_ns', 'hits',
-              'code_version_hits', 'code_byte_checks', 'code_bytes_read', 'chain_dispatches', 'chain_links'):
+              'code_version_hits', 'code_byte_checks', 'code_bytes_read', 'chain_dispatches', 'chain_links',
+              'director_steps', 'director_device_stops', 'director_state_stops'):
         if k in a64:
             fila['arm64_' + k] = a64[k]
     lap = d.get('laplace', {})

@@ -27,7 +27,8 @@ def dismiss_anr():
     # dialog can cover the app. Press "Wait" and bring Terminal-X back to the front.
     found = False
     for n in nodes():
-        if n.get('text', '') in ('Wait', 'Esperar'):
+        # "Listo" cierra la ayuda que la app muestra la primera vez (tapa la barra de estado).
+        if n.get('text', '') in ('Wait', 'Esperar', 'Listo'):
             b = re.findall(r'\d+', n.get('bounds', ''))
             if len(b) == 4:
                 adb('shell', 'input', 'tap', (int(b[0]) + int(b[2])) // 2, (int(b[1]) + int(b[3])) // 2)
@@ -36,7 +37,8 @@ def dismiss_anr():
         time.sleep(2)
         adb('shell', 'am', 'start', '-n', app + '/com.reversewindows.android.TerminalActivity')
     return found
-STATUS = ('Terminal-X', 'Preparando', 'Arrancando', 'Linux listo', 'Error', 'Detenida', 'Apagada')
+# 'Terminal-X ·' es el formato viejo de la barra; el título de la ayuda es solo 'Terminal-X'.
+STATUS = ('Terminal-X ·', 'Preparando', 'Arrancando', 'Linux listo', 'Error', 'Detenida', 'Apagada')
 def status():
     # La barra de arriba: "Arrancando · 0:42" y debajo "2.3 M/s · 98 M pasos".
     for t in texts():
