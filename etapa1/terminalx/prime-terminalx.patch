@@ -1486,10 +1486,10 @@ index 97b3bb0..416bf35 100644
      static native void kdConnected(long handle, boolean connected);
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
 new file mode 100644
-index 0000000..bfff137
+index 0000000..cdaf71d
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,242 @@
 +package com.reversewindows.android;
 +
 +import android.app.Activity;
@@ -1681,6 +1681,7 @@ index 0000000..bfff137
 +        alt = key("ALT", v -> view.toggleAlt());
 +        row.addView(alt);
 +        row.addView(key("TAB", v -> view.sendSpecial("\t")));
++        row.addView(key("⇧TAB", v -> view.sendSpecial("\u001b[Z")));  // OpenCode: cambiar de agente
 +        row.addView(key("↑", v -> view.arrow('A')));
 +        row.addView(key("↓", v -> view.arrow('B')));
 +        row.addView(key("←", v -> view.arrow('D')));
@@ -1864,10 +1865,10 @@ index 0000000..5990101
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalEmulator.java b/android/app/src/main/java/com/reversewindows/android/TerminalEmulator.java
 new file mode 100644
-index 0000000..799737d
+index 0000000..8bcab0b
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalEmulator.java
-@@ -0,0 +1,570 @@
+@@ -0,0 +1,606 @@
 +package com.reversewindows.android;
 +
 +import java.nio.charset.StandardCharsets;
@@ -1916,7 +1917,9 @@ index 0000000..799737d
 +    private int mainX, mainY;
 +
 +    // Decodificador de escapes y de UTF-8.
-+    private enum Mode { NORMAL, ESC, CSI, OSC, OSC_ESC, CHARSET }
++    // STRING: DCS, APC, PM y SOS (ESC P, ESC _, ESC ^, ESC X) hasta ST, sin dibujar nada.
++    // OpenCode (opentui) los manda al arrancar para preguntar qué sabe la terminal.
++    private enum Mode { NORMAL, ESC, CSI, OSC, OSC_ESC, CHARSET, STRING, STRING_ESC }
 +    private Mode mode = Mode.NORMAL;
 +    private final StringBuilder params = new StringBuilder();
 +    private int utf8Need, utf8Code;
@@ -2062,6 +2065,11 @@ index 0000000..799737d
 +                else if (b == 0x1b) mode = Mode.OSC_ESC;
 +                return;
 +            case OSC_ESC: mode = b == '\\' ? Mode.NORMAL : Mode.OSC; return;
++            case STRING:
++                if (b == 0x1b) mode = Mode.STRING_ESC;
++                else if (b == 7 || b == 0x18 || b == 0x1a) mode = Mode.NORMAL;
++                return;
++            case STRING_ESC: mode = b == '\\' ? Mode.NORMAL : Mode.STRING; return;
 +            case CHARSET: mode = Mode.NORMAL; return;
 +        }
 +    }
@@ -2084,6 +2092,7 @@ index 0000000..799737d
 +        switch (b) {
 +            case '[': mode = Mode.CSI; params.setLength(0); return;
 +            case ']': mode = Mode.OSC; return;
++            case 'P': case '_': case '^': case 'X': mode = Mode.STRING; return;
 +            case '(': case ')': case '*': case '+': mode = Mode.CHARSET; return;
 +            case '7': saveCursor(); return;
 +            case '8': restoreCursor(); return;
@@ -2111,6 +2120,20 @@ index 0000000..799737d
 +
 +    private void csi(char f) {
 +        boolean priv = params.length() > 0 && params.charAt(0) == '?';
++        char lead = params.length() > 0 ? params.charAt(0) : 0;
++        // CSI ? Ps $ p (DECRQM): contestar si el modo está puesto (1), quitado (2) o no existe (0).
++        if (f == 'p' && params.length() > 1 && params.charAt(params.length() - 1) == '$') {
++            String p = params.substring(priv ? 1 : 0, params.length() - 1);
++            int m;
++            try { m = Integer.parseInt(p); } catch (NumberFormatException e) { return; }
++            send("\u001b[" + (priv ? "?" : "") + m + ";" + modeState(priv, m) + "$y");
++            return;
++        }
++        // Otros intermedios ($, espacio, ", ') y las consultas de kitty (CSI ? u, CSI > u, CSI < u)
++        // no mueven el cursor ni cambian la pantalla.
++        if (params.indexOf("$") >= 0 || params.indexOf(" ") >= 0 || params.indexOf("\"") >= 0 ||
++            params.indexOf("'") >= 0) return;
++        if ((f == 'u' || f == 's') && (lead == '?' || lead == '>' || lead == '<' || lead == '=')) return;
 +        int[] n = numbers(f == 'm' || f == 'J' || f == 'K' ? 0 : 1);
 +        int a = Math.max(n[0], f == 'm' || f == 'J' || f == 'K' || f == 'n' || f == 'c' ? 0 : 1);
 +        wrapPending = false;
@@ -2155,6 +2178,20 @@ index 0000000..799737d
 +                break;
 +            case 'h': case 'l': modes(priv, n, f == 'h'); break;
 +            default: break; // 't', 'q' y otras: sin efecto visible.
++        }
++    }
++
++    private int modeState(boolean priv, int m) {
++        if (!priv) return 0;
++        switch (m) {
++            case 1: return applicationCursor ? 1 : 2;
++            case 7: return autowrap ? 1 : 2;
++            case 25: return cursorVisible ? 1 : 2;
++            case 1000: case 1002: case 1003: return mouseMode == m ? 1 : 2;
++            case 1006: return sgrMouse ? 1 : 2;
++            case 2004: return bracketedPaste ? 1 : 2;
++            case 47: case 1047: case 1049: return mainText != null ? 1 : 2;
++            default: return 0;
 +        }
 +    }
 +
@@ -3123,7 +3160,7 @@ index 0000000..038eb6d
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalView.java b/android/app/src/main/java/com/reversewindows/android/TerminalView.java
 new file mode 100644
-index 0000000..6d00ec3
+index 0000000..a1b957f
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalView.java
 @@ -0,0 +1,311 @@
@@ -3415,7 +3452,7 @@ index 0000000..6d00ec3
 +            case KeyEvent.KEYCODE_ENTER: case KeyEvent.KEYCODE_NUMPAD_ENTER: sendSpecial("\r"); return true;
 +            case KeyEvent.KEYCODE_DEL: sendSpecial("\u007f"); return true;
 +            case KeyEvent.KEYCODE_FORWARD_DEL: sendSpecial("\u001b[3~"); return true;
-+            case KeyEvent.KEYCODE_TAB: sendSpecial("\t"); return true;
++            case KeyEvent.KEYCODE_TAB: sendSpecial(event.isShiftPressed() ? "\u001b[Z" : "\t"); return true;
 +            case KeyEvent.KEYCODE_ESCAPE: sendSpecial("\u001b"); return true;
 +            case KeyEvent.KEYCODE_DPAD_UP: arrow('A'); return true;
 +            case KeyEvent.KEYCODE_DPAD_DOWN: arrow('B'); return true;
@@ -6821,10 +6858,10 @@ index 0000000..71907ed
 +}  // namespace reverse_windows
 diff --git a/tests/TerminalEmulatorTest.java b/tests/TerminalEmulatorTest.java
 new file mode 100644
-index 0000000..ed1cb15
+index 0000000..1cf3ac8
 --- /dev/null
 +++ b/tests/TerminalEmulatorTest.java
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,84 @@
 +package com.reversewindows.android;
 +
 +/** Pantalla de Terminal-X: texto, borrado de línea, color, UTF-8, respuesta a ESC[6n,
@@ -6896,6 +6933,16 @@ index 0000000..ed1cb15
 +    byte[] off = "\u001b[?1006l".getBytes(StandardCharsets.US_ASCII);
 +    u.write(off, 0, off.length);
 +    check(new String(u.mouse(64, 0, 0, true, false), StandardCharsets.ISO_8859_1).equals("\u001b[M`!!"), "rueda X10");
++    // Lo que OpenCode (opentui) pregunta al arrancar: DECRQM, kitty, DCS XTGETTCAP y
++    // gráficos kitty por APC. Nada de eso se dibuja ni mueve el cursor; DECRQM contesta.
++    TerminalEmulator q = new TerminalEmulator(40, 4);
++    StringBuilder qr = new StringBuilder();
++    q.setReply(b -> qr.append(new String(b, StandardCharsets.ISO_8859_1)));
++    byte[] probe = ("ab\u001b[?2004$p\u001b[?2026$p\u001b[?u\u001bP+q524742\u001b\\"
++        + "\u001b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\u001b\\\u001b]66;w=1; \u0007cd").getBytes(StandardCharsets.ISO_8859_1);
++    q.write(probe, 0, probe.length);
++    check(q.screenText().startsWith("abcd\n"), "consultas de opentui: " + q.screenText());
++    check(qr.toString().equals("\u001b[?2004;2$y\u001b[?2026;0$y"), "DECRQM: " + qr);
 +    System.out.println("TERMINAL_EMULATOR_PASS");
 +  }
 +}

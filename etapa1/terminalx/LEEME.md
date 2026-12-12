@@ -139,3 +139,11 @@ COM1 como terminal de Android.
     hijo, en las mismas direcciones y desde el mismo estado; las diferencias van a
     oracle.txt. Con OpenCode: 870 983 instrucciones revisadas, 1 distinta (PINSRB); después
     del arreglo, 1 614 842 revisadas y 0 distintas.
+- Versión 10 (la pantalla de OpenCode):
+  - La terminal de la app ignora DCS, APC, PM y SOS (ESC P, ESC _, ESC ^, ESC X) hasta ST, y
+    contesta DECRQM (CSI ? Ps $ p); las consultas de kitty (CSI ? u) ya no mueven el cursor.
+    OpenCode (opentui) manda todo eso al arrancar. Con su salida real capturada en la
+    máquina, la terminal dibuja su pantalla de inicio completa (logo, "Ask anything…",
+    ~/proyecto, "ctrl+p commands", 2.5.1). La primera vez tarda ~5 min en abrir (crea su
+    base de datos de 75 migraciones); TerminalEmulatorTest cubre esas consultas.
+  - Botón ⇧TAB (ESC [ Z) y Shift+Tab del teclado físico: OpenCode cambia de agente con eso.
