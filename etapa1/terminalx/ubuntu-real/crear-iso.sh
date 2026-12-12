@@ -46,7 +46,7 @@ cp -L "$R"/sbin/{mke2fs,blkid,switch_root} "$B/sbin/"
 cp "$R/etc/mke2fs.conf" "$B/etc/"
 while read -r f; do
     install -D -m755 "$R$f" "$B$f"
-done < <(ldd "$B"/sbin/* | awk '{for (i=1;i<=NF;i++) if ($i ~ /^\//) print $i}')
+done < <(for tool in "$B"/sbin/*; do ldd "$tool"; done | awk '{for (i=1;i<=NF;i++) if ($i ~ /^\//) print $i}')
 chroot "$B" /sbin/mke2fs -V
 chroot "$B" /sbin/blkid -V
 chroot "$B" /sbin/switch_root --version
@@ -56,7 +56,9 @@ mknod -m 666 "$B/dev/null" c 1 3
 # Sólo los controladores de esta placa. Resolver dependencias en orden y descomprimir una vez.
 for m in xhci_pci usb_storage uas sd_mod sr_mod scsi_mod nvme loop exfat nls_utf8 nls_cp437 nls_iso8859_1 \
          isofs vfat squashfs overlay ext4 virtio_pci virtio_net; do
-    chroot "$R" modprobe -S "$k" --show-depends "$m" >> "$tmp/deps"
+    if ! chroot "$R" modprobe -S "$k" --show-depends "$m" >> "$tmp/deps"; then
+        case "$m" in uas|sr_mod|isofs|vfat|nls_cp437|nls_iso8859_1) echo "opcional $m" ;; *) exit 1 ;; esac
+    fi
 done
 awk '$1=="insmod" && !seen[$2]++ {print $2}' "$tmp/deps" | while read -r f; do
     dst="/ko/$(basename "${f%.zst}")"
