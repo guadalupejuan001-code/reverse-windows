@@ -1,4 +1,4 @@
-# Prime PC 9
+# Prime PC 10
 
 Prime PC emula una placa x86-64 en Android ARM64. La APK está vacía de sistemas invitados. El usuario elige el medio de arranque. El firmware UEFI de Prime y Mundo X ejecutan el código que contiene el medio.
 
@@ -31,7 +31,7 @@ Las imágenes híbridas con GPT válida y cargador EFI x64 estándar se exponen 
 
 El firmware selecciona rutas de archivo de hasta 123 unidades UTF-16. Admite rutas de disco GPT y archivos EFI locales. Esta variante no ofrece arranque de BIOS heredada, PXE ni firmware para invitados ARM. La compatibilidad de cada sistema depende del cargador, las instrucciones y los servicios que utilice, así como de sus controladores. El dibujo 3D de la C08 requiere un controlador compatible del invitado. Las pruebas de placa no certifican una instalación completa.
 
-Prime PC 9 usa el paquete independiente `com.reversewindows.android.eter.primepc9`. Empieza con su propio disco y no importa el de Prime PC 6. Si tienes datos en la versión 6, conserva esa aplicación. Borrar los datos o desinstalar Prime PC elimina su propio QSSD. La firma de las compilaciones de CI es de prueba y puede cambiar en una nueva ejecución. Conserva los datos importantes fuera del dispositivo de prueba.
+Prime PC 10 usa el paquete independiente `com.reversewindows.android.eter.primepc10`. Empieza con su propio disco. Si tienes datos en Prime PC 9 o una versión previa, conserva esa aplicación. Borrar los datos o desinstalar Prime PC elimina su propio QSSD. La firma de las compilaciones de CI es de prueba y puede cambiar en una nueva ejecución. Conserva los datos importantes fuera del dispositivo de prueba.
 
 ## Cómo usa la PC los procesadores del teléfono
 
@@ -56,11 +56,43 @@ En **Ver resultados**, compara los procesadores iniciados y el pico de hilos que
 
 Los campos de hilos y bus están dentro de `cpu_topology`. Un pico de ocho hilos indica participación de ocho hilos en el reparto. Para medir el efecto sobre la velocidad hay que ejecutar el mismo trabajo y comparar tiempos de reloj.
 
-### Comparación de una carga de cálculo
+### El circuito de Laplace
 
-En [la ejecución de laboratorio](https://github.com/guadalupejuan001-code/reverse-windows/actions/runs/49058807388), el anfitrión ARM64 permitió cuatro hilos. La mediana de nueve repeticiones por configuración fue de 77,123 ms con la política anterior, 112,313 ms con el reparto simple entre hilos y 68,694 ms con el reparto adaptativo y los cálculos privados. Los 16 procesadores del invitado produjeron los resultados esperados. El ahorro de tiempo frente a la política anterior fue del 10,9 % en esta carga. La cifra no predice la velocidad de una instalación ni el efecto térmico en un teléfono.
+El compilador de Mundo X recorre las dependencias de cada bucle desde sus salidas, el salto y las operaciones de memoria. Prepara una vez los valores invariantes. El programa resultante conserva el orden de lecturas y escrituras, los anchos de los valores y las asignaciones simultáneas. Entra cuando la composición admite evaluación ordenada. El límite por intento es de 256 vueltas y respeta el presupuesto restante. La última vuelta queda en la CPU. Los pasos procesados por el circuito cuentan como trabajo agrupado. Una recurrencia calculada en orden sigue necesitando sus resultados intermedios.
 
-La ejecución de control conserva los mecanismos anteriores que ya podían paralelizar algunos bloques. La comparación mide el cambio de política general. El ensayo de cálculo fuerza una barrera inicial y comprueba cada resultado por separado. El ensayo `publicacion.cpp` introduce un segundo participante en el bus durante el cálculo y verifica tanto la aceptación de cambios en datos independientes como el rechazo de código o traducciones invalidados.
+Durante una transacción exclusiva de RAM normal, si la única lectura precede a la única escritura sobre la misma palabra, Laplace puede alimentar la siguiente vuelta con el resultado previo. Comprueba por separado el permiso de la primera lectura y la primera escritura. Si cambia el ancho o la dirección, retoma la vista por dirección física, que conserva los valores parciales. Sólo el prefijo validado se confirma. Las escrituras consecutivas sobre exactamente los mismos bytes se publican una vez al final de la transacción. Este camino excluye MMIO, páginas de traducción como destino y el código del propio bucle.
+
+El primer sondeo del bus concede hasta 512 pasos por CPU. El límite habitual puede ser menor por reloj o por presupuesto. Si al menos tres participantes pueden repartirse una carga con al menos 256 pasos retirados por trabajo y un 75 % de cálculo privado de Laplace, se compara el coste mediano por paso con tres muestras por tamaño. El grupo pasa de la capacidad disponible a la mitad sucesivamente hasta dos. Conserva el mejor tamaño durante un máximo de 48 repartos elegibles. Descarta muestras interrumpidas o demasiado largas. Los 16 procesadores siguen visibles al invitado.
+
+| Dato exportado | Cómo leerlo |
+| --- | --- |
+| `laplace_circuit.register_steps` y `memory_steps` | Pasos proyectados por circuitos de registros o de memoria. La última vuelta se cuenta por separado |
+| `feedback_loads` y `folded_stores` | Lecturas que recibieron el valor de la escritura anterior en el tramo confirmado y publicaciones repetidas evitadas |
+| `probe_dispatches`, `early_retries` y `aligned_turns` | Sondeos acotados, retornos anticipados al grupo y turnos acortados para respetar el final de un bucle |
+| `decisions`, `last_width` y `reduced` | Elecciones del grupo, última elección y muestras con menos participantes activos que la capacidad. Cero elecciones puede indicar carga insuficiente |
+| `ether_coverage.ordered_laplace_steps` | Parte ordenada ya incluida en `batched_steps` y `laplace.steps.law` |
+| `android_host` | API, ventanas ocupadas y en espera, señales de entrada, COM1, estado térmico y sugerencias de rendimiento |
+
+Los contadores de actividad se solapan. Para las pruebas de arranque se verifica la igualdad de `phase` con la suma de `law`, `translated`, `interpreted` y `cycle_closed_form`. El registro anterior dejaba pasos ordenados en el resto interpretado. El desglose actualizado también se contrasta con las familias de operaciones.
+
+### Unión con Android
+
+El hilo propietario de la placa envía por JNI hasta seis acciones de teclado, ocho de puntero y una solicitud de energía junto al siguiente turno. El motor devuelve en la misma operación el estado, el plazo de espera, la disponibilidad de COM1, los pasos y los hilos activos. La espera puede terminar al llegar una entrada. El vídeo evita un vector temporal y el consumidor de audio espera datos en el búfer.
+
+Desde API 31, si el servicio está disponible, se usa [Performance Hint de Android](https://developer.android.com/games/optimize/adpf/performance-hint-api). Se comunican los hilos de la VM en primer plano y la duración real de cada ventana ocupada, con objetivo de 5 ms. Android decide la asignación. Se suspenden las sugerencias en reposo y a partir de presión térmica moderada. Con presión severa el coordinador asume el bus compartido. El [estado térmico](https://developer.android.com/games/optimize/adpf/thermal) describe el nivel de presión sobre el dispositivo. Un dispositivo sin el servicio utiliza el planificador de la placa.
+
+### Comparación sobre el mismo anfitrión
+
+En [la ejecución ARM64 de esta revisión](https://github.com/guadalupejuan001-code/reverse-windows/actions/runs/49063722810) el anfitrión permitió cuatro hilos. Cada casilla corresponde a la mediana de nueve arranques, en milisegundos.
+
+| Carga | Coordinador | Hilos sin adaptar | Política PC 9 | Circuito fijo | PC 10 automática |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cálculo | 79,514 | 114,875 | 68,439 | 50,046 | 50,483 |
+| Memoria | 38,786 | 52,862 | 52,737 | 28,839 | 25,097 |
+
+Frente a la política de PC 9 repetida en esta serie, la mediana bajó un 26,2 % en cálculo y un 52,4 % en memoria. El control de ancho fijo ganó por 0,437 ms en cálculo. Las nueve muestras de memoria de PC 10 van de 24,170 a 47,820 ms. La mediana no predice el tiempo de una instalación ni el efecto térmico en el teléfono.
+
+El control por coordinador mantiene las rutas independientes antiguas. La política de PC 9 se activa en el mismo binario con el circuito y la elección de ancho desactivados. Para comprobar interferencias, `publicacion.cpp` introduce un segundo participante en el bus y verifica tanto la aceptación de cambios en datos independientes como el rechazo de código o traducciones invalidados.
 
 ## Cómo funciona el botón de la placa
 
@@ -83,7 +115,7 @@ El programa de prueba EFI x64 se compila por separado. Sólo escribe en un QSSD 
 
 Dos programas EFI x64 adicionales leen las tablas publicadas y abandonan los servicios de arranque UEFI mediante `ExitBootServices`. El primero instala su propia tabla de interrupciones, espera la SCI, comprueba su confirmación y ordena S5. El segundo usa el registro de reinicio de la FADT y comprueba el retorno al cargador instalado en el QSSD. El caso de arranque en frío sin ISO se comprueba por separado. Los programas de laboratorio se compilan fuera de la APK.
 
-Un tercer programa EFI de laboratorio arranca 15 procesadores secundarios, espera a que los 16 lleguen a una barrera y ejecuta 32.768 iteraciones por CPU. Cada procesador publica un resultado distinto. El invitado compara los resultados con una referencia de Python y sólo solicita S5 después de comprobar los 16. La prueba de tiempos alterna el orden de tres configuraciones en el mismo binario y registra microsegundos desde el primer turno de ejecución hasta la parada. La aplicación normal selecciona el reparto adaptativo. Las dos configuraciones de control quedan en el ensayo de laboratorio.
+Un tercer programa EFI de laboratorio arranca 15 procesadores secundarios, espera a que los 16 lleguen a una barrera y ejecuta 32.768 iteraciones por CPU. Cada procesador publica un resultado distinto. El invitado compara los resultados con una referencia de Python y sólo solicita S5 después de comprobar los 16. La variante de memoria realiza 4.096 vueltas por CPU y comprueba cada palabra de destino y su resultado esperado. La prueba de tiempos alterna el orden de cinco configuraciones en el mismo binario y registra microsegundos desde el primer turno de ejecución hasta la parada. La aplicación normal selecciona el reparto adaptativo. Las cuatro configuraciones de control quedan en el ensayo de laboratorio.
 
 El flujo **Prime PC · regresión física ARM64** prueba Laplace, la ordenación de memoria compartida, las interrupciones, el reloj, la topología multiprocesador, NVMe y la C08 en un anfitrión ARM64. Los artefactos de CI son evidencia del entorno concreto de prueba.
 
@@ -100,3 +132,6 @@ Las pruebas de la C06 verifican, entre otras funciones, teclas por IRQ1, puntero
 La salida histórica `full_acpi=false full_apic=false` es texto fijo del ensayo C06. Para identificar fallos consulta los resultados de cada prueba.
 
 La batería de energía ejecuta las topologías de 1, 2, 4, 8 y 16 CPU. Exporta la DSDT de la placa y la desensambla y recompila con iASL de ACPICA. El ensayo `etapa1/pruebas-placa/sci16.cpp` arranca los 16 procesadores, dirige cuatro pulsaciones a cada uno, comprueba los contadores de todos los procesadores tras cada entrega y repite el ejercicio en cuatro combinaciones de ejecución y confirmación de interrupciones. La prueba de placa compara el perfil con y sin hilos. La APK normal utiliza el perfil automático.
+
+
+El [flujo de pruebas cruzadas](https://github.com/guadalupejuan001-code/reverse-windows/actions/runs/49063722805) compara el programa compilado con el evaluador ordenado anterior en 12.000 casos bajo ASan y UBSan. Incluye 8.000 casos con memoria. También prueba el audio, COM1, QRAM y virtio. El perfil de CPU se ensaya sobre una copia del caso histórico. La adaptación exige una falta de protección para un MSR ausente y comprueba los contadores de lectura y escritura, la dirección de la instrucción y los registros. El [flujo de regresión de placa](https://github.com/guadalupejuan001-code/reverse-windows/actions/runs/49063722811) comprueba además los buses y los operadores de Laplace.
