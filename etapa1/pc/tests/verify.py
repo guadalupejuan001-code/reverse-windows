@@ -1,6 +1,5 @@
 import json,sys
 from pathlib import Path
-p=Path(sys.argv[1])
 def load(n):
     return json.loads((p/(n+'.json')).read_text())
 def hardware(a):
@@ -11,7 +10,7 @@ def hardware(a):
 def post(a):
     hardware(a)
     c=a['checks']
-    assert c['iso_boot'] is None
+    assert len(c)==22 and c['iso_boot'] is None
     assert all(v is True for k,v in c.items() if k!='iso_boot'),c
     assert a.get('ether_x86_sessions',{'passed':True})['passed']
     print('POST_PASS',len(c)-1)
@@ -21,8 +20,15 @@ def board(a):
     assert a['disk']['logical_bytes']==2000000000000
     assert a['qssd_nvme']['attached'] and a['qssd_nvme']['errors']==0
     assert a['laplace']['mode']=='act' and a['laplace']['steps']['phase']>0
-    assert a['uefi_boot']['mode']=='native-x64'
+    boot=a['uefi_boot']
+    assert boot['mode']=='native-x64' and not boot['legacy_bios']
+    assert a['status']=='halted' and boot['loader_returned'] and not boot['loader_return_status']
+    assert not boot['efi_unsupported_calls'] and not boot['last_efi_status']
+    if a['source']=='uefi-qssd':
+        assert boot['qssd_esp_filesystem'] and boot['qssd_esp_lba']==2048
+        assert not boot['qssd_block_writes'] and a['kd_serial']['guest_tx']==len(b'PC_COLD_BOOT_OK')
 if __name__=='__main__':
+    p=Path(sys.argv[1])
     post(load('post'))
     u,d=load('usb'),load('disk')
     board(u);board(d)
@@ -37,5 +43,8 @@ if __name__=='__main__':
     if p.name=='hybrid':
         assert im['guest_filesystem']=='original' and im['logical_bytes']==2097152
         assert 'HYBRID_USB_PASS' in log
-    assert 'INVALID_MEDIA_REJECTED' in log
+    assert all(token in log for token in ['INVALID_MEDIA_REJECTED','PC_INSTALL_OK','PC_COLD_BOOT_OK','PRIME_PC_CYCLE_PASS'])
+    if (p/'post-installed.json').exists():
+        post(load('post-installed'))
+        assert 'POST_PRESERVED_STORAGE_PASS' in log
     print('QSSD_COLD_BOOT_WITHOUT_ISO_PASS',p.name)

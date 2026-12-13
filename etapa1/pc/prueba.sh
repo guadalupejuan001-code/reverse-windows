@@ -14,6 +14,7 @@ for case in scratch vendor torito hybrid; do
     target="$RUNNER_TEMP/pc-test-$case"
     mkdir -p "evidencia/$case"
     "$RUNNER_TEMP/host/prime_pc_board" "$target" "media/$case.iso" | tee "evidencia/$case/serie.log"
+    test -s "$target/post-installed.json"
     cp "$target"/*.json "evidencia/$case/"
     python3 etapa1/pc/tests/verify.py "evidencia/$case"
 done

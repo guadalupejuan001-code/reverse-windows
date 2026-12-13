@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <filesystem>
 namespace fs=std::filesystem;
 using namespace reverse_windows;
@@ -66,6 +67,28 @@ int main(int argc,char** argv) try {
         if(!dest.write(0,1,marker)||!dest.flush()) throw std::runtime_error("Test marker");
     }
     for (int media : {1,0}) {
+        if (!media) {
+            // The board self-test must preserve both the installed disk and
+            // firmware settings, even before the first boot of the new loader.
+            auto snapshot=[&]() {
+                std::map<std::string, std::vector<char>> data;
+                for (const auto& f : fs::directory_iterator(temp)) {
+                    if (f.path().extension()!=".rqvd") continue;
+                    std::ifstream file(f.path(),std::ios::binary);
+                    if(!file) throw std::runtime_error("Disk snapshot");
+                    auto& bytes=data[f.path().filename().string()];
+                    bytes.assign(std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{});
+                    if (file.bad() || bytes.empty()) throw std::runtime_error("Incomplete snapshot");
+                }
+                return data;
+            };
+            const auto first=snapshot();
+            if (!first.count("pc.rqvd") || (fs::path(argv[2]).filename()!="scratch.iso" &&
+                !first.count("pc.rqvd.uefi.rqvd"))) throw std::runtime_error("Missing persisted test data");
+            save("post-installed.json",post(temp,profile));
+            if (snapshot()!=first) throw std::runtime_error("Board diagnostics modified the disk");
+            std::cout<<"POST_PRESERVED_STORAGE_PASS files="<<first.size()<<std::endl;
+        }
         int fd=media ? ::open(argv[2],O_RDONLY|O_CLOEXEC) : -1;
         if (media && fd<0) throw std::runtime_error("ISO");
         auto pc=boot(temp,fd,media ? fs::file_size(argv[2]) : 0,profile);
