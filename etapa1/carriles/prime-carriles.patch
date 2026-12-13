@@ -19,7 +19,7 @@ index 4a04206..d05c21b 100644
          << ",\"laplace_private_conflicts\":" << board_->private_law_total(true)
          << ",\"bus_backoffs\":" << threaded.bus_backoffs
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 17a19ac..ed25669 100644
+index 17a19ac..3c5ed7e 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -1,4 +1,5 @@
@@ -86,7 +86,7 @@ index 17a19ac..ed25669 100644
      if (!infinite_core_smp_.permits_execution(0))
        throw std::logic_error("InfiniteCore BSP execution without activation");
      end_causal_wait(0, WaitEnd::Run);
-@@ -3366,6 +3386,71 @@ class PcMotherboardC06 {
+@@ -3366,6 +3386,73 @@ class PcMotherboardC06 {
        infinite_core_worker_lanes_[id] |= 1U << worker;
    }
  
@@ -107,8 +107,9 @@ index 17a19ac..ed25669 100644
 +  // when another processor asks for the bus, or at anything the scheduler must
 +  // see: HLT, PAUSE, a change of IF, a fault. Returns the steps retired.
 +  unsigned run_ram_lane(unsigned id, unsigned budget, Clock::time_point deadline,
-+                        const cosmic_pc::BusMutex& bus, std::uint64_t& lane_miss) {
++                        const cosmic_pc::BusMutex& bus, std::uint64_t& lane_miss, bool& gave_way) {
 +    lane_miss = 0;
++    gave_way = false;
 +    auto& cpu = *apics_[id].cpu;
 +    // Native blocks run as on a worker that holds its bus: no serial-only
 +    // chains or reused page views. Safety comes from the lane itself.
@@ -122,6 +123,7 @@ index 17a19ac..ed25669 100644
 +      for (unsigned done = 0; done < budget;) {
 +        if (bus.held()) {
 +          counters.bus_requests.fetch_add(1, std::memory_order_relaxed);
++          gave_way = true;
 +          break;
 +        }
 +        const auto before = processor_steps(id);
@@ -158,7 +160,7 @@ index 17a19ac..ed25669 100644
    unsigned run_threaded_smp(const std::array<unsigned, kMaxProcessors>& ready, unsigned jobs,
                              unsigned budget, Clock::time_point deadline) {
      if (!threaded_smp_enabled_ || !pc_.guest_execution_available()) return 0;
-@@ -3386,7 +3471,7 @@ class PcMotherboardC06 {
+@@ -3386,7 +3473,7 @@ class PcMotherboardC06 {
      // devices and IRQ delivery. Native blocks can release it for private
      // registers or a validated private view of fixed-address RAM words.
      const cosmic_pc::MemoryFabric::ExclusiveRamReads exclusive(pc_.cpu.memory);
@@ -167,7 +169,7 @@ index 17a19ac..ed25669 100644
      std::array<std::uint64_t, kMaxProcessors> progress{};
      const unsigned fixed_jobs = ready[0] == 0;
      const auto next_job = next_threaded_job_ % (jobs - fixed_jobs);
-@@ -3400,7 +3485,31 @@ class PcMotherboardC06 {
+@@ -3400,7 +3487,41 @@ class PcMotherboardC06 {
        for (unsigned position = worker; position < jobs; position += workers) {
          const auto id = ready[infinite_core_smp_.dispatch_job(position, jobs, rotation, fixed_jobs)];
          for (unsigned used = 0; used < grant;) {
@@ -177,13 +179,14 @@ index 17a19ac..ed25669 100644
 +          // Board state is read only inside the lane: while any processor is
 +          // on its lane nobody holds the bus, so nothing below can change.
 +          std::uint64_t lane_miss = 0;
++          bool gave_way = false;
 +          if (ram_lanes_ && bus.enter_lane()) {
 +            unsigned lane_steps = 0;
 +            if (ram_lane_ready(id)) {
 +              auto& apic = apics_[id];
 +              const auto want = std::min(grant - used, kRamLaneSteps);
 +              const auto limit = id ? secondary_batch_limit(apic, want) : batch_limit(want);
-+              if (limit > 1) lane_steps = run_ram_lane(id, limit, deadline, bus, lane_miss);
++              if (limit > 1) lane_steps = run_ram_lane(id, limit, deadline, bus, lane_miss, gave_way);
 +            } else {
 +              ram_lane_counters_.refusals.fetch_add(1, std::memory_order_relaxed);
 +            }
@@ -195,12 +198,21 @@ index 17a19ac..ed25669 100644
 +              if (wake_pending_.any() || faulted_processor_) return;
 +              if (used >= grant) break;
 +            }
++            // The lane only gave way to another processor's bus work. Wait for
++            // that work and return to the lane, instead of joining the bus queue
++            // (which would stop every other lane in turn).
++            if (gave_way) {
++              for (unsigned spins = 0; bus.held(); ++spins)
++                if (spins >= 64) std::this_thread::yield();
++              if (deadline != Clock::time_point::max() && Clock::now() >= deadline) return;
++              continue;
++            }
 +          }
 +          std::unique_lock<cosmic_pc::BusMutex> lock(bus, std::defer_lock);
            auto& wait = bus_wait_[id];
            if ((wait.grants++ & 63U) == 0) {
              ++wait.samples;
-@@ -3417,6 +3526,10 @@ class PcMotherboardC06 {
+@@ -3417,6 +3538,10 @@ class PcMotherboardC06 {
            }
            if (faulted_processor_ || !pc_.guest_execution_available() ||
                (deadline != Clock::time_point::max() && Clock::now() >= deadline)) return;
@@ -211,7 +223,7 @@ index 17a19ac..ed25669 100644
            if (wake_pending_.any()) return;
            const auto remaining = grant - used;
            auto& apic = apics_[id];
-@@ -3474,6 +3587,7 @@ class PcMotherboardC06 {
+@@ -3474,6 +3599,7 @@ class PcMotherboardC06 {
          }
        }
      });
@@ -219,7 +231,7 @@ index 17a19ac..ed25669 100644
      if (!lanes) return 0;
      if(probe) ++probe_dispatches_;
      if (lanes < jobs) next_threaded_job_ = (next_job + 1U) % (jobs - fixed_jobs);
-@@ -4271,6 +4385,13 @@ class PcMotherboardC06 {
+@@ -4271,6 +4397,13 @@ class PcMotherboardC06 {
      return evidence;
    }
    const ThreadedSmpStats& threaded_smp_stats() const noexcept { return threaded_smp_stats_; }
