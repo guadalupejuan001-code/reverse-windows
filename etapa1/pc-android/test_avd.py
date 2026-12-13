@@ -108,18 +108,18 @@ def choose_media():
         raise ValueError(method)
     print('ISO_PICKED',method,flush=True)
 power_case=os.getenv('METHOD')=='power'
-smp_case=os.getenv('METHOD') in ('smp','hints')
+smp_case=os.getenv('METHOD') in ('smp','hints','ram')
 seen=set()
 try:
     w,h=map(int,re.findall(r'\d+',adb('shell','wm','size'))[-2:])
-    if os.getenv('METHOD') in ('downloads','power','smp','hints'):sp.run(['bash','etapa1/pc-android/touch.sh'],check=True)
+    if os.getenv('METHOD') in ('downloads','power','smp','hints','ram'):sp.run(['bash','etapa1/pc-android/touch.sh'],check=True)
     print(adb('install','-r',next(Path('apk').glob('*.apk'))))
     if not power_case and not smp_case:
         print(adb('install','-t','fixture/seed-avd.apk'))
         stage=adb('shell','am','instrument','-w','test.primepc/test.primepc.Seed')
         print(stage,flush=True)
         assert 'NEW_EMPTY_TEST_DISK' in stage
-    adb('push','media/acpi-power.iso' if power_case else 'media/smp.iso' if smp_case else 'media/vendor.iso' ,'/sdcard/Download/PLACA.ISO')
+    adb('push','media/acpi-power.iso' if power_case else 'media/ram.iso' if os.getenv('METHOD')=='ram' else 'media/smp.iso' if smp_case else 'media/vendor.iso' ,'/sdcard/Download/PLACA.ISO')
     adb('shell','am','broadcast','-a','android.intent.action.MEDIA_SCANNER_SCAN_FILE','-d','file:///sdcard/Download/PLACA.ISO')
     launch()
     assert locate('^Sin ISO$',click=False)
@@ -148,7 +148,12 @@ try:
         host=d['android_host']
         assert host['windows'] and host['serial_bytes']==len(b'PC_SMP_START PC_SMP_OK')
         assert host['worker_threads']==d['cpu_topology']['host_workers']
-        assert d['laplace_circuit']['cpus']>0 and d['laplace_circuit']['register_steps']>0
+        circuit=d['laplace_circuit']
+        assert circuit['cpus']>0
+        if os.getenv('METHOD')=='ram':
+            assert circuit['memory_steps'] and 0<circuit['folded_stores']<=4096*16
+        else:
+            assert circuit['register_steps']>0
         if os.getenv('METHOD')=='hints':
             assert host['api']==34 and host['hint_state']!='API_UNAVAILABLE'
         else:

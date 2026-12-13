@@ -1,0 +1,150 @@
+diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
+index e064012..8d2b26f 100644
+--- a/config/dependencies.lock.json
++++ b/config/dependencies.lock.json
+@@ -7,5 +7,5 @@
+       "key": "mundo_x",
+       "repository": "guadalupejuan001-code/mundo-X",
+-      "commit": "9d0adcd32547005a51899579aeadee185babdb52",
++      "commit": "fa838797cf39dd071ed7e872afa8c7a0e301172e",
+       "checkout": "deps/mundo-X",
+       "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index bff4df8..ac11c61 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -1608,4 +1608,5 @@ class AndroidBootSession final {
+   void declare_sse41(){ board_->set_sse41_declared(true); }
+   void press_power_button(){ board_->press_power_button(); }
++  void learn_width(bool on){board_->learn_width(on);}
+   void enable_laplace_circuit(bool on){ board_->enable_laplace_circuit(on); }
+   void enable_adaptive_bus(bool on){ board_->enable_adaptive_bus(on); }
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index 2227eec..a79be9f 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -639,4 +639,42 @@ class PcMotherboardC06 {
+   unsigned bus_only_streak_=0, bus_retry_rounds_=0;
+   bool adaptive_bus_=false;
++  // Price only comparable CPU work. Every worker returns before this
++  // state is read. There is no sampling of register contents or addresses.
++  bool learn_width_=true;
++  struct Scale {
++    unsigned extent=0, lanes=0, winner=0, samples=0, hold=0, last_winner=0;
++    std::uint64_t trials[3]{}, best_ns=0, elections=0, reduced=0;
++    unsigned request(unsigned cap) const {
++      return extent==cap && lanes>=2 ? lanes : cap;
++    }
++    void clear() { extent=lanes=winner=samples=hold=0; }
++    void record(unsigned cap,unsigned active,std::uint64_t steps,std::uint64_t ns) {
++      if(cap<=2) return;
++      if(extent!=cap) {
++        clear();
++        extent=cap;
++        lanes=cap;
++      }
++      if(active<cap) ++reduced;
++      if(hold) {
++        if(!--hold) clear();
++        return;
++      }
++      if(!steps || ns>10000000 || active<2) return;
++      trials[samples++]=ns*65536/steps;
++      if(samples!=3) return;
++      samples=0;
++      std::sort(std::begin(trials),std::end(trials));
++      const auto cost=trials[1];
++      if(!winner || cost<best_ns) {
++        best_ns=cost;
++        winner=lanes;
++      }
++      if(lanes>2) { lanes=std::max(2U,lanes/2);return; }
++      lanes=last_winner=winner;
++      ++elections;
++      hold=48;
++    }
++  } host_scale_;
+   std::uint64_t aligned_turns_=0, private_retries_=0;
+   std::uint64_t parallel_register_batches_ = 0, parallel_register_steps_ = 0;
+@@ -769,5 +807,5 @@ class PcMotherboardC06 {
+     wake_budget_.fill(0);
+     threaded_smp_stats_ = {};
+-    aligned_turns_=private_retries_=0;
++    aligned_turns_=private_retries_=0;host_scale_={};
+     bus_only_streak_=bus_retry_rounds_=0;
+     parallel_register_batches_ = parallel_register_steps_ = 0;
+@@ -3346,5 +3384,10 @@ class PcMotherboardC06 {
+     const unsigned fixed_jobs = ready[0] == 0;
+     const auto next_job = next_threaded_job_ % (jobs - fixed_jobs);
+-    const auto lanes = workers_->try_run(std::min(jobs, host_workers_capacity()), [&](unsigned worker, unsigned workers) {
++    const auto cap=std::min(jobs,host_workers_capacity());
++    const bool learn=learn_width_ && adaptive_bus_ && cap>2;
++    const auto want=learn ? host_scale_.request(cap) : cap;
++    const auto was=learn ? private_law_total() : 0;
++    const auto scale_start=learn ? Clock::now() : Clock::time_point{};
++    const auto lanes = workers_->try_run(want, [&](unsigned worker, unsigned workers) {
+       const auto rotation = workers < jobs ? next_job : 0U;
+       for (unsigned position = worker; position < jobs; position += workers) {
+@@ -3433,4 +3476,12 @@ class PcMotherboardC06 {
+       active += steps != 0;
+     }
++    if(learn) {
++      auto now=Clock::now();
++      const auto prepared=private_law_total()-was;
++      if(retired>=jobs*256U && prepared*4>=retired*3) {
++        if(now<deadline && lanes==want)
++          host_scale_.record(cap,active,retired,std::chrono::duration_cast<std::chrono::nanoseconds>(now-scale_start).count());
++      } else if(now<deadline) host_scale_.clear();
++    }
+     record_threaded_dispatch(active, retired);
+     return static_cast<unsigned>(retired);
+@@ -3944,9 +3995,12 @@ class PcMotherboardC06 {
+     return n;
+   }
++  void learn_width(bool on){learn_width_=on;}
+   void enable_laplace_circuit(bool on) {
++    learn_width_=on;
++    host_scale_={};
+     for(unsigned i=0;i<processor_count_;++i) apics_[i].cpu->enable_laplace_circuit(on);
+   }
+   void write_circuit(std::ostream& out) const {
+-    std::uint64_t batches=0, regs=0, ram=0, cpus=0;
++    std::uint64_t batches=0, regs=0, ram=0, cpus=0, folded=0;
+     for(unsigned i=0;i<processor_count_;++i){
+       const auto& cpu=*apics_[i].cpu;
+@@ -3954,4 +4008,5 @@ class PcMotherboardC06 {
+       ram+=cpu.circuit_steps(true);
+       batches+=cpu.circuit_batches();
++      folded+=cpu.folded_stores();
+       cpus+=cpu.circuit_batches()!=0;
+     }
+@@ -3959,4 +4014,7 @@ class PcMotherboardC06 {
+         << ",\"register_steps\":" << regs << ",\"memory_steps\":" << ram
+         << ",\"aligned_turns\":" << aligned_turns_ << ",\"early_retries\":" << private_retries_
++        << ",\"folded_stores\":" << folded << ",\"last_width\":" << host_scale_.last_winner
++        << ",\"decisions\":" << host_scale_.elections
++        << ",\"reduced\":" << host_scale_.reduced
+         << ",\"cpus\":" << cpus << "}";
+   }
+@@ -4783,4 +4841,5 @@ class PcMotherboardC06 {
+       bool paused_during_round = false;
+       unsigned independent=0;
++      bool aligned=false;
+       const auto grants = std::min(chunk, count);
+       unsigned i = 0;
+@@ -4791,5 +4850,7 @@ class PcMotherboardC06 {
+         const auto slot = (start + i) % count;
+         const auto id = runnable[slot];
+-        const auto work = chunk / count + (i < extra);
++        const auto share=chunk/count+(i<extra);
++        const auto work=defer_bus_workers ? apics_[id].cpu->laplace_boundary(share) : share;
++        if(work<share) {aligned=true;++aligned_turns_;}
+         const auto private_before=defer_bus_workers ? apics_[id].cpu->circuit_steps(false) : 0;
+         next_serial_cpu_ = runnable[(slot + 1) % count];
+@@ -4818,5 +4879,5 @@ class PcMotherboardC06 {
+       }
+       if (i == grants) next_serial_cpu_ = runnable[(start + extra) % count];
+-      budget -= wake_pending_.any() || parked_during_round || paused_during_round
++      budget -= aligned || wake_pending_.any() || parked_during_round || paused_during_round
+           ? static_cast<unsigned>(total_processor_steps() - before) : chunk;
+     }

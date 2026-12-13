@@ -6,9 +6,9 @@ import verify
 
 root=Path(sys.argv[1])
 N=int(sys.argv[2])
-rows={mode:[] for mode in ('base','threads','adaptive','circuit')}
+rows={mode:[] for mode in ('base','threads','adaptive','fixed','circuit')}
 for line in (root/'tiempo.log').read_text().splitlines():
-    m=re.fullmatch(r'(base|threads|adaptive|circuit)(\d+) limit=(\d+) us=(\d+) steps=(\d+) serial=PC_SMP_START PC_SMP_OK',line)
+    m=re.fullmatch(r'(base|threads|adaptive|fixed|circuit)(\d+) limit=(\d+) us=(\d+) steps=(\d+) serial=PC_SMP_START PC_SMP_OK',line)
     assert m,line
     mode,number,limit,us,steps=m.groups()
     assert int(number)==len(rows[mode])
@@ -23,8 +23,11 @@ for line in (root/'tiempo.log').read_text().splitlines():
         assert t['laplace_private_conflicts']==0
     circuit=run['laplace_circuit']
     field='memory_steps' if len(sys.argv)>3 and sys.argv[3]=='ram' else 'register_steps'
-    if mode=='circuit':
+    if mode in ('fixed','circuit'):
         assert 0<circuit['cpus']<=16 and 0<circuit[field]<int(steps)
+        if field=='memory_steps': assert 0<circuit['folded_stores']<=4096*16
+        if mode=='fixed': assert not circuit['decisions'] and not circuit['reduced']
+        if circuit['decisions']: assert 2<=circuit['last_width']<=int(limit)
     else:
         assert not any(circuit.values())
     rows[mode].append({'circuit':circuit,'us':int(us),'steps':int(steps),**{k:t[k] for k in (

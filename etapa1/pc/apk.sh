@@ -39,7 +39,10 @@ with zipfile.ZipFile(sys.argv[1]) as apk:
     lib=apk.read('lib/arm64-v8a/libreverse_windows_android.so')
     for value in [b'txfresh',b'ubuntu-disco.rqvd',b'linux/terminal-x.iso',b'initrd=\\initrd',b'/system/bin/sh',b'root@mundo-x']:
         assert value not in dex+lib, value
-    for value in (b'TerminalNative_open',b'TerminalNative_threadIds',b'TerminalNative_step',b'TerminalNative_audio',b'TerminalNative_post',b'TerminalNative_pointer'):
+    for value in (b'TerminalNative_open',b'TerminalNative_threadIds',b'TerminalNative_step',b'TerminalNative_audio',b'TerminalNative_post',b'TerminalNative_video',b'TerminalNative_drain'):
         assert value in lib,value
+    # Keys, pointer and power requests now share step()'s checked input batch.
+    assert b'TerminalNative_pointer' not in lib and b'TerminalNative_powerButton' not in lib
+    assert b'android_host' in dex and b'PerformanceHintManager' in dex
     print('APK_GUEST_FREE_PASS')
 PY

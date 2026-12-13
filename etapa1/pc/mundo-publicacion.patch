@@ -1,0 +1,45 @@
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index 1df5bee..bcba25d 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -1052,4 +1052,5 @@ class Cpu {
+   void enable_laplace_circuit(bool on) noexcept { laplace_circuit_=on; }
+   std::uint64_t circuit_steps(bool memory) const noexcept { return circuit_steps_[memory]; }
++  std::uint64_t folded_stores() const noexcept { return folded_stores_; }
+   std::uint64_t circuit_batches() const noexcept { return circuit_batches_; }
+   void enable_private_laws(bool on) noexcept { private_laws_=on; }
+@@ -2580,4 +2581,5 @@ class Cpu {
+   // did, path for path. The session turns the composer on (Mundo X level 4).
+   bool law_composer_ = false, composer_first_ = false;
++  std::uint64_t folded_stores_=0;
+   unsigned last_circuit_width_=0;
+   std::uint64_t last_circuit_boundary_=0, last_circuit_entry_=0;
+diff --git a/pc-android/native/x86_memory_law.inc b/pc-android/native/x86_memory_law.inc
+index 3003dd6..86f2a9b 100644
+--- a/pc-android/native/x86_memory_law.inc
++++ b/pc-android/native/x86_memory_law.inc
+@@ -449,8 +449,21 @@ inline bool Cpu::OrderedLawMemory::commit(std::size_t count) {
+   cpu.transaction_ = true;
+   try {
+-    for (std::size_t i = 0; i < count; ++i) {
+-      const auto& store = stores[i];
+-      cpu.write_ram_word(store.bus, store.bytes, store.value);
++    // All accesses have already passed law_memory_piece and the
++    // physical overlay has supplied every intermediate read. During
++    // this exclusive transaction, adjacent, identical physical spans
++    // in the COMMITTED prefix leave just the value of the last store.
++    // A partial overlap or a different span is a publication boundary.
++    std::size_t merged=0;
++    for (std::size_t i=0;i<count;++i) {
++      if(cpu.laplace_circuit_) {
++        while(i+1<count && stores[i].bus==stores[i+1].bus && stores[i].bytes==stores[i+1].bytes) {
++          ++i;
++          ++merged;
++        }
++      }
++      const auto& store=stores[i];
++      cpu.write_ram_word(store.bus,store.bytes,store.value);
+     }
++    cpu.folded_stores_+=merged;
+     cpu.transaction_ = false;
+     cpu.clear_write_journal();

@@ -167,6 +167,8 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
                     b.append("\nCPU que usaron el circuito   ").append(circuit.optLong("cpus"));
                     b.append("\nPasos del circuito en registros   ").append(circuit.optLong("register_steps"));
                     b.append("\nPasos del circuito en memoria   ").append(circuit.optLong("memory_steps"));
+                    b.append("\nEscrituras agrupadas   ").append(circuit.optLong("folded_stores"));
+                    if(circuit.optInt("last_width")>0) b.append("\nHilos seleccionados al medir   ").append(circuit.optInt("last_width"));
                     b.append("\nTurnos ajustados al bucle   ").append(circuit.optLong("aligned_turns"));
                 }
                 JSONObject host=doc.optJSONObject("android_host");
