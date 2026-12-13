@@ -1,0 +1,126 @@
+name: Carriles - Ubuntu completo en ARM64 con hilos y carriles
+'on':
+  push:
+    branches:
+    - ci/terminal-x-arm64
+    paths:
+    - .github/workflows/carriles-ubuntu.yml
+  workflow_dispatch: null
+permissions:
+  contents: read
+env:
+  PC: etapa1/pc
+  TX: etapa1/terminalx/ubuntu-real
+  SOURCE_ZIP_SHA256: 50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: 33b3c0c965f46ef9dc31724f7723924523e38786
+  MUNDO_X_108_SHA: dae1e9176a139d21f9725f48f712d7c536e4d8cd
+  PRIME_SHA: 3b8f4269dda2beefd94ca984e32cc3b55c9940c4
+  MUNDO_X_SHA: 65b56d9e9dd74f1ea256c88d4d960961098c70c5
+  PC10_SHA: 306fb3ad5cf60f4e59616747217a417a76cab22d
+  C: carriles-src/etapa1/carriles
+jobs:
+  iso:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.PC10_SHA }}
+        persist-credentials: false
+    - name: Ubuntu Noble con su kernel EFI (la misma ISO de Terminal-X Ubuntu)
+      run: 'sudo apt-get update -qq
+
+        sudo apt-get install -y debootstrap squashfs-tools xorriso dosfstools mtools cpio kmod zstd
+
+        TX_HEADERS_ONLY=1 bash "$TX/restaurar.sh"
+
+        sudo bash "$TX/crear-iso.sh" "$PWD/iso" "$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+
+        '
+    - uses: actions/upload-artifact@v4
+      with:
+        name: Ubuntu-Mundo-X
+        path: iso/
+        compression-level: 0
+        retention-days: 7
+        if-no-files-found: error
+  arranque-ubuntu:
+    name: 'Ubuntu en ARM64: 16 CPU en hilos con carriles, validación completa'
+    needs: iso
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 290
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.PC10_SHA }}
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+    - uses: actions/download-artifact@v4
+      with:
+        name: Ubuntu-Mundo-X
+        path: iso
+    - name: Restaurar y activar los carriles
+      run: '(cd iso && sha256sum -c SHA256SUMS)
+
+        bash "$TX/restaurar.sh"
+
+        bash "$C/aplicar.sh" "$GITHUB_WORKSPACE/$C" ubuntu
+
+        '
+    - name: Arrancar por UEFI con hilos y carriles, y validar Ubuntu entero
+      run: 'sudo apt-get update -qq
+
+        sudo apt-get install -y libegl-dev libgles-dev libgl1-mesa-dri
+
+        # The same test as Terminal-X Ubuntu, with the processors on worker threads
+
+        # (the app''s default now) instead of PROBE_THREADS=off.
+
+        sed ''s/ PROBE_THREADS=off//'' "$TX/prueba.sh" > "$RUNNER_TEMP/prueba-carriles.sh"
+
+        ! grep -q PROBE_THREADS "$RUNNER_TEMP/prueba-carriles.sh"
+
+        start=$(date +%s)
+
+        bash "$RUNNER_TEMP/prueba-carriles.sh"
+
+        echo "UBUNTU_CARRILES_PASS segundos=$(( $(date +%s) - start ))" | tee -a evidencia/carriles.txt "$GITHUB_STEP_SUMMARY"
+
+        python3 - "$RUNNER_TEMP/prueba/diagnostic.json" <<''PY'' | tee -a evidencia/carriles.txt "$GITHUB_STEP_SUMMARY"
+
+        import json, sys
+
+        d = json.load(open(sys.argv[1]))
+
+        c = d[''cpu_topology'']
+
+        lanes = c[''ram_lanes'']
+
+        print(''CARRILES'', json.dumps(lanes), ''pasos'', d[''laplace''][''steps''][''phase''], ''hilos'', c.get(''host_workers''))
+
+        assert lanes[''enabled''] and lanes[''steps''] > 0
+
+        PY
+
+        '
+    - name: Publicar la evidencia
+      if: always()
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: 'mkdir -p evidencia
+
+        cp "$RUNNER_TEMP/prueba/diagnostic.json" evidencia/ 2>/dev/null || true
+
+        cp "$RUNNER_TEMP/prueba/pantalla.ppm" evidencia/ 2>/dev/null || true
+
+        python3 "$C/png.py" evidencia/*.ppm || true
+
+        bash "$C/evidencia.sh" evidencia evidencia/terminalx-ubuntu
+
+        '
