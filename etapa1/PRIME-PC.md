@@ -1,17 +1,17 @@
-# Prime PC 6
+# Prime PC 9
 
 Prime PC emula una placa x86-64 en Android ARM64. La APK está vacía de sistemas invitados. El usuario elige el medio de arranque. El firmware UEFI de Prime y Mundo X ejecutan el código que contiene el medio.
 
 ## Uso
 
-1. Abre **Comprobar placa** para ejecutar el diagnóstico sin un sistema instalado. La primera prueba crea un QSSD vacío si hace falta. Un disco existente se abre en lectura durante el diagnóstico.
+1. Abre **Comprobar placa** para ejecutar el diagnóstico sin un sistema instalado. La primera prueba crea un QSSD vacío si hace falta. Un disco existente se abre en lectura durante el diagnóstico. En **Ver resultados** deben aparecer 27 comprobaciones correctas. El arranque de la ISO queda sin evaluar hasta elegir un medio.
 2. Usa **Elegir ISO** para seleccionar un archivo local legible con acceso aleatorio. Si el proveedor en la nube devuelve un flujo sin tamaño, guarda el archivo en Descargas. El acceso a la ISO es de solo lectura.
 3. Pulsa **Arrancar desde ISO**. El instalador elegido controla la partición y el formato del QSSD. Elige el destino con cuidado si ya tienes datos en el disco.
 4. Apaga el invitado con sus propios controles. Cuando termine, en **Panel** pulsa **Expulsar**. Esto quita la selección del archivo. El archivo original queda en su ubicación.
 5. Pulsa **Arrancar desde QSSD** para un encendido sin USB. El firmware consulta BootNext y las entradas activas de BootOrder. Si no encuentra un archivo en las rutas registradas, busca EFI/BOOT/BOOTX64.EFI en la partición EFI. Un disco sin cargador devuelve un aviso.
 6. **Guardar JSON** exporta el último diagnóstico. En Android 10 y posteriores se guarda en Descargas/Prime-PC. La sección de pruebas permite consultar los resultados sin abrir el JSON.
 
-En la consola hay pantalla de vídeo y un puerto serie COM1. El botón **Teclado** abre el teclado del teléfono. Desplaza la fila inferior para acceder a las teclas de función. Con **Ratón** activado, desliza para mover el puntero, toca para el clic izquierdo o mantén pulsado para el derecho. Con esa opción desactivada se puede ampliar y desplazar el vídeo. **Apagar** fuerza la desconexión tras confirmarla. La sincronización del QSSD sólo conserva lo que el invitado ya envió al dispositivo.
+En la consola hay pantalla de vídeo y un puerto serie COM1. El botón **Teclado** abre el teclado del teléfono. Desplaza la fila inferior para acceder a las teclas de función. Con **Ratón** activado, desliza para mover el puntero, toca para el clic izquierdo o mantén pulsado para el derecho. Con esa opción desactivada se puede ampliar y desplazar el vídeo. En **Apagar**, elige **Pulsar botón ACPI**. El sistema que instalaste decide cómo responder. Si todavía no habilitó el evento, puede seguir en marcha. Espera a que finalice el apagado antes de expulsar el medio. Reserva **Forzar…** para una máquina bloqueada. Requiere confirmación y se pueden perder escrituras pendientes en el invitado.
 
 ## Perfil de placa
 
@@ -25,19 +25,65 @@ En la consola hay pantalla de vídeo y un puerto serie COM1. El botón **Teclado
 | Entrada y periféricos | Teclado UEFI y PS/2, ratón relativo, COM1, virtio-net con NAT saliente y virtio-snd |
 | Motor | Éter, Laplace en modo activo y servicio de compresión para clientes compatibles |
 
-El perfil normal intercala los procesadores invitados en un hilo de ejecución. Los demás hilos auxiliares hacen trabajo independiente. La topología virtual no equivale a 16 núcleos físicos del teléfono. La memoria residente depende del margen disponible en Android. El espacio lógico del QSSD se materializa según se escribe y depende del almacenamiento disponible.
+La topología invitada tiene 16 procesadores lógicos. Al encender, el firmware arranca uno. El código del medio pone en marcha los otros mediante interrupciones de arranque (SIPI). Un instalador que use una sola CPU puede dejar las otras 15 en espera. La memoria residente depende del margen disponible en Android. El espacio lógico del QSSD se materializa según se escribe y depende del almacenamiento disponible.
 
 Las imágenes híbridas con GPT válida y cargador EFI x64 estándar se exponen con sus sectores originales. Con otros medios El Torito se usa una unidad de instalación de solo lectura que incluye la ESP y una vista exFAT del árbol de archivos si está disponible. Una ISO que sólo guarda su cargador en la imagen FAT de El Torito también puede arrancar desde esa ESP. Un invitado que dependa de una vista óptica exacta puede necesitar soporte adicional.
 
 El firmware selecciona rutas de archivo de hasta 123 unidades UTF-16. Admite rutas de disco GPT y archivos EFI locales. Esta variante no ofrece arranque de BIOS heredada, PXE ni firmware para invitados ARM. La compatibilidad de cada sistema depende del cargador, las instrucciones y los servicios que utilice, así como de sus controladores. El dibujo 3D de la C08 requiere un controlador compatible del invitado. Las pruebas de placa no certifican una instalación completa.
 
-La aplicación usa un paquete independiente, com.reversewindows.android.eter.primepc. Conserva los discos de las otras aplicaciones. Borrar los datos o desinstalar Prime PC elimina su propio QSSD. La firma de las compilaciones de CI es de prueba y puede cambiar en una nueva ejecución. Conserva los datos importantes fuera del dispositivo de prueba.
+Prime PC 9 usa el paquete independiente `com.reversewindows.android.eter.primepc9`. Empieza con su propio disco y no importa el de Prime PC 6. Si tienes datos en la versión 6, conserva esa aplicación. Borrar los datos o desinstalar Prime PC elimina su propio QSSD. La firma de las compilaciones de CI es de prueba y puede cambiar en una nueva ejecución. Conserva los datos importantes fuera del dispositivo de prueba.
+
+## Cómo usa la PC los procesadores del teléfono
+
+La ruta de arranque de USB y la de QSSD activan automáticamente el reparto entre hilos si hay capacidad para dos o más. Al encender, la PC consulta la afinidad que permite el anfitrión. Si la consulta falla, usa la concurrencia que comunica la plataforma. El máximo es de 16 hilos, contando al coordinador. El grupo crece según la demanda. La capacidad de Android cambia con la carga y la temperatura.
+
+Los bloques de registros independientes y las lecturas de memoria que el motor puede validar tienen prioridad. Las operaciones atómicas, los accesos a dispositivos y las escrituras visibles para otros procesadores conservan el orden del bus. En un reparto normal, el planificador compara los pasos completados en privado y el trabajo total. Si la parte privada queda por debajo del 25 % en dos repartos consecutivos, el coordinador atiende hasta 64 rondas de trabajo compartido antes de volver a probar. En cada ronda los bloques independientes conservan la opción de usar varios hilos. Cuando Laplace reconoce una espera sobre memoria puede apartar la CPU hasta que el dato cambie, llegue una interrupción o venza el plazo de revisión.
+
+Si una operación compuesta de Laplace utiliza únicamente registros y admite ejecución ordenada, el motor puede soltar el bloqueo del bus y calcular con una copia privada. Antes de publicar el resultado comprueba la dirección de ejecución, el registro CR3, la compuerta A20, la generación de traducción de páginas y la versión de la página de código. Ante cambios se descarta la copia. La última iteración vuelve a la CPU y conserva los indicadores y el salto que debe ver el invitado. Las operaciones con acceso a datos en memoria conservan sus propias reglas de sincronización.
+
+En **Ver resultados**, compara los procesadores iniciados y el pico de hilos que avanzaron durante el mismo reparto. El JSON permite distinguir qué hizo cada parte.
+
+| Campo | Interpretación |
+| --- | --- |
+| `cpu_topology.started` | Procesadores virtuales iniciados por el firmware y el invitado |
+| `host_workers_capacity` | Límite de hilos al arrancar, incluido el coordinador |
+| `host_workers_peak_dispatch` | Máximo de hilos que completaron trabajo en un mismo reparto. Puede marcar cero si bastó la CPU de arranque |
+| `multi_worker_guest_steps` | Pasos de repartos con más de un hilo activo. Incluye pasos con el bus compartido |
+| `parallel_register_steps`, `parallel_ram_steps`, `worker_private_steps` | Actividad de los bloques independientes y de las secciones ejecutadas fuera del bloqueo general |
+| `laplace_private_steps`, `laplace_private_conflicts` | Pasos de Laplace calculados fuera del bus y resultados descartados. Los pasos están incluidos en `worker_private_steps` |
+| `bus_backoff_rounds`, `sampled_bus_wait_ns` | Rondas de coordinación por uso exclusivo del bus y tiempo de espera muestreado |
+| `mundo_x_state.causal_wait` | Esperas que Laplace pudo identificar y motivos de reanudación |
+
+Los campos de hilos y bus están dentro de `cpu_topology`. Un pico de ocho hilos indica participación de ocho hilos en el reparto. Para medir el efecto sobre la velocidad hay que ejecutar el mismo trabajo y comparar tiempos de reloj.
+
+### Comparación de una carga de cálculo
+
+En [la ejecución de laboratorio](https://github.com/guadalupejuan001-code/reverse-windows/actions/runs/49058807388), el anfitrión ARM64 permitió cuatro hilos. La mediana de nueve repeticiones por configuración fue de 77,123 ms con la política anterior, 112,313 ms con el reparto simple entre hilos y 68,694 ms con el reparto adaptativo y los cálculos privados. Los 16 procesadores del invitado produjeron los resultados esperados. El ahorro de tiempo frente a la política anterior fue del 10,9 % en esta carga. La cifra no predice la velocidad de una instalación ni el efecto térmico en un teléfono.
+
+La ejecución de control conserva los mecanismos anteriores que ya podían paralelizar algunos bloques. La comparación mide el cambio de política general. El ensayo de cálculo fuerza una barrera inicial y comprueba cada resultado por separado. El ensayo `publicacion.cpp` introduce un segundo participante en el bus durante el cálculo y verifica tanto la aceptación de cambios en datos independientes como el rechazo de código o traducciones invalidados.
+
+## Cómo funciona el botón de la placa
+
+ACPI describe el hardware y publica los controles de energía. La tabla FADT indica el botón fijo, el número de interrupción SCI y el registro de reinicio de 8 bits. La DSDT describe el apagado S5, los procesadores y recursos como el reloj de tiempo real, el temporizador y el controlador de interrupciones clásico. La MADT relaciona las CPU con sus identificadores APIC y especifica la entrada 9 para la SCI.
+
+1. Android solicita una pulsación al hilo que ejecuta la máquina. La placa activa el bit del botón en PM1_STS. El temporizador tiene un bit independiente.
+2. Con el evento habilitado en PM1_EN, la placa activa la señal SCI. El controlador de entrada y salida, IOAPIC, puede dirigirla a un APIC local según la ruta programada por el invitado.
+3. El manejador del invitado escribe un uno en el bit atendido para borrarlo. Luego comunica el fin de interrupción al APIC local. Si suprimió la difusión de esa confirmación, también la envía al IOAPIC. Una señal que siga activa puede volver a entregarse.
+4. El invitado decide si solicita S5. También puede solicitar un reinicio mediante el registro descrito por la FADT. El reinicio vuelve al firmware.
+
+La corrección del IOAPIC libera la marca de interrupción en servicio (Remote IRR) al reprogramar una entrada de nivel a flanco. Antes podía quedar atascada. El informe `pc_power` registra pulsaciones, confirmaciones, entregas SCI, finales de interrupción dirigidos, liberaciones de la línea y entrada en S5. Una pulsación sola no acredita que se haya completado el apagado.
+
+La placa expone 24 entradas IOAPIC y APIC locales en modo xAPIC. Esta versión cubre encendido, reinicio y apagado. No anuncia suspensión o hibernación S1–S4. Las cifras de pruebas describen casos concretos y no certifican todas las opciones de ACPI o APIC.
 
 ## Construcción y pruebas
 
 El flujo **Prime PC · placa x86-64 y APK ARM64** restaura las dependencias fijadas, aplica los cambios de etapa1/pc y verifica los identificadores del código antes de compilar. La preparación de la base reutiliza los cambios anteriores de procesador, buses y vídeo, y se detiene antes del empaquetado de invitados. Sólo se incluyen las clases de la consola de PC y su interfaz nativa. Las etiquetas históricas de algunos diagnósticos siguen siendo compatibles con el código original.
 
 El programa de prueba EFI x64 se compila por separado. Sólo escribe en un QSSD de laboratorio con el sector de consentimiento exacto. El ejecutable invitado utiliza EFI Block I/O para escribir GPT, FAT y un segundo programa. Las variantes con ruta propia registran Boot0042 y BootOrder mediante los servicios UEFI. Se sincroniza el disco, se destruye la primera sesión y se crea otra sin descriptor de ISO. Antes del segundo arranque se ejecuta un nuevo diagnóstico y se compara el contenido completo de los contenedores de disco, NVRAM y vídeo. La segunda aplicación debe emitir el mensaje de éxito por COM1. El material de prueba y el paquete auxiliar de instrumentación del AVD quedan fuera de la APK de usuario.
+
+Dos programas EFI x64 adicionales leen las tablas publicadas y abandonan los servicios de arranque UEFI mediante `ExitBootServices`. El primero instala su propia tabla de interrupciones, espera la SCI, comprueba su confirmación y ordena S5. El segundo usa el registro de reinicio de la FADT y comprueba el retorno al cargador instalado en el QSSD. El caso de arranque en frío sin ISO se comprueba por separado. Los programas de laboratorio se compilan fuera de la APK.
+
+Un tercer programa EFI de laboratorio arranca 15 procesadores secundarios, espera a que los 16 lleguen a una barrera y ejecuta 32.768 iteraciones por CPU. Cada procesador publica un resultado distinto. El invitado compara los resultados con una referencia de Python y sólo solicita S5 después de comprobar los 16. La prueba de tiempos alterna el orden de tres configuraciones en el mismo binario y registra microsegundos desde el primer turno de ejecución hasta la parada. La aplicación normal selecciona el reparto adaptativo. Las dos configuraciones de control quedan en el ensayo de laboratorio.
 
 El flujo **Prime PC · regresión física ARM64** prueba Laplace, la ordenación de memoria compartida, las interrupciones, el reloj, la topología multiprocesador, NVMe y la C08 en un anfitrión ARM64. Los artefactos de CI son evidencia del entorno concreto de prueba.
 
@@ -49,4 +95,8 @@ El perfil de QRAM por semilla compacta durante las escrituras. El antiguo perfil
 
 El programa virtio.cpp negocia las funciones de los dispositivos PCI y configura las colas y los vectores MSI-X en una prueba de componentes. Utiliza memoria por semilla a partir de 48 GiB. Comprueba una solicitud y respuesta ARP con la puerta de enlace virtual, y compara 32.768 bytes de audio estéreo con los que recibió el búfer de salida. La tarjeta de sonido se prueba hasta el búfer. Quedan por verificar el altavoz del teléfono, Internet externo y los controladores de cada invitado.
 
-Las pruebas de la C06 verifican, entre otras funciones, teclas por IRQ1, puntero por IRQ12, RTC, HPET y entrega de interrupciones. El propio ensayo de la placa indica que la cobertura de ACPI y APIC es parcial.
+Las pruebas de la C06 verifican, entre otras funciones, teclas por IRQ1, puntero por IRQ12, RTC, HPET y entrega de interrupciones. El ensayo del temporizador incluye dos vencimientos, ejecución paso a paso, aceleración aislada y una ejecución con los bloques ARM64 permitidos. Compara el punto de interrupción, el valor capturado, las instrucciones, los indicadores y el reloj. El recuento de instrucciones del acelerador específico se exige en la ejecución aislada. En la combinada se cuentan las partes que ejecutó cada motor.
+
+La salida histórica `full_acpi=false full_apic=false` es texto fijo del ensayo C06. Para identificar fallos consulta los resultados de cada prueba.
+
+La batería de energía ejecuta las topologías de 1, 2, 4, 8 y 16 CPU. Exporta la DSDT de la placa y la desensambla y recompila con iASL de ACPICA. El ensayo `etapa1/pruebas-placa/sci16.cpp` arranca los 16 procesadores, dirige cuatro pulsaciones a cada uno, comprueba los contadores de todos los procesadores tras cada entrega y repite el ejercicio en cuatro combinaciones de ejecución y confirmación de interrupciones. La prueba de placa compara el perfil con y sin hilos. La APK normal utiliza el perfil automático.
