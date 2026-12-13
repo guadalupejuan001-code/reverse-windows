@@ -135,3 +135,11 @@ La batería de energía ejecuta las topologías de 1, 2, 4, 8 y 16 CPU. Exporta 
 
 
 El [flujo de pruebas cruzadas](https://github.com/guadalupejuan001-code/reverse-windows/actions/runs/49063722805) compara el programa compilado con el evaluador ordenado anterior en 12.000 casos bajo ASan y UBSan. Incluye 8.000 casos con memoria. También prueba el audio, COM1, QRAM y virtio. El perfil de CPU se ensaya sobre una copia del caso histórico. La adaptación exige una falta de protección para un MSR ausente y comprueba los contadores de lectura y escritura, la dirección de la instrucción y los registros. El [flujo de regresión de placa](https://github.com/guadalupejuan001-code/reverse-windows/actions/runs/49063722811) comprueba además los buses y los operadores de Laplace.
+
+### Carga mixta reproducible
+
+Para comprobar cambios de actividad dentro de un mismo arranque usa `python3 etapa1/pruebas-placa/mixta.py /ruta/a/prime_pc_hosts /ruta/nueva/de/resultados` en un anfitrión x86-64 con GCC y enlazador PE x64. El programa anfitrión se construye como en `etapa1/pc/prueba.sh`. El directorio de salida debe ser nuevo. Se compila otro medio EFI de laboratorio a partir de los dos bucles anteriores.
+
+Cada una de las 16 CPU realiza seis fases. En cada fase se encadenan 4.096 más el índice de fase vueltas de registros y 2.048 más el índice de fase vueltas de memoria. Se cambia de dirección entre fases. El invitado comprueba cada valor de memoria y compara los 16 resultados finales con los que calculó Python antes de compilar el medio. La prueba requiere actividad de ambos tipos de circuito y reutilización de escrituras en todas las ejecuciones que activan el circuito.
+
+En el ensayo local x86-64 con afinidad a cuatro hilos pasaron las 15 ejecuciones, tres por configuración. Estas mediciones están separadas de las dos series ARM64. El ensayo se ejecuta fuera de la APK.
