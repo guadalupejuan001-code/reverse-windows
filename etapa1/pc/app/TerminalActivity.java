@@ -90,7 +90,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
     private void powerPanel() {
         home.removeAllViews();
         add(home,label("MUNDO X    /    UEFI  x86-64"),0);
-        add(home,text("Prime PC 8",34,FG,true),3);
+        add(home,text("Prime PC 9",34,FG,true),3);
         info=text(pc.status(),14,pc.status().startsWith("Placa verificada")?MINT:WARN,false);
         add(home,info,4);
         boolean busy=pc.busy();
@@ -156,6 +156,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
                     b.append("\nHilos disponibles para la PC   ").append(topology.optInt("host_workers_capacity"));
                     b.append("\nPico de hilos con trabajo en grupo   ").append(topology.optInt("host_workers_peak_dispatch"));
                     b.append("\nGrupos con varios hilos   ").append(topology.optLong("multi_worker_dispatches"));
+                    b.append("\nPasos de Laplace fuera del bus   ").append(topology.optLong("laplace_private_steps"));
                     b.append("\nTurnos de bus agrupados   ").append(topology.optLong("bus_backoff_rounds"));
                     JSONObject state=doc.optJSONObject("mundo_x_state");
                     JSONObject wait=state==null?null:state.optJSONObject("causal_wait");

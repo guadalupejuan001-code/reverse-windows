@@ -1,0 +1,83 @@
+diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
+index f116fd5..45b8679 100644
+--- a/config/dependencies.lock.json
++++ b/config/dependencies.lock.json
+@@ -7,5 +7,5 @@
+       "key": "mundo_x",
+       "repository": "guadalupejuan001-code/mundo-X",
+-      "commit": "284711885d23123805b140b153c4508157db22c9",
++      "commit": "82441a3f0cd1ab14401b28d3f87cc818c2ff82ff",
+       "checkout": "deps/mundo-X",
+       "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
+diff --git a/config/integration-manifest.json b/config/integration-manifest.json
+index bb74e84..673024f 100644
+--- a/config/integration-manifest.json
++++ b/config/integration-manifest.json
+@@ -7,8 +7,8 @@
+   "application_id": "com.reversewindows.android.eter",
+   "qram_release": {
+-    "version_name": "1.0.0-prime.pc.8",
+-    "version_code": 8,
+-    "package_suffix": ".primepc8",
+-    "label": "Prime PC 8",
++    "version_name": "1.0.0-prime.pc.9",
++    "version_code": 9,
++    "package_suffix": ".primepc9",
++    "label": "Prime PC 9",
+     "base_revision": "0.8.0-esp.12.16-platform",
+     "capabilities": [
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index ef00e4b..a85cf75 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -1916,4 +1916,6 @@ class AndroidBootSession final {
+         << ",\"multi_worker_guest_steps\":" << threaded.multi_worker_guest_steps
+         << ",\"worker_private_steps\":" << threaded.worker_private_steps
++        << ",\"laplace_private_steps\":" << board_->private_law_total()
++        << ",\"laplace_private_conflicts\":" << board_->private_law_total(true)
+         << ",\"bus_backoffs\":" << threaded.bus_backoffs
+         << ",\"bus_backoff_rounds\":" << threaded.bus_backoff_rounds
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index d56dbc6..5a7965c 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -2999,5 +2999,5 @@ class PcMotherboardC06 {
+       // effective as regions inside this bus grant, like the store batch above.
+       if (pc_.boot_acceleration_enabled() && !(off & Machine::kOffMemoryLaw) && cpu.memory_law_candidate()) {
+-        if (const auto law_steps = cpu.try_memory_law_batch(secondary_batch_limit(apic, remaining))) {
++        if (const auto law_steps = cpu.try_memory_law_batch(secondary_batch_limit(apic, remaining),bus)) {
+           used += law_steps;
+           continue;
+@@ -3931,6 +3931,14 @@ class PcMotherboardC06 {
+   unsigned worker_count() const noexcept { return workers_ ? workers_->size() : 1; }
+   unsigned host_workers_capacity() const noexcept { return std::min(worker_limit_, processor_count_); }
++  std::uint64_t private_law_total(bool conflicts=false) const noexcept {
++    std::uint64_t n=0;
++    for (unsigned i=0;i<processor_count_;++i)
++      n+=conflicts ? apics_[i].cpu->private_law_conflicts() : apics_[i].cpu->private_law_steps();
++    return n;
++  }
+   void enable_adaptive_bus(bool on) {
+     adaptive_bus_=on;
++    if (on) pc_.cpu.memory.enable_code_page_versions(true);
++    for (unsigned i=0;i<processor_count_;++i) apics_[i].cpu->enable_private_laws(on);
+     bus_only_streak_=bus_retry_rounds_=0;
+   }
+@@ -4713,5 +4721,5 @@ class PcMotherboardC06 {
+           for (unsigned i=0;i<count;++i) {
+             const auto& stats=apics_[runnable[i]].cpu->ether_arm64_stats();
+-            total+=stats.off_bus_register_steps+stats.off_bus_ram_steps;
++            total+=stats.off_bus_register_steps+stats.off_bus_ram_steps+apics_[runnable[i]].cpu->private_law_steps();
+           }
+           return total;
+@@ -4721,6 +4729,8 @@ class PcMotherboardC06 {
+           if (adaptive_bus_) {
+             const auto after=private_steps();
+-            if (after!=before) {
+-              if (after>before) threaded_smp_stats_.worker_private_steps+=after-before;
++            if (after>before) threaded_smp_stats_.worker_private_steps+=after-before;
++            // Occasional private instructions alone cannot pay for a whole
++            // worker wave. Keep probing if less than one quarter ran privately.
++            if (after<before || (after-before)*4 >= scheduled) {
+               bus_only_streak_=0;
+             } else if (++bus_only_streak_>=2) {

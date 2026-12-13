@@ -11,7 +11,7 @@ export QRAM_WORK_CLOCK_STEPS_PER_SECOND=128000000 QRAM_CI_MULSUB32_HOOK=OFF QRAM
 export QRAM_ZERO_FILL_BURST_PAGES=64 QRAM_WORK_CLOCK_TURN_STEPS=512
 export QRAM_BUILD_DIR="$RUNNER_TEMP/android-prime-pc"
 mkdir -p entrega
-export QRAM_APK_OUTPUT="$PWD/entrega/Prime-PC-8-arm64-v8a.apk"
+export QRAM_APK_OUTPUT="$PWD/entrega/Prime-PC-9-arm64-v8a.apk"
 prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
 # La compilación local usa su identidad Android fuera del repositorio.
 # En CI la identidad de prueba vive sólo en el runner y nunca se exporta.
@@ -21,8 +21,8 @@ apk="$QRAM_APK_OUTPUT"
 "$tools/apksigner" verify --verbose --print-certs "$apk" > entrega/firma-publica.txt
 "$tools/zipalign" -c -P 16 4 "$apk"
 "$tools/aapt" dump badging "$apk" > entrega/manifest.txt
-grep -F "package: name='com.reversewindows.android.eter.primepc8' versionCode='8'" entrega/manifest.txt
-grep -F "application-label:'Prime PC 8'" entrega/manifest.txt
+grep -F "package: name='com.reversewindows.android.eter.primepc9' versionCode='9'" entrega/manifest.txt
+grep -F "application-label:'Prime PC 9'" entrega/manifest.txt
 grep -F 'TerminalActivity' entrega/manifest.txt
 unzip -p "$apk" assets/integration-manifest.json > entrega/integration-manifest.json
 unzip -p "$apk" assets/dependencies.lock.json > entrega/dependencies.lock.json

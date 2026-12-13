@@ -13,9 +13,11 @@ g++ -std=c++17 -O1 -I"$prime/src" -I"$prime/deps/Virtual-qSSD-/include" \
 "$root/seed" "$root/assets/consent.rqvd"
 javac --release 17 -cp "$jar" -d "$root/classes" etapa1/pc/tests/Seed.java
 cd "$root"
-cat > AndroidManifest.xml <<'XML'
+target=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["application_id"])' "$GITHUB_WORKSPACE/entrega/integration-manifest.json")
+[[ "$target" =~ ^com\.reversewindows\.android\.eter\.primepc[0-9]+$ ]]
+cat > AndroidManifest.xml <<XML
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="test.primepc">
-  <instrumentation android:name="test.primepc.Seed" android:targetPackage="com.reversewindows.android.eter.primepc7" />
+  <instrumentation android:name="test.primepc.Seed" android:targetPackage="$target" />
   <application android:testOnly="true" android:hasCode="true" />
 </manifest>
 XML

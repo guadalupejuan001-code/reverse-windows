@@ -7,6 +7,17 @@ cd "$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
 git apply --index "$pc/placa.patch"
 git apply --index "$pc/acpi-apic.patch"
 git apply --index "$pc/smp.patch"
+(
+  cd deps/mundo-X
+  test "$(git rev-parse HEAD)" = 284711885d23123805b140b153c4508157db22c9
+  git apply --index "$pc/mundo-smp.patch"
+  export GIT_AUTHOR_NAME='Prime PC' GIT_AUTHOR_EMAIL='prime@example.invalid' GIT_COMMITTER_NAME='Prime PC' GIT_COMMITTER_EMAIL='prime@example.invalid'
+  GIT_AUTHOR_DATE=2026-12-12T18:00:00Z GIT_COMMITTER_DATE=2026-12-12T18:00:00Z \
+    git -c commit.gpgsign=false commit -qm 'Laplace: guarded register-only plans outside shared bus'
+  test "$(git rev-parse HEAD)" = 82441a3f0cd1ab14401b28d3f87cc818c2ff82ff
+  test -z "$(git status --porcelain)"
+)
+git apply --index "$pc/privado.patch"
 cp "$pc/tests/power.cpp" tests/pc_power_test.cpp
 cp "$pc"/app/*.hpp src/
 cp "$pc/tests/board.cpp" tests/prime_pc_board.cpp

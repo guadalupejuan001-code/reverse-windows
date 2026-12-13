@@ -1,0 +1,105 @@
+diff --git a/pc-android/native/pc_machine.hpp b/pc-android/native/pc_machine.hpp
+index 8a2e4fc..3bbc25f 100644
+--- a/pc-android/native/pc_machine.hpp
++++ b/pc-android/native/pc_machine.hpp
+@@ -1056,5 +1056,5 @@ class PcMachine {
+     }
+     if(!completed&&memory_law) {
+-      completed=cpu.try_memory_law_batch(limit);
++      completed=cpu.try_memory_law_batch(limit,bus);
+       memory_law_batched=completed!=0;
+     }
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index e53d7cd..b1321cc 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -1039,5 +1039,8 @@ class Cpu {
+   // together, within `budget` instructions. Returns the instructions retired,
+   // or zero with nothing changed.
+-  unsigned try_memory_law_batch(unsigned budget);
++  unsigned try_memory_law_batch(unsigned budget, std::unique_lock<std::mutex>* bus=nullptr);
++  void enable_private_laws(bool on) noexcept { private_laws_=on; }
++  std::uint64_t private_law_steps() const noexcept { return private_law_steps_; }
++  std::uint64_t private_law_conflicts() const noexcept { return private_law_conflicts_; }
+   // Retired instructions between two first examinations of loops (tests set zero to examine every loop at once).
+   void set_memory_law_examine_pace(std::uint64_t pace) noexcept { memory_law_examine_pace_ = pace; }
+@@ -2564,4 +2567,6 @@ class Cpu {
+   // did, path for path. The session turns the composer on (Mundo X level 4).
+   bool law_composer_ = false, composer_first_ = false;
++  bool private_laws_=false;
++  std::uint64_t private_law_steps_=0, private_law_conflicts_=0;
+   // The interpreted path composes the law of a loop once and keeps it while its bytes stay.
+   struct ComposedLaw {
+diff --git a/pc-android/native/x86_memory_law.inc b/pc-android/native/x86_memory_law.inc
+index aeb2e0c..72d32e3 100644
+--- a/pc-android/native/x86_memory_law.inc
++++ b/pc-android/native/x86_memory_law.inc
+@@ -462,5 +462,5 @@ inline bool Cpu::OrderedLawMemory::commit(std::size_t count) {
+ }
+
+-inline unsigned Cpu::try_memory_law_batch(unsigned budget) {
++inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<std::mutex>* bus) {
+   using Plan = mundo_x::laplace::Plan;
+   constexpr unsigned minimum_rounds = 4;
+@@ -522,15 +522,50 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget) {
+       cause == Plan::Decline::NotFixedStep || cause == Plan::Decline::MovingBound;
+   if (!rounds && plan.can_run_ordered() && needs_order) {
+-    try {
+-      OrderedLawMemory memory{*this, code_bus, length, {}, {}};
+-      const auto& law = plan.law();
+-      memory.single_store = law.stores.size() == 1;
+-      memory.direct_copy = memory.single_store && law.loads.size() == 1 &&
+-          law.stores.front().value == law.loads.front() && law.stores.front().bits == law.graph[law.loads.front()].bits;
+-      rounds = plan.resolve_ordered(tail, memory, budget / count, minimum_rounds, cause, &short_exit);
+-      ordered = rounds != 0;
+-      if (ordered) memory.count_committed_layout(rounds, count);
+-    } catch (const std::exception&) {
+-      cause = Plan::Decline::Guard;
++    // One worker exclusively owns this CPU and its cached const plan. Let
++    // independent ordered arithmetic run on a register snapshot. No CPU or
++    // RAM callbacks are reachable through the private memory adapter.
++    const bool eligible=private_laws_ && bus && bus->owns_lock() && !with_memory &&
++        !probe_user_retirement_ && a20_enabled && budget/count>=minimum_rounds;
++    const auto epoch=eligible ? memory.page_table_epoch() : 0;
++    const auto version=epoch ? memory.watch_code_page(code_bus) : 0;
++    if (version) {
++      struct RegistersOnly {
++        bool touched=false;
++        std::size_t size() const noexcept { return 0; }
++        bool load(std::uint64_t,unsigned,std::uint64_t&) noexcept { touched=true; return false; }
++        bool store(std::uint64_t,unsigned,std::uint64_t) noexcept { touched=true; return false; }
++        bool commit(std::size_t n) const noexcept { return !touched && !n; }
++      } local;
++      const auto root=cr3, origin=eip;
++      bus->unlock();
++      try {
++        rounds=plan.resolve_ordered(tail,local,budget/count,minimum_rounds,cause,&short_exit);
++      } catch (...) {
++        bus->lock();
++        throw;
++      }
++      bus->lock();
++      // The result is unpublished. Re-enter through a normal fetch on
++      // invalidation. The normal scalar tail remains on the shared bus.
++      if (local.touched || !a20_enabled || cr3!=root || eip!=origin ||
++          memory.page_table_epoch()!=epoch || memory.code_page_version(code_bus)!=version) {
++        ++private_law_conflicts_;
++        return 0;
++      }
++      ordered=rounds!=0;
++      if (ordered) private_law_steps_+=std::uint64_t(rounds-1)*count;
++    } else {
++      try {
++        OrderedLawMemory memory{*this, code_bus, length, {}, {}};
++        const auto& law = plan.law();
++        memory.single_store = law.stores.size() == 1;
++        memory.direct_copy = memory.single_store && law.loads.size() == 1 &&
++            law.stores.front().value == law.loads.front() && law.stores.front().bits == law.graph[law.loads.front()].bits;
++        rounds = plan.resolve_ordered(tail, memory, budget / count, minimum_rounds, cause, &short_exit);
++        ordered = rounds != 0;
++        if (ordered) memory.count_committed_layout(rounds, count);
++      } catch (const std::exception&) {
++        cause = Plan::Decline::Guard;
++      }
+     }
+   }
