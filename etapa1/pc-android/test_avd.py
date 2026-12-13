@@ -56,7 +56,7 @@ def launch():
     adb('shell','am','start','-W','-n',app+'/com.reversewindows.android.TerminalActivity')
     time.sleep(2)
 def choose_media():
-    method='downloads' if power_case else os.getenv('METHOD','keyboard')
+    method='downloads' if (power_case or smp_case) else os.getenv('METHOD','keyboard')
     def fileitem():
         for label,b in dump():
             if re.fullmatch(r'PLACA(\.ISO)?',label,re.I):
@@ -108,17 +108,18 @@ def choose_media():
         raise ValueError(method)
     print('ISO_PICKED',method,flush=True)
 power_case=os.getenv('METHOD')=='power'
+smp_case=os.getenv('METHOD')=='smp'
 seen=set()
 try:
     w,h=map(int,re.findall(r'\d+',adb('shell','wm','size'))[-2:])
-    if os.getenv('METHOD') in ('downloads','power'):sp.run(['bash','etapa1/pc-android/touch.sh'],check=True)
+    if os.getenv('METHOD') in ('downloads','power','smp'):sp.run(['bash','etapa1/pc-android/touch.sh'],check=True)
     print(adb('install','-r',next(Path('apk').glob('*.apk'))))
-    if not power_case:
+    if not power_case and not smp_case:
         print(adb('install','-t','fixture/seed-avd.apk'))
         stage=adb('shell','am','instrument','-w','test.primepc/test.primepc.Seed')
         print(stage,flush=True)
         assert 'NEW_EMPTY_TEST_DISK' in stage
-    adb('push','media/acpi-power.iso' if power_case else 'media/vendor.iso' ,'/sdcard/Download/PLACA.ISO')
+    adb('push','media/acpi-power.iso' if power_case else 'media/smp.iso' if smp_case else 'media/vendor.iso' ,'/sdcard/Download/PLACA.ISO')
     adb('shell','am','broadcast','-a','android.intent.action.MEDIA_SCANNER_SCAN_FILE','-d','file:///sdcard/Download/PLACA.ISO')
     launch()
     assert locate('^Sin ISO$',click=False)
@@ -135,7 +136,19 @@ try:
     choose_media()
     shot('iso')
     tap('^Arrancar desde ISO$')
-    if power_case:
+    if smp_case:
+        assert locate('^Apagada .*USB.*pasos',65,False)
+        tap('^COM1$')
+        shot('smp')
+        tap('^Panel$')
+        swipe()
+        tap('^Guardar JSON$')
+        d=read_report('smp')
+        verify.smp(d)
+        tap('^Ver resultados$')
+        shot('hilos')
+        print('ANDROID_MULTIPROCESSOR_PASS')
+    elif power_case:
         assert locate('^USB .*pasos',15,False)
         tap('^COM1$')
         shot('pulsacion-antes')

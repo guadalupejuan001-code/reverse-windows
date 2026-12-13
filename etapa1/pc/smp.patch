@@ -1,0 +1,150 @@
+diff --git a/config/integration-manifest.json b/config/integration-manifest.json
+index 383ec34..bb74e84 100644
+--- a/config/integration-manifest.json
++++ b/config/integration-manifest.json
+@@ -7,8 +7,8 @@
+   "application_id": "com.reversewindows.android.eter",
+   "qram_release": {
+-    "version_name": "1.0.0-prime.pc.7",
+-    "version_code": 7,
+-    "package_suffix": ".primepc7",
+-    "label": "Prime PC 7",
++    "version_name": "1.0.0-prime.pc.8",
++    "version_code": 8,
++    "package_suffix": ".primepc8",
++    "label": "Prime PC 8",
+     "base_revision": "0.8.0-esp.12.16-platform",
+     "capabilities": [
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index 113faa1..ef00e4b 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -346,6 +346,9 @@ class AndroidBootSession final {
+                      cosmic_pc::Cpu::LaplaceCycleMode laplace_cycles=cosmic_pc::Cpu::LaplaceCycleMode::Off,
+                      unsigned processor_identity=ProcessorIdentity::kClassic,
+-                     unsigned state_level=kStateLevelComposer)
++                     unsigned state_level=kStateLevelComposer, unsigned pc_host_limit=0)
+       : source_(source), pc_(profile.physical_bytes, resident_budget(profile)),
++        worker_capacity_(pc_host_limit
++            ? std::min(pc_host_limit, unsigned(topology.logical_processors()))
++            : std::min(kPrimeHostWorkers,std::max(1U,std::thread::hardware_concurrency()))),
+         usb_installer_(source == BootSource::UefiUsbInstaller),
+         qssd_bus_(select_qssd_bus(usb_installer_ || source == BootSource::UefiDisk,sata_ahci)),
+@@ -1604,4 +1607,5 @@ class AndroidBootSession final {
+   void declare_sse41(){ board_->set_sse41_declared(true); }
+   void press_power_button(){ board_->press_power_button(); }
++  void enable_adaptive_bus(bool on){ board_->enable_adaptive_bus(on); }
+   void enable_pc_details(){ board_->set_pc_details(true); }
+   // Diagnostics: no Éter ARM64 blocks on any processor (see where a fault comes from).
+@@ -1903,5 +1907,5 @@ class AndroidBootSession final {
+         << ",\"mmio_start\":" << pc_.cpu.mmio_range_claim_floor
+         << ",\"mmio_end_exclusive\":" << pc_.cpu.mmio_range_claim_ceiling
+-        << ",\"host_workers_capacity\":" << board_->host_workers_capacity()
++        << ",\"host_workers_capacity\":" << std::min(worker_capacity_, board_->host_workers_capacity())
+         << ",\"threaded_execution\":" << (board_->threaded_smp_enabled() ? "true" : "false")
+         << ",\"host_workers_last_dispatch\":" << threaded.last_workers
+@@ -1909,4 +1913,9 @@ class AndroidBootSession final {
+         << ",\"threaded_dispatches\":" << threaded.dispatches
+         << ",\"threaded_guest_steps\":" << threaded.guest_steps
++        << ",\"multi_worker_dispatches\":" << threaded.multi_worker_dispatches
++        << ",\"multi_worker_guest_steps\":" << threaded.multi_worker_guest_steps
++        << ",\"worker_private_steps\":" << threaded.worker_private_steps
++        << ",\"bus_backoffs\":" << threaded.bus_backoffs
++        << ",\"bus_backoff_rounds\":" << threaded.bus_backoff_rounds
+         << ",\"coordinator_shared_bus_rounds\":" << threaded.coordinator_shared_bus_rounds
+         << ",\"pause_yields\":" << threaded.pause_yields
+@@ -3659,6 +3668,5 @@ class AndroidBootSession final {
+   std::optional<std::uint64_t> ram_wait_headroom_;
+   std::uint64_t ram_wait_compaction_attempts_ = 0, ram_wait_compaction_bytes_ = 0;
+-  const unsigned worker_capacity_ =
+-      std::min(kPrimeHostWorkers, std::max(1U, std::thread::hardware_concurrency()));
++  const unsigned worker_capacity_;
+   std::shared_ptr<SmpWorkers> workers_ = std::make_shared<SmpWorkers>(worker_capacity_);
+   std::shared_ptr<OpticalReader> iso_;
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index 9865f0d..d56dbc6 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -259,4 +259,6 @@ class PcMotherboardC06 {
+     std::uint64_t dispatches = 0, guest_steps = 0, pause_yields = 0;
+     std::uint64_t coordinator_shared_bus_rounds = 0;
++    std::uint64_t multi_worker_dispatches = 0, multi_worker_guest_steps = 0;
++    std::uint64_t bus_backoffs = 0, bus_backoff_rounds = 0, worker_private_steps = 0;
+     unsigned last_workers = 0, peak_workers = 0;
+   };
+@@ -635,4 +637,6 @@ class PcMotherboardC06 {
+   std::unique_ptr<EtherX86Sessions> ether_x86_sessions_;
+   ThreadedSmpStats threaded_smp_stats_;
++  unsigned bus_only_streak_=0, bus_retry_rounds_=0;
++  bool adaptive_bus_=false;
+   std::uint64_t parallel_register_batches_ = 0, parallel_register_steps_ = 0;
+   std::uint64_t parallel_register_continuations_ = 0;
+@@ -764,4 +768,5 @@ class PcMotherboardC06 {
+     wake_budget_.fill(0);
+     threaded_smp_stats_ = {};
++    bus_only_streak_=bus_retry_rounds_=0;
+     parallel_register_batches_ = parallel_register_steps_ = 0;
+     parallel_register_continuations_ = 0;
+@@ -3304,4 +3309,8 @@ class PcMotherboardC06 {
+
+   void record_threaded_dispatch(unsigned workers, std::uint64_t steps) noexcept {
++    if (workers>1) {
++      ++threaded_smp_stats_.multi_worker_dispatches;
++      threaded_smp_stats_.multi_worker_guest_steps+=steps;
++    }
+     ++threaded_smp_stats_.dispatches;
+     threaded_smp_stats_.guest_steps += steps;
+@@ -3922,4 +3931,8 @@ class PcMotherboardC06 {
+   unsigned worker_count() const noexcept { return workers_ ? workers_->size() : 1; }
+   unsigned host_workers_capacity() const noexcept { return std::min(worker_limit_, processor_count_); }
++  void enable_adaptive_bus(bool on) {
++    adaptive_bus_=on;
++    bus_only_streak_=bus_retry_rounds_=0;
++  }
+   void enable_threaded_smp(unsigned worker_limit = kMaxProcessors) {
+     if (threaded_smp_enabled_) return;
+@@ -4686,6 +4699,35 @@ class PcMotherboardC06 {
+       // also request this path. Independent loops above still use workers.
+       const bool pause_coordinator = peers_yielded_pause(runnable, count);
+-      if (!coordinator_shared_bus && !pause_coordinator) {
++      // The independent register / RAM jobs above ALWAYS get first refusal.
++      // If generic workers keep holding one shared lock for their whole job,
++      // do the next bus turns here. Probe again after bounded, fair rounds.
++      // Sample counters only before dispatch and after the pool has joined.
++      const bool defer_bus_workers = adaptive_bus_ && bus_retry_rounds_ && threaded_smp_enabled_;
++      if (defer_bus_workers) {
++        --bus_retry_rounds_;
++        ++threaded_smp_stats_.bus_backoff_rounds;
++      }
++      if (!coordinator_shared_bus && !pause_coordinator && !defer_bus_workers) {
++        const auto private_steps = [&] {
++          std::uint64_t total=0;
++          for (unsigned i=0;i<count;++i) {
++            const auto& stats=apics_[runnable[i]].cpu->ether_arm64_stats();
++            total+=stats.off_bus_register_steps+stats.off_bus_ram_steps;
++          }
++          return total;
++        };
++        const auto before=adaptive_bus_ ? private_steps() : 0;
+         if (const auto scheduled = run_threaded_smp(runnable, count, dispatch_budget, deadline)) {
++          if (adaptive_bus_) {
++            const auto after=private_steps();
++            if (after!=before) {
++              if (after>before) threaded_smp_stats_.worker_private_steps+=after-before;
++              bus_only_streak_=0;
++            } else if (++bus_only_streak_>=2) {
++              bus_only_streak_=0;
++              bus_retry_rounds_=64;
++              ++threaded_smp_stats_.bus_backoffs;
++            }
++          }
+           // A page-fill burst can pass its processor's share of the dispatch.
+           budget -= std::min(budget, scheduled);
+@@ -4694,5 +4736,6 @@ class PcMotherboardC06 {
+       }
+       if (wake_pending_.any()) continue;
+-      const bool pause_aware_coordinator = threaded_smp_enabled_ && (coordinator_shared_bus || pause_coordinator);
++      const bool pause_aware_coordinator = threaded_smp_enabled_ &&
++          (coordinator_shared_bus || pause_coordinator || defer_bus_workers);
+       if (pause_aware_coordinator) ++threaded_smp_stats_.coordinator_shared_bus_rounds;
+       const auto quantum = parked_needs_short_grant() ? turn_steps(kSmpQuantum) :

@@ -15,8 +15,29 @@ def post(a):
     assert all(v is True for k,v in c.items() if k!='iso_boot'),c
     assert a.get('ether_x86_sessions',{'passed':True})['passed']
     print('POST_PASS',len(c)-1)
+def scheduling(a,enabled=True):
+    t=a['cpu_topology']
+    limit=t['host_workers_capacity']
+    assert 1<=t['host_workers']<=limit<=16
+    assert t['threaded_execution']==(enabled and limit>=2)
+    assert a['mundo_x_state']['causal_wait']['enabled']==t['threaded_execution']
+    assert 0<=t['host_workers_peak_dispatch']<=t['host_workers']
+def smp(a,enabled=True):
+    hardware(a)
+    scheduling(a,enabled)
+    t=a['cpu_topology']
+    assert t['started']==16 and a['status']=='powered_off' and a['pc_power']['s5']
+    assert a['uefi_boot']['exited_boot_services'] and not a['uefi_boot']['qssd_block_writes']
+    assert 'cpu_fault' not in a and a['kd_serial']['guest_tx']==len(b'PC_SMP_START PC_SMP_OK')
+    if t['threaded_execution']:
+        assert t['host_workers_peak_dispatch']>1 and t['multi_worker_dispatches']>0
+        assert 0<t['multi_worker_guest_steps']<=t['threaded_guest_steps']
+    else:
+        assert t['multi_worker_dispatches']==0
+    print('SMP_PASS',t['started'],t['host_workers_capacity'],t['host_workers_peak_dispatch'],t['multi_worker_guest_steps'])
 def board(a):
     hardware(a)
+    scheduling(a)
     assert a['guest_gpu']['pci']['device_id']==0xc083
     assert a['disk']['logical_bytes']==2000000000000
     assert a['qssd_nvme']['attached'] and a['qssd_nvme']['errors']==0
@@ -30,6 +51,7 @@ def board(a):
         assert not boot['qssd_block_writes'] and a['kd_serial']['guest_tx']==len(b'PC_COLD_BOOT_OK')
 def power(a):
     hardware(a)
+    scheduling(a)
     assert a['status']=='powered_off' and a['source']=='uefi-usb3' and 'cpu_fault' not in a
     boot=a['uefi_boot']
     assert boot['exited_boot_services'] and not boot['loader_returned'] and not boot['efi_unsupported_calls']

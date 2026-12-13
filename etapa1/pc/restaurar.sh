@@ -6,6 +6,7 @@ pc="$GITHUB_WORKSPACE/etapa1/pc"
 cd "$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
 git apply --index "$pc/placa.patch"
 git apply --index "$pc/acpi-apic.patch"
+git apply --index "$pc/smp.patch"
 cp "$pc/tests/power.cpp" tests/pc_power_test.cpp
 cp "$pc"/app/*.hpp src/
 cp "$pc/tests/board.cpp" tests/prime_pc_board.cpp

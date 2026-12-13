@@ -128,6 +128,17 @@ int main(int argc,char** argv) try {
             while (auto n=pc->kd_serial().drain(buf,sizeof buf)) output.append((char*)buf,n);
             if (state==Session::Step::Fault || pc->is_stopped()) break;
             if (!reset && !pressed && output.find("PC_POWER_READY")!=std::string::npos) {
+                // Snapshot physical ACPI memory after the EFI guest has found
+                // its tables, left Boot Services and armed the SCI handler.
+                using A=AcpiC06;
+                auto& ram=pc->diagnostic_boot_cpu().memory;
+                std::vector<std::uint8_t> region(A::nvs_end-A::reclaim_start);
+                ram.read_block(A::reclaim_start,region.data(),region.size());
+                std::ofstream fw(temp/"acpi.bin",std::ios::binary);
+                fw.write(reinterpret_cast<const char*>(region.data()),region.size());
+                fw.close();
+                if(!fw) throw std::runtime_error("ACPI export");
+                std::cout<<"ACPI_BASE "<<A::reclaim_start<<std::endl;
                 pc->press_power_button();
                 pressed=true;
             }
