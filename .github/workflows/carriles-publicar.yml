@@ -1,0 +1,66 @@
+name: Carriles - publicar las APK de una corrida
+'on':
+  push:
+    branches:
+    - ci/terminal-x-arm64
+    paths:
+    - .github/workflows/carriles-publicar.yml
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Corrida de carriles-apk.yml
+        required: false
+        default: ''
+permissions:
+  contents: read
+env:
+  RUN_ID: ${{ inputs.run_id || '49110049083' }}
+jobs:
+  publicar:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: Prime-PC-carriles
+        path: pc
+        run-id: ${{ env.RUN_ID }}
+        github-token: ${{ github.token }}
+    - uses: actions/download-artifact@v4
+      with:
+        name: Terminal-X-Ubuntu-carriles
+        path: ubuntu
+        run-id: ${{ env.RUN_ID }}
+        github-token: ${{ github.token }}
+    - shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        (cd pc && sha256sum -c SHA256SUMS)
+        (cd ubuntu && sha256sum -c SHA256SUMS)
+        ls -la pc ubuntu
+        # The Prime PC APK is small: a branch, as before.
+        mkdir rama
+        cp pc/*.apk rama/
+        cp pc/manifest.txt rama/manifest-prime-pc.txt
+        cd rama
+        sha256sum *.apk > SHA256SUMS
+        printf '%s\n' 'Prime PC 10 con carriles siempre activos: cada CPU virtual lee y escribe su RAM' \
+          'sin el candado único. Arranca una ISO (Ubuntu, Windows) por UEFI.' \
+          "Compilada por la corrida $RUN_ID de ci/terminal-x-arm64." > LEEME.md
+        git init -q -b apk/carriles
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git add -A
+        git commit -q -m "Prime PC 10 con carriles (corrida $RUN_ID)"
+        git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" apk/carriles
+        cd ..
+        # Terminal-X Ubuntu carries its ISO: too big for git, so a release asset.
+        gh release create "carriles-$RUN_ID" ubuntu/*.apk pc/*.apk --repo "$GITHUB_REPOSITORY" \
+          --target "$GITHUB_SHA" --prerelease --title "Carriles siempre activos (corrida $RUN_ID)" \
+          --notes "Prime PC 10 y Terminal-X Ubuntu con carriles de RAM siempre activos. Firmadas con la llave de prueba del runner: desinstala la versión anterior antes de instalar."
+        sha256sum pc/*.apk ubuntu/*.apk | tee -a "$GITHUB_STEP_SUMMARY"
