@@ -1,0 +1,61 @@
+#include "prime_pc.hpp"
+#include <fcntl.h>
+#include <unistd.h>
+#include <fstream>
+#include <iostream>
+#include <filesystem>
+namespace fs=std::filesystem;
+using namespace reverse_windows;
+using namespace reverse_windows::prime_pc;
+int main(int argc,char** argv) try {
+    if (argc != 3) throw std::runtime_error("board NEW_SCRATCH_DIR ISO");
+    fs::path temp(argv[1]);
+    if (!fs::create_directory(temp)) throw std::runtime_error("Refusing an existing path");
+    auto profile=Session::terminal_ram_profile(6ULL<<30,300ULL<<20,false);
+    auto save=[&](std::string name, const std::string& data) {
+        std::ofstream out(temp/name);
+        out<<data<<'\n';
+        if(!out) throw std::runtime_error("report");
+    };
+    auto report=post(temp,profile);
+    save("post.json",report);
+    std::cout<<"POST "<<report.substr(0,640)<<std::endl;
+    auto before=fs::file_size(prime_pc::qssd(temp));
+    bool rejected=false;
+    try { auto pc=boot(temp,-1,0,profile); }
+    catch (const std::runtime_error& err) {
+        rejected=std::string(err.what()).find("cargador")!=std::string::npos;
+        std::cout<<"Empty disk: "<<err.what()<<std::endl;
+    }
+    if(!rejected || fs::file_size(prime_pc::qssd(temp))!=before) throw std::runtime_error("Empty disk safety");
+    // Only the throwaway QSSD receives this opt-in. The test EFI refuses to
+    // write to a blank drive, or to any drive missing this exact marker.
+    {
+        QssdDisk dest(prime_pc::qssd(temp));
+        std::uint8_t marker[512]="PRIME-TEST-ONLY-b899b02e-15dc-4b72-9c7c-f918af32e1e7";
+        if(!dest.write(0,1,marker)||!dest.flush()) throw std::runtime_error("Test marker");
+    }
+    for (int media : {1,0}) {
+        int fd=media ? ::open(argv[2],O_RDONLY|O_CLOEXEC) : -1;
+        if (media && fd<0) throw std::runtime_error("ISO");
+        auto pc=boot(temp,fd,media ? fs::file_size(argv[2]) : 0,profile);
+        if (media) ::close(fd);
+        pc->enable_network(UserNet::Options{});
+        pc->enable_sound(std::make_shared<AudioRing>());
+        std::string out;
+        auto state=Session::Step::Running;
+        for(unsigned i=0;i<3000;i++) {
+            state=pc->step_engine_window(std::chrono::milliseconds(5));
+            std::uint8_t b[256];
+            while(auto n=pc->kd_serial().drain(b,sizeof b)) out.append((char*)b,n);
+            if (pc->is_stopped() || state==Session::Step::Fault || state==Session::Step::Halted) break;
+        }
+        pc->flush();
+        save(media?"usb.json":"disk.json",pc->diagnostic(false,true));
+        std::cout<<(media?"USB":"QSSD")<<" steps="<<pc->session_steps()<<" state="<<int(state)<<" COM1 "<<out<<std::endl;
+        if (state==Session::Step::Fault || out.find(media?"PC_INSTALL_OK":"PC_COLD_BOOT_OK")==std::string::npos)
+            throw std::runtime_error("Missing guest milestone");
+    }
+    std::cout<<"PRIME_PC_CYCLE_PASS"<<std::endl;
+    return 0;
+} catch(const std::exception& e) { std::cerr<<e.what()<<"\n";return 1; }
