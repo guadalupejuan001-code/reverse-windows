@@ -14,7 +14,7 @@ static void test(bool threaded, bool direct) {
     pc.enable_guest_restart();
     PcMotherboardC06 board(pc,nullptr,{},0,{},nullptr,{8,2});
     board.set_pc_details(true);
-    if(threaded)board.enable_threaded_smp();
+    if(threaded){board.enable_threaded_smp(8);board.enable_adaptive_bus(true);board.set_causal_wait(true);}
     auto& c=pc.cpu;
     c.reset(0,0x7200);
     c.a20_enabled=true;
