@@ -34,4 +34,10 @@ open(p, 'a').write('\n')
 PY
 git apply "$c/$prime"
 grep -q 'bool ram_lanes_ = true;' src/c06_motherboard.hpp
+# The APK build requires a clean checkout at one commit.
+git add -A
+GIT_AUTHOR_NAME=Claude GIT_AUTHOR_EMAIL=noreply@anthropic.com GIT_COMMITTER_NAME=Claude \
+GIT_COMMITTER_EMAIL=noreply@anthropic.com GIT_AUTHOR_DATE=2026-12-13T12:00:00Z GIT_COMMITTER_DATE=2026-12-13T12:00:00Z \
+  git -c commit.gpgsign=false commit -qm "Carriles ($variant): RAM lanes always on"
+test -z "$(git status --porcelain)"
 echo "Carriles ($variant) siempre activos. Mundo X: $sha"
