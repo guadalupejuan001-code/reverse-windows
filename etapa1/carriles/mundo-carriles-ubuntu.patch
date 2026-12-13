@@ -1194,7 +1194,7 @@ index 8a2e4fc..caa207b 100644
      // Both verified loops retain their guest retirement and device grant.
      // Count these steps separately from sampled individual instructions.
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index e53d7cd..fbc2f7c 100644
+index e53d7cd..43b43cb 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -41,6 +41,7 @@
@@ -1259,7 +1259,7 @@ index e53d7cd..fbc2f7c 100644
 +  };
 +  bool codec_enabled_ = true, codec_armed_ = false;
 +  std::uint64_t codec_calls_ = 0;
-+  unsigned codec_sample_every_ = 64, codec_countdown_ = 64, codec_learning_ = 0;
++  unsigned codec_sample_base_ = 64, codec_sample_every_ = 64, codec_countdown_ = 64, codec_learning_ = 0;
 +  CodecWatch codec_watch_;
 +  std::array<CodecEntry, 8> codec_candidates_{};
 +  std::array<CodecEntry, 8> codec_gates_{};
@@ -1329,7 +1329,7 @@ index e53d7cd..fbc2f7c 100644
 +  const LaplaceCodecStats& laplace_codec_stats() const noexcept { return codec_stats_; }
 +  void enable_laplace_codecs(bool on) noexcept { codec_enabled_ = on; codec_armed_ = codec_armed_ && on; }
 +  void set_laplace_codec_sampling(unsigned every) noexcept {
-+    codec_sample_every_ = every ? every : 1;
++    codec_sample_base_ = codec_sample_every_ = every ? every : 1;
 +    codec_countdown_ = codec_sample_every_;
 +  }
 +  bool laplace_codec_stop(std::uint64_t rip) const noexcept {
@@ -1692,10 +1692,10 @@ index 2e131cc..0dd5bba 100644
    }
 diff --git a/pc-android/native/x86_laplace_codec.inc b/pc-android/native/x86_laplace_codec.inc
 new file mode 100644
-index 0000000..8a21b52
+index 0000000..33069ea
 --- /dev/null
 +++ b/pc-android/native/x86_laplace_codec.inc
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,336 @@
 +// Laplace and the decoders of a real PC. See the declaration in x86_cpu.hpp.
 +// Everything here is ring 3, 64-bit, ordinary RAM, and runs on the control
 +// bus (a RAM lane hands the instruction over first). Nothing is guessed:
@@ -1884,8 +1884,9 @@ index 0000000..8a21b52
 +  if (!found) {
 +    // A guest whose long calls are not decoders (Linux, most of Windows'
 +    // boot) is sampled less and less, down to one call in 4096; a target that
-+    // ever matches is watched on every call regardless.
-+    if (codec_sample_every_ < 4096) codec_sample_every_ *= 2;
++    // ever matches is watched on every call regardless, and a match brings the
++    // sampling back to its base rate.
++    if (codec_sample_every_ < 4096) codec_sample_every_ = std::min(codec_sample_every_ * 2, 4096U);
 +    if (!miss) {
 +      miss = &codec_misses_[codec_miss_next_++ % codec_misses_.size()];
 +      *miss = {w.target, w.cr3, 0};
@@ -1894,7 +1895,7 @@ index 0000000..8a21b52
 +    return;
 +  }
 +  if (miss) *miss = {};
-+  codec_sample_every_ = 64;
++  codec_sample_every_ = codec_sample_base_;
 +  ++codec_stats_.matched;
 +  auto rule = *found;
 +  // What else the call changed through its arguments. One output size is
