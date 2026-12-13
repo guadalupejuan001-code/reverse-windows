@@ -11,6 +11,23 @@ int main(int argc,char** argv) try {
     if (argc != 3) throw std::runtime_error("board NEW_SCRATCH_DIR ISO");
     fs::path temp(argv[1]);
     if (!fs::create_directory(temp)) throw std::runtime_error("Refusing an existing path");
+    const bool hybrid=fs::path(argv[2]).filename()=="hybrid.iso";
+    if(hybrid) {
+        std::ifstream input(argv[2],std::ios::binary);
+        std::vector<std::uint8_t> iso{std::istreambuf_iterator<char>(input),{}};
+        if(iso.size()!=2097152) throw std::runtime_error("Unexpected hybrid image");
+        QssdInstallerMedia raw(iso.size(),[&](auto pos,auto* out,auto n){
+            if(pos>iso.size() || n>iso.size()-pos) return false;
+            std::copy_n(iso.data()+pos,n,out);
+            return true;
+        },true);
+        std::vector<std::uint8_t> readback(iso.size());
+        if(raw.writable() || !raw.read(0,4096,readback.data()) || readback!=iso ||
+           raw.write(0,1,iso.data()) || raw.source_offset(8192,4096)!=8192 ||
+           raw.read_bytes(iso.size()-8,readback.data(),9))
+            throw std::runtime_error("Raw USB data mismatch");
+        std::cout<<"HYBRID_USB_PASS exact_bytes="<<readback.size()<<" writes_rejected=1"<<std::endl;
+    }
     auto profile=Session::terminal_ram_profile(6ULL<<30,300ULL<<20,false);
     auto save=[&](std::string name, const std::string& data) {
         std::ofstream out(temp/name);
@@ -28,6 +45,19 @@ int main(int argc,char** argv) try {
         std::cout<<"Empty disk: "<<err.what()<<std::endl;
     }
     if(!rejected || fs::file_size(prime_pc::qssd(temp))!=before) throw std::runtime_error("Empty disk safety");
+    // A damaged image must not trigger formatting or another boot target.
+    {
+        auto invalid=temp/"malformed.iso";
+        std::ofstream(invalid).write("invalid",7);
+        int bad=::open(invalid.c_str(),O_RDONLY|O_CLOEXEC);
+        if (bad<0) throw std::runtime_error("Invalid media test setup");
+        bool failed=false;
+        try { auto unexpected=boot(temp,bad,7,profile); }
+        catch (const std::exception&) { failed=true; }
+        ::close(bad);
+        if(!failed || fs::file_size(prime_pc::qssd(temp))!=before) throw std::runtime_error("Invalid media safety");
+        std::cout<<"INVALID_MEDIA_REJECTED"<<std::endl;
+    }
     // Only the throwaway QSSD receives this opt-in. The test EFI refuses to
     // write to a blank drive, or to any drive missing this exact marker.
     {

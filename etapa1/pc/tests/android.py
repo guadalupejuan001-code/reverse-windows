@@ -1,4 +1,4 @@
-"""Exercise normal user controls on a clean test device. No private app access."""
+"""Seed a consent-only disk in the disposable CI AVD, then use the public UI."""
 import re,json,os,time,subprocess as sp
 from pathlib import Path
 import xml.etree.ElementTree as xml
@@ -13,8 +13,8 @@ def shot(name):
 def dump():
     for _ in range(4):
         try:
-            adb('shell','uiautomator','dump','/sdcard/pc.xml')
-            data=adb('exec-out','cat','/sdcard/pc.xml')
+            adb('shell','uiautomator','dump','/data/local/tmp/pc.xml')
+            data=adb('exec-out','cat','/data/local/tmp/pc.xml')
             elem=xml.fromstring(data)
             (work/'visible.xml').write_text(data)
             return [(n.get('text','') or n.get('content-desc',''),list(map(int,re.findall(r'\d+',n.get('bounds',''))))) for n in elem.iter('node')]
@@ -57,7 +57,11 @@ seen=set()
 try:
     w,h=map(int,re.findall(r'\d+',adb('shell','wm','size'))[-2:])
     print(adb('install','-r',next(Path('apk').glob('*.apk'))))
-    adb('push','media/PLACA.ISO','/sdcard/Download/PLACA.ISO')
+    print(adb('install','-t','fixture/seed-avd.apk'))
+    stage=adb('shell','am','instrument','-w','test.primepc/test.primepc.Seed')
+    print(stage,flush=True)
+    assert 'NEW_EMPTY_TEST_DISK' in stage
+    adb('push','media/vendor.iso' ,'/sdcard/Download/PLACA.ISO')
     adb('shell','am','broadcast','-a','android.intent.action.MEDIA_SCANNER_SCAN_FILE','-d','file:///sdcard/Download/PLACA.ISO')
     launch()
     assert locate('^Sin ISO$',click=False)
@@ -76,6 +80,9 @@ try:
             tap('Show roots|Open navigation drawer|Mostrar raíces|Abrir.*navegación|Show navigation')
             tap('^Downloads?$|Descargas')
         tap('^PLACA(\\.ISO)?$')
+    for _ in range(3):
+        if locate('^Arrancar desde ISO$',2,False): break
+        if not locate(r'^PLACA(\.ISO)?$',1): break
     assert locate('^Arrancar desde ISO$',click=False)
     shot('iso')
     tap('^Arrancar desde ISO$')
@@ -83,20 +90,32 @@ try:
     shot('uefi')
     tap('^COM1$')
     shot('serial')
-    if not locate('^JSON$',1):
-        adb('shell','input','swipe',int(w*.91),int(h*.09),int(w*.13),int(h*.09),480)
-        tap('^JSON$')
+    tap('^Panel$')
+    swipe()
+    tap('^Guardar JSON$')
     d=read_report('usb')
     verify.board(d)
-    assert d['source']=='uefi-usb3' and d['uefi_boot']['qssd_block_writes']==0
-    tap('^Panel$')
+    assert d['source']=='uefi-usb3' and d['uefi_boot']['qssd_block_writes']==3
+    swipe(-1)
     tap('^Expulsar$')
+    assert locate('^Sin ISO$',click=False)
     adb('shell','am','force-stop',app)
+    adb('shell','rm','/sdcard/Download/PLACA.ISO')
     launch()
     assert locate('^Sin ISO$',click=False)
     tap('^Arrancar desde QSSD$')
-    assert locate('cargador|vacío',15,False)
+    assert locate('(Apagada|Detenida).*QSSD.*pasos',15,False)
     shot('sin-medio')
+    tap('^COM1$')
+    shot('serie-disco')
+    tap('^Panel$')
+    swipe()
+    tap('^Guardar JSON$')
+    disk=read_report('disk')
+    verify.board(disk)
+    assert disk['source']=='uefi-qssd' and not disk['iso_bytes'] and not disk['iso_file_pread_calls']
+    assert 'installer_media' not in disk
+    print('ANDROID_DISK_ONLY_PASS',disk['source'],disk['iso_bytes'],flush=True)
     print('PRIME_PC_ANDROID_PASS')
 finally:
     shot('final')

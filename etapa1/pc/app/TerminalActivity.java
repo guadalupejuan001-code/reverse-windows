@@ -291,7 +291,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
         console();setContentView(root);
         if(pc.busy() && !pc.checking()) monitor();else panel();
     }
-    @Override protected void onStart(){super.onStart();pc.attach(this);}
+    @Override protected void onStart(){super.onStart();pc.attach(this);if(panel.getVisibility()==View.VISIBLE)powerPanel();}
     @Override protected void onStop(){pc.detach(this);super.onStop();}
     @Override public void onBackPressed(){if(live.getVisibility()==View.VISIBLE)panel();else moveTaskToBack(true);}
     @Override public void status(String value){ui.post(()->{flow.setText(value);if(info!=null)info.setText(value);});}

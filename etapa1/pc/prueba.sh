@@ -9,8 +9,14 @@ cmake -S "$prime" -B "$RUNNER_TEMP/host" -G Ninja -DCMAKE_BUILD_TYPE=Release -DB
 cmake --build "$RUNNER_TEMP/host" --parallel 3 --target prime_pc_board
 mkdir -p evidencia
 export EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1
-sha256sum media/scratch.iso > evidencia/iso.sha256
-"$RUNNER_TEMP/host/prime_pc_board" "$RUNNER_TEMP/pc-test" media/scratch.iso | tee evidencia/serie.log
+sha256sum media/*.iso > evidencia/iso.sha256
+for case in scratch vendor torito hybrid; do
+    target="$RUNNER_TEMP/pc-test-$case"
+    mkdir -p "evidencia/$case"
+    "$RUNNER_TEMP/host/prime_pc_board" "$target" "media/$case.iso" | tee "evidencia/$case/serie.log"
+    cp "$target"/*.json "evidencia/$case/"
+    python3 etapa1/pc/tests/verify.py "evidencia/$case"
+done
 sha256sum -c evidencia/iso.sha256
-cp "$RUNNER_TEMP"/pc-test/*.json evidencia/
-python3 etapa1/pc/tests/verify.py evidencia
+g++ -std=c++17 -O2 -Wall -Wextra -Werror -I"$prime/src" etapa1/terminalx/ubuntu-real/tests/stream.cpp -lz -o "$RUNNER_TEMP/stream"
+"$RUNNER_TEMP/stream" | tee evidencia/laplace-stream.log

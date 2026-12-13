@@ -39,7 +39,8 @@ struct PcBootTarget {
             } else if (b[pos]==4 && b[pos+1]==4) {
                 if (len<6 || len%2 || word(b,pos+len-2)) return {};
                 for (auto p=pos+4;p+2<pos+len;p+=2) {
-                    if (target.path.size()>=512) return {};
+                    // EFI_FILEPATH + UTF-16 NUL + END must fit before Block I/O at +256.
+                    if (target.path.size()>=123) return {};
                     target.path.push_back(char16_t(word(b,p)));
                 }
             } else if (b[pos]==4 || (b[pos]==3 && (b[pos+1]==5 || b[pos+1]==15))) {

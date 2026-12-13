@@ -29,4 +29,13 @@ if __name__=='__main__':
     assert u['source']=='uefi-usb3' and u['uefi_boot']['qssd_block_writes']==3
     assert d['source']=='uefi-qssd' and not d['iso_bytes'] and not d['iso_file_pread_calls']
     assert 'installer_media' not in d
-    print('QSSD_COLD_BOOT_WITHOUT_ISO_PASS')
+    im=u['installer_media']
+    assert im['read_only'] and im['controller']=='xhci'
+    assert im['boot_from_esp']==(p.name in ('torito','hybrid'))
+    log=(p/'serie.log').read_text()
+    if p.name in ('vendor','torito','hybrid'): assert 'PC_NVRAM_OK' in log
+    if p.name=='hybrid':
+        assert im['guest_filesystem']=='original' and im['logical_bytes']==2097152
+        assert 'HYBRID_USB_PASS' in log
+    assert 'INVALID_MEDIA_REJECTED' in log
+    print('QSSD_COLD_BOOT_WITHOUT_ISO_PASS',p.name)

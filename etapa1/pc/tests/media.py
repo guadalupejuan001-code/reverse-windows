@@ -10,7 +10,7 @@ def app(mode):
     subprocess.run(['gcc','-std=c11','-Os','-ffreestanding','-fno-builtin','-fno-asynchronous-unwind-tables','-fno-stack-protector','-fshort-wchar','-mno-red-zone','-mabi=ms','-fpie','-fno-ident','-I.', '-D'+mode,'-c',S/'efi.c','-o','fw.o'],check=True,cwd=D)
     subprocess.run(['ld','-mi386pep','--no-insert-timestamp','--subsystem','10','--image-base','0x1000000','--entry','efi_main','-s','fw.o','-o','fw.efi'],check=True,cwd=D)
     return (D/'fw.efi').read_bytes()
-def fat(pe,n):
+def fat(pe,n,vendor=False):
     b=bytearray(n*512)
     fs=(n*3+1023)//1024
     b[:11]=b'\xeb\x3c\x90PC TEST '
@@ -19,8 +19,8 @@ def fat(pe,n):
     def entry(sector,name,attr,c,size):
         struct.pack_into('<11sB14xHI',b,sector*512,name,attr,c,size)
     entry(fs+1,b'EFI        ',16,2,0)
-    entry(fs+2,b'BOOT       ',16,3,0)
-    entry(fs+3,b'BOOTX64 EFI',32,4,len(pe))
+    entry(fs+2,b'PRIME      ' if vendor else b'BOOT       ',16,3,0)
+    entry(fs+3,b'PROBE   EFI' if vendor else b'BOOTX64 EFI',32,4,len(pe))
     end=4+(len(pe)+511)//512
     assert fs+end<=n
     for c in range(2,end):
@@ -32,7 +32,7 @@ def fat(pe,n):
     b[o:o+len(pe)]=pe
     return b
 def guid(s): return uuid.UUID(s).bytes_le
-def gpt(pe):
+def gpt(pe,vendor=False):
     n=3906250000
     t=bytearray(16384)
     t[:16]=guid('c12a7328-f81f-11d2-ba4b-00a0c93ec93b')
@@ -46,7 +46,7 @@ def gpt(pe):
     m=bytearray(512)
     struct.pack_into('<B3sB3sII',m,446,0,b'\0\2\0',238,b'\xff'*3,1,n-1)
     m[510:]=b'\x55\xaa'
-    return [(2048,fat(pe,128)),(n-33,t+header(n-1,1,n-33)),(0,m+header(1,n-1,2)+t)]
+    return [(2048,fat(pe,128,vendor)),(n-33,t+header(n-1,1,n-33)),(0,m+header(1,n-1,2)+t)]
 def iso(pe,path):
     b=bytearray(1024*2048)
     def put(s,o,v):
@@ -70,11 +70,45 @@ def iso(pe,path):
     put(32,0,fat(pe,2048));put(600,0,pe)
     path.write_bytes(b)
 iso(app('READ_ONLY'),out/'PLACA.ISO')
-with (D/'sectors.h').open('w') as f:
-    sections=gpt(app('SECOND'))
-    for i,(lba,b) in enumerate(sections):
-        print('static const u8 data%d[]={'%i+','.join(map(str,b))+'};',file=f)
-    print('static const struct {u64 lba,size;const u8 *data;} parts[]={',file=f)
-    for i,(lba,b) in enumerate(sections): print('{%dULL,%dULL,data%d},'%(lba,len(b),i),file=f)
-    print('};',file=f)
-iso(app('INSTALL'),out/'scratch.iso')
+def install(vendor):
+    with (D/'sectors.h').open('w') as f:
+        if vendor:
+            # Active EFI_LOAD_OPTION for a nonstandard path with a GPT HD() node.
+            desc='Test\0'.encode('utf-16le')
+            path='\\EFI\\PRIME\\PROBE.EFI\0'.encode('utf-16le')
+            hd=struct.pack('<BBHIQQ16sBB',4,1,42,1,2048,128,guid('9e879553-b571-4605-92ca-ce602c9e0508'),2,2)
+            nodes=hd+struct.pack('<BBH',4,4,4+len(path))+path+bytes([127,255,4,0])
+            data=struct.pack('<IH',1,len(nodes))+desc+nodes
+            print('#define VENDOR 1',file=f)
+            print('static const u8 option[]={'+','.join(map(str,data))+'};',file=f)
+        sections=gpt(app('SECOND'),vendor)
+        for i,(lba,b) in enumerate(sections):
+            print('static const u8 data%d[]={'%i+','.join(map(str,b))+'};',file=f)
+        print('static const struct {u64 lba,size;const u8 *data;} parts[]={',file=f)
+        for i,(lba,b) in enumerate(sections): print('{%dULL,%dULL,data%d},'%(lba,len(b),i),file=f)
+        print('};',file=f)
+    return app('INSTALL')
+iso(install(False),out/'scratch.iso')
+pe=install(True)
+iso(pe,out/'vendor.iso')
+# Put the x64 loader only inside the El Torito ESP.
+disc=bytearray((out/'vendor.iso').read_bytes())
+disc[22*2048+68:23*2048]=bytes(2048-68)
+disc[600*2048:600*2048+len(pe)]=bytes(len(pe))
+(out/'torito.iso').write_bytes(disc)
+# Add a real hybrid GPT whose second partition is the embedded FAT.
+n=len(disc)//512
+entries=bytearray(16384)
+entries[128:144]=guid('c12a7328-f81f-11d2-ba4b-00a0c93ec93b')
+entries[144:160]=guid('25cbcd5a-2303-4db5-afbe-90771d8e7a8d')
+struct.pack_into('<QQ',entries,160,128,128+2047)
+disc[450]=238
+struct.pack_into('<II',disc,454,1,n-1)
+disc[510:512]=bytes([85,170])
+for current,other,lba in [(1,n-1,2),(n-1,1,n-33)]:
+    h=bytearray(512)
+    struct.pack_into('<8sIIII4Q16sQIII',h,0,b'EFI PART',65536,92,0,0,current,other,34,n-34,guid('2a0915ed-2ae7-476f-8b6a-91fba15443ca'),lba,128,128,zlib.crc32(entries))
+    struct.pack_into('<I',h,16,zlib.crc32(h[:92]))
+    disc[512*current:512*(current+1)]=h
+    disc[512*lba:512*(lba+32)]=entries
+(out/'hybrid.iso').write_bytes(disc)

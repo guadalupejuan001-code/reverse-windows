@@ -441,10 +441,24 @@ index 49e6e17..1bfff78 100755
          )
          mv -T -- "$identity_stage" "$state/identidad"
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index 547a63a..f0446c9 100644
+index 547a63a..087bed2 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
-@@ -427,10 +427,10 @@ class AndroidBootSession final {
+@@ -385,12 +385,7 @@ class AndroidBootSession final {
+       case BootSource::UefiNvmeInstaller:
+       case BootSource::UefiUsbInstaller:
+         iso_ = std::make_shared<OpticalReader>(iso_fd, iso_bytes, OpticalAccess::Direct);
+-        installer_media_ = std::make_unique<QssdInstallerMedia>(iso_->size(),
+-            [reader = iso_](auto offset, auto* target, auto count) {
+-              return reader->read(offset, target, count);
+-            });
+-        if (!installer_media_->filesystem())
+-          throw std::runtime_error("La ISO necesita un árbol de archivos UDF, Joliet o ISO9660 para arrancar por UEFI.");
++        prepare_install_media();
+         break;
+       case BootSource::Disk:
+       case BootSource::UefiDisk:
+@@ -427,10 +422,10 @@ class AndroidBootSession final {
          return disk_->read_bytes(offset, target, count);
        }, disk_->bytes(), "raw");
      } else if (source == BootSource::UefiDisk) {
@@ -457,7 +471,7 @@ index 547a63a..f0446c9 100644
        boot_installed_esp(*installed_esp_);
      }
      if (disk_) {
-@@ -760,7 +760,7 @@ class AndroidBootSession final {
+@@ -760,7 +755,7 @@ class AndroidBootSession final {
            << ",\"elapsed_ns\":" << x86_sessions.elapsed_ns
            << ",\"error\":" << cosmic_pc::PcMachine::quote(x86_sessions.error) << '}';
      }
@@ -466,7 +480,7 @@ index 547a63a..f0446c9 100644
          << "\"iso_boot\":" << cosmic_pc::PcMachine::quote(optical_issue)
          << ",\"qssd\":" << cosmic_pc::PcMachine::quote(disk_issue)
          << disk_check
-@@ -3306,7 +3306,7 @@ class AndroidBootSession final {
+@@ -3306,7 +3301,7 @@ class AndroidBootSession final {
        std::unique_ptr<QssdSystemEsp> candidate;
        auto next = BootSource::Iso;
        if (uefi_firmware_) {
@@ -475,8 +489,67 @@ index 547a63a..f0446c9 100644
          if (candidate) next = BootSource::UefiDisk;
          else if (installer_media_) next = usb_installer_ ? BootSource::UefiUsbInstaller : BootSource::UefiNvmeInstaller;
          else throw std::runtime_error("El QSSD perdió el cargador de su partición EFI.");
+@@ -3382,7 +3377,36 @@ class AndroidBootSession final {
+     attach_immutable_space(false);
+   }
+ 
++  void prepare_install_media() {
++    auto reader=[source=iso_](auto off,auto* dst,auto count) { return source->read(off,dst,count); };
++    // Hybrid images already describe their USB layout. Do not substitute a
++    // filesystem or change sector addresses used by a bootloader or kernel.
++    if (usb_installer_ && iso_->size()%512==0 && iso_->size()>=68*512) {
++      auto raw=std::make_unique<QssdInstallerMedia>(iso_->size(),reader,true);
++      if (auto esp=QssdSystemEsp::removable(*raw)) {
++        installer_media_=std::move(raw);
++        usb_esp_=std::move(esp);
++        return;
++      }
++    }
++    installer_media_=std::make_unique<QssdInstallerMedia>(iso_->size(),reader);
++    // Some optical discs keep the EFI executable only inside El Torito's
++    // embedded FAT, separate from the ISO9660/UDF tree. Expose that same ESP.
++    if (!installer_media_->filesystem() ||
++        !installer_media_->files().find(u"\\EFI\\BOOT\\BOOTX64.EFI")) {
++      if (usb_installer_) usb_esp_=QssdSystemEsp::removable(*installer_media_);
++      if (!usb_esp_) throw std::runtime_error("Falta EFI/BOOT/BOOTX64.EFI para x86-64 en el medio.");
++    }
++  }
+   void boot_uefi_installer() {
++    if (usb_esp_) {
++      auto volume=usb_esp_->volume();
++      volume.transport=QssdEfiVolume::Transport::Usb3;
++      volume.source_media=installer_media_.get();
++      uefi_firmware_->boot_usb(volume,disk_.get(),qssd_transport());
++      attach_immutable_space(true);
++      return;
++    }
+     uefi_firmware_->boot(*installer_media_,usb_installer_,usb_installer_ ? disk_.get() : nullptr,qssd_transport());
+     attach_immutable_space(true);
+   }
+@@ -3577,8 +3601,11 @@ class AndroidBootSession final {
+           << ",\"mmio_reads\":" << stats.mmio_reads << ",\"mmio_writes\":" << stats.mmio_writes
+           << ",\"logical_bytes\":" << installer_media_->bytes()
+           << ",\"iso_partition_lba\":" << installer_media_->iso_lba()
+-          << ",\"source_filesystem\":\"" << installer_media_->files().format()
+-          << "\",\"guest_filesystem\":\"exfat\",\"source_reads\":" << installer_media_->source_reads();
++          << ",\"source_filesystem\":\"" << (installer_media_->original() ? "gpt" : installer_media_->files().format())
++          << "\",\"guest_filesystem\":\"" << (installer_media_->original() ? "original" :
++             installer_media_->filesystem() ? "exfat" : "iso")
++          << "\",\"boot_from_esp\":" << (usb_esp_ ? "true" : "false")
++          << ",\"source_reads\":" << installer_media_->source_reads();
+     }
+     out << '}';
+   }
+@@ -3630,6 +3657,7 @@ class AndroidBootSession final {
+   std::shared_ptr<SmpWorkers> workers_ = std::make_shared<SmpWorkers>(worker_capacity_);
+   std::shared_ptr<OpticalReader> iso_;
+   std::unique_ptr<QssdInstallerMedia> installer_media_;
++  std::unique_ptr<QssdSystemEsp> usb_esp_;
+   const bool usb_installer_;
+   const PcMotherboardC06::QssdBus qssd_bus_;
+   std::unique_ptr<QssdDisk> disk_;
 diff --git a/src/qssd_efi_volume.hpp b/src/qssd_efi_volume.hpp
-index 3218fa1..c427f55 100644
+index 3218fa1..222ad3a 100644
 --- a/src/qssd_efi_volume.hpp
 +++ b/src/qssd_efi_volume.hpp
 @@ -1,6 +1,7 @@
@@ -487,10 +560,14 @@ index 3218fa1..c427f55 100644
  #include "qssd_fat_files.hpp"
  #include "qssd_installer_media.hpp"
  
-@@ -50,12 +51,20 @@ class QssdSystemEsp final {
+@@ -50,12 +51,24 @@ class QssdSystemEsp final {
          return find(disk,false);
      }
  
++    static std::unique_ptr<QssdSystemEsp> removable(BlockDisk& disk) {
++        const std::vector<PcBootTarget> fallback;
++        return find(disk,true,&fallback);
++    }
 +    static std::unique_ptr<QssdSystemEsp> select(BlockDisk& disk,QssdUefiVariables& vars) {
 +        auto order = PcBootTarget::order(vars);
 +        return find(disk,true,&order);
@@ -509,7 +586,7 @@ index 3218fa1..c427f55 100644
          if (disk.sectors() < 68 || disk.bytes() / 512 != disk.sectors() || disk.bytes() % 512)
              return nullptr;
          for (const auto header : {std::uint64_t(1),disk.sectors() - 1}) {
-@@ -69,10 +78,28 @@ class QssdSystemEsp final {
+@@ -69,10 +82,28 @@ class QssdSystemEsp final {
                  if (first < gpt->first || last > gpt->last || first > last) continue;
                  auto result = std::unique_ptr<QssdSystemEsp>(new QssdSystemEsp(
                      disk,first,last - first + 1,entry / gpt->stride + 1,p));
@@ -541,7 +618,7 @@ index 3218fa1..c427f55 100644
          }
          return nullptr;
      }
-@@ -83,6 +110,7 @@ class QssdSystemEsp final {
+@@ -83,6 +114,7 @@ class QssdSystemEsp final {
      };
      std::unique_ptr<QssdFatFiles> files_;
      QssdEfiVolume view_;
@@ -549,21 +626,93 @@ index 3218fa1..c427f55 100644
  
      QssdSystemEsp(BlockDisk& disk,std::uint64_t lba,std::uint64_t sectors,
                    std::uint32_t index,const std::uint8_t* entry)
+diff --git a/src/qssd_installer_media.hpp b/src/qssd_installer_media.hpp
+index 9e0740b..59acdcc 100644
+--- a/src/qssd_installer_media.hpp
++++ b/src/qssd_installer_media.hpp
+@@ -25,10 +25,16 @@ public:
+     static constexpr std::uint64_t sector_size = 512;
+     static constexpr std::uint64_t esp_lba = 2048;
+ 
+-    QssdInstallerMedia(std::uint64_t iso_bytes, Reader reader)
++    QssdInstallerMedia(std::uint64_t iso_bytes, Reader reader, bool raw=false)
+         : reader_(std::move(reader)), source_bytes_(iso_bytes) {
+         if (!reader_ || source_bytes_ > (1ULL << 48))
+             throw std::invalid_argument("Tamaño o lector de ISO inválido.");
++        if (raw) {
++            if (!source_bytes_ || source_bytes_%sector_size) throw std::invalid_argument("Medio USB incompleto.");
++            original_=true;
++            disk_sectors_=source_bytes_/sector_size;
++            return;
++        }
+         const auto catalog = cosmic_pc::WindowsIsoProbe(source_bytes_, reader_).inspect();
+         if (!catalog.uefi_entry) throw std::runtime_error("La ISO no contiene una entrada EFI El Torito.");
+         efi_offset_ = std::uint64_t(catalog.uefi_lba) * 2048;
+@@ -57,6 +63,7 @@ public:
+     }
+ 
+     void enable_kd_bcd() {
++        if (original_) throw std::invalid_argument("La imagen USB se conserva intacta.");
+         const auto index=files_->find(u"/efi/microsoft/boot/bcd");
+         if(!index) throw std::invalid_argument("El medio EFI no tiene BCD para activar KD de WinPE.");
+         const auto size=files_->entries()[*index].bytes;
+@@ -74,9 +81,17 @@ public:
+     std::uint64_t iso_bytes() const noexcept { return source_bytes_; }
+     std::uint64_t efi_bytes() const noexcept { return efi_bytes_; }
+     std::uint64_t source_reads() const noexcept { return source_reads_; }
+-    const QssdIsoFiles& files() const noexcept { return *files_; }
++    bool original() const noexcept { return original_; }
++    const QssdIsoFiles& files() const {
++        if (!files_) throw std::logic_error("Este medio conserva su GPT original.");
++        return *files_;
++    }
+     const QssdExfatView* filesystem() const noexcept { return filesystem_.get(); }
+     std::optional<std::uint64_t> source_offset(std::uint64_t offset,std::size_t bytes) const {
++        if (original_) {
++            if (offset>source_bytes_ || bytes>source_bytes_-offset) return std::nullopt;
++            return offset;
++        }
+         const auto start = iso_lba_ * sector_size;
+         if (!filesystem_ || offset < start) return std::nullopt;
+         return filesystem_->source_offset(offset - start,bytes);
+@@ -89,6 +104,7 @@ public:
+ 
+     bool read_bytes(std::uint64_t offset, std::uint8_t* out, std::size_t count) override {
+         if (offset > bytes() || count > bytes() - offset || (count && !out)) return false;
++        if (original_) return !count || read_source(offset,out,count);
+         const auto end = offset + count;
+         while (offset < end) {
+             std::uint64_t until = end;
+@@ -137,6 +153,7 @@ private:
+     Reader reader_;
+     std::uint64_t source_bytes_, efi_offset_ = 0, efi_bytes_ = 0, iso_lba_ = 0, disk_sectors_ = 0;
+     std::uint64_t source_reads_ = 0;
++    bool original_=false;
+     std::unique_ptr<QssdIsoFiles> files_;
+     std::unique_ptr<QssdExfatView> filesystem_;
+     Sector mbr_{}, primary_{}, backup_{};
 diff --git a/src/qssd_uefi_entry.hpp b/src/qssd_uefi_entry.hpp
-index 95b241f..d28b324 100644
+index 95b241f..70a9667 100644
 --- a/src/qssd_uefi_entry.hpp
 +++ b/src/qssd_uefi_entry.hpp
-@@ -29,6 +29,8 @@ public:
+@@ -29,6 +29,15 @@ public:
          start(QssdUefiImage::boot_image(disk,loader_base,services_.tpm_requested(),services_.secure_boot_policy()),
                QssdEfiVolume::installer(disk,transport),"qssd-uefi",target,target_transport);
      }
++    void boot_usb(QssdEfiVolume volume,BlockDisk* target,QssdEfiVolume::Transport transport) {
++        if (!volume.files || volume.loader.empty() || !volume.source_media || volume.writable)
++            throw std::invalid_argument("Falta una partición EFI en el medio USB.");
++        start(QssdUefiImage::boot_image(*volume.files,volume.loader,loader_base,services_.tpm_requested(),
++                                       services_.secure_boot_policy()),
++              volume,"qssd-uefi",target,transport);
++    }
 +    auto select_disk(BlockDisk& disk) { return services_.select_disk(disk); }
 +
      void boot(QssdEfiVolume volume) {
          if (!volume.files || volume.loader.empty())
              throw std::invalid_argument("Falta una partición EFI de arranque en QSSD.");
 diff --git a/src/qssd_uefi_services.hpp b/src/qssd_uefi_services.hpp
-index 95c17a6..ea24a61 100644
+index 95c17a6..1888d2c 100644
 --- a/src/qssd_uefi_services.hpp
 +++ b/src/qssd_uefi_services.hpp
 @@ -67,6 +67,8 @@ class QssdUefiServices final {
@@ -575,6 +724,14 @@ index 95c17a6..ea24a61 100644
      explicit QssdUefiServices(cosmic_pc::PcMachine& pc,std::filesystem::path variable_backing={},
                                 PrimeTpm* tpm=nullptr,std::optional<QssdUefiSecureBoot> secure_boot=std::nullopt)
          : pc_(pc),previous_firmware_out_(pc.cpu.firmware_out_hook),gop_(pc),text_(pc),variables_(std::move(variable_backing)),
+@@ -508,6 +510,7 @@ private:
+         put(li.data() + 80,QssdUefiMemory::LoaderCode,4); put(li.data() + 84,QssdUefiMemory::LoaderData,4);
+         install(loaded,li);
+         const auto path = volume_.loader.empty() ? std::u16string_view(u"\\EFI\\BOOT\\BOOTX64.EFI") : volume_.loader;
++        if (path.size()>(block_media-image_path-10)/2) throw std::runtime_error("Ruta EFI demasiado larga.");
+         std::vector<std::uint8_t> image_device_path(8 + (path.size() + 1) * 2);
+         image_device_path[0] = 4; image_device_path[1] = 4;
+         const auto end = image_device_path.size() - 4;
 diff --git a/src/qssd_uefi_variables.hpp b/src/qssd_uefi_variables.hpp
 index a04d688..cc56b25 100644
 --- a/src/qssd_uefi_variables.hpp

@@ -39,6 +39,16 @@ static const char *write_test(void **st){
             if (((call)dev[4])(dev,id,parts[k].lba,parts[k].size,parts[k].data)) return "WRITE_FAILED";
         }
         if (((call)dev[5])(dev)) return "FLUSH_FAILED";
+#ifdef VENDOR
+        void **rt=st[11];
+        u8 global[]={0x61,0xdf,0xe4,0x8b,0xca,0x93,0xd2,0x11,0xaa,0x0d,0,0xe0,0x98,3,0x2b,0x8c};
+        u16 entry[]={'B','o','o','t','0','0','4','2',0};
+        u16 order[]={'B','o','o','t','O','r','d','e','r',0};
+        u16 ids[]={0x99,0x42};
+        if (((call)rt[3+8])(entry,global,7ULL,(u64)sizeof(option),option)) return "ENTRY_FAILED";
+        if (((call)rt[3+8])(order,global,7ULL,(u64)sizeof(ids),ids)) return "ORDER_FAILED";
+        log_line(st,"PC_NVRAM_OK ");
+#endif
         return "PC_INSTALL_OK";
     }
     return "NO_NVME";
