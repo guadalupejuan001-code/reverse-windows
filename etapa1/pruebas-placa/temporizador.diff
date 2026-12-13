@@ -1,13 +1,63 @@
 --- a/tests/c06_motherboard_guest_test.cpp
 +++ b/tests/c06_motherboard_guest_test.cpp
+@@ -131,7 +131,7 @@
+ }
+ void paged_boot_batches_with_timer(){
+   enum class Fixture { Rep, Scan, Arm64, Counter };
+-  const auto check=[](bool accelerate,Fixture fixture,unsigned deadline){
++  const auto check=[](bool accelerate,Fixture fixture,unsigned deadline,bool native=true){
+     PcMachine pc(16*1024*1024);
+     pc.boot_long_mode_demo();run(pc,12000);
+     auto& cpu=pc.cpu;
+@@ -139,7 +139,7 @@
+     PcMotherboardC06 board(pc);
+     pc.enable_boot_acceleration(accelerate);
+     cpu.enable_page_translation_cache(accelerate);
+-    cpu.enable_ether_arm64_blocks(accelerate &&
++    cpu.enable_ether_arm64_blocks(accelerate && native &&
+         (fixture == Fixture::Arm64 || fixture == Fixture::Counter));
+     pc.enable_boot_hotspots();
+     constexpr auto apic=Cpu::kLocalApicAddress;
 @@ -192,6 +192,10 @@
      const auto initial_steps = cpu.instructions;
      for(unsigned slice=0;slice<40&&!cpu.halted;++slice)run(pc,4091);
      const auto interrupted=cpu.read64(log+8);
-+    if(fixture==Fixture::Counter) std::cout<<"COUNTER_IRQ deadline="<<deadline<<" accel="<<accelerate
++    if(fixture==Fixture::Counter) std::cout<<"COUNTER_IRQ deadline="<<deadline<<" accel="<<accelerate<<" native="<<(accelerate&&native&&Cpu::ether_arm64_host())
 +      <<" remaining="<<cpu.regs[Cpu::ECX]<<" flags="<<cpu.eflags<<" captured="<<cpu.read32(log)
 +      <<" ip="<<interrupted<<" total="<<(cpu.instructions-initial_steps)<<" counter="<<pc.boot_acceleration().counter_loop_steps
 +      <<" arm="<<pc.boot_acceleration().arm64_block_steps<<" laplace="<<cpu.laplace_cycle_stats().jumped_steps<<std::endl;
      const auto last_ip = fixture == Fixture::Scan ? 20 : fixture == Fixture::Arm64 ? 6 :
          fixture == Fixture::Counter ? 3 : 0;
      need(cpu.halted&&cpu.regs[Cpu::ESP]==0x7000&&board.evidence().irq_delivered==1&&
+@@ -208,11 +212,15 @@
+       need(cpu.regs[Cpu::ECX]==0 && cpu.eflags==(2|Cpu::CF|Cpu::PF|Cpu::ZF) &&
+            cpu.read32(log)>0 && cpu.read32(log)<total &&
+            (interrupted==entry || interrupted==entry+3) &&
+-           // The native block can start at the JNZ after a sample or an IRQ.
+-           // Its retired instructions have their own, disjoint counter.
+-           (!accelerate || (pc.boot_acceleration().counter_loop_steps>15000 &&
+-                            pc.boot_acceleration().counter_loop_steps+
+-                            pc.boot_acceleration().arm64_block_steps>16000)),
++           cpu.instructions-initial_steps==total*2+10,
++           "incorrect counter result, instructions or interrupted IP");
++      const auto counted=pc.boot_acceleration().counter_loop_steps;
++      const auto translated=pc.boot_acceleration().arm64_block_steps;
++      // A block starting at JNZ can translate the next DEC/JNZ pairs as well.
++      // Keep the dedicated accelerator's threshold in a separate execution.
++      if (accelerate && (!native || !Cpu::ether_arm64_host()))
++        need(counted>15000 && !translated,"isolated counter loop was not batched");
++      need(!accelerate || (counted+translated>16000 && counted+translated<=cpu.instructions-initial_steps),
+            "counter loop must retire exactly and allow the LAPIC to see the original boundary");
+     }else{
+       need(cpu.regs[Cpu::ECX]==0&&cpu.read8(into+total-1)==0x5a&&
+@@ -243,6 +251,10 @@
+   for(const auto fixture:{Fixture::Rep,Fixture::Scan,Fixture::Arm64,Fixture::Counter}){
+     for (const auto deadline : {307U, 308U}) {
+       const auto scalar=check(false,fixture,deadline);
++      if(fixture==Fixture::Counter) {
++        const auto isolated=check(true,fixture,deadline,false);
++        need(scalar==isolated,"isolated counter changed IP, count, steps, flags, ticks or cycles");
++      }
+       const auto accelerated=check(true,fixture,deadline);
+       need(scalar==accelerated,"paged acceleration changed the timer boundary or guest result");
+     }
