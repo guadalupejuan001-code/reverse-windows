@@ -308,7 +308,7 @@ index 0000000..498f126
 +}
 +}  // namespace laplace_codecs
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index 9f367fd..0b520db 100644
+index 9f367fd..58b9ccb 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -41,6 +41,7 @@
@@ -319,7 +319,7 @@ index 9f367fd..0b520db 100644
  #include "x86_sha256_compress.hpp"
  #include "x86_byte_range_scan.hpp"
  #include "mundo_x/infinite_core.hpp"
-@@ -557,6 +558,44 @@ class Cpu {
+@@ -557,6 +558,47 @@ class Cpu {
    bool halted = false;
    std::optional<Fault> fault;
    std::uint64_t instructions = 0;
@@ -359,12 +359,15 @@ index 9f367fd..0b520db 100644
 +  CodecWatch codec_watch_;
 +  std::array<CodecEntry, 8> codec_candidates_{};
 +  std::array<CodecEntry, 8> codec_gates_{};
++  struct CodecMiss { std::uint64_t target = 0, cr3 = 0; unsigned count = 0; };
++  std::array<CodecMiss, 16> codec_misses_{};
++  unsigned codec_miss_next_ = 0;
 +  unsigned codec_gate_count_ = 0;
 +  LaplaceCodecStats codec_stats_{};
    std::uint64_t wbinvd_retired = 0;
    // Diagnostic counter: one increment per actual IA-32e page-table walk.
    // Used to prove that multi-byte accesses do not repeat the same walk.
-@@ -1053,6 +1092,30 @@ class Cpu {
+@@ -1053,6 +1095,30 @@ class Cpu {
    // together, within `budget` instructions. Returns the instructions retired,
    // or zero with nothing changed.
    unsigned try_memory_law_batch(unsigned budget, std::unique_lock<BusMutex>* bus=nullptr);
@@ -395,7 +398,7 @@ index 9f367fd..0b520db 100644
    // Scheduling hint only. It may shorten a slice, never grant additional
    // work, read guest RAM, recognize code or retire instructions.
    unsigned laplace_boundary(unsigned budget) const noexcept {
-@@ -1782,6 +1845,7 @@ class Cpu {
+@@ -1782,6 +1848,7 @@ class Cpu {
        ~FinishBulkWrites() noexcept { memory.finish_bulk_writes(); }
      } bulk_writes{memory};
      const auto memory_writes = memory.pin_writes();
@@ -403,7 +406,7 @@ index 9f367fd..0b520db 100644
      auto before = snapshot(false);
      admit_user_execution_probe();
      // SYSCALL and software interrupts may leave ring 3 in this same
-@@ -4996,6 +5060,7 @@ class Cpu {
+@@ -4996,6 +5063,7 @@ class Cpu {
      jump(target, bytes);
      push(return_ip, bytes);
      if (opcode_ == 0xe8) last_relative_call_return_ip_ = return_ip;
@@ -411,7 +414,7 @@ index 9f367fd..0b520db 100644
      // Only kernel-half calls are needed for the boot fault evidence.
      if ((start_ip_ >> 63) && is_long_mode() && cpl() == 0) {
        record_near_call({start_ip_, eip, return_ip, regs[ESP], {regs[ECX], regs[EDX], regs[R8], regs[R9]}});
-@@ -6159,6 +6224,7 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+@@ -6159,6 +6227,7 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
  #include "x86_movntdq_store_batch.inc"
  #include "x86_streaming_zero_loop.inc"
  #include "x86_memory_law.inc"
@@ -451,10 +454,10 @@ index b2e35c5..2dbe9fe 100644
    }
 diff --git a/pc-android/native/x86_laplace_codec.inc b/pc-android/native/x86_laplace_codec.inc
 new file mode 100644
-index 0000000..d6d3fee
+index 0000000..55af393
 --- /dev/null
 +++ b/pc-android/native/x86_laplace_codec.inc
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,297 @@
 +// Laplace and the decoders of a real PC. See the declaration in x86_cpu.hpp.
 +// Everything here is ring 3, 64-bit, ordinary RAM, and runs on the control
 +// bus (a RAM lane hands the instruction over first). Nothing is guessed:
@@ -469,7 +472,10 @@ index 0000000..d6d3fee
 +  return h;
 +}
 +constexpr std::uint64_t kMinCallSteps = 20000;      // a 32 KiB chunk costs far more
-+constexpr std::uint64_t kMaxBytes = 4ULL << 20;     // WIM and CompactOS chunks are smaller
++constexpr std::uint64_t kMaxBytes = 1ULL << 20;     // WIM, ESD and CompactOS chunks are smaller
++constexpr unsigned kMaxAttempts = 64;                 // decodes tried for one sampled call
++constexpr std::uint64_t kMaxTriedBytes = 4ULL << 20;  // bytes decoded while trying one call
++constexpr unsigned kMissesBeforeIgnore = 3;
 +constexpr unsigned kConfirmations = 4, kVerifyEvery = 64;
 +inline bool user_pointer(std::uint64_t v) noexcept { return v >= 0x10000 && v < (1ULL << 47); }
 +inline bool length(std::uint64_t v) noexcept { return v >= 1 && v <= kMaxBytes; }
@@ -573,7 +579,14 @@ index 0000000..d6d3fee
 +    if (length(w.args[i])) lengths[nl++] = i;
 +  }
 +  if (np < 2 || nl < 2) return;
++  // A function that was tried three times without matching is left alone.
++  CodecMiss* miss = nullptr;
++  for (auto& m : codec_misses_)
++    if (m.target == w.target && m.cr3 == w.cr3) miss = &m;
++  if (miss && miss->count >= kMissesBeforeIgnore) return;
 +  ++codec_stats_.evaluated;
++  unsigned attempts = 0;
++  std::uint64_t tried = 0;
 +  std::optional<CodecHypothesis> found;
 +  std::vector<std::uint8_t> in, want, got;
 +  for (unsigned a = 0; a < np && !found; ++a)
@@ -589,6 +602,7 @@ index 0000000..d6d3fee
 +          want.resize(w.args[sol]);
 +          if (!codec_copy(w.args[so], want.size(), want.data(), false)) continue;
 +          for (unsigned format = 1; format <= 2 && !found; ++format) {
++            if (++attempts > kMaxAttempts || (tried += want.size()) > kMaxTriedBytes) goto tried_enough;
 +            got.assign(want.size(), 0);
 +            if (codec_decode(format, in, got) && got == want) {
 +              CodecHypothesis h;
@@ -602,7 +616,16 @@ index 0000000..d6d3fee
 +          }
 +        }
 +    }
-+  if (!found) return;
++tried_enough:
++  if (!found) {
++    if (!miss) {
++      miss = &codec_misses_[codec_miss_next_++ % codec_misses_.size()];
++      *miss = {w.target, w.cr3, 0};
++    }
++    ++miss->count;
++    return;
++  }
++  if (miss) *miss = {};
 +  ++codec_stats_.matched;
 +  auto rule = *found;
 +  // What else the call changed through its arguments. One output size is
