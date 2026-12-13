@@ -14,7 +14,9 @@ def shot(name):
 def tap(desc):
     adb('shell', 'uiautomator', 'dump', '/sdcard/c.xml')
     for node in ET.fromstring(adb('exec-out', 'cat', '/sdcard/c.xml')).iter('node'):
-        if node.get('content-desc', '').casefold() == desc.casefold():
+        # Rail buttons read "icon\nWord"; their description can change with state.
+        seen = (node.get('text', '') + ' ' + node.get('content-desc', '')).casefold()
+        if node.get('class', '').endswith('Button') and desc.casefold() in seen:
             x, y, r, b = map(int, re.findall(r'\d+', node.attrib['bounds']))
             if x < r and y < b:
                 adb('shell', 'input', 'tap', (x + r) // 2, (y + b) // 2)
