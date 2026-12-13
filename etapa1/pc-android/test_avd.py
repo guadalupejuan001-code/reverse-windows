@@ -56,6 +56,7 @@ def launch():
     adb('shell','am','start','-W','-n',app+'/com.reversewindows.android.TerminalActivity')
     time.sleep(2)
 def choose_media():
+    method=os.getenv('METHOD','keyboard')
     def fileitem():
         for label,b in dump():
             if re.fullmatch(r'PLACA(\.ISO)?',label,re.I):
@@ -65,24 +66,25 @@ def choose_media():
         print("Picker", [label[:70] for label,b in items if label][:12],flush=True)
         return any(label=='Arrancar desde ISO' for label,b in items)
     def keyboard():
-        # Traverse actual focus on the DocumentsUI file row, never the preview button.
-        for i in range(14):
-            adb('shell','input','keyevent','KEYCODE_TAB')
-            if opened(): return True
-            tree=xml.parse(work/'visible.xml')
-            for node in tree.iter('node'):
-                if node.get('focused')!='true':continue
-                print('Focus',node.get('resource-id'),node.get('text'),flush=True)
-                if any(t.get('text','').upper().startswith('PLACA') for t in node.iter('node')):
+        key='KEYCODE_TAB'
+        for _ in range(15):
+            adb('shell','input','keyevent',key)
+            if opened():return True
+            key='KEYCODE_TAB'
+            for n in xml.parse(work/'visible.xml').iter('node'):
+                if n.get('focused')!='true' or not n.get('resource-id','').endswith('/item_root'): continue
+                titles=[c.get('text','') for c in n.iter('node') if c.get('resource-id','').endswith('/title')]
+                print('Focus',titles,flush=True)
+                if any(re.fullmatch(r'PLACA(\.ISO)?',label,re.I) for label in titles):
                     adb('shell','input','keyevent','KEYCODE_ENTER')
                     time.sleep(1)
-                    if opened():return True
-                    break
+                    return opened()
+                key='KEYCODE_DPAD_DOWN'
         return False
     time.sleep(2)
     shot('picker')
     # AVD may initially show an empty Recent list. Use the Downloads root.
-    if not fileitem() or os.getenv('METHOD')=='downloads':
+    if not fileitem() or method=='downloads':
         if not locate('^Downloads?$',1):
             tap('Show roots|Open navigation drawer|Mostrar raíces|Abrir.*navegación|Show navigation')
             tap('^Downloads?$|Descargas')
@@ -92,26 +94,23 @@ def choose_media():
     assert point, 'ISO file not listed'
     x,y=point
     print('Selected row',x,y,flush=True)
-    if os.getenv('METHOD')=='keyboard' and keyboard():return
-    adb('shell','input','touchscreen','swipe',x,y,x,y,120)
-    time.sleep(2)
-    if opened():return
-    shot('after-touch')
-    if os.getenv('METHOD')!='keyboard' and keyboard():return
-    point=fileitem()
-    if point:
-        x,y=point
-        adb('shell',f'input tap {x} {y}; input tap {x} {y}')
-        time.sleep(1)
-        if opened():return
-        adb('shell','input','swipe',x,y,x,y,950)
-        time.sleep(1)
-        if opened():return
-        if locate('^Open$|^Abrir$|^Select$|^Seleccionar$',1) and opened():return
-    raise AssertionError('File selection not completed')
+    if method=='keyboard':
+        assert keyboard(), 'Keyboard selection'
+    elif method=='downloads':
+        out=adb('shell','am','instrument','-w','-e','x',x,'-e','y',y,
+                'test.primepc.touch/.Finger')
+        print(out,flush=True)
+        assert 'finger=delivered' in out
+        time.sleep(2)
+        shot('after-touch')
+        assert opened(), 'Finger selection'
+    else:
+        raise ValueError(method)
+    print('ISO_PICKED',method,flush=True)
 seen=set()
 try:
     w,h=map(int,re.findall(r'\d+',adb('shell','wm','size'))[-2:])
+    if os.getenv('METHOD')=='downloads':sp.run(['bash','etapa1/pc-android/touch.sh'],check=True)
     print(adb('install','-r',next(Path('apk').glob('*.apk'))))
     print(adb('install','-t','fixture/seed-avd.apk'))
     stage=adb('shell','am','instrument','-w','test.primepc/test.primepc.Seed')
