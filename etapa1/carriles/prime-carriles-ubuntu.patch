@@ -283,6 +283,56 @@ index f81bd58..d8f474b 100644
    std::uint64_t pause_yields() const noexcept { return threaded_smp_stats_.pause_yields; }
    void configure_ether_x86_sessions(unsigned workers, unsigned max_sessions_per_vcpu) {
      if (!workers || !max_sessions_per_vcpu || ether_x86_sessions_) return;
+diff --git a/src/laplace_stream.hpp b/src/laplace_stream.hpp
+index 65176f1..9362efe 100644
+--- a/src/laplace_stream.hpp
++++ b/src/laplace_stream.hpp
+@@ -30,6 +30,8 @@ class LaplaceStream {
+   std::array<std::unique_ptr<Stream>,4> slots_{};
+   std::array<std::uint8_t,size> input_{}, output_{};
+   std::uint64_t count_=0, rejected_=0, encoded_=0, decoded_=0, in_=0, out_=0;
++  // Why pages were refused (Cpu::laplace_user_page reasons 1-5; 6 a failed RAM read).
++  std::array<std::uint64_t,8> page_refusals_{};
+   std::uint32_t next_=0;
+ 
+   Reply reject(std::uint32_t status) {
+@@ -50,18 +52,20 @@ class LaplaceStream {
+     if (src>(1ULL<<47)-n || dst>(1ULL<<47)-size || (dst&4095)) return reject(2);
+     std::array<std::uint64_t,pages> to{};
+     for (unsigned i=0;i<pages;++i) {
+-      auto p=cpu.laplace_user_page(dst+4096*i,true);
+-      if (!p) return reject(2);
++      unsigned why=0;
++      auto p=cpu.laplace_user_page(dst+4096*i,true,&why);
++      if (!p) { ++page_refusals_[why & 7]; return reject(2); }
+       if (std::find(to.begin(),to.begin()+i,*p)!=to.begin()+i) return reject(1);
+       to[i]=*p;
+     }
+     for (unsigned i=0;i<n;) {
+       const unsigned offset=unsigned((src+i)&4095);
+       const auto bytes=std::min(4096-offset,n-i);
+-      const auto p=cpu.laplace_user_page(src+i-offset,false);
+-      if (!p) return reject(2);
++      unsigned why=0;
++      const auto p=cpu.laplace_user_page(src+i-offset,false,&why);
++      if (!p) { ++page_refusals_[why & 7]; return reject(2); }
+       if (std::find(to.begin(),to.end(),*p)!=to.end()) return reject(1);
+-      if (!cpu.try_read_ram_block(*p+offset,input_.data()+i,bytes)) return reject(2);
++      if (!cpu.try_read_ram_block(*p+offset,input_.data()+i,bytes)) { ++page_refusals_[6]; return reject(2); }
+       i+=bytes;
+     }
+     const auto owner=cpu.cr3 & ~std::uint64_t(4095);
+@@ -118,7 +122,9 @@ class LaplaceStream {
+   void diagnostic(std::ostream& out) const {
+     out << ",\"laplace_stream\":{\"calls\":" << count_ << ",\"rejected\":" << rejected_
+         << ",\"gzip_ok\":" << encoded_ << ",\"gunzip_ok\":" << decoded_
+-        << ",\"input_bytes\":" << in_ << ",\"output_bytes\":" << out_ << '}';
++        << ",\"input_bytes\":" << in_ << ",\"output_bytes\":" << out_ << ",\"page_refusals\":[";
++    for (std::size_t i=0;i<page_refusals_.size();++i) out << (i ? "," : "") << page_refusals_[i];
++    out << "]}";
+   }
+ };
+ } // namespace reverse_windows
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
 index 70c542d..3b5e86a 100644
 --- a/tests/linux_boot_probe.cpp

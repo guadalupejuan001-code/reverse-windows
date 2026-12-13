@@ -576,7 +576,7 @@ index 8a2e4fc..caa207b 100644
      // Both verified loops retain their guest retirement and device grant.
      // Count these steps separately from sampled individual instructions.
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index e53d7cd..347a894 100644
+index e53d7cd..a6d7dd6 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -384,7 +384,7 @@ class Cpu {
@@ -597,7 +597,51 @@ index e53d7cd..347a894 100644
    // Eight physical 80-bit x87 registers. Full x87 tags are stored in
    // physical order (R0..R7); status[13:11] records TOP. No host stack.
    using Extended80 = std::array<std::uint8_t,10>;
-@@ -1504,6 +1504,29 @@ class Cpu {
+@@ -616,20 +616,34 @@ class Cpu {
+   using LaplaceReply = std::array<std::uint32_t,4>;
+   std::function<LaplaceReply(Cpu&,std::uint32_t)> laplace_request;
+   std::uint64_t laplace_periodic_bytes = 0, laplace_periodic_blocks = 0;
+-  std::optional<std::uint64_t> laplace_user_page(std::uint64_t linear, bool write) {
++  // why (optional): 1 state, 2 not present or protected, 3 not ordinary RAM,
++  // 4 quantum cells, 5 the page shares a page-table watch.
++  std::optional<std::uint64_t> laplace_user_page(std::uint64_t linear, bool write, unsigned* why = nullptr) {
++    const auto refuse = [&](unsigned reason) -> std::optional<std::uint64_t> {
++      if (why) *why = reason;
++      return std::nullopt;
++    };
+     if (cpl()!=3 || supervisor_internal_ || !is_long_mode() || !(cr0 & 0x80000000U) ||
+         !a20_enabled || (linear & 4095) || linear >= (1ULL<<47) || (dr7_ & 255U) ||
+-        (mmio_claim_hook && !mmio_range_claim_hook)) return std::nullopt;
++        (mmio_claim_hook && !mmio_range_claim_hook)) return refuse(1);
+     try {
+-      // Require an ordinary, already touched page, including the dirty bit
+-      // on output. The client faults in any lazy/COW page itself.
++      // The client faults in any lazy/COW page itself. The request runs under
++      // the control bus, so a present, permitted page whose accessed or dirty
++      // bit another processor's schedule left unset gets them as a real
++      // walker would set them; a missing or protected page still refuses.
+       bool ordinary=false;
+-      auto physical=translate(linear,write ? Access::Write : Access::Read,&ordinary,true);
+-      if (!ordinary || physical==UINT64_MAX || !bulk_ram_range(physical,4096) ||
+-          memory.intersects_quantum_bytes(physical,4096) ||
+-          (write && memory.may_touch_page_tables(physical,4096))) return std::nullopt;
++      const auto access = write ? Access::Write : Access::Read;
++      auto physical=translate(linear,access,&ordinary,true);
++      if (physical==UINT64_MAX) {
++        ordinary=false;
++        physical=translate(linear,access,&ordinary,false);
++      }
++      if (physical==UINT64_MAX) return refuse(2);
++      if (!ordinary || !bulk_ram_range(physical,4096)) return refuse(3);
++      if (memory.intersects_quantum_bytes(physical,4096)) return refuse(4);
++      if (write && memory.may_touch_page_tables(physical,4096)) return refuse(5);
+       return physical;
+-    } catch (const Trap&) { return std::nullopt; }
++    } catch (const Trap&) { return refuse(2); }
+   }
+ 
+   // Narrow observer for one ring-3 address. It runs when an instruction
+@@ -1504,6 +1518,29 @@ class Cpu {
    // Éter cannot read it: anything but what the scheduler must see at once.
    // Decodes only legacy prefixes, REX and the opcode; an unknown or truncated
    // form is refused.
@@ -627,7 +671,7 @@ index e53d7cd..347a894 100644
    static bool director_plain_form(const std::uint8_t* b, unsigned n, bool long_mode) noexcept {
      unsigned i = 0;
      bool rep = false;
-@@ -1655,6 +1678,7 @@ class Cpu {
+@@ -1655,6 +1692,7 @@ class Cpu {
    std::uint8_t read8(std::uint64_t address) const {
      const auto bus=bus_address(address);
      if (mmio_claim_hook && may_decode_device(bus) && mmio_claim_hook(bus)) {
@@ -635,7 +679,7 @@ index e53d7cd..347a894 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (mmio_read_hook) {
-@@ -1671,6 +1695,7 @@ class Cpu {
+@@ -1671,6 +1709,7 @@ class Cpu {
    void write8(std::uint64_t address, std::uint8_t value) {
      const auto bus=bus_address(address);
      if (mmio_claim_hook && may_decode_device(bus) && mmio_claim_hook(bus)) {
@@ -643,7 +687,7 @@ index e53d7cd..347a894 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (!mmio_write_hook || !mmio_write_hook(bus,value))
-@@ -1810,7 +1835,10 @@ class Cpu {
+@@ -1810,7 +1849,10 @@ class Cpu {
        if (!preserves_floating_state(op)) before.floating.emplace(snapshot_floating());
        const auto op_index = decoded_.size()-1;
        const bool source_long_mode = is_long_mode();
@@ -654,7 +698,7 @@ index e53d7cd..347a894 100644
        if (fault) fail(fault->reason, fault->code);
        if ((before.eflags | eflags) & TF) {
          const bool software_interrupt = opcode_ == 0xcc || opcode_ == 0xcd ||
-@@ -1888,11 +1916,20 @@ class Cpu {
+@@ -1888,11 +1930,20 @@ class Cpu {
          throw debug;
        }
        return halted ? StepResult::Halted : StepResult::Executed;
@@ -675,7 +719,7 @@ index e53d7cd..347a894 100644
        // Debug traps preserve the retired instruction and any device effects
        // even if delivery of #DB faults.
        const auto retired = t.after_instruction ? std::optional<Snapshot>{snapshot()} : std::nullopt;
-@@ -1997,9 +2034,11 @@ class Cpu {
+@@ -1997,9 +2048,11 @@ class Cpu {
        }
      } catch (const MemoryFabric::BudgetExceeded& e) {
        rollback(before);
@@ -687,7 +731,7 @@ index e53d7cd..347a894 100644
        fault = Fault{FaultCode::HostError, start_cs_, start_ip_, opcode_, decoded_, e.what()};
      }
      attach_idt_attempts();
-@@ -2153,6 +2192,8 @@ class Cpu {
+@@ -2153,6 +2206,8 @@ class Cpu {
    const std::atomic<bool>* user_probe_enabled_ = nullptr;
    UserExecution user_execution_{};
    bool probe_user_retirement_ = false, await_user_probe_gate_ = false;
@@ -696,7 +740,7 @@ index e53d7cd..347a894 100644
    std::uint64_t last_user_probe_cr3_ = UINT64_MAX, last_user_probe_step_ = 0;
  
    void reset_user_execution_probe() noexcept {
-@@ -2945,12 +2986,12 @@ class Cpu {
+@@ -2945,12 +3000,12 @@ class Cpu {
                                               unsigned budget, Dispatch&& dispatch);
    const ether_arm64::Cache::Entry* cached_ether_arm64_work(EtherLoopAccess access, bool loop_only,
                                                           std::uint64_t rip) const noexcept;
@@ -711,7 +755,7 @@ index e53d7cd..347a894 100644
    unsigned commit_ether_arm64_result(const ether_arm64::Cache::Entry& entry, const ether_arm64::Frame& frame,
                                        unsigned rounds, unsigned outcome, bool direct_regs, bool private_frame);
    static const void* ether_arm64_chain_next(ether_arm64::Frame* frame, unsigned outcome) noexcept;
-@@ -2991,7 +3032,10 @@ class Cpu {
+@@ -2991,7 +3046,10 @@ class Cpu {
    std::uint64_t tsc_offset_ = 0;
    std::uint64_t idle_clock_steps_ = 0;
    std::uint64_t timestamp_counter() const {
@@ -723,7 +767,7 @@ index e53d7cd..347a894 100644
      return sampled_tsc();
    }
    bool tsc_deadline_available() const noexcept {
-@@ -3205,7 +3249,8 @@ class Cpu {
+@@ -3205,7 +3263,8 @@ class Cpu {
    std::optional<Word> read_mmio(std::uint64_t address,
        const std::function<std::optional<Word>(std::uint64_t)>& hook) const {
      if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return std::nullopt;
@@ -733,7 +777,7 @@ index e53d7cd..347a894 100644
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      return hook(bus_address(address));
    }
-@@ -3213,7 +3258,8 @@ class Cpu {
+@@ -3213,7 +3272,8 @@ class Cpu {
    bool write_mmio(std::uint64_t address, Word value,
                    const std::function<std::optional<bool>(std::uint64_t, Word)>& hook) {
      if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return false;
@@ -743,7 +787,7 @@ index e53d7cd..347a894 100644
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto written = hook(bus_address(address), value);
      if (!written) return false;
-@@ -4960,7 +5006,8 @@ class Cpu {
+@@ -4960,7 +5020,8 @@ class Cpu {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for IN (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
      if (!in_hook) fail("IN has no port backend", FaultCode::UnsupportedPort);
@@ -753,7 +797,7 @@ index e53d7cd..347a894 100644
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto value = in_hook(port, bytes);
      if (!value) {
-@@ -4976,7 +5023,8 @@ class Cpu {
+@@ -4976,7 +5037,8 @@ class Cpu {
    void port_out(std::uint16_t port, unsigned bytes, std::uint32_t value) {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for OUT (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
@@ -763,7 +807,7 @@ index e53d7cd..347a894 100644
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto payload = std::uint32_t(value & mask(bytes));
      const bool handled = firmware_out_hook && firmware_out_hook(*this, port, bytes, payload);
-@@ -5017,6 +5065,7 @@ class Cpu {
+@@ -5017,6 +5079,7 @@ class Cpu {
      }
      eip = cursor_ & code_mask(); ip_written_ = true;
      if (interrupt_hook) {
@@ -771,7 +815,7 @@ index e53d7cd..347a894 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (interrupt_hook(*this, vector)) return;
-@@ -5580,6 +5629,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
+@@ -5580,6 +5643,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
  }
  
  inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
@@ -779,7 +823,7 @@ index e53d7cd..347a894 100644
    if (number == kTscMsr) return timestamp_counter();
    if (number == kTscDeadlineMsr) {
      if (!tsc_deadline_available()) fail("IA32_TSC_DEADLINE is unavailable", FaultCode::ProtectionFault);
-@@ -5610,6 +5660,7 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
+@@ -5610,6 +5674,7 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
  }
  
  inline void Cpu::write_msr(std::uint32_t number, std::uint64_t value) {
@@ -787,7 +831,7 @@ index e53d7cd..347a894 100644
    if (number == kTscMsr) {
      tsc_offset_ += value - timestamp_counter();
      if (after_timestamp_write_hook) after_timestamp_write_hook();
-@@ -5836,7 +5887,11 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -5836,7 +5901,11 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
          return UINT64_MAX;
        }
        if constexpr (!ParallelRead)
@@ -800,7 +844,7 @@ index e53d7cd..347a894 100644
      }
      if (leaf) {
        const auto physical = (entry & address_mask & ~std::uint64_t(offset_mask)) | (address & offset_mask);
-@@ -5847,11 +5902,17 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -5847,11 +5916,17 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
        if (!ParallelRead && set && reusable) {
          // Register every level after A/D-bit updates. All subsequent stores
          // through the MemoryFabric can then invalidate the cached result.
@@ -823,7 +867,7 @@ index e53d7cd..347a894 100644
        }
        if (mapping_bytes_left) *mapping_bytes_left = offset_mask + 1 - unsigned(address & offset_mask);
        return physical;
-@@ -5957,6 +6018,7 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+@@ -5957,6 +6032,7 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
        elements = unsigned(std::min<std::uint64_t>(elements, limit_from(data_segment(), src, Access::Read)));
      const auto port=reg16(EDX);
      if (pio) {
@@ -831,7 +875,7 @@ index e53d7cd..347a894 100644
        if (io_breakpoint_mask(port, width_bytes)) return 0;
        elements = std::min(elements, pio_batch_limit_hook(port, width_bytes, input, elements));
      }
-@@ -7934,6 +7996,7 @@ inline void Cpu::extended() {
+@@ -7934,6 +8010,7 @@ inline void Cpu::extended() {
        };
        if (requested_leaf==0x4c505831U && laplace_request && laplace_mode_==LaplaceCycleMode::Act &&
            cpl()==3 && is_long_mode() && !supervisor_internal_ && (cr0 & 0x80000000U)) {
