@@ -1,30 +1,14 @@
 #!/usr/bin/env bash
 # Windows Reverse 120 = 118 (newest base, RAM lanes, Windows app, renewed
 # console) + Laplace answering the decoders of a real PC (XPRESS Huffman, LZX).
-# Runs after etapa1/pc/restaurar.sh and etapa1/carriles/aplicar.sh pc.
+# Runs after etapa1/pc/restaurar.sh and etapa1/carriles/aplicar.sh pc (lanes + decoders).
 set -euo pipefail
 c="$1"
 cd "$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
 export GIT_AUTHOR_NAME=Claude GIT_AUTHOR_EMAIL=noreply@anthropic.com GIT_COMMITTER_NAME=Claude
 export GIT_COMMITTER_EMAIL=noreply@anthropic.com GIT_AUTHOR_DATE=2026-12-13T18:00:00Z GIT_COMMITTER_DATE=2026-12-13T18:00:00Z
-(
-  cd deps/mundo-X
-  git apply --index "$c/mundo-laplace-decodificadores.patch"
-  git -c commit.gpgsign=false commit -qm 'Laplace answers the decoders of a real PC (XPRESS, LZX, LZMS)'
-)
+# Mundo X already carries the lanes and Laplace's decoders (etapa1/carriles).
 sha=$(git -C deps/mundo-X rev-parse HEAD)
-python3 - "$sha" <<'PY'
-import json, sys
-p = 'config/dependencies.lock.json'
-d = json.load(open(p))
-n = 0
-for c in d['components']:
-    if c['key'] == 'mundo_x':
-        c['commit'] = sys.argv[1]; n += 1
-assert n == 1
-json.dump(d, open(p, 'w'), indent=2)
-open(p, 'a').write('\n')
-PY
 git apply -p2 "$c/windows-app.patch"
 python3 - <<'PY'
 import json
