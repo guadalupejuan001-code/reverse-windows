@@ -655,7 +655,7 @@ index 4a04206..08add37 100644
          << ",\"laplace_private_conflicts\":" << board_->private_law_total(true)
          << ",\"bus_backoffs\":" << threaded.bus_backoffs
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 17a19ac..835b22e 100644
+index 17a19ac..dbf2f3d 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -1,4 +1,5 @@
@@ -719,7 +719,7 @@ index 17a19ac..835b22e 100644
      if (!infinite_core_smp_.permits_execution(0))
        throw std::logic_error("InfiniteCore BSP execution without activation");
      end_causal_wait(0, WaitEnd::Run);
-@@ -3366,6 +3383,89 @@ class PcMotherboardC06 {
+@@ -3366,6 +3383,91 @@ class PcMotherboardC06 {
        infinite_core_worker_lanes_[id] |= 1U << worker;
    }
  
@@ -739,11 +739,13 @@ index 17a19ac..835b22e 100644
 +  // copies, checksums, store and vector loops). The lane hands it over
 +  // instead of stepping it one instruction at a time.
 +  bool bus_batch_candidate(const cosmic_pc::Cpu& cpu) const noexcept {
-+    // Only loops that are long by shape: a short REP or an ordinary loop
-+    // backedge stays on the lane (handing every one over cost Linux 74 %).
++    // Only loop shapes the bus path folds into one operation (Windows zeroing
++    // pages, PE checksums, MULX/ADX chains, grouped and streaming-store
++    // loops). Ordinary backedges and REP stay on the lane: handing every
++    // backedge over cost Linux 74 % on x86, and REP 50 % on ARM64 (873 s
++    // against 1312 s for the Ubuntu validation).
 +    return pc_.boot_acceleration_enabled() &&
-+           ((cpu.rep_batch_candidate() && cpu.regs[cosmic_pc::Cpu::ECX] >= 64) ||
-+            cpu.pe_checksum_loop_batch_candidate() || cpu.mulx_adx_chain_candidate() ||
++           (cpu.pe_checksum_loop_batch_candidate() || cpu.mulx_adx_chain_candidate() ||
 +            grouped_loop_candidate(cpu) || cpu.movntdq_store_batch_candidate());
 +  }
 +
@@ -809,7 +811,7 @@ index 17a19ac..835b22e 100644
    unsigned run_threaded_smp(const std::array<unsigned, kMaxProcessors>& ready, unsigned jobs,
                              unsigned budget, Clock::time_point deadline) {
      if (!threaded_smp_enabled_ || !pc_.guest_execution_available()) return 0;
-@@ -3386,7 +3486,7 @@ class PcMotherboardC06 {
+@@ -3386,7 +3488,7 @@ class PcMotherboardC06 {
      // devices and IRQ delivery. Native blocks can release it for private
      // registers or a validated private view of fixed-address RAM words.
      const cosmic_pc::MemoryFabric::ExclusiveRamReads exclusive(pc_.cpu.memory);
@@ -818,7 +820,7 @@ index 17a19ac..835b22e 100644
      std::array<std::uint64_t, kMaxProcessors> progress{};
      const unsigned fixed_jobs = ready[0] == 0;
      const auto next_job = next_threaded_job_ % (jobs - fixed_jobs);
-@@ -3400,7 +3500,49 @@ class PcMotherboardC06 {
+@@ -3400,7 +3502,49 @@ class PcMotherboardC06 {
        for (unsigned position = worker; position < jobs; position += workers) {
          const auto id = ready[infinite_core_smp_.dispatch_job(position, jobs, rotation, fixed_jobs)];
          for (unsigned used = 0; used < grant;) {
@@ -869,7 +871,7 @@ index 17a19ac..835b22e 100644
            auto& wait = bus_wait_[id];
            if ((wait.grants++ & 63U) == 0) {
              ++wait.samples;
-@@ -3417,6 +3559,10 @@ class PcMotherboardC06 {
+@@ -3417,6 +3561,10 @@ class PcMotherboardC06 {
            }
            if (faulted_processor_ || !pc_.guest_execution_available() ||
                (deadline != Clock::time_point::max() && Clock::now() >= deadline)) return;
@@ -880,7 +882,7 @@ index 17a19ac..835b22e 100644
            if (wake_pending_.any()) return;
            const auto remaining = grant - used;
            auto& apic = apics_[id];
-@@ -3474,6 +3620,7 @@ class PcMotherboardC06 {
+@@ -3474,6 +3622,7 @@ class PcMotherboardC06 {
          }
        }
      });
@@ -888,7 +890,7 @@ index 17a19ac..835b22e 100644
      if (!lanes) return 0;
      if(probe) ++probe_dispatches_;
      if (lanes < jobs) next_threaded_job_ = (next_job + 1U) % (jobs - fixed_jobs);
-@@ -4271,6 +4418,13 @@ class PcMotherboardC06 {
+@@ -4271,6 +4420,13 @@ class PcMotherboardC06 {
      return evidence;
    }
    const ThreadedSmpStats& threaded_smp_stats() const noexcept { return threaded_smp_stats_; }
