@@ -5,6 +5,8 @@ on:
     paths:
       - .github/workflows/prime-pc-circuitos.yml
       - etapa1/pc/**
+      - etapa1/pruebas-placa/sci16.cpp
+      - etapa1/pruebas-placa/temporizador.diff
   workflow_dispatch:
 permissions:
   contents: read
@@ -38,6 +40,11 @@ jobs:
           if [[ "$SUITE" == power ]]; then sudo apt-get install -y acpica-tools; fi
           bash "$PC/restaurar.sh"
           prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+          if [[ "$SUITE" == power ]]; then
+            cp etapa1/pruebas-placa/sci16.cpp "$prime/tests/pc_sci16_test.cpp"
+            git -C "$prime" apply "$GITHUB_WORKSPACE/etapa1/pruebas-placa/temporizador.diff"
+            printf '\nadd_executable(reverse_windows_pc_sci16_test tests/pc_sci16_test.cpp)\ntarget_link_libraries(reverse_windows_pc_sci16_test PRIVATE reverse_windows_component_headers)\n' >> "$prime/CMakeLists.txt"
+          fi
           cmake -S "$prime" -B "$RUNNER_TEMP/probes" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
             -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" -DREVERSE_WINDOWS_GLES_GUEST=ON \
             -DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON \
@@ -55,7 +62,7 @@ jobs:
           case "$SUITE" in
             laplace) checks=(laplace_board smp_memory_order lapic_timer_contract) ;;
             smp) checks=(smp_guest work_clock) ;;
-            power) checks=(pc_power c06_motherboard_guest) ;;
+            power) checks=(pc_power pc_sci16 c06_motherboard_guest) ;;
             pci) checks=(prime_gpu_guest qssd_nvme_msix prime_gpu_display) ;;
           esac
           targets=()
@@ -66,10 +73,9 @@ jobs:
             shift 2
             "./reverse_windows_${exe}_test" "$@" 2>&1 | tee "$out/$log.txt"
           }
-          for name in "${checks[@]}"; do run_probe "$name" "$name"; done
           if [[ "$SUITE" == power ]]; then
             run_probe pc_power export "$out/dsdt.aml"
-            cd "$out"
+            pushd "$out"
             iasl -d dsdt.aml 2>&1 | tee acpica.txt
             test -s dsdt.dsl
             grep -q 'Device (CP0F)' dsdt.dsl
@@ -78,7 +84,9 @@ jobs:
             grep -q 'Device (PIC0)' dsdt.dsl
             iasl -p recompilada dsdt.dsl 2>&1 | tee -a acpica.txt
             test -s recompilada.aml
+            popd
           fi
+          for name in "${checks[@]}"; do run_probe "$name" "$name"; done
           if [[ "$SUITE" == smp ]]; then
             run_probe smp_guest matrix --test-infinitecore-matrix
             run_probe smp_guest seeded --test-infinitecore-seeded
