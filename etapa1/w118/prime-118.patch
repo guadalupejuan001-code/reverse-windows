@@ -1,0 +1,800 @@
+diff --git a/android/app/src/main/java/com/reversewindows/android/ConsoleDeck.java b/android/app/src/main/java/com/reversewindows/android/ConsoleDeck.java
+index ac3e5c5..1b078a8 100644
+--- a/android/app/src/main/java/com/reversewindows/android/ConsoleDeck.java
++++ b/android/app/src/main/java/com/reversewindows/android/ConsoleDeck.java
+@@ -1,11 +1,13 @@
+ package com.reversewindows.android;
+ 
+ import android.view.Gravity;
++import android.view.HapticFeedbackConstants;
+ import android.view.MotionEvent;
+ import android.view.View;
+ import android.view.ViewConfiguration;
+ import android.widget.Button;
+ import android.widget.FrameLayout;
++import android.widget.HorizontalScrollView;
+ import android.widget.ImageView;
+ import android.widget.LinearLayout;
+ import android.widget.ScrollView;
+@@ -24,9 +26,11 @@ final class ConsoleDeck extends LinearLayout {
+     private final TextView runNotice;
+     private final TextView measurements;
+     private final Pad pad;
+-    private final Button keyboardToggle, pointerToggle, faultButton;
++    private final Button keyboardToggle, pointerToggle, shortcutToggle, faultButton;
+     private final Button leftClick, rightClick;
+-    private final Button pauseSession, captureMouse, backgroundSession, revealRail;
++    private final Button pauseSession, captureMouse, backgroundSession, revealRail, zoomChip;
++    private final HorizontalScrollView shortcuts;
++    private boolean wasLive;
+     private final ScrollView railScroll;
+     private final int[] controlLocation = new int[2];
+     private int mask;
+@@ -95,6 +99,23 @@ final class ConsoleDeck extends LinearLayout {
+         noticeBounds.topMargin = activity.dp(7);
+         display.addView(runNotice, noticeBounds);
+         runNotice.setVisibility(GONE);
++        zoomChip = activity.action("", false, () -> {
++            screen.resetZoom();
++            refreshZoom();
++        });
++        zoomChip.setTextSize(11);
++        zoomChip.setMinHeight(activity.dp(34));
++        zoomChip.setMinimumHeight(activity.dp(34));
++        zoomChip.setContentDescription("Quitar el zoom");
++        FrameLayout.LayoutParams zoomBounds = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
++        zoomBounds.topMargin = activity.dp(6);
++        display.addView(zoomChip, zoomBounds);
++        zoomChip.setVisibility(GONE);
++        shortcuts = buildShortcuts(activity);
++        FrameLayout.LayoutParams shortcutBounds = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
++        shortcutBounds.topMargin = activity.dp(4);
++        display.addView(shortcuts, shortcutBounds);
++        shortcuts.setVisibility(GONE);
+         measurements = activity.label("", 11, MainActivity.TEXT);
+         measurements.setMaxLines(3);
+         measurements.setPadding(activity.dp(8), activity.dp(5), activity.dp(8), activity.dp(5));
+@@ -121,33 +142,42 @@ final class ConsoleDeck extends LinearLayout {
+         rail.setMotionEventSplittingEnabled(true);
+         railScroll.addView(rail);
+ 
+-        Button configuration = railButton(rail, "Ajustes", View.generateViewId());
++        Button configuration = railButton(rail, "⚙", "Ajustes", View.generateViewId());
+         configuration.setOnClickListener(v -> settings.run());
+-        Button viewMetrics = railButton(rail, "Métricas", View.generateViewId());
+-        viewMetrics.setOnClickListener(v -> metrics.run());
+-        Button menu = railButton(rail, "Más", R.id.vm_console_menu);
+-        menu.setContentDescription("Menú de la consola");
+-        menu.setOnClickListener(v -> more.run());
+-        keyboardToggle = railButton(rail, "Teclado", R.id.vm_toggle_keyboard);
++        faultButton = railButton(rail, "⚠", "Ver fallo", R.id.vm_console_fault);
++        faultButton.setTextColor(MainActivity.ERROR);
++        faultButton.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
++        faultButton.setOnClickListener(v -> log.run());
++        faultButton.setVisibility(GONE);
++        pointerToggle = railButton(rail, "☝", "Ratón", R.id.vm_toggle_pointer);
++        pointerToggle.setOnClickListener(v -> {
++            guestControls.run();
++            setPointerVisible(pad.getVisibility() != VISIBLE);
++        });
++        leftClick = mouseButton(rail, "◧", "Izq.", "Clic izquierdo", R.id.vm_left_click, 1);
++        rightClick = mouseButton(rail, "◨", "Der.", "Clic derecho", R.id.vm_right_click, 2);
++        keyboardToggle = railButton(rail, "⌨", "Teclado", R.id.vm_toggle_keyboard);
+         keyboardToggle.setOnClickListener(v -> {
+             guestControls.run();
+             setKeyboardVisible(keyboard.getVisibility() != VISIBLE);
+         });
+-        pointerToggle = railButton(rail, "Táctil", R.id.vm_toggle_pointer);
+-        pointerToggle.setOnClickListener(v -> {
++        shortcutToggle = railButton(rail, "⊞", "Atajos", View.generateViewId());
++        shortcutToggle.setContentDescription("Atajos de Windows");
++        shortcutToggle.setOnClickListener(v -> {
+             guestControls.run();
+-            setPointerVisible(pad.getVisibility() != VISIBLE);
++            setShortcutsVisible(shortcuts.getVisibility() != VISIBLE);
+         });
+-        faultButton = railButton(rail, "Ver fallo", R.id.vm_console_fault);
+-        faultButton.setTextColor(MainActivity.ERROR);
+-        faultButton.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+-        faultButton.setOnClickListener(v -> log.run());
+-        faultButton.setVisibility(GONE);
+-        leftClick = mouseButton(rail, "Izq.", "Clic izquierdo", R.id.vm_left_click, 1);
+-        rightClick = mouseButton(rail, "Der.", "Clic derecho", R.id.vm_right_click, 2);
+-        pauseSession = railButton(rail, "Pausa", View.generateViewId());
+-        captureMouse = railButton(rail, "Capturar", View.generateViewId());
+-        backgroundSession = railButton(rail, "Fondo", View.generateViewId());
++        Button full = railButton(rail, "⛶", "Completa", View.generateViewId());
++        full.setContentDescription("Pantalla completa");
++        full.setOnClickListener(v -> enterFullScreen());
++        pauseSession = railButton(rail, "⏸", "Pausa", View.generateViewId());
++        captureMouse = railButton(rail, "◎", "Capturar", View.generateViewId());
++        backgroundSession = railButton(rail, "⇩", "Fondo", View.generateViewId());
++        Button viewMetrics = railButton(rail, "▤", "Métricas", View.generateViewId());
++        viewMetrics.setOnClickListener(v -> metrics.run());
++        Button menu = railButton(rail, "⋯", "Más", R.id.vm_console_menu);
++        menu.setContentDescription("Menú de la consola");
++        menu.setOnClickListener(v -> more.run());
+         setKeyboardVisible(false);
+         setPointerVisible(false);
+     }
+@@ -162,7 +192,8 @@ final class ConsoleDeck extends LinearLayout {
+     int railWidth() { return activity.dp(78); }
+ 
+     void enterFullScreen() {
+-        dismissInputs();
++        setKeyboardVisible(false);
++        setShortcutsVisible(false);
+         railScroll.setVisibility(GONE);
+         revealRail.setVisibility(VISIBLE);
+     }
+@@ -175,7 +206,8 @@ final class ConsoleDeck extends LinearLayout {
+     }
+ 
+     boolean overControl(MotionEvent event) {
+-        return overControl(revealRail, event) || overControl(keyboard, event);
++        return overControl(revealRail, event) || overControl(keyboard, event) ||
++                overControl(shortcuts, event) || overControl(zoomChip, event);
+     }
+ 
+     private boolean overControl(View control, MotionEvent event) {
+@@ -187,7 +219,8 @@ final class ConsoleDeck extends LinearLayout {
+ 
+     void sessionActions(boolean ready, boolean running) {
+         pauseSession.setEnabled(ready);
+-        pauseSession.setText(running ? "Pausa" : "Seguir");
++        pauseSession.setText(running ? "⏸\nPausa" : "▶\nSeguir");
++        pauseSession.setContentDescription(running ? "Pausa" : "Seguir");
+         captureMouse.setEnabled(ready && running);
+     }
+ 
+@@ -209,19 +242,125 @@ final class ConsoleDeck extends LinearLayout {
+         }
+     }
+ 
+-    private Button railButton(LinearLayout rail, String label, int id) {
+-        Button button = activity.action(label, false, () -> {});
++    private Button railButton(LinearLayout rail, String icon, String label, int id) {
++        Button button = activity.action(icon + "\n" + label, false, () -> {});
+         button.setId(id);
+-        button.setTextSize(11);
++        button.setTextSize(10);
++        button.setLineSpacing(0, 0.92f);
+         button.setPadding(0, 0, 0, 0);
+-        LayoutParams bounds = new LayoutParams(-1, activity.dp(48));
++        button.setContentDescription(label);
++        LayoutParams bounds = new LayoutParams(-1, activity.dp(50));
+         bounds.topMargin = bounds.bottomMargin = activity.dp(2);
+         rail.addView(button, bounds);
+         return button;
+     }
+ 
+-    private Button mouseButton(LinearLayout rail, String label, String description, int id, int bit) {
+-        Button button = railButton(rail, label, id);
++    // One tap sends a whole Windows chord: every key down in order, then up
++    // in reverse, like fingers on a real keyboard.
++    private static final Object[][] SHORTCUTS = {
++            {"⊞ Inicio", new int[]{0xe05b}},
++            {"Ctrl+Alt+Supr", new int[]{0x1d, 0x38, 0xe053}},
++            {"Alt+Tab", new int[]{0x38, 0x0f}},
++            {"Alt+F4", new int[]{0x38, 0x3e}},
++            {"⇧F10 · Consola", new int[]{0x2a, 0x44}},
++            {"⊞+R Ejecutar", new int[]{0xe05b, 0x13}},
++            {"⊞+E Archivos", new int[]{0xe05b, 0x12}},
++            {"⊞+D Escritorio", new int[]{0xe05b, 0x20}},
++            {"Esc", new int[]{0x01}},
++            {"Tab", new int[]{0x0f}},
++            {"⇧Tab", new int[]{0x2a, 0x0f}},
++            {"Espacio", new int[]{0x39}},
++            {"Enter", new int[]{0x1c}},
++            {"↑", new int[]{0xe048}},
++            {"↓", new int[]{0xe050}},
++            {"←", new int[]{0xe04b}},
++            {"→", new int[]{0xe04d}},
++            {"⌫", new int[]{0x0e}},
++            {"Supr", new int[]{0xe053}},
++            {"F2", new int[]{0x3c}},
++            {"F5", new int[]{0x3f}},
++            {"F8", new int[]{0x42}},
++            {"F12", new int[]{0x58}},
++    };
++
++    private static int asciiFor(int scan) {
++        return switch (scan) {
++            case 0x01 -> 27;
++            case 0x0e -> 8;
++            case 0x0f -> 9;
++            case 0x1c -> 13;
++            case 0x39 -> ' ';
++            default -> 0;
++        };
++    }
++
++    private HorizontalScrollView buildShortcuts(MainActivity activity) {
++        HorizontalScrollView scroll = new HorizontalScrollView(activity);
++        scroll.setHorizontalScrollBarEnabled(false);
++        scroll.setBackground(activity.panel(0xe0101c22, 10, MainActivity.BORDER));
++        scroll.setContentDescription("Atajos de Windows");
++        LinearLayout strip = new LinearLayout(activity);
++        strip.setOrientation(HORIZONTAL);
++        strip.setPadding(activity.dp(4), activity.dp(4), activity.dp(4), activity.dp(4));
++        scroll.addView(strip);
++        for (Object[] shortcut : SHORTCUTS) {
++            String name = (String) shortcut[0];
++            int[] chord = (int[]) shortcut[1];
++            boolean single = chord.length == 1;
++            Button key = activity.action(name, false, () -> {});
++            key.setTextSize(12);
++            key.setMinHeight(activity.dp(40));
++            key.setMinimumHeight(activity.dp(40));
++            key.setPadding(activity.dp(12), 0, activity.dp(12), 0);
++            if (single) {
++                // Single keys repeat while held, like the arrows of a keyboard.
++                Runnable[] repeat = new Runnable[1];
++                repeat[0] = () -> {
++                    input.key(asciiFor(chord[0]), chord[0], true);
++                    key.postDelayed(repeat[0], 70);
++                };
++                key.setOnTouchListener((v, event) -> {
++                    switch (event.getActionMasked()) {
++                        case MotionEvent.ACTION_DOWN -> {
++                            key.setPressed(true);
++                            input.key(asciiFor(chord[0]), chord[0], true);
++                            key.postDelayed(repeat[0], 420);
++                        }
++                        case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
++                            key.removeCallbacks(repeat[0]);
++                            key.setPressed(false);
++                            input.key(asciiFor(chord[0]), chord[0], false);
++                        }
++                    }
++                    return true;
++                });
++            } else {
++                key.setOnClickListener(v -> {
++                    for (int scan : chord) input.key(asciiFor(scan), scan, true);
++                    for (int i = chord.length - 1; i >= 0; --i) input.key(asciiFor(chord[i]), chord[i], false);
++                });
++            }
++            LinearLayout.LayoutParams bounds = new LinearLayout.LayoutParams(-2, -2);
++            bounds.setMarginEnd(activity.dp(4));
++            strip.addView(key, bounds);
++        }
++        return scroll;
++    }
++
++    private void setShortcutsVisible(boolean visible) {
++        shortcuts.setVisibility(visible ? VISIBLE : GONE);
++        shortcutToggle.setSelected(visible);
++    }
++
++    private void refreshZoom() {
++        float zoom = screen.zoom();
++        boolean zoomed = zoom > 1.01f && shortcuts.getVisibility() != VISIBLE;
++        if (zoomed) zoomChip.setText(String.format(java.util.Locale.getDefault(), "Zoom ×%.1f · tocar para 1:1", zoom));
++        zoomChip.setVisibility(zoomed ? VISIBLE : GONE);
++    }
++
++    private Button mouseButton(LinearLayout rail, String icon, String label, String description, int id, int bit) {
++        Button button = railButton(rail, icon, label, id);
+         button.setContentDescription(description);
+         button.setOnClickListener(v -> { setButton(bit, true); setButton(bit, false); });
+         button.setOnTouchListener((v, event) -> {
+@@ -243,6 +382,11 @@ final class ConsoleDeck extends LinearLayout {
+     void sensitivity(float value) { sensitivity = value; }
+ 
+     void state(boolean live, boolean fault, CharSequence description) {
++        // Installing Windows needs the mouse from the first screen: the
++        // touchpad opens by itself when the guest comes alive.
++        if (live && !wasLive) setPointerVisible(true);
++        if (!live && wasLive) { screen.resetZoom(); refreshZoom(); }
++        wasLive = live;
+         screen.setVisibility(live ? VISIBLE : GONE);
+         idle.setVisibility(live ? GONE : VISIBLE);
+         if (!live) caption.setText(description);
+@@ -268,10 +412,12 @@ final class ConsoleDeck extends LinearLayout {
+     }
+ 
+     boolean dismissInputs() {
+-        boolean open = keyboard.getVisibility() == VISIBLE || pad.getVisibility() == VISIBLE;
++        boolean open = keyboard.getVisibility() == VISIBLE || pad.getVisibility() == VISIBLE ||
++                shortcuts.getVisibility() == VISIBLE;
+         if (open) {
+             setKeyboardVisible(false);
+             setPointerVisible(false);
++            setShortcutsVisible(false);
+         }
+         return open;
+     }
+@@ -301,12 +447,25 @@ final class ConsoleDeck extends LinearLayout {
+         releasePointer();
+     }
+ 
++    /**
++     * Touchpad over the guest screen.
++     *  one finger      move the pointer; tap = left click
++     *  hold, then move drag with the left button held (select, move windows)
++     *  two-finger tap  right click
++     *  pinch           zoom the guest screen up to 4×
++     *  two-finger drag pan the zoomed screen
++     */
+     private final class Pad extends View {
++        private static final int HOLD_MS = 450;
++        private static final int TWO_TAP_MS = 280;
+         private final int slop;
+         private final Runnable sendMotion = this::flush;
++        private final Runnable beginDrag = this::beginDrag;
+         private int finger = -1;
+         private float startX, startY, lastX, lastY, dx, dy;
+-        private boolean tapCandidate;
++        private boolean tapCandidate, dragging, twoFinger, twoMoved;
++        private float span, midX, midY, twoStartSpan, twoStartX, twoStartY;
++        private long twoDownAt;
+ 
+         Pad(MainActivity activity) {
+             super(activity);
+@@ -314,6 +473,7 @@ final class ConsoleDeck extends LinearLayout {
+             setId(R.id.vm_touchpad);
+             setContentDescription("Panel táctil del invitado");
+             setClickable(true);
++            setHapticFeedbackEnabled(true);
+         }
+ 
+         void flush() {
+@@ -325,12 +485,30 @@ final class ConsoleDeck extends LinearLayout {
+         }
+ 
+         void finishGesture() {
++            removeCallbacks(beginDrag);
+             flush();
++            if (dragging) {
++                dragging = false;
++                setButton(1, false);
++            }
+             finger = -1;
+-            tapCandidate = false;
++            tapCandidate = twoFinger = twoMoved = false;
+             dx = dy = 0;
+         }
+ 
++        private void beginDrag() {
++            if (finger < 0 || twoFinger || !tapCandidate || mask != 0) return;
++            tapCandidate = false;
++            dragging = true;
++            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
++            setButton(1, true);
++        }
++
++        private float spanOf(MotionEvent event) {
++            float x = event.getX(0) - event.getX(1), y = event.getY(0) - event.getY(1);
++            return (float) Math.hypot(x, y);
++        }
++
+         @Override public boolean onTouchEvent(MotionEvent event) {
+             int action = event.getActionMasked();
+             if (action == MotionEvent.ACTION_DOWN) {
+@@ -338,17 +516,61 @@ final class ConsoleDeck extends LinearLayout {
+                 startX = lastX = event.getX();
+                 startY = lastY = event.getY();
+                 tapCandidate = mask == 0;
++                dragging = twoFinger = twoMoved = false;
++                postDelayed(beginDrag, HOLD_MS);
+                 return true;
+             }
+             if (action == MotionEvent.ACTION_CANCEL) { finishGesture(); return true; }
+-            if (action == MotionEvent.ACTION_POINTER_DOWN) tapCandidate = false;
++            if (action == MotionEvent.ACTION_POINTER_DOWN) {
++                removeCallbacks(beginDrag);
++                tapCandidate = false;
++                if (!dragging && !twoFinger && event.getPointerCount() == 2) {
++                    flush();
++                    twoFinger = true;
++                    twoMoved = false;
++                    twoDownAt = event.getEventTime();
++                    span = twoStartSpan = spanOf(event);
++                    midX = twoStartX = (event.getX(0) + event.getX(1)) / 2;
++                    midY = twoStartY = (event.getY(0) + event.getY(1)) / 2;
++                }
++                return true;
++            }
++            if (twoFinger) {
++                if (action == MotionEvent.ACTION_MOVE && event.getPointerCount() >= 2) {
++                    float nextSpan = spanOf(event);
++                    float x = (event.getX(0) + event.getX(1)) / 2, y = (event.getY(0) + event.getY(1)) / 2;
++                    if (!twoMoved && (Math.abs(nextSpan - twoStartSpan) > slop * 2 ||
++                            Math.hypot(x - twoStartX, y - twoStartY) > slop * 2)) twoMoved = true;
++                    if (twoMoved) {
++                        if (span > 0) screen.zoomBy(nextSpan / span, x, y);
++                        screen.panBy(x - midX, y - midY);
++                        refreshZoom();
++                    }
++                    span = nextSpan;
++                    midX = x;
++                    midY = y;
++                } else if (action == MotionEvent.ACTION_POINTER_UP && event.getPointerCount() == 2) {
++                    if (!twoMoved && event.getEventTime() - twoDownAt <= TWO_TAP_MS && mask == 0) {
++                        setButton(2, true);
++                        setButton(2, false);
++                    }
++                    twoMoved = true; // the finger left behind does not move the pointer
++                } else if (action == MotionEvent.ACTION_UP) {
++                    finishGesture();
++                }
++                return true;
++            }
+             int index = event.findPointerIndex(finger);
+             if (index < 0) return true;
+             if (action == MotionEvent.ACTION_POINTER_UP && event.getActionIndex() != index) return true;
+             if (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
+                 float x = event.getX(index), y = event.getY(index);
+-                if (Math.abs(x - startX) > slop || Math.abs(y - startY) > slop) tapCandidate = false;
+-                float gain = sensitivity / getResources().getDisplayMetrics().density;
++                if (Math.abs(x - startX) > slop || Math.abs(y - startY) > slop) {
++                    tapCandidate = false;
++                    removeCallbacks(beginDrag);
++                }
++                // Zoomed in, the same finger travel moves the pointer less.
++                float gain = sensitivity / getResources().getDisplayMetrics().density / screen.zoom();
+                 dx += (x - lastX) * gain;
+                 dy += (y - lastY) * gain;
+                 lastX = x;
+diff --git a/android/app/src/main/java/com/reversewindows/android/GuestMonitor.java b/android/app/src/main/java/com/reversewindows/android/GuestMonitor.java
+index 0582edf..2ea63f4 100644
+--- a/android/app/src/main/java/com/reversewindows/android/GuestMonitor.java
++++ b/android/app/src/main/java/com/reversewindows/android/GuestMonitor.java
+@@ -233,12 +233,54 @@ final class GuestMonitor extends View {
+         return (long)(right - left) * (bottom - top);
+     }
+ 
++    // Pinch zoom: 1× fits the whole guest screen, up to 4× to read small
++    // text. The pan keeps the zoomed picture covering the view.
++    private float zoom = 1f, panX, panY;
++
++    float zoom() { return zoom; }
++
++    void zoomBy(float factor, float focusX, float focusY) {
++        if (!(factor > 0) || frame.isEmpty()) return;
++        float next = Math.max(1f, Math.min(4f, zoom * factor));
++        if (next == zoom) return;
++        float ratio = next / zoom;
++        // Keep the guest pixel under the fingers where it is.
++        float left = focusX - (focusX - frame.left) * ratio;
++        float top = focusY - (focusY - frame.top) * ratio;
++        float w = frame.width() * ratio, h = frame.height() * ratio;
++        zoom = next;
++        panX = left - (getWidth() - w) / 2;
++        panY = top - (getHeight() - h) / 2;
++        invalidate();
++    }
++
++    void panBy(float dx, float dy) {
++        if (zoom <= 1f) return;
++        panX += dx;
++        panY += dy;
++        invalidate();
++    }
++
++    void resetZoom() {
++        zoom = 1f;
++        panX = panY = 0;
++        invalidate();
++    }
++
+     private void fit(int width, int height) {
+-        float scale = Math.min((float) getWidth() / width, (float) getHeight() / height);
++        float scale = Math.min((float) getWidth() / width, (float) getHeight() / height) * zoom;
+         float w = width * scale;
+         float h = height * scale;
+-        frame.set((getWidth() - w) / 2, (getHeight() - h) / 2,
+-                (getWidth() + w) / 2, (getHeight() + h) / 2);
++        float left = clampEdge((getWidth() - w) / 2 + panX, getWidth(), w);
++        float top = clampEdge((getHeight() - h) / 2 + panY, getHeight(), h);
++        panX = left - (getWidth() - w) / 2;
++        panY = top - (getHeight() - h) / 2;
++        frame.set(left, top, left + w, top + h);
++    }
++
++    private static float clampEdge(float start, int view, float size) {
++        if (size <= view) return (view - size) / 2;
++        return Math.max(view - size, Math.min(0, start));
+     }
+ 
+     private void drawTextMode(Canvas canvas) {
+diff --git a/android/app/src/main/java/com/reversewindows/android/MainActivity.java b/android/app/src/main/java/com/reversewindows/android/MainActivity.java
+index 695617a..7f2e8d8 100644
+--- a/android/app/src/main/java/com/reversewindows/android/MainActivity.java
++++ b/android/app/src/main/java/com/reversewindows/android/MainActivity.java
+@@ -294,7 +294,7 @@ public final class MainActivity extends Activity implements VmWorker.Listener, G
+         previousSession=label("", 13, MUTED);add(body,previousSession,4);
+         panelLabel(previousSession);
+         previousSession.setVisibility(View.GONE);
+-        source=label(BuildConfig.VERSION_NAME+" · Motor local Éter · Invitado x86-64",13,ACCENT);add(body,source,3);
++        source=label(BuildConfig.VERSION_NAME+" · Motor local Éter · Invitado x86-64 · Carriles de RAM siempre activos",13,ACCENT);add(body,source,3);
+         panelLabel(source);
+         evidence=action("Diagnóstico",false,this::showDiagnostic);evidence.setId(R.id.vm_copy_diagnostic);add(body,evidence,5);
+         add(body,action("Inspector del kernel NT",false,this::showKernelDebug),5);
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index c74a046..113156c 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -1811,6 +1811,16 @@ class AndroidBootSession final {
+         << ",\"host_workers_peak_dispatch\":" << threaded.peak_workers
+         << ",\"threaded_dispatches\":" << threaded.dispatches
+         << ",\"threaded_guest_steps\":" << threaded.guest_steps
++        << ",\"ram_lanes\":{\"enabled\":" << (board_->ram_lanes() ? "true" : "false")
++        << ",\"runs\":" << board_->ram_lane_stats().runs
++        << ",\"steps\":" << board_->ram_lane_stats().steps
++        << ",\"escalations\":" << board_->ram_lane_stats().escalations
++        << ",\"bus_requests\":" << board_->ram_lane_stats().bus_requests
++        << ",\"state_stops\":" << board_->ram_lane_stats().state_stops
++        << ",\"refusals\":" << board_->ram_lane_stats().refusals
++        << ",\"bus_lane_waits\":" << board_->ram_lane_stats().bus_lane_waits
++        << ",\"promotions\":" << board_->ram_lane_stats().promotions
++        << ",\"batch_handoffs\":" << board_->ram_lane_stats().batch_handoffs << "}"
+         << ",\"coordinator_shared_bus_rounds\":" << threaded.coordinator_shared_bus_rounds
+         << ",\"pause_yields\":" << threaded.pause_yields
+         << ",\"phase_x86_steps\":" << execution.guest_steps
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index 9af99b9..6749a02 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <cstdlib>
+ 
+ #include "windows_boot_readiness.hpp"
+ #include "kd_serial.hpp"
+@@ -257,6 +258,12 @@ class PcMotherboardC06 {
+     std::uint64_t coordinator_shared_bus_rounds = 0;
+     unsigned last_workers = 0, peak_workers = 0;
+   };
++  // RAM lanes (lane_bus.hpp): processors run without the control bus while
++  // they touch only their registers and ordinary RAM pages.
++  struct RamLaneStats {
++    std::uint64_t runs = 0, steps = 0, escalations = 0, bus_requests = 0, state_stops = 0, refusals = 0;
++    std::uint64_t bus_lane_waits = 0, promotions = 0, batch_handoffs = 0;
++  };
+   struct ParallelResidentRamStats {
+     std::uint64_t attempts = 0, fewer_than_two_ready = 0, pending_events = 0;
+     std::uint64_t short_windows = 0, insufficient_cached_readers = 0;
+@@ -613,6 +620,14 @@ class PcMotherboardC06 {
+   std::shared_ptr<SmpWorkers> workers_;
+   std::unique_ptr<EtherX86Sessions> ether_x86_sessions_;
+   ThreadedSmpStats threaded_smp_stats_;
++  struct alignas(64) RamLaneCounters {
++    std::atomic<std::uint64_t> runs{0}, steps{0}, escalations{0}, bus_requests{0}, state_stops{0}, refusals{0};
++    std::atomic<std::uint64_t> promotions{0}, batch_handoffs{0};
++  };
++  RamLaneCounters ram_lane_counters_;
++  std::uint64_t ram_lane_bus_waits_ = 0;
++  // Always on: every processor runs on its own RAM lane.
++  bool ram_lanes_ = true;
+   std::uint64_t parallel_register_batches_ = 0, parallel_register_steps_ = 0;
+   std::uint64_t parallel_register_continuations_ = 0;
+   std::uint64_t parallel_mixed_register_steps_ = 0;
+@@ -2407,6 +2422,8 @@ class PcMotherboardC06 {
+     }
+   }
+   static constexpr unsigned kSmpQuantum = 32;
++  // Longest RAM lane run before the processor returns to the scheduler.
++  static constexpr unsigned kRamLaneSteps = 4096;
+   static constexpr unsigned kTimedSmpGrant = 512;
+   static constexpr unsigned kExtendedSmpQuantum = 4096;
+   // The 32- and 64-step turns bound how long a parked or waiting processor
+@@ -2755,7 +2772,7 @@ class PcMotherboardC06 {
+   // little left ends there, so the next dispatch starts on the row and
+   // run_bounded_loop_with_sleeping_peers can retire it whole.
+   void run_secondary(unsigned id, unsigned budget, Clock::time_point deadline,
+-                     std::unique_lock<std::mutex>* bus = nullptr, bool* pause_yielded = nullptr,
++                     std::unique_lock<cosmic_pc::BusMutex>* bus = nullptr, bool* pause_yielded = nullptr,
+                      unsigned worker_lane = 0, bool sleeping_peers = false) {
+     end_causal_wait(id, WaitEnd::Run);
+     // Count actual guest work on the coordinator too, not just worker-pool
+@@ -3114,7 +3131,7 @@ class PcMotherboardC06 {
+   }
+ 
+   void run_bsp_grant(unsigned budget, cosmic_pc::PcMachine::RunClock::time_point deadline,
+-                     std::unique_lock<std::mutex>* bus, bool* pause_yielded, unsigned worker) {
++                     std::unique_lock<cosmic_pc::BusMutex>* bus, bool* pause_yielded, unsigned worker) {
+     if (!infinite_core_smp_.permits_execution(0))
+       throw std::logic_error("InfiniteCore BSP execution without activation");
+     end_causal_wait(0, WaitEnd::Run);
+@@ -3157,6 +3174,87 @@ class PcMotherboardC06 {
+       infinite_core_worker_lanes_[id] |= 1U << worker;
+   }
+ 
++  // Whether processor id can start a RAM lane run: started, awake, with no
++  // interrupt, INIT or SIPI to deliver. Those need the board (the bus path).
++  bool ram_lane_ready(unsigned id) const {
++    const auto& apic = apics_[id];
++    const auto& cpu = *apic.cpu;
++    if (!ram_lanes_ || !cpu.ram_lane_capable() || !pc_.boot_acceleration_enabled()) return false;
++    if (id && (!apic.started || apic.init_pending || apic.startup_vector)) return false;
++    if (parked_processors_[id] || wake_pending_.any() || deliverable_nmi(apic)) return false;
++    if (cpu.flag(cosmic_pc::Cpu::IF) && deliverable_lapic_vector(apic)) return false;
++    return id || !(pc_.cpu.flag(cosmic_pc::Cpu::IF) && interrupt_pending());
++  }
++
++  // A loop that the bus path retires as one batch (Windows zeroing pages,
++  // REP copies, checksums, store and vector loops). The lane hands it over
++  // instead of stepping it one instruction at a time.
++  bool bus_batch_candidate(const cosmic_pc::Cpu& cpu) const noexcept {
++    return pc_.boot_acceleration_enabled() &&
++           (cpu.rep_batch_candidate() || cpu.pe_checksum_loop_batch_candidate() ||
++            cpu.mulx_adx_chain_candidate() || grouped_loop_candidate(cpu) ||
++            cpu.movntdq_store_batch_candidate() || cpu.state_vector_batch_candidate());
++  }
++
++  // One RAM lane run. The processor executes without the control bus and stops
++  // at the first instruction that needs it (undone and left for the bus path),
++  // when another processor asks for the bus, or at anything the scheduler must
++  // see: HLT, PAUSE, a change of IF, a fault. Returns the steps retired.
++  unsigned run_ram_lane(unsigned id, unsigned budget, Clock::time_point deadline,
++                        const cosmic_pc::BusMutex& bus, std::uint64_t& lane_miss, bool& gave_way) {
++    lane_miss = 0;
++    gave_way = false;
++    auto& cpu = *apics_[id].cpu;
++    // Native blocks run as on a worker that holds its bus: no serial-only
++    // chains or reused page views. Safety comes from the lane itself.
++    cosmic_pc::BusMutex own;
++    std::unique_lock<cosmic_pc::BusMutex> held(own);
++    const auto start = processor_steps(id);
++    const bool interrupts = cpu.flag(cosmic_pc::Cpu::IF);
++    auto& counters = ram_lane_counters_;
++    {
++      const cosmic_pc::Cpu::RamLane lane(cpu);
++      for (unsigned done = 0; done < budget;) {
++        if (bus.held()) {
++          counters.bus_requests.fetch_add(1, std::memory_order_relaxed);
++          gave_way = true;
++          break;
++        }
++        const auto before = processor_steps(id);
++        bool stop = false;
++        try {
++          unsigned ran = 0;
++          if (bus_batch_candidate(cpu)) {
++            counters.batch_handoffs.fetch_add(1, std::memory_order_relaxed);
++            break;
++          }
++          // Laplace first, as on the bus path: its laws commit as a transaction.
++          if (budget - done >= 2 && cpu.memory_law_candidate()) ran = cpu.try_memory_law_batch(budget - done);
++          if (!ran && budget - done >= 2) ran = cpu.try_ether_arm64_block(budget - done, &held, deadline, nullptr);
++          if (!ran) {
++            const auto result = cpu.step();
++            stop = result != cosmic_pc::StepResult::Executed;
++          }
++        } catch (const cosmic_pc::LaneEscalation&) {
++          counters.escalations.fetch_add(1, std::memory_order_relaxed);
++          lane_miss = cosmic_pc::tls_lane_miss;
++          break;
++        }
++        const auto ran = processor_steps(id) - before;
++        done += unsigned(ran);
++        if (stop || !ran || cpu.halted || cpu.fault || cpu.flag(cosmic_pc::Cpu::IF) != interrupts ||
++            cpu.last_step_was_pause()) {
++          counters.state_stops.fetch_add(1, std::memory_order_relaxed);
++          break;
++        }
++      }
++    }
++    const auto retired = processor_steps(id) - start;
++    counters.runs.fetch_add(1, std::memory_order_relaxed);
++    counters.steps.fetch_add(retired, std::memory_order_relaxed);
++    return unsigned(retired);
++  }
++
+   unsigned run_threaded_smp(const std::array<unsigned, kMaxProcessors>& ready, unsigned jobs,
+                             unsigned budget, Clock::time_point deadline) {
+     if (!threaded_smp_enabled_ || !pc_.guest_execution_available()) return 0;
+@@ -3173,7 +3271,7 @@ class PcMotherboardC06 {
+     // devices and IRQ delivery. Native blocks can release it for private
+     // registers or a validated private view of fixed-address RAM words.
+     const cosmic_pc::MemoryFabric::ExclusiveRamReads exclusive(pc_.cpu.memory);
+-    std::mutex bus;
++    cosmic_pc::BusMutex bus;
+     std::array<std::uint64_t, kMaxProcessors> progress{};
+     const unsigned fixed_jobs = ready[0] == 0;
+     const auto next_job = next_threaded_job_ % (jobs - fixed_jobs);
+@@ -3182,7 +3280,41 @@ class PcMotherboardC06 {
+       for (unsigned position = worker; position < jobs; position += workers) {
+         const auto id = ready[infinite_core_smp_.dispatch_job(position, jobs, rotation, fixed_jobs)];
+         for (unsigned used = 0; used < grant;) {
+-          std::unique_lock<std::mutex> lock(bus, std::defer_lock);
++          // First the processor's own lane: no bus while it touches only its
++          // registers and ordinary RAM. The bus path below handles the rest.
++          // Board state is read only inside the lane: while any processor is
++          // on its lane nobody holds the bus, so nothing below can change.
++          std::uint64_t lane_miss = 0;
++          bool gave_way = false;
++          if (ram_lanes_ && bus.enter_lane()) {
++            unsigned lane_steps = 0;
++            if (ram_lane_ready(id)) {
++              auto& apic = apics_[id];
++              const auto want = std::min(grant - used, kRamLaneSteps);
++              const auto limit = id ? secondary_batch_limit(apic, want) : batch_limit(want);
++              if (limit > 1) lane_steps = run_ram_lane(id, limit, deadline, bus, lane_miss, gave_way);
++            } else {
++              ram_lane_counters_.refusals.fetch_add(1, std::memory_order_relaxed);
++            }
++            bus.leave_lane();
++            if (lane_steps) {
++              used += lane_steps;
++              progress[worker] += lane_steps;
++              record_infinite_core_worker(id, worker);
++              if (wake_pending_.any() || faulted_processor_) return;
++              if (used >= grant) break;
++            }
++            // The lane only gave way to another processor's bus work. Wait for
++            // that work and return to the lane, instead of joining the bus queue
++            // (which would stop every other lane in turn).
++            if (gave_way) {
++              for (unsigned spins = 0; bus.held(); ++spins)
++                if (spins >= 64) std::this_thread::yield();
++              if (deadline != Clock::time_point::max() && Clock::now() >= deadline) return;
++              continue;
++            }
++          }
++          std::unique_lock<cosmic_pc::BusMutex> lock(bus, std::defer_lock);
+           auto& wait = bus_wait_[id];
+           if ((wait.grants++ & 63U) == 0) {
+             ++wait.samples;
+@@ -3199,6 +3331,10 @@ class PcMotherboardC06 {
+           }
+           if (faulted_processor_ || !pc_.guest_execution_available() ||
+               (deadline != Clock::time_point::max() && Clock::now() >= deadline)) return;
++          // The lane stopped on a page in another form: make it a plain page
++          // now, under the bus, so this processor's next writes stay on its lane.
++          if (lane_miss && pc_.cpu.memory.promote_lane_page(lane_miss - 1))
++            ram_lane_counters_.promotions.fetch_add(1, std::memory_order_relaxed);
+           if (wake_pending_.any()) return;
+           const auto remaining = grant - used;
+           auto& apic = apics_[id];
+@@ -3251,6 +3387,7 @@ class PcMotherboardC06 {
+         }
+       }
+     });
++    ram_lane_bus_waits_ += bus.lane_waits();
+     if (!lanes) return 0;
+     if (lanes < jobs) next_threaded_job_ = (next_job + 1U) % (jobs - fixed_jobs);
+     std::uint64_t retired = 0;
+@@ -3951,6 +4088,13 @@ class PcMotherboardC06 {
+     return evidence;
+   }
+   const ThreadedSmpStats& threaded_smp_stats() const noexcept { return threaded_smp_stats_; }
++  bool ram_lanes() const noexcept { return ram_lanes_; }
++  RamLaneStats ram_lane_stats() const noexcept {
++    const auto& c = ram_lane_counters_;
++    return {c.runs.load(), c.steps.load(), c.escalations.load(), c.bus_requests.load(),
++            c.state_stops.load(), c.refusals.load(), ram_lane_bus_waits_, c.promotions.load(),
++            c.batch_handoffs.load()};
++  }
+   std::uint64_t pause_yields() const noexcept { return threaded_smp_stats_.pause_yields; }
+   void configure_ether_x86_sessions(unsigned workers, unsigned max_sessions_per_vcpu) {
+     if (!workers || !max_sessions_per_vcpu || ether_x86_sessions_) return;
+diff --git a/tests/smp_guest_test.cpp b/tests/smp_guest_test.cpp
+index b580c5f..d5e2329 100644
+--- a/tests/smp_guest_test.cpp
++++ b/tests/smp_guest_test.cpp
+@@ -1144,8 +1144,8 @@ void test_ether_worker_block() {
+     constexpr std::uint8_t block[] = {0x48,0x89,0xd8,0x48,0xff,0xc0,0xeb,0x00};
+     cpu.memory.write_block(address,block,sizeof(block)); // MOV RAX,RBX; INC RAX; JMP.
+     cpu.regs[Cpu::EBX] = 41;
+-    std::mutex bus;
+-    std::unique_lock<std::mutex> lock(bus);
++    cosmic_pc::BusMutex bus;
++    std::unique_lock<cosmic_pc::BusMutex> lock(bus);
+     unsigned steps = 0;
+     for (unsigned attempt = 0; attempt < 4 && !steps; ++attempt) {
+         cpu.eip = address;
+@@ -1293,8 +1293,10 @@ void measure_ram_views(RamWork work) {
+         0xb9,0,0x30,0,0, 0x31,0xc0, 0x85,0xdb, 0x75,2, 0xfb,0x90      // 12288 rounds, BSP enables IRQs.
+     };
+     if (work == RamWork::Counter) {
++        // LOCK, as on a real PC: x86 does not make a plain SUB [mem] atomic
++        // between processors, and with RAM lanes two vCPUs run at once.
+         guest.insert(guest.end(), {0xbf,0,0,3,0, 0xba,1,0,0,0,              // Same physical counter.
+-            0x48,0x29,0x17, 0x83,0xe9,1, 0x75,0xf8});                   // SUB [RDI],RDX; SUB ECX,1; JNZ.
++            0xf0,0x48,0x29,0x17, 0x83,0xe9,1, 0x75,0xf7});              // LOCK SUB [RDI],RDX; SUB ECX,1; JNZ.
+     } else {
+         if (work == RamWork::Readers) guest.insert(guest.end(), {0xbe,0,0,3,0});   // Shared source.
+         else guest.insert(guest.end(), {0x89,0xfe});                              // Independent source.
