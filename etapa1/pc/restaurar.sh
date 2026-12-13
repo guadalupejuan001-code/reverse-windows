@@ -23,12 +23,17 @@ git apply --index "$pc/smp.patch"
   GIT_AUTHOR_DATE=2026-12-12T22:36:00-05:00 GIT_COMMITTER_DATE=2026-12-12T22:36:00-05:00 \
     git -c commit.gpgsign=false commit -qm 'Laplace: retire only the final value of identical adjacent transactional stores'
   test "$(git rev-parse HEAD)" = fa838797cf39dd071ed7e872afa8c7a0e301172e
+  git apply --index "$pc/mundo-retorno.patch"
+  GIT_AUTHOR_DATE=2026-12-12T22:51:00-05:00 GIT_COMMITTER_DATE=2026-12-12T22:51:00-05:00 \
+    git -c commit.gpgsign=false commit -qm 'Laplace: forward an admitted RAM word inside one ordered transaction and return at an eligible backedge'
+  test "$(git rev-parse HEAD)" = bc5d6947a06242b57eadbcb14dd3db6dc79102ce
   test -z "$(git status --porcelain)"
 )
 git apply --index "$pc/privado.patch"
 git apply --index "$pc/circuito.patch"
 git apply --index "$pc/reparto.patch"
 git apply --index "$pc/contabilidad.patch"
+git apply --index "$pc/retorno.patch"
 cp "$pc/tests/power.cpp" tests/pc_power_test.cpp
 cp "$pc"/app/*.hpp src/
 cp "$pc/tests/board.cpp" tests/prime_pc_board.cpp

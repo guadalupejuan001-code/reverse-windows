@@ -162,7 +162,7 @@ try:
         circuit=d['laplace_circuit']
         assert circuit['cpus']>0
         if os.getenv('METHOD')=='ram':
-            assert circuit['memory_steps'] and 0<circuit['folded_stores']<=4096*16
+            assert circuit['memory_steps'] and 0<circuit['feedback_loads']<=circuit['folded_stores']<=4096*16
         else:
             assert circuit['register_steps']>0
         if os.getenv('METHOD')=='hints':

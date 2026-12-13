@@ -1,0 +1,113 @@
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index bcba25d..4d1f0dd 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -1022,5 +1022,5 @@ class Cpu {
+   // composed law may be one the region mechanism resolves. The loop is
+   // examined once; afterwards this costs a look at one table entry.
+-  bool memory_law_candidate() const noexcept {
++  bool memory_law_candidate(bool consume=true) const noexcept {
+     if (!law_composer_ || !ip_written_ || start_cs_ != segments[CS] || eip >= start_ip_ || start_ip_ >= cursor_ ||
+         cursor_ - eip > ether_arm64::Block::kMaxBytes ||
+@@ -1029,5 +1029,5 @@ class Cpu {
+     if (auto* site = memory_law_site(eip)) {
+       if (!site->wait) return true;
+-      --site->wait;
++      if(consume) --site->wait;
+       return false;
+     }
+@@ -1053,4 +1053,5 @@ class Cpu {
+   std::uint64_t circuit_steps(bool memory) const noexcept { return circuit_steps_[memory]; }
+   std::uint64_t folded_stores() const noexcept { return folded_stores_; }
++  std::uint64_t feedback_loads() const noexcept { return feedback_loads_; }
+   std::uint64_t circuit_batches() const noexcept { return circuit_batches_; }
+   void enable_private_laws(bool on) noexcept { private_laws_=on; }
+@@ -2581,5 +2582,5 @@ class Cpu {
+   // did, path for path. The session turns the composer on (Mundo X level 4).
+   bool law_composer_ = false, composer_first_ = false;
+-  std::uint64_t folded_stores_=0;
++  std::uint64_t folded_stores_=0, feedback_loads_=0;
+   unsigned last_circuit_width_=0;
+   std::uint64_t last_circuit_boundary_=0, last_circuit_entry_=0;
+@@ -2847,4 +2848,8 @@ class Cpu {
+     // exact value of that store at the same width; equal data alone proves nothing.
+     bool single_store = false, direct_copy = false;
++    // Local to a single ordered transaction, never shared across grants.
++    bool feedback=false;
++    unsigned feedback_bytes=0;
++    std::uint64_t feedback_linear=0, feedback_bus=0;
+     std::uint64_t last_source = 0, first_linear = 0;
+     std::array<std::uint64_t, 4> recent_linear{};
+diff --git a/pc-android/native/x86_ether_arm64.inc b/pc-android/native/x86_ether_arm64.inc
+index 2e131cc..0e49c0e 100644
+--- a/pc-android/native/x86_ether_arm64.inc
++++ b/pc-android/native/x86_ether_arm64.inc
+@@ -113,4 +113,7 @@ inline unsigned Cpu::try_ether_arm64_block(unsigned budget, std::unique_lock<std
+     // Once the grant is spent there is no successor to hand to a specialized loop.
+     if (completed + 2 > limit) break;
++    // Give a composable backedge back to the caller before chaining
++    // past it. Peeking here must not spend a site retry or retire work.
++    if (!bus && laplace_circuit_ && budget-completed>=16 && memory_law_candidate(false)) break;
+     if (bus || scan_loop_batch_candidate() || forward_copy_loop_batch_candidate() ||
+         wide_multiply_loop_batch_candidate() || rotate_xor_loop_batch_candidate() ||
+diff --git a/pc-android/native/x86_memory_law.inc b/pc-android/native/x86_memory_law.inc
+index 86f2a9b..fbc72c5 100644
+--- a/pc-android/native/x86_memory_law.inc
++++ b/pc-android/native/x86_memory_law.inc
+@@ -379,6 +379,23 @@ inline bool Cpu::law_memory_collapse(const mundo_x::laplace::Plan::Region* regio
+ inline bool Cpu::OrderedLawMemory::load(std::uint64_t address, unsigned bytes, std::uint64_t& value) {
+   if (address % bytes) return false;
++  // One load followed by one store per iteration. The first pair has
++  // to pass *both* permission checks. Until commit all stores are staged
++  // and the bus stays exclusive. If the linear word ever changes, use
++  // the complete physical overlay (including aliases) for the remainder.
++  if(feedback && !stores.empty()) {
++    if(address==feedback_linear && bytes==feedback_bytes) {
++      value=stores.back().value & mundo_x::laplace::low_mask(bytes*8);
++      if(direct_copy && !first_overlap) last_source=feedback_bus;
++      return true;
++    }
++    feedback=false;
++  }
+   const auto bus = cpu.law_memory_piece(address, bytes, false, code, code_bytes, nullptr);
+   if (!bus) return false;
++  if(feedback) {
++    feedback_linear=address;
++    feedback_bus=*bus;
++    feedback_bytes=bytes;
++  }
+   const unsigned shift = unsigned(*bus & 7) * 8;
+   const auto mask = mundo_x::laplace::low_mask(bytes * 8);
+@@ -399,6 +416,10 @@ inline bool Cpu::OrderedLawMemory::load(std::uint64_t address, unsigned bytes, s
+ inline bool Cpu::OrderedLawMemory::store(std::uint64_t address, unsigned bytes, std::uint64_t value) {
+   if (address % bytes) return false;
+-  const auto bus = cpu.law_memory_piece(address, bytes, true, code, code_bytes, nullptr);
++  if(address!=feedback_linear || bytes!=feedback_bytes) feedback=false;
++  const auto bus = feedback && !stores.empty()
++      ? std::optional<std::uint64_t>{feedback_bus}
++      : cpu.law_memory_piece(address, bytes, true, code, code_bytes, nullptr);
+   if (!bus) return false;
++  if(*bus!=feedback_bus) feedback=false;
+   stores.push_back({*bus, value, bytes});
+   const unsigned shift = unsigned(*bus & 7) * 8;
+@@ -466,4 +487,5 @@ inline bool Cpu::OrderedLawMemory::commit(std::size_t count) {
+     }
+     cpu.folded_stores_+=merged;
++    if(feedback) cpu.feedback_loads_+=count-1;
+     cpu.transaction_ = false;
+     cpu.clear_write_journal();
+@@ -578,4 +600,6 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<std:
+         const auto& law = plan.law();
+         memory.single_store = law.stores.size() == 1;
++        memory.feedback = laplace_circuit_ && plan.has_circuit() && memory.single_store &&
++            law.loads.size()==1 && law.graph[law.loads.front()].imm==0;
+         memory.direct_copy = memory.single_store && law.loads.size() == 1 &&
+             law.stores.front().value == law.loads.front() && law.stores.front().bits == law.graph[law.loads.front()].bits;
+@@ -594,4 +618,7 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<std:
+       mark_few_rounds_loop(code.data(), length, with_memory);
+     }
++    // A short remainder in a grant says nothing about the next grant.
++    if(laplace_circuit_ && cause==Plan::Decline::FewRounds && budget/count<minimum_rounds &&
++       last_circuit_width_==count && last_circuit_entry_==eip) return 0;
+     // What made it decline (few rounds left, a page not yet touched) usually holds for a while.
+     site.backoff = std::uint8_t(std::min<unsigned>(site.backoff + 1U, 10U));

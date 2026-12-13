@@ -25,7 +25,7 @@ for line in (root/'tiempo.log').read_text().splitlines():
     field='memory_steps' if len(sys.argv)>3 and sys.argv[3]=='ram' else 'register_steps'
     if mode in ('fixed','circuit'):
         assert 0<circuit['cpus']<=16 and 0<circuit[field]<int(steps)
-        if field=='memory_steps': assert 0<circuit['folded_stores']<=4096*16
+        if field=='memory_steps': assert 0<circuit['feedback_loads']<=circuit['folded_stores']<=4096*16
         if mode=='fixed': assert not circuit['decisions'] and not circuit['reduced']
         if circuit['decisions']: assert 2<=circuit['last_width']<=int(limit)
     else:
