@@ -1,4 +1,4 @@
-name: Carriles activos - Prime PC 10 y Terminal-X Ubuntu (APK)
+name: Carriles siempre activos - Prime PC 10 y Terminal-X Ubuntu (APK)
 'on':
   push:
     branches:
@@ -167,6 +167,8 @@ jobs:
     needs: iso
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 290
+    permissions:
+      contents: write
     steps:
     - uses: actions/checkout@v4
       with:
@@ -204,20 +206,88 @@ jobs:
         print('CARRILES', json.dumps(lanes), 'pasos', d['laplace']['steps']['phase'], 'hilos', c.get('host_workers'))
         assert lanes['enabled'] and lanes['steps'] > 0
         PY
-    - uses: actions/upload-artifact@v4
+    - name: Publicar la evidencia
       if: always()
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        mkdir -p evidencia
+        cp "$RUNNER_TEMP/prueba/diagnostic.json" evidencia/ 2>/dev/null || true
+        cp "$RUNNER_TEMP/prueba/pantalla.ppm" evidencia/ 2>/dev/null || true
+        python3 "$C/png.py" evidencia/*.ppm || true
+        bash "$C/evidencia.sh" evidencia evidencia/terminalx-ubuntu
+  iso-oficial:
+    name: 'PC Prime con la ISO oficial ubuntu-26.04.1-desktop-amd64 (ARM64)'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 340
+    permissions:
+      contents: write
+    env:
+      ISO_URL: https://releases.ubuntu.com/26.04.1
+      ISO_NAME: ubuntu-26.04.1-desktop-amd64.iso
+    steps:
+    - uses: actions/checkout@v4
       with:
-        name: Ubuntu-carriles-sonda
-        path: |
-          evidencia/
-          ${{ runner.temp }}/prueba/diagnostic.json
-        retention-days: 10
+        ref: ${{ env.PC10_SHA }}
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+    - name: Descargar y verificar la ISO oficial
+      run: |
+        mkdir -p "$RUNNER_TEMP/iso"
+        cd "$RUNNER_TEMP/iso"
+        curl -fsSLO "$ISO_URL/SHA256SUMS"
+        curl -fSL --retry 5 -o "$ISO_NAME" "$ISO_URL/$ISO_NAME"
+        grep " \*\?$ISO_NAME\$" SHA256SUMS | sed 's/ \*/  /' | sha256sum -c -
+        df -h "$RUNNER_TEMP"
+    - name: Restaurar Prime PC 10 con carriles y compilar la sonda de ISO
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y libegl-dev libgles-dev libgl1-mesa-dri
+        bash "$PC/restaurar.sh"
+        bash "$C/aplicar.sh" "$GITHUB_WORKSPACE/$C" pc
+        prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+        cp "$C/iso.cpp" "$prime/tests/prime_pc_iso.cpp"
+        cat >> "$prime/CMakeLists.txt" <<'CMAKE'
+
+        add_executable(prime_pc_iso tests/prime_pc_iso.cpp
+          qram-lab/src/qram_prime_probe.cpp qram-lab/src/qram_prime_window.cpp
+          "${REVERSE_MUNDO_X_ROOT}/native/src/ether_transform.cpp"
+          "${REVERSE_MUNDO_X_ROOT}/native/src/ether_neon.cpp")
+        target_compile_definitions(prime_pc_iso PRIVATE MUNDO_X_PC_ETHER_NEXT=1
+          REVERSE_WINDOWS_QRAM_PACKED=1 REVERSE_WINDOWS_QRAM_ISO_REFERENCES=1 REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=1)
+        target_compile_options(prime_pc_iso PRIVATE -frounding-math)
+        target_link_libraries(prime_pc_iso PRIVATE reverse_windows_component_headers)
+        CMAKE
+        cmake -S "$prime" -B "$RUNNER_TEMP/host" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+          -DREVERSE_WINDOWS_GLES_GUEST=ON -DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON \
+          -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=OFF -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=OFF \
+          -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=128000000 -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 \
+          -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512
+        cmake --build "$RUNNER_TEMP/host" --parallel 4 --target prime_pc_iso
+    - name: Arrancar la ISO en la PC Prime (4 horas, una captura por minuto)
+      run: |
+        export EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1
+        timeout 14700 "$RUNNER_TEMP/host/prime_pc_iso" "$RUNNER_TEMP/pc" "$RUNNER_TEMP/iso/$ISO_NAME" 14400 \
+          2>&1 | tee "$RUNNER_TEMP/iso.log" || true
+    - name: Publicar la evidencia
+      if: always()
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        mkdir -p evidencia
+        cp "$RUNNER_TEMP/iso.log" evidencia/ 2>/dev/null || true
+        for f in diagnostic.json com1.txt texto.txt; do cp "$RUNNER_TEMP/pc/$f" evidencia/ 2>/dev/null || true; done
+        cp "$RUNNER_TEMP"/pc/pantalla-*.ppm evidencia/ 2>/dev/null || true
+        python3 "$C/png.py" evidencia/*.ppm || true
+        bash "$C/evidencia.sh" evidencia evidencia/ubuntu-26.04-pc
   publicar:
     needs:
     - apk-ubuntu
     - apk-pc
     - emulador
-    - arranque-ubuntu
     runs-on: ubuntu-24.04
     permissions:
       contents: write

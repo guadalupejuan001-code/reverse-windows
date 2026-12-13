@@ -33,5 +33,5 @@ json.dump(d, open(p, 'w'), indent=2)
 open(p, 'a').write('\n')
 PY
 git apply "$c/$prime"
-grep -q 'return !(value && value\[0\] == .0.);' src/c06_motherboard.hpp
-echo "Carriles ($variant) activos por omisión. Mundo X: $sha"
+grep -q 'bool ram_lanes_ = true;' src/c06_motherboard.hpp
+echo "Carriles ($variant) siempre activos. Mundo X: $sha"
