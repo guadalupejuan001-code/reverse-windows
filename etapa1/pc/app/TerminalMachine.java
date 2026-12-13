@@ -11,6 +11,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONObject;
 
 /** A single owner runs the board, including POST, boot, I/O and final flush.
@@ -29,6 +30,7 @@ final class TerminalMachine {
     private final ConcurrentLinkedQueue<TerminalKeys.Event> keys = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<byte[]> serial = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<int[]> mouse = new ConcurrentLinkedQueue<>();
+    private final AtomicBoolean powerPress=new AtomicBoolean();
     private volatile Thread worker;
     private volatile boolean stop, needFrame, checking, serialMode, save;
     private volatile Listener listener;
@@ -59,6 +61,12 @@ final class TerminalMachine {
         if (l!=null) l.status(value);
     }
     private void wake() { Thread t=worker; if(t!=null) LockSupport.unpark(t); }
+    synchronized boolean powerButton() {
+        if (!busy() || checking || stop) return false;
+        powerPress.set(true);
+        wake();
+        return true;
+    }
     void stop() { stop=true; wake(); }
     void type(byte[] data) {
         if(serialMode) serial(data);
@@ -76,6 +84,7 @@ final class TerminalMachine {
     synchronized boolean start(Context app,boolean post,Uri uri) {
         if (busy()) return false;
         stop=save=serialMode=false;
+        powerPress.set(false);
         needFrame=true;
         report=null;
         lastFrame=null;
@@ -203,6 +212,7 @@ final class TerminalMachine {
                 int[] p=mouse.poll(); if(p==null) break;
                 TerminalNative.pointer(handle,p[0],p[1],p[2]);
             }
+            if (powerPress.getAndSet(false)) TerminalNative.powerButton(handle);
             int result=TerminalNative.step(handle,5_000_000L);
             long now=SystemClock.elapsedRealtime();
             if(now-sample>=5000) {

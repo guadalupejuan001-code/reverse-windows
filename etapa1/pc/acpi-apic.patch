@@ -1,0 +1,352 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7577324..951f5ae 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -249,4 +249,7 @@ if(BUILD_TESTING)
+   target_compile_options(reverse_windows_linux_boot_probe_ubuntu PRIVATE -frounding-math)
+   target_link_libraries(reverse_windows_linux_boot_probe_ubuntu PRIVATE reverse_windows_component_headers)
++  add_executable(reverse_windows_pc_power_test tests/pc_power_test.cpp)
++  target_link_libraries(reverse_windows_pc_power_test PRIVATE reverse_windows_component_headers)
++  add_test(NAME prime_pc_acpi_interrupts COMMAND reverse_windows_pc_power_test)
+   add_executable(prime_pc_board tests/prime_pc_board.cpp
+     qram-lab/src/qram_prime_probe.cpp qram-lab/src/qram_prime_window.cpp
+diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
+index 4c264b7..2c8b83d 100644
+--- a/android/app/src/main/cpp/terminal_native.cpp
++++ b/android/app/src/main/cpp/terminal_native.cpp
+@@ -260,4 +260,13 @@ JNIEXPORT jint JNICALL Java_com_reversewindows_android_TerminalNative_audio(
+ }
+
++JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_powerButton(JNIEnv* env,jclass,jlong handle) {
++  guarded<bool>(env,false,[&] {
++    return with_terminal(handle, [&](Session& machine) {
++      machine.press_power_button();
++      return true;
++    });
++  });
++}
++
+ JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_pointer(
+     JNIEnv* env, jclass, jlong handle, jint dx, jint dy, jint buttons) {
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
+index 9ca6152..4f5c199 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
+@@ -46,4 +46,5 @@ final class TerminalNative {
+     static native int audio(long handle, byte[] output);
+
++    static native void powerButton(long handle);
+     static native void pointer(long handle,int dx,int dy,int buttons);
+     static native void close(long handle);
+diff --git a/config/integration-manifest.json b/config/integration-manifest.json
+index bfb4378..383ec34 100644
+--- a/config/integration-manifest.json
++++ b/config/integration-manifest.json
+@@ -7,8 +7,8 @@
+   "application_id": "com.reversewindows.android.eter",
+   "qram_release": {
+-    "version_name": "1.0.0-prime.pc.6",
+-    "version_code": 6,
+-    "package_suffix": ".primepc",
+-    "label": "Prime PC",
++    "version_name": "1.0.0-prime.pc.7",
++    "version_code": 7,
++    "package_suffix": ".primepc7",
++    "label": "Prime PC 7",
+     "base_revision": "0.8.0-esp.12.16-platform",
+     "capabilities": [
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index 087bed2..113faa1 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -10,4 +10,5 @@
+ #include "bios_hard_disk.hpp"
+ #include "c06_motherboard.hpp"
++#include "pc_power_post.hpp"
+ #include "timer_diagnostic.hpp"
+ #include "boot_profile.hpp"
+@@ -607,4 +608,5 @@ class AndroidBootSession final {
+         pc.waiting_key && text.find("Pulsa una tecla:") != std::string::npos;
+     pc.reset();
++    PcPowerPost power;
+     bool pci_storage = false, pci_qssd = false, local_apic = false;
+     EtherX86Check x86_sessions;
+@@ -674,4 +676,5 @@ class AndroidBootSession final {
+           topology.logical_processors() == kPrimeCpuTopology.logical_processors())
+         x86_sessions = check_ether_x86_sessions(board);
++      if (native_uefi) power.run(pc,board,topology.logical_processors());
+     }
+
+@@ -727,4 +730,5 @@ class AndroidBootSession final {
+         << ",\"ram_transport\":" << transport_probe.passed
+         << ",\"lapic\":" << local_apic << ",\"ram\":" << ram;
++    if (native_uefi) power.append(out);
+     if (native_uefi)
+       out << ",\"pci_usb3\":" << pci_storage << (ahci ? ",\"pci_ahci\":" : ",\"pci_nvme\":") << pci_qssd;
+@@ -1599,5 +1603,5 @@ class AndroidBootSession final {
+   // programs take SSE4.1 for granted next to SSE4.2 and PCLMULQDQ.
+   void declare_sse41(){ board_->set_sse41_declared(true); }
+-  // PM1_EN keeps the ACPI fixed events Linux enables, and the 8042 reports no keylock.
++  void press_power_button(){ board_->press_power_button(); }
+   void enable_pc_details(){ board_->set_pc_details(true); }
+   // Diagnostics: no Éter ARM64 blocks on any processor (see where a fault comes from).
+@@ -2646,4 +2650,6 @@ class AndroidBootSession final {
+     const auto& hal = board_->hal_evidence();
+     const auto hpet_reads = board_->hpet_mmio_reads();
++    out << ",\"pc_power\":";
++    board_->write_pc_power(out);
+     out << ",\"hal_observed\":{\"acpi_pm_timer_reads\":" << hal.acpi_pm_timer_reads
+         << ",\"acpi_pm_timer_ticks\":" << board_->acpi_pm_timer_ticks()
+diff --git a/src/c06_acpi.hpp b/src/c06_acpi.hpp
+index c3f3c7c..1109102 100644
+--- a/src/c06_acpi.hpp
++++ b/src/c06_acpi.hpp
+@@ -46,4 +46,10 @@ class AcpiC06 {
+   static constexpr std::uint32_t pm_timer_port=0x608;
+   static constexpr unsigned sci_irq=9;
++  static constexpr std::uint16_t timer_event=1U, power_event=1U<<8;
++  // PcMachine decodes the system-control port. Bit 0 requests the platform
++  // reset while bit 1 keeps A20 enabled up to the reset boundary.
++  static constexpr std::uint16_t reset_port=0x92;
++  static constexpr std::uint8_t reset_value=3;
++  static constexpr std::uint32_t reset_supported=1U<<10;
+   static constexpr std::uint32_t pm_timer_mask=0x00ffffff;
+   static constexpr std::uint32_t pm_timer_half_period=0x00800000;
+@@ -123,7 +129,12 @@ class AcpiC06 {
+   }
+   static std::vector<std::uint8_t> dsdt_aml(bool ide, bool pci_mmio, unsigned processors, bool ps2,
+-                                          bool tpm,bool kd,bool kd_irq=false) {
++                                          bool tpm,bool kd,bool kd_irq,bool pc) {
+     // Name(\_S5, Package(){5, 5}).
+     std::vector<std::uint8_t> aml{0x08,0x5c,'_','S','5','_',0x12,0x06,0x02,0x0a,0x05,0x0a,0x05};
++    // S5 has the two SLP_TYP values followed by two reserved entries.
++    if(pc) {
++      aml[7]=8; aml[8]=4;
++      aml.insert(aml.end(),{0x00,0x00});
++    }
+     const auto finish_large_package=[&](std::size_t length_offset){
+       const auto size=aml.size()-length_offset;
+@@ -263,6 +274,31 @@ class AcpiC06 {
+       finish_large_package(length);
+     }
++    if (pc) {
++      // Fixed PC/AT devices use ISA resources, outside the PCI BAR window.
++      auto legacy=[&](const char *name,unsigned suffix, unsigned port,unsigned count,
++                      int irq, unsigned second=0) {
++        const auto length=aml.size()+2;
++        aml.insert(aml.end(),{0x5b,0x82,0,0});
++        aml.insert(aml.end(),name,name+4);
++        aml.insert(aml.end(),{0x08,'_','H','I','D',0x0c,0x41,0xd0,
++            std::uint8_t(suffix>>8),std::uint8_t(suffix),0x08,'_','C','R','S',0x11,0,0x0a,0});
++        const auto start=aml.size();
++        auto io=[&](unsigned addr,unsigned bytes){
++          aml.insert(aml.end(),{0x47,1,std::uint8_t(addr),0,std::uint8_t(addr),0,1,std::uint8_t(bytes)});
++        };
++        io(port,count);
++        if (second) io(second,count);
++        if (irq>=0) aml.insert(aml.end(),{0x22,std::uint8_t(1U<<irq),std::uint8_t((1U<<irq)>>8)});
++        aml.insert(aml.end(),{0x79,0});
++        aml[start-1]=std::uint8_t(aml.size()-start);
++        aml[start-3]=std::uint8_t(aml.size()-start+3);
++        finish_large_package(length);
++      };
++      legacy("PIC0",0x0000,0x20,2,2,0xa0);
++      legacy("TIMR",0x0100,0x40,4,0);
++      legacy("RTC0",0x0b00,0x70,2,8);
++    }
+     constexpr char digits[] = "0123456789ABCDEF";
+-    for (unsigned id = 0; processors > 1 && id < processors; ++id) {
++    for (unsigned id = 0; (pc || processors > 1) && id < processors; ++id) {
+       const auto cpu_length = aml.size() + 2;
+       aml.insert(aml.end(), {
+@@ -280,5 +316,5 @@ class AcpiC06 {
+   static void install(cosmic_pc::Cpu& cpu,bool ide,bool pci_msi_device=false,bool ps2=false,
+                       bool tpm=false,TpmLog tpm_log={},ResetReason reset_reason=ResetReason::ColdBoot,bool kd=false,
+-                      bool kd_irq=false) {
++                      bool kd_irq=false,bool pc=false) {
+     if(cpu.memory.size()<0x100000)throw std::runtime_error("ACPI BIOS RAM unavailable");
+     const auto processors = cpu.topology().logical_processors();
+@@ -365,5 +401,11 @@ class AcpiC06 {
+     constexpr std::uint16_t legacy_boot_flags=0x07, msi_not_supported=0x08;
+     u16(fadt,109,legacy_boot_flags | (pci_msi_device ? 0 : msi_not_supported));
+-    u32(fadt,112,0x30);     // No fixed-feature power or sleep button.
++    if (pc) {
++      // Prime PC wires a fixed power button, S5 and the existing cold-reset
++      // circuit. There is no fixed sleep button, no S1-S4 and no 32-bit timer.
++      u32(fadt,112,0x20U | reset_supported);
++      gas(fadt,116,8,1,reset_port);
++      fadt[128]=reset_value;
++    } else u32(fadt,112,0x30);
+     u64(fadt,132,facs_address);
+     u64(fadt,140,dsdt_pointer); // X_DSDT
+@@ -395,5 +437,5 @@ class AcpiC06 {
+     publish(cpu,madt_address,std::move(madt));
+
+-    const auto aml=dsdt_aml(ide,pci_msi_device,processors,ps2,tpm,kd,kd_irq);
++    const auto aml=dsdt_aml(ide,pci_msi_device,processors,ps2,tpm,kd,kd_irq,pc);
+     auto dsdt=table("DSDT",36+aml.size(),2);
+     if(dsdt_pointer==dsdt_address && dsdt.size()>tpm2_address-dsdt_address)
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index f81bd58..9865f0d 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -453,5 +453,9 @@ class PcMotherboardC06 {
+   std::unique_ptr<VirtioSound> snd_;  // virtio-snd, only when a session asks
+   bool pc_details_=false;  // see set_pc_details
+-  std::uint32_t pm_enable_mask() const noexcept { return pc_details_ ? 0x0721U : 1U; }
++  std::uint16_t pm_enable_mask() const noexcept {
++    return AcpiC06::timer_event | (pc_details_ ? AcpiC06::power_event : 0U);
++  }
++  std::uint64_t power_presses_=0, power_acks_=0, directed_eois_=0, level_releases_=0;
++  std::uint64_t suppressed_eois_=0, level_resets_=0;
+   std::unique_ptr<GuestGpuC08> gpu_;
+   bool prior_pci_reservation_=false;
+@@ -691,4 +695,5 @@ class PcMotherboardC06 {
+     cmos_index_=rtc_c_=0;rtc_a_=0x26;rtc_b_=0x02;pm_control_=0x0001;powered_off_=false;
+     pm_status_=pm_enable_=0;sci_active_=false;
++    power_presses_=power_acks_=directed_eois_=level_releases_=suppressed_eois_=level_resets_=0;
+     ferr_was_asserted_=false;pc_.cpu.set_x87_ignne(false);
+     cpu_cycles_=ticks_=irq_delivered_=pit_irqs_=apic_irqs_=ata_irq_delivered_=atapi_irq_delivered_=sci_irqs_=0;
+@@ -1248,5 +1253,8 @@ class PcMotherboardC06 {
+     }
+     if(p==AcpiC06::pm_event_port&&(width==2||width==4)){
+-      pm_status_&=~std::uint16_t(value&1U); // TMR_STS is write-one-to-clear.
++      // PM1_STS is W1C. Clearing the timer must preserve the power request.
++      const auto clear=std::uint16_t(value & pm_enable_mask());
++      if (pm_status_ & clear & AcpiC06::power_event) ++power_acks_;
++      pm_status_ &= ~clear;
+       if(width==4)pm_enable_=std::uint16_t((value>>16)&pm_enable_mask());
+       update_sci();
+@@ -1369,5 +1377,5 @@ class PcMotherboardC06 {
+       switch(r) {
+         case 0x20:return apic.cpu->apic_id() << 24;
+-        case 0x30:return 0x00050014U; // Version 0x14, six LVT entries.
++        case 0x30:return 0x00050014U | (pc_details_ ? 1U<<24 : 0U); // six LVTs, optional EOI suppression
+         case 0x80:return apic.cpu->apic_task_priority();
+         case 0xa0:return processor_priority(apic);
+@@ -1390,5 +1398,5 @@ class PcMotherboardC06 {
+       if(r!=0x10)return std::nullopt;
+       if(ioapic_select_==0||ioapic_select_==2)return std::uint32_t(ioapic_id_)<<24;
+-      if(ioapic_select_==1)return 0x00170011U; // version and max RTE 23
++      if(ioapic_select_==1)return pc_details_ ? 0x00170020U : 0x00170011U; // max RTE 23
+       if(ioapic_select_>=0x10&&ioapic_select_<0x40) {
+         const unsigned pin=(ioapic_select_-0x10)/2;
+@@ -1429,12 +1437,11 @@ class PcMotherboardC06 {
+         case 0x80:apic.cpu->set_apic_task_priority(std::uint8_t(v));return true;
+         case 0xb0:complete_lapic_irq(apic);return true;
+-        case 0xd0:apic.ldr=v&0xff000000U;return true;
+-        case 0xe0:apic.dfr=(v&0xf0000000U)|0x0fffffffU;return true;
++        case 0xd0:apic.ldr=v&0xff000000U;resample_inputs();return true;
++        case 0xe0:apic.dfr=(v&0xf0000000U)|0x0fffffffU;resample_inputs();return true;
+         case 0xf0:
+           ++apic.timer_counters.svr_writes;
+-          apic.svr=v&0x1ffU;
++          apic.svr=v&(pc_details_ ? 0x11ffU : 0x1ffU);
+           if(!lapic_on(apic))for(auto& lvt:apic.lvt)lvt|=kLvtMasked;
+-          if(sci_active_)deliver_sci();
+-          route_hpet_requests(hpet_.level_lines());
++          resample_inputs();
+           return true;
+         case 0x280:apic.esr=std::exchange(apic.errors,0);return true;
+@@ -1460,4 +1467,11 @@ class PcMotherboardC06 {
+       const auto r=unsigned(base-kIoApic);
+       if(r==0){ioapic_select_=v&0xffU;return true;}
++      if (pc_details_ && r==0x40) {
++        ++directed_eois_;
++        // Direct EOI acknowledges the IOAPIC only. A local EOI is still
++        // required to retire the vector at the LAPIC.
++        if ((v & 255U)>=16) release_remote(v & 255U,UINT32_MAX);
++        return true;
++      }
+       if(r!=0x10)return false;
+       // C06 advertises an eight-bit APIC ID for the I/O controller in the MADT.
+@@ -1467,5 +1481,14 @@ class PcMotherboardC06 {
+         const unsigned pin=(ioapic_select_-0x10)/2;
+         if(ioapic_select_&1)io_redir_high_[pin]=v&0xff000000U;
+-        else io_redir_low_[pin]=v&0x1afffU;
++        else {
++          // A masked level-to-edge transition is the legacy EOI sequence.
++          // Never let an obsolete Remote IRR block the reprogrammed input.
++          if (!(v & (1U<<15)) && io_remote_vector_[pin]) {
++            io_remote_vector_[pin]=0;
++            io_remote_targets_[pin]=0;
++            ++level_resets_;
++          }
++          io_redir_low_[pin]=v&0x1afffU; // Remote IRR and delivery status are read-only.
++        }
+         if(pin==kRtcLine)resample_rtc_level();
+         if(pin==AcpiC06::sci_irq&&sci_active_)deliver_sci();
+@@ -1746,14 +1769,26 @@ class PcMotherboardC06 {
+     if(!apic.in_service_level.test(vector))return;
+     apic.in_service_level.reset(vector);
++    if (apic.svr & (1U<<12)) { ++suppressed_eois_; return; }
++    release_remote(vector,1U << apic.cpu->apic_id());
++  }
++  void resample_inputs() {
++    resample_rtc_level();
++    if (sci_active_ && (io_redir_low_[AcpiC06::sci_irq] & (1U<<15))) deliver_sci();
++    route_hpet_requests(hpet_.level_lines());
++  }
++  void release_remote(unsigned vector, std::uint32_t targets) {
++    bool released=false;
+     for (unsigned line = 0; line < io_remote_vector_.size(); ++line) {
+       if (io_remote_vector_[line] != vector) continue;
+-      io_remote_targets_[line] &= ~(1U << apic.cpu->apic_id());
++      io_remote_targets_[line] &= ~targets;
+       if (!io_remote_targets_[line]) {
+         io_remote_vector_[line] = 0;
+-        if (line == kRtcLine) resample_rtc_level();
+-        if (hpet_.level_lines() & (1U << line)) route_ioapic(line, true);
++        ++level_releases_;
++        released=true;
+       }
+     }
+-    if(sci_active_)deliver_sci();
++    // Resample once after retiring ALL matches. New requests must not
++    // be consumed by the same EOI when multiple inputs share a vector.
++    if(released) resample_inputs();
+   }
+   void signal_isa_irq(unsigned line) {
+@@ -1842,5 +1877,5 @@ class PcMotherboardC06 {
+   }
+   void update_sci() {
+-    sci_active_=(pm_status_&pm_enable_&1U)!=0;
++    sci_active_=(pm_status_ & pm_enable_ & pm_enable_mask())!=0;
+     if(sci_active_)deliver_sci();
+     else slave_.irr&=std::uint8_t(~(1U<<(AcpiC06::sci_irq-8)));
+@@ -3711,8 +3746,24 @@ class PcMotherboardC06 {
+     for(auto& ap:secondary_cpus_) if(ap) ap->set_open_bus(enabled);
+   }
+-  // Two details of a real PC that Windows never looked at, opt-in: PM1_EN keeps
+-  // GBL_EN, PWRBTN_EN, SLPBTN_EN and RTC_EN as written (Linux's ACPICA reads
+-  // them back), and the 8042 status says the keyboard is not locked (bit 4).
+-  void set_pc_details(bool enabled){ pc_details_=enabled; }
++  // Set by the owner before starting the guest, after enabling system reset.
++  void set_pc_details(bool enabled){
++    if (pc_details_==enabled) return;
++    pc_details_=enabled;
++    install_firmware_input();
++  }
++  void press_power_button() {
++    if (!pc_details_ || powered_off_) return;
++    ++power_presses_;
++    pm_status_|=AcpiC06::power_event;
++    update_sci();
++  }
++  void write_pc_power(std::ostream& out) const {
++    out<<"{\"pm1_status\":"<<pm_status_<<",\"pm1_enable\":"<<pm_enable_
++       <<",\"sci_active\":"<<(sci_active_?"true":"false")<<",\"sci_deliveries\":"<<sci_irqs_
++       <<",\"power_requests\":"<<power_presses_<<",\"power_acknowledged\":"<<power_acks_
++       <<",\"s5\":"<<(powered_off_?"true":"false")<<",\"directed_eois\":"<<directed_eois_
++       <<",\"suppressed_eois\":"<<suppressed_eois_<<",\"level_releases\":"<<level_releases_
++       <<",\"level_to_edge_resets\":"<<level_resets_<<'}';
++  }
+   // Diagnostics: run every processor without Éter's ARM64 blocks (interpreter and batches only).
+   void set_ether_blocks(bool enabled){
+@@ -4694,5 +4745,5 @@ class PcMotherboardC06 {
+     AcpiC06::install(pc_.cpu,ide_present(),gpu_ || installer_nvme_ || qssd_ahci_ || installer_usb3_ || nic_ || snd_,
+         bool(keyboard_),bool(tpm_crb_),tpm_crb_ && tpm_log_ ? tpm_log_() : AcpiC06::TpmLog{},reset_reason_,bool(kd_serial_),
+-        kd_serial_ && kd_serial_->interrupts());
++        kd_serial_ && kd_serial_->interrupts(),pc_details_);
+   }
+   const TpmCrb* attached_tpm_crb() const noexcept { return tpm_crb_.get(); }

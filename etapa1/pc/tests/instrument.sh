@@ -15,7 +15,7 @@ javac --release 17 -cp "$jar" -d "$root/classes" etapa1/pc/tests/Seed.java
 cd "$root"
 cat > AndroidManifest.xml <<'XML'
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="test.primepc">
-  <instrumentation android:name="test.primepc.Seed" android:targetPackage="com.reversewindows.android.eter.primepc" />
+  <instrumentation android:name="test.primepc.Seed" android:targetPackage="com.reversewindows.android.eter.primepc7" />
   <application android:testOnly="true" android:hasCode="true" />
 </manifest>
 XML

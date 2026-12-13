@@ -109,6 +109,37 @@ int main(int argc,char** argv) try {
         if (state==Session::Step::Fault || out.find(media?"PC_INSTALL_OK":"PC_COLD_BOOT_OK")==std::string::npos)
             throw std::runtime_error("Missing guest milestone");
     }
+    // A third x64 image reads ACPI from the EFI configuration table, exits
+    // boot services and sets up its own IDT, local APIC and SCI route.
+    for (bool reset : {false,true}) {
+        const auto iso=fs::path(argv[2]).parent_path()/(reset?"acpi-reset.iso":"acpi-power.iso");
+        const int fd=::open(iso.c_str(),O_RDONLY|O_CLOEXEC);
+        if (fd<0) throw std::runtime_error("ACPI medium");
+        auto pc=boot(temp,fd,fs::file_size(iso),profile);
+        ::close(fd);
+        pc->enable_network(UserNet::Options{});
+        pc->enable_sound(std::make_shared<AudioRing>());
+        bool pressed=false;
+        std::string output;
+        auto state=Session::Step::Running;
+        for (unsigned i=0;i<1000;i++) {
+            state=pc->step_engine_window(std::chrono::milliseconds(5));
+            std::uint8_t buf[128];
+            while (auto n=pc->kd_serial().drain(buf,sizeof buf)) output.append((char*)buf,n);
+            if (state==Session::Step::Fault || pc->is_stopped()) break;
+            if (!reset && !pressed && output.find("PC_POWER_READY")!=std::string::npos) {
+                pc->press_power_button();
+                pressed=true;
+            }
+        }
+        pc->flush();
+        save(reset?"acpi-reset.json":"acpi-power.json",pc->diagnostic(false,true));
+        std::cout<<(reset?"RESET":"POWER")<<" pressed="<<pressed<<" steps="<<pc->session_steps()
+            <<" state="<<int(state)<<" COM1 "<<output<<std::endl;
+        if (state==Session::Step::Fault || !pc->is_stopped() ||
+            output.find(reset?"PC_COLD_BOOT_OK":"PC_POWER_OK")==std::string::npos)
+            throw std::runtime_error("ACPI guest milestone");
+    }
     std::cout<<"PRIME_PC_CYCLE_PASS"<<std::endl;
     return 0;
 } catch(const std::exception& e) { std::cerr<<e.what()<<"\n";return 1; }

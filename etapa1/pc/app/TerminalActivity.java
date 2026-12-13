@@ -90,7 +90,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
     private void powerPanel() {
         home.removeAllViews();
         add(home,label("MUNDO X    /    UEFI  x86-64"),0);
-        add(home,text("Prime PC",34,FG,true),3);
+        add(home,text("Prime PC 7",34,FG,true),3);
         info=text(pc.status(),14,pc.status().startsWith("Placa verificada")?MINT:WARN,false);
         add(home,info,4);
         boolean busy=pc.busy();
@@ -138,13 +138,24 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
             if(doc.has("checks")) {
                 JSONObject c=doc.getJSONObject("checks");
                 String[][] tests={{"CPU x86-64","cpu_x64"},{"QRAM","quantum_ram_guest"},{"Bus de RAM","ram_transport"},
-                    {"Acceso a RAM","ram"},{"APIC local","lapic"},{"USB 3 en PCI","pci_usb3"},{"NVMe en PCI","pci_nvme"},
+                    {"Acceso a RAM","ram"},{"APIC local","lapic"},
+                    {"Tablas ACPI","acpi_tables"},{"Mapa de procesadores","madt_topology"},
+                    {"Registro de reinicio","acpi_reset"},{"24 entradas I/O APIC","ioapic_24"},
+                    {"Botón ACPI y señal SCI","acpi_power_sci"},{"Confirmación de interrupción","ioapic_eoi"},
+                    {"USB 3 en PCI","pci_usb3"},{"NVMe en PCI","pci_nvme"},
                     {"Lectura QSSD","qssd"},{"Identificación NVMe","qssd_nvme"},{"Vídeo UEFI","vga"},{"Bloques Éter","ether_quantum_block"}};
                 for(String[] item:tests) b.append(c.optBoolean(item[1])?"✓   ":"×   ").append(item[0]).append('\n');
                 b.append("\nLa prueba no arranca un sistema ni valida un controlador 3D.");
             } else {
                 b.append("Origen   ").append(doc.optString("source")).append("\nEstado   ").append(doc.optString("status"));
                 if(doc.has("uefi_boot")) b.append("\nEscrituras UEFI al QSSD   ").append(doc.getJSONObject("uefi_boot").optLong("qssd_block_writes"));
+                JSONObject p=doc.optJSONObject("pc_power");
+                if(p!=null) {
+                    b.append("\nPulsaciones ACPI   ").append(p.optLong("power_requests"));
+                    b.append("\nReconocidas   ").append(p.optLong("power_acknowledged"));
+                    b.append("\nInterrupciones SCI   ").append(p.optLong("sci_deliveries"));
+                    b.append("\nApagado S5   ").append(p.optBoolean("s5")?"Sí":"No");
+                }
                 JSONObject m=doc.optJSONObject("machine");
                 if(m!=null) b.append("\n").append(m.optString("message",""));
             }
@@ -207,6 +218,16 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
     }
     private void off(){
         if(!pc.busy()){panel();return;}
+        new AlertDialog.Builder(this).setTitle("Apagar la PC")
+            .setMessage("El botón ACPI envía una pulsación al sistema instalado. El sistema decide cómo responder. Si sigue encendido, puedes volver a este menú.")
+            .setPositiveButton("Pulsar botón ACPI",(d,w)->{
+                if(pc.powerButton()) toast("Solicitud enviada a la PC");
+            })
+            .setNegativeButton("Cancelar",null)
+            .setNeutralButton("Forzar…",(d,w)->forceOff()).show();
+    }
+    private void forceOff(){
+        if(!pc.busy() || pc.checking())return;
         new AlertDialog.Builder(this).setTitle("Cortar la alimentación")
             .setMessage("Apaga desde el sistema instalado siempre que puedas. Si fuerzas el apagado, puedes perder cambios que el invitado aún tenga en memoria.")
             .setNegativeButton("Cancelar",null).setPositiveButton("Forzar apagado",(d,w)->pc.stop()).show();

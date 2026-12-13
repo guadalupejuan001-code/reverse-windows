@@ -7,7 +7,8 @@ out.mkdir(exist_ok=True,parents=True)
 tmp=tempfile.TemporaryDirectory()
 D=Path(tmp.name)
 def app(mode):
-    subprocess.run(['gcc','-std=c11','-Os','-ffreestanding','-fno-builtin','-fno-asynchronous-unwind-tables','-fno-stack-protector','-fshort-wchar','-mno-red-zone','-mabi=ms','-fpie','-fno-ident','-I.', '-D'+mode,'-c',S/'efi.c','-o','fw.o'],check=True,cwd=D)
+    source='acpi.c' if mode in ('RESET_PROBE','POWER_PROBE') else 'efi.c'
+    subprocess.run(['gcc','-std=c11','-Os','-ffreestanding','-fno-builtin','-fno-asynchronous-unwind-tables','-fno-stack-protector','-fshort-wchar','-mno-red-zone','-mabi=ms','-fpie','-fno-ident','-I.', '-D'+mode,'-c',S/source,'-o','fw.o'],check=True,cwd=D)
     subprocess.run(['ld','-mi386pep','--no-insert-timestamp','--subsystem','10','--image-base','0x1000000','--entry','efi_main','-s','fw.o','-o','fw.efi'],check=True,cwd=D)
     return (D/'fw.efi').read_bytes()
 def fat(pe,n,vendor=False):
@@ -112,3 +113,6 @@ for current,other,lba in [(1,n-1,2),(n-1,1,n-33)]:
     disc[512*current:512*(current+1)]=h
     disc[512*lba:512*(lba+32)]=entries
 (out/'hybrid.iso').write_bytes(disc)
+
+iso(app('RESET_PROBE'),out/'acpi-reset.iso')
+iso(app('POWER_PROBE'),out/'acpi-power.iso')

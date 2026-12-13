@@ -10,7 +10,8 @@ def hardware(a):
 def post(a):
     hardware(a)
     c=a['checks']
-    assert len(c)==22 and c['iso_boot'] is None
+    assert {'acpi_tables','madt_topology','acpi_reset','ioapic_24','acpi_power_sci','ioapic_eoi'}<=set(c)
+    assert len(c)==28 and c['iso_boot'] is None
     assert all(v is True for k,v in c.items() if k!='iso_boot'),c
     assert a.get('ether_x86_sessions',{'passed':True})['passed']
     print('POST_PASS',len(c)-1)
@@ -27,6 +28,17 @@ def board(a):
     if a['source']=='uefi-qssd':
         assert boot['qssd_esp_filesystem'] and boot['qssd_esp_lba']==2048
         assert not boot['qssd_block_writes'] and a['kd_serial']['guest_tx']==len(b'PC_COLD_BOOT_OK')
+def power(a):
+    hardware(a)
+    assert a['status']=='powered_off' and a['source']=='uefi-usb3' and 'cpu_fault' not in a
+    boot=a['uefi_boot']
+    assert boot['exited_boot_services'] and not boot['loader_returned'] and not boot['efi_unsupported_calls']
+    assert not boot['qssd_block_writes'] and a['kd_serial']['guest_tx']==len(b'PC_POWER_READY PC_POWER_OK')
+    p=a['pc_power']
+    assert p['s5'] and not p['sci_active'] and not p['pm1_status']&256
+    for k in ('power_requests','power_acknowledged','sci_deliveries','directed_eois','suppressed_eois','level_releases'):
+        assert p[k]==1,(k,p)
+    print('ACPI_POWER_AFTER_EXIT_PASS')
 if __name__=='__main__':
     p=Path(sys.argv[1])
     post(load('post'))
@@ -47,4 +59,11 @@ if __name__=='__main__':
     if (p/'post-installed.json').exists():
         post(load('post-installed'))
         assert 'POST_PRESERVED_STORAGE_PASS' in log
+    power(load('acpi-power'))
+    assert 'PC_POWER_READY PC_POWER_OK' in log
+    reboot=load('acpi-reset')
+    board(reboot)
+    assert reboot['source']=='uefi-qssd' and reboot['boot_progress']['restarts']==1
+    assert reboot['boot_progress']['last_restart']=='port92'
+    print('ACPI_RESET_TO_DISK_PASS')
     print('QSSD_COLD_BOOT_WITHOUT_ISO_PASS',p.name)

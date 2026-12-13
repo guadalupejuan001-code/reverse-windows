@@ -5,6 +5,8 @@ TX_HEADERS_ONLY=1 bash etapa1/terminalx/ubuntu-real/restaurar.sh
 pc="$GITHUB_WORKSPACE/etapa1/pc"
 cd "$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
 git apply --index "$pc/placa.patch"
+git apply --index "$pc/acpi-apic.patch"
+cp "$pc/tests/power.cpp" tests/pc_power_test.cpp
 cp "$pc"/app/*.hpp src/
 cp "$pc/tests/board.cpp" tests/prime_pc_board.cpp
 cp "$pc"/app/*.java android/app/src/main/java/com/reversewindows/android/
