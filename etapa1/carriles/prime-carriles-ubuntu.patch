@@ -1,0 +1,289 @@
+diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
+index d76c372..3c183ae 100644
+--- a/android/app/src/main/cpp/terminal_native.cpp
++++ b/android/app/src/main/cpp/terminal_native.cpp
+@@ -105,8 +105,8 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
+     // (0 off, 1 observe, 2 act), 2-3 Éter branches (0 off, 1 prepare, 2 live),
+     // 4-6 processor identity, bit 7 the ISO through Éter's connectors, bit 8 no
+     // Éter ARM64 blocks at all (diagnostics), bit 9 every processor on this
+-    // thread (no worker lanes: Linux's processors mostly wait, and the shared
+-    // bus costs more than the lanes give).
++    // thread (diagnostics: with RAM lanes the processors run in parallel and
++    // only device, interrupt and stream work takes the control bus).
+     using Laplace = cosmic_pc::Cpu::LaplaceCycleMode;
+     using Branches = cosmic_pc::Cpu::EtherBranchMode;
+     const unsigned e = unsigned(engine);
+@@ -126,7 +126,8 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
+     machine->enable_open_bus();
+     machine->declare_sse41();
+     machine->enable_pc_details();  // no ACPI or keylock warnings at boot
+-    if ((e & 0x200U) != 0) machine->enable_laplace_stream();
++    // The stream service answers under the control bus, with or without worker threads.
++    machine->enable_laplace_stream();
+     // Direct EFI entry. Keep the longest command line within the firmware's 79 UTF-16 units.
+     std::string options = "initrd=\\initrd quiet console=ttyS0,115200";
+     if (boot_options) options += " " + utf8(env, boot_options);
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
+index eced40b..cbde419 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
+@@ -30,9 +30,10 @@ final class TerminalMachine {
+     // The engine Windows gets: Laplace acts (closed cycles retire at once), Éter
+     // prepares both sides of branches, the processor born today (invariant TSC,
+     // fast REP MOVSB) and the ISO read through Éter's connectors. The 16 guest
+-    // processors share a single execution thread and the stream service.
++    // processors run on the phone's cores, each on its own RAM lane; devices,
++    // interrupts and the stream service share the control bus.
+     static final int ENGINE = 2 /* Laplace act */ | 1 << 2 /* branches prepare */ | 4 << 4 /* identity */
+-            | 0x80 /* optical through Éter */ | 0x200 /* one thread */;
++            | 0x80 /* optical through Éter */;
+ 
+     static String resolution(Context context) {
+         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(RESOLUTION, "1280x720");
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index 547a63a..2105a54 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -1909,6 +1909,15 @@ class AndroidBootSession final {
+         << ",\"host_workers_peak_dispatch\":" << threaded.peak_workers
+         << ",\"threaded_dispatches\":" << threaded.dispatches
+         << ",\"threaded_guest_steps\":" << threaded.guest_steps
++        << ",\"ram_lanes\":{\"enabled\":" << (board_->ram_lanes() ? "true" : "false")
++        << ",\"runs\":" << board_->ram_lane_stats().runs
++        << ",\"steps\":" << board_->ram_lane_stats().steps
++        << ",\"escalations\":" << board_->ram_lane_stats().escalations
++        << ",\"bus_requests\":" << board_->ram_lane_stats().bus_requests
++        << ",\"state_stops\":" << board_->ram_lane_stats().state_stops
++        << ",\"refusals\":" << board_->ram_lane_stats().refusals
++        << ",\"bus_lane_waits\":" << board_->ram_lane_stats().bus_lane_waits
++        << ",\"promotions\":" << board_->ram_lane_stats().promotions << "}"
+         << ",\"coordinator_shared_bus_rounds\":" << threaded.coordinator_shared_bus_rounds
+         << ",\"pause_yields\":" << threaded.pause_yields
+         << ",\"phase_x86_steps\":" << execution.guest_steps
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index f81bd58..aae7179 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <cstdlib>
+ 
+ #include "windows_boot_readiness.hpp"
+ #include "kd_serial.hpp"
+@@ -260,6 +261,12 @@ class PcMotherboardC06 {
+     std::uint64_t coordinator_shared_bus_rounds = 0;
+     unsigned last_workers = 0, peak_workers = 0;
+   };
++  // RAM lanes (lane_bus.hpp): processors run without the control bus while
++  // they touch only their registers and ordinary RAM pages.
++  struct RamLaneStats {
++    std::uint64_t runs = 0, steps = 0, escalations = 0, bus_requests = 0, state_stops = 0, refusals = 0;
++    std::uint64_t bus_lane_waits = 0, promotions = 0;
++  };
+   struct ParallelResidentRamStats {
+     std::uint64_t attempts = 0, fewer_than_two_ready = 0, pending_events = 0;
+     std::uint64_t short_windows = 0, insufficient_cached_readers = 0;
+@@ -630,6 +637,17 @@ class PcMotherboardC06 {
+   std::shared_ptr<SmpWorkers> workers_;
+   std::unique_ptr<EtherX86Sessions> ether_x86_sessions_;
+   ThreadedSmpStats threaded_smp_stats_;
++  struct alignas(64) RamLaneCounters {
++    std::atomic<std::uint64_t> runs{0}, steps{0}, escalations{0}, bus_requests{0}, state_stops{0}, refusals{0};
++    std::atomic<std::uint64_t> promotions{0};
++  };
++  RamLaneCounters ram_lane_counters_;
++  std::uint64_t ram_lane_bus_waits_ = 0;
++  // On by default. MUNDO_X_RAM_LANES=0 returns to the single bus (diagnosis).
++  bool ram_lanes_ = [] {
++    const char* value = std::getenv("MUNDO_X_RAM_LANES");
++    return !(value && value[0] == '0');
++  }();
+   std::uint64_t parallel_register_batches_ = 0, parallel_register_steps_ = 0;
+   std::uint64_t parallel_register_continuations_ = 0;
+   std::uint64_t parallel_mixed_register_steps_ = 0;
+@@ -2522,6 +2540,8 @@ class PcMotherboardC06 {
+     }
+   }
+   static constexpr unsigned kSmpQuantum = 32;
++  // Longest RAM lane run before the processor returns to the scheduler.
++  static constexpr unsigned kRamLaneSteps = 4096;
+   static constexpr unsigned kTimedSmpGrant = 512;
+   static constexpr unsigned kExtendedSmpQuantum = 4096;
+   // The 32- and 64-step turns bound how long a parked or waiting processor
+@@ -2870,7 +2890,7 @@ class PcMotherboardC06 {
+   // little left ends there, so the next dispatch starts on the row and
+   // run_bounded_loop_with_sleeping_peers can retire it whole.
+   void run_secondary(unsigned id, unsigned budget, Clock::time_point deadline,
+-                     std::unique_lock<std::mutex>* bus = nullptr, bool* pause_yielded = nullptr,
++                     std::unique_lock<cosmic_pc::BusMutex>* bus = nullptr, bool* pause_yielded = nullptr,
+                      unsigned worker_lane = 0, bool sleeping_peers = false) {
+     end_causal_wait(id, WaitEnd::Run);
+     // Count actual guest work on the coordinator too, not just worker-pool
+@@ -3236,7 +3256,7 @@ class PcMotherboardC06 {
+   }
+ 
+   void run_bsp_grant(unsigned budget, cosmic_pc::PcMachine::RunClock::time_point deadline,
+-                     std::unique_lock<std::mutex>* bus, bool* pause_yielded, unsigned worker) {
++                     std::unique_lock<cosmic_pc::BusMutex>* bus, bool* pause_yielded, unsigned worker) {
+     if (!infinite_core_smp_.permits_execution(0))
+       throw std::logic_error("InfiniteCore BSP execution without activation");
+     end_causal_wait(0, WaitEnd::Run);
+@@ -3279,6 +3299,73 @@ class PcMotherboardC06 {
+       infinite_core_worker_lanes_[id] |= 1U << worker;
+   }
+ 
++  // Whether processor id can start a RAM lane run: started, awake, with no
++  // interrupt, INIT or SIPI to deliver. Those need the board (the bus path).
++  bool ram_lane_ready(unsigned id) const {
++    const auto& apic = apics_[id];
++    const auto& cpu = *apic.cpu;
++    if (!ram_lanes_ || !cpu.ram_lane_capable() || !pc_.boot_acceleration_enabled()) return false;
++    if (id && (!apic.started || apic.init_pending || apic.startup_vector)) return false;
++    if (parked_processors_[id] || wake_pending_.any() || deliverable_nmi(apic)) return false;
++    if (cpu.flag(cosmic_pc::Cpu::IF) && deliverable_lapic_vector(apic)) return false;
++    return id || !(pc_.cpu.flag(cosmic_pc::Cpu::IF) && interrupt_pending());
++  }
++
++  // One RAM lane run. The processor executes without the control bus and stops
++  // at the first instruction that needs it (undone and left for the bus path),
++  // when another processor asks for the bus, or at anything the scheduler must
++  // see: HLT, PAUSE, a change of IF, a fault. Returns the steps retired.
++  unsigned run_ram_lane(unsigned id, unsigned budget, Clock::time_point deadline,
++                        const cosmic_pc::BusMutex& bus, std::uint64_t& lane_miss, bool& gave_way) {
++    lane_miss = 0;
++    gave_way = false;
++    auto& cpu = *apics_[id].cpu;
++    // Native blocks run as on a worker that holds its bus: no serial-only
++    // chains or reused page views. Safety comes from the lane itself.
++    cosmic_pc::BusMutex own;
++    std::unique_lock<cosmic_pc::BusMutex> held(own);
++    const auto start = processor_steps(id);
++    const bool interrupts = cpu.flag(cosmic_pc::Cpu::IF);
++    auto& counters = ram_lane_counters_;
++    {
++      const cosmic_pc::Cpu::RamLane lane(cpu);
++      for (unsigned done = 0; done < budget;) {
++        if (bus.held()) {
++          counters.bus_requests.fetch_add(1, std::memory_order_relaxed);
++          gave_way = true;
++          break;
++        }
++        const auto before = processor_steps(id);
++        bool stop = false;
++        try {
++          unsigned ran = 0;
++          // Laplace first, as on the bus path: its laws commit as a transaction.
++          if (budget - done >= 2 && cpu.memory_law_candidate()) ran = cpu.try_memory_law_batch(budget - done);
++          if (!ran && budget - done >= 2) ran = cpu.try_ether_arm64_block(budget - done, &held, deadline, nullptr);
++          if (!ran) {
++            const auto result = cpu.step();
++            stop = result != cosmic_pc::StepResult::Executed;
++          }
++        } catch (const cosmic_pc::LaneEscalation&) {
++          counters.escalations.fetch_add(1, std::memory_order_relaxed);
++          lane_miss = cosmic_pc::tls_lane_miss;
++          break;
++        }
++        const auto ran = processor_steps(id) - before;
++        done += unsigned(ran);
++        if (stop || !ran || cpu.halted || cpu.fault || cpu.flag(cosmic_pc::Cpu::IF) != interrupts ||
++            cpu.last_step_was_pause()) {
++          counters.state_stops.fetch_add(1, std::memory_order_relaxed);
++          break;
++        }
++      }
++    }
++    const auto retired = processor_steps(id) - start;
++    counters.runs.fetch_add(1, std::memory_order_relaxed);
++    counters.steps.fetch_add(retired, std::memory_order_relaxed);
++    return unsigned(retired);
++  }
++
+   unsigned run_threaded_smp(const std::array<unsigned, kMaxProcessors>& ready, unsigned jobs,
+                             unsigned budget, Clock::time_point deadline) {
+     if (!threaded_smp_enabled_ || !pc_.guest_execution_available()) return 0;
+@@ -3295,7 +3382,7 @@ class PcMotherboardC06 {
+     // devices and IRQ delivery. Native blocks can release it for private
+     // registers or a validated private view of fixed-address RAM words.
+     const cosmic_pc::MemoryFabric::ExclusiveRamReads exclusive(pc_.cpu.memory);
+-    std::mutex bus;
++    cosmic_pc::BusMutex bus;
+     std::array<std::uint64_t, kMaxProcessors> progress{};
+     const unsigned fixed_jobs = ready[0] == 0;
+     const auto next_job = next_threaded_job_ % (jobs - fixed_jobs);
+@@ -3304,7 +3391,41 @@ class PcMotherboardC06 {
+       for (unsigned position = worker; position < jobs; position += workers) {
+         const auto id = ready[infinite_core_smp_.dispatch_job(position, jobs, rotation, fixed_jobs)];
+         for (unsigned used = 0; used < grant;) {
+-          std::unique_lock<std::mutex> lock(bus, std::defer_lock);
++          // First the processor's own lane: no bus while it touches only its
++          // registers and ordinary RAM. The bus path below handles the rest.
++          // Board state is read only inside the lane: while any processor is
++          // on its lane nobody holds the bus, so nothing below can change.
++          std::uint64_t lane_miss = 0;
++          bool gave_way = false;
++          if (ram_lanes_ && bus.enter_lane()) {
++            unsigned lane_steps = 0;
++            if (ram_lane_ready(id)) {
++              auto& apic = apics_[id];
++              const auto want = std::min(grant - used, kRamLaneSteps);
++              const auto limit = id ? secondary_batch_limit(apic, want) : batch_limit(want);
++              if (limit > 1) lane_steps = run_ram_lane(id, limit, deadline, bus, lane_miss, gave_way);
++            } else {
++              ram_lane_counters_.refusals.fetch_add(1, std::memory_order_relaxed);
++            }
++            bus.leave_lane();
++            if (lane_steps) {
++              used += lane_steps;
++              progress[worker] += lane_steps;
++              record_infinite_core_worker(id, worker);
++              if (wake_pending_.any() || faulted_processor_) return;
++              if (used >= grant) break;
++            }
++            // The lane only gave way to another processor's bus work. Wait for
++            // that work and return to the lane, instead of joining the bus queue
++            // (which would stop every other lane in turn).
++            if (gave_way) {
++              for (unsigned spins = 0; bus.held(); ++spins)
++                if (spins >= 64) std::this_thread::yield();
++              if (deadline != Clock::time_point::max() && Clock::now() >= deadline) return;
++              continue;
++            }
++          }
++          std::unique_lock<cosmic_pc::BusMutex> lock(bus, std::defer_lock);
+           auto& wait = bus_wait_[id];
+           if ((wait.grants++ & 63U) == 0) {
+             ++wait.samples;
+@@ -3321,6 +3442,10 @@ class PcMotherboardC06 {
+           }
+           if (faulted_processor_ || !pc_.guest_execution_available() ||
+               (deadline != Clock::time_point::max() && Clock::now() >= deadline)) return;
++          // The lane stopped on a page in another form: make it a plain page
++          // now, under the bus, so this processor's next writes stay on its lane.
++          if (lane_miss && pc_.cpu.memory.promote_lane_page(lane_miss - 1))
++            ram_lane_counters_.promotions.fetch_add(1, std::memory_order_relaxed);
+           if (wake_pending_.any()) return;
+           const auto remaining = grant - used;
+           auto& apic = apics_[id];
+@@ -3373,6 +3498,7 @@ class PcMotherboardC06 {
+         }
+       }
+     });
++    ram_lane_bus_waits_ += bus.lane_waits();
+     if (!lanes) return 0;
+     if (lanes < jobs) next_threaded_job_ = (next_job + 1U) % (jobs - fixed_jobs);
+     std::uint64_t retired = 0;
+@@ -4104,6 +4230,13 @@ class PcMotherboardC06 {
+     return evidence;
+   }
+   const ThreadedSmpStats& threaded_smp_stats() const noexcept { return threaded_smp_stats_; }
++  void enable_ram_lanes(bool enabled) noexcept { ram_lanes_ = enabled; }
++  bool ram_lanes() const noexcept { return ram_lanes_; }
++  RamLaneStats ram_lane_stats() const noexcept {
++    const auto& c = ram_lane_counters_;
++    return {c.runs.load(), c.steps.load(), c.escalations.load(), c.bus_requests.load(),
++            c.state_stops.load(), c.refusals.load(), ram_lane_bus_waits_, c.promotions.load()};
++  }
+   std::uint64_t pause_yields() const noexcept { return threaded_smp_stats_.pause_yields; }
+   void configure_ether_x86_sessions(unsigned workers, unsigned max_sessions_per_vcpu) {
+     if (!workers || !max_sessions_per_vcpu || ether_x86_sessions_) return;
