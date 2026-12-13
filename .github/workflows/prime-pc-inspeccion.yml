@@ -1,0 +1,87 @@
+name: Prime PC · cruces de CPU, QRAM y periféricos
+on:
+  push:
+    branches: [work/prime-pc]
+    paths:
+      - .github/workflows/prime-pc-inspeccion.yml
+      - etapa1/pruebas-placa/circuito.cpp
+      - etapa1/pruebas-placa/circuito.sh
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  PC: etapa1/pc
+  SOURCE_ZIP_SHA256: 50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: 33b3c0c965f46ef9dc31724f7723924523e38786
+  MUNDO_X_108_SHA: dae1e9176a139d21f9725f48f712d7c536e4d8cd
+  PRIME_SHA: 3b8f4269dda2beefd94ca984e32cc3b55c9940c4
+  MUNDO_X_SHA: 65b56d9e9dd74f1ea256c88d4d960961098c70c5
+jobs:
+  hardware:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [oraculo, transferencia, cpu, memoria, perifericos]
+    env:
+      EGL_PLATFORM: surfaceless
+      LIBGL_ALWAYS_SOFTWARE: '1'
+      SUITE: ${{ matrix.suite }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libegl-dev libgles-dev libgl1-mesa-dri
+          bash "$PC/restaurar.sh"
+          prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+          if [[ "$SUITE" == oraculo ]]; then
+            mkdir -p resultado
+            bash etapa1/pruebas-placa/circuito.sh "$prime" | tee resultado/circuito.txt
+            bash etapa1/pruebas-placa/probar.sh "$prime" | tee resultado/virtio.txt
+            exit 0
+          fi
+          if [[ "$SUITE" == transferencia ]]; then
+            bash etapa1/terminalx/ubuntu-real/tests/escenarios-arm64.sh "$prime"
+          fi
+          cmake -S "$prime" -B "$RUNNER_TEMP/probes" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" -DREVERSE_WINDOWS_GLES_GUEST=ON \
+            -DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON \
+            -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=OFF -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=OFF \
+            -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=128000000 \
+            -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512
+      - name: Probar componentes de Prime PC
+        if: matrix.suite != 'oraculo'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p resultado
+          out="$PWD/resultado"
+          cd "$RUNNER_TEMP/probes"
+          test "$(uname -m)" = aarch64
+          case "$SUITE" in
+            transferencia) checks=(rule_transfer_chain x86_laplace_cycle laplace_family_diagnostic x86_ether_rep_batch x86_ether_seeded_reads) ;;
+            cpu) checks=(cpu_profile x86_long_mode x86_system64 x86_sse42 x86_aes x86_pclmul x86_mulx_adx_chain lock_rmw) ;;
+            memoria) checks=(pc_memory_fabric sparse_ram_pressure ether_state_ram_ranges zero_fill_burst jit_cache_governor) ;;
+            perifericos) checks=(pc_video pc_bios_keyboard primevgc_transfer primevgc_compute qssd_uefi_smbios qssd_seed_storage) ;;
+          esac
+          targets=()
+          for name in "${checks[@]}"; do targets+=("reverse_windows_${name}_test"); done
+          cmake --build . --parallel 3 --target "${targets[@]}"
+          rc=0
+          for name in "${checks[@]}"; do
+            timeout 300 "./reverse_windows_${name}_test" 2>&1 | tee "$out/$name.txt" || rc=1
+          done
+          if [[ "$SUITE" == perifericos ]]; then
+            ./reverse_windows_primevgc_transfer_test --verify-parallel | tee "$out/gpu_parallel.txt"
+          fi
+          exit "$rc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: circuitos-${{ matrix.suite }}
+          path: resultado/
+          retention-days: 14
