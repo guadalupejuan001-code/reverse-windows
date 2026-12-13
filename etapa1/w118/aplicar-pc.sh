@@ -20,6 +20,7 @@ grep -q 'android:name="com.reversewindows.android.MainActivity"' android/app/src
 grep -q 'native_machine.cpp' android/app/src/main/cpp/CMakeLists.txt
 grep -q 'Atajos de Windows' android/app/src/main/java/com/reversewindows/android/ConsoleDeck.java
 grep -q 'ready_for_windows10_install' src/android_boot_session.hpp
+grep -q "native_machine.cpp" scripts/construir-apk.sh
 grep -q 'bus_batch_candidate' src/c06_motherboard.hpp
 git add -A
 GIT_AUTHOR_NAME=Claude GIT_AUTHOR_EMAIL=noreply@anthropic.com GIT_COMMITTER_NAME=Claude \
