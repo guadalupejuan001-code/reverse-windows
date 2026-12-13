@@ -655,7 +655,7 @@ index 4a04206..08add37 100644
          << ",\"laplace_private_conflicts\":" << board_->private_law_total(true)
          << ",\"bus_backoffs\":" << threaded.bus_backoffs
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 17a19ac..dbf2f3d 100644
+index 17a19ac..fb5cbd6 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -1,4 +1,5 @@
@@ -820,7 +820,7 @@ index 17a19ac..dbf2f3d 100644
      std::array<std::uint64_t, kMaxProcessors> progress{};
      const unsigned fixed_jobs = ready[0] == 0;
      const auto next_job = next_threaded_job_ % (jobs - fixed_jobs);
-@@ -3400,7 +3502,49 @@ class PcMotherboardC06 {
+@@ -3400,7 +3502,50 @@ class PcMotherboardC06 {
        for (unsigned position = worker; position < jobs; position += workers) {
          const auto id = ready[infinite_core_smp_.dispatch_job(position, jobs, rotation, fixed_jobs)];
          for (unsigned used = 0; used < grant;) {
@@ -842,11 +842,12 @@ index 17a19ac..dbf2f3d 100644
 +              ram_lane_counters_.refusals.fetch_add(1, std::memory_order_relaxed);
 +            }
 +            bus.leave_lane();
-+            // The boot processor's steps drive the device clock (PIT, HPET,
-+            // APIC timer, TSC before the active clock). Its lane stopped at
-+            // the next device edge (batch_limit), so the clock catches up
-+            // now, under the bus, before its next instruction.
-+            if (lane_steps && id == 0) {
++            // Before the active clock, the boot processor's steps drive the
++            // device clock (PIT, HPET, APIC timer, TSC). Its lane stopped at
++            // the next device edge (batch_limit), so the clock catches up now,
++            // under the bus, before its next instruction. With the active
++            // clock, device time follows the host and the bus path syncs it.
++            if (lane_steps && id == 0 && !active_clock_running_) {
 +              const std::lock_guard<cosmic_pc::BusMutex> clock(bus);
 +              advance_batch(lane_steps);
 +            }
@@ -871,7 +872,7 @@ index 17a19ac..dbf2f3d 100644
            auto& wait = bus_wait_[id];
            if ((wait.grants++ & 63U) == 0) {
              ++wait.samples;
-@@ -3417,6 +3561,10 @@ class PcMotherboardC06 {
+@@ -3417,6 +3562,10 @@ class PcMotherboardC06 {
            }
            if (faulted_processor_ || !pc_.guest_execution_available() ||
                (deadline != Clock::time_point::max() && Clock::now() >= deadline)) return;
@@ -882,7 +883,7 @@ index 17a19ac..dbf2f3d 100644
            if (wake_pending_.any()) return;
            const auto remaining = grant - used;
            auto& apic = apics_[id];
-@@ -3474,6 +3622,7 @@ class PcMotherboardC06 {
+@@ -3474,6 +3623,7 @@ class PcMotherboardC06 {
          }
        }
      });
@@ -890,7 +891,7 @@ index 17a19ac..dbf2f3d 100644
      if (!lanes) return 0;
      if(probe) ++probe_dispatches_;
      if (lanes < jobs) next_threaded_job_ = (next_job + 1U) % (jobs - fixed_jobs);
-@@ -4271,6 +4420,13 @@ class PcMotherboardC06 {
+@@ -4271,6 +4421,13 @@ class PcMotherboardC06 {
      return evidence;
    }
    const ThreadedSmpStats& threaded_smp_stats() const noexcept { return threaded_smp_stats_; }
