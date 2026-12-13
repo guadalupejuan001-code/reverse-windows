@@ -1,0 +1,92 @@
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index ac11c61..4a04206 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -2101,5 +2101,10 @@ class AndroidBootSession final {
+     const auto mulx_steps = mulx_batches * cosmic_pc::Cpu::kMulxAdxChainSteps;
+     const auto secondary_mulx_steps = secondary_crypto.mulx_adx_batches * cosmic_pc::Cpu::kMulxAdxChainSteps;
+-    const auto batched_steps = boot_work.rep_elements + boot_work.shift_loop_steps +
++    // Ordered projections retire in try_memory_law_batch, outside Éter.
++    // Count just the projected prefix, never the canonical final round.
++    // Other, closed laws can also retire inside native blocks.
++    const auto evolution = board_->evolution_totals();
++    const auto ordered_steps = evolution.law.ordered_register_steps + evolution.law.ordered_memory_steps;
++    const auto batched_steps = ordered_steps + boot_work.rep_elements + boot_work.shift_loop_steps +
+         boot_work.zero_loop_steps + boot_work.scan_loop_steps + boot_work.forward_copy_loop_steps +
+         boot_work.counter_loop_steps + checksum.steps + sha256.steps + mulx_steps +
+@@ -2113,4 +2118,5 @@ class AndroidBootSession final {
+     out << ",\"ether_coverage\":{\"phase_steps\":" << execution.guest_steps
+         << ",\"translated_steps\":" << execution.ether_steps
++        << ",\"ordered_laplace_steps\":" << ordered_steps
+         << ",\"batched_steps\":" << batched_steps
+         << ",\"state_vector_interpreter_steps\":" << execution.state_vector_interpreter_steps
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index a79be9f..70be67e 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -642,4 +642,6 @@ class PcMotherboardC06 {
+   // state is read. There is no sampling of register contents or addresses.
+   bool learn_width_=true;
++  bool price_bus_=true, probe_bus_=true;
++  std::uint64_t probe_dispatches_=0;
+   struct Scale {
+     unsigned extent=0, lanes=0, winner=0, samples=0, hold=0, last_winner=0;
+@@ -807,5 +809,6 @@ class PcMotherboardC06 {
+     wake_budget_.fill(0);
+     threaded_smp_stats_ = {};
+-    aligned_turns_=private_retries_=0;host_scale_={};
++    aligned_turns_=private_retries_=probe_dispatches_=0;
++    probe_bus_=true;host_scale_={};
+     bus_only_streak_=bus_retry_rounds_=0;
+     parallel_register_batches_ = parallel_register_steps_ = 0;
+@@ -3371,5 +3374,9 @@ class PcMotherboardC06 {
+     const auto quantum = std::min(kExtendedSmpQuantum,
+         (active_clock_running_ ? timed_grant : kSmpQuantum) * cpu_clock_ratio_);
+-    const auto grant = std::min(budget / jobs, quantum);
++    // A full cold dispatch can put all runnable processors behind one
++    // lock for thousands of steps. Sample one timed grant per CPU until
++    // there is evidence of private work. Never extend a device deadline.
++    const bool probe=adaptive_bus_ && price_bus_ && probe_bus_;
++    const auto grant = std::min(budget / jobs, probe ? std::min(quantum,timed_grant) : quantum);
+     if (jobs < 2 || grant < kSmpQuantum) return 0;
+
+@@ -3469,4 +3476,5 @@ class PcMotherboardC06 {
+     });
+     if (!lanes) return 0;
++    if(probe) ++probe_dispatches_;
+     if (lanes < jobs) next_threaded_job_ = (next_job + 1U) % (jobs - fixed_jobs);
+     std::uint64_t retired = 0;
+@@ -3997,5 +4005,6 @@ class PcMotherboardC06 {
+   void learn_width(bool on){learn_width_=on;}
+   void enable_laplace_circuit(bool on) {
+-    learn_width_=on;
++    learn_width_=price_bus_=on;
++    probe_bus_=true;
+     host_scale_={};
+     for(unsigned i=0;i<processor_count_;++i) apics_[i].cpu->enable_laplace_circuit(on);
+@@ -4014,4 +4023,5 @@ class PcMotherboardC06 {
+         << ",\"register_steps\":" << regs << ",\"memory_steps\":" << ram
+         << ",\"aligned_turns\":" << aligned_turns_ << ",\"early_retries\":" << private_retries_
++        << ",\"probe_dispatches\":" << probe_dispatches_
+         << ",\"folded_stores\":" << folded << ",\"last_width\":" << host_scale_.last_winner
+         << ",\"decisions\":" << host_scale_.elections
+@@ -4021,4 +4031,5 @@ class PcMotherboardC06 {
+   void enable_adaptive_bus(bool on) {
+     adaptive_bus_=on;
++    probe_bus_=true;
+     if (on) pc_.cpu.memory.enable_code_page_versions(true);
+     for (unsigned i=0;i<processor_count_;++i) apics_[i].cpu->enable_private_laws(on);
+@@ -4814,5 +4825,6 @@ class PcMotherboardC06 {
+             // Occasional private instructions alone cannot pay for a whole
+             // worker wave. Keep probing if less than one quarter ran privately.
+-            if (after<before || (after-before)*4 >= scheduled) {
++            probe_bus_=after<before || (after-before)*4 < scheduled;
++            if (after<before || !probe_bus_) {
+               bus_only_streak_=0;
+             } else if (++bus_only_streak_>=2) {
+@@ -4876,4 +4888,5 @@ class PcMotherboardC06 {
+       if(independent>=2 && bus_retry_rounds_ && !coordinator_shared_bus) {
+         bus_retry_rounds_=0;
++        probe_bus_=false;
+         ++private_retries_;
+       }

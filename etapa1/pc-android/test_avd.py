@@ -25,6 +25,17 @@ def dump():
 def locate(pattern,limit=5,click=True):
     for i in range(limit):
         items=dump()
+        # API 30 sometimes stalls its launcher during AVD cold start. Only
+        # acknowledge this exact system dialog, never a Prime PC ANR.
+        if any(s=="Pixel Launcher isn't responding" for s,b in items):
+            button=next((b for s,b in items if s=='Wait' and len(b)==4),None)
+            if button:
+                x,y,x2,y2=button
+                shot('avd-launcher-wait')
+                print('AVD waiting for Pixel Launcher',flush=True)
+                adb('shell','input','tap',(x+x2)//2,(y+y2)//2)
+                time.sleep(2)
+                continue
         for text,b in items:
             if len(b)==4 and b[3]>b[1] and re.search(pattern,text,re.I):
                 print(text,flush=True)

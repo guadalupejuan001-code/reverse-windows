@@ -25,6 +25,12 @@ def scheduling(a,enabled=True):
 def smp(a,enabled=True):
     hardware(a)
     scheduling(a,enabled)
+    steps,ether,circuit=a['laplace']['steps'],a['ether_coverage'],a['laplace_circuit']
+    families=a['mundo_x_state']['family_work']['familias_con_operador']
+    ordered=sum(families[k]['gobernado'] for k in ('memoria_ciclos_en_orden','registros_ciclos_en_orden'))
+    assert circuit['register_steps']+circuit['memory_steps']<=ordered==ether['ordered_laplace_steps']
+    assert ordered<=ether['batched_steps']==steps['law']
+    assert steps['phase']==sum(steps[k] for k in ('translated','interpreted','law','cycle_closed_form'))
     t=a['cpu_topology']
     assert t['started']==16 and a['status']=='powered_off' and a['pc_power']['s5']
     assert a['uefi_boot']['exited_boot_services'] and not a['uefi_boot']['qssd_block_writes']

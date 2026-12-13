@@ -28,6 +28,7 @@ git apply --index "$pc/smp.patch"
 git apply --index "$pc/privado.patch"
 git apply --index "$pc/circuito.patch"
 git apply --index "$pc/reparto.patch"
+git apply --index "$pc/contabilidad.patch"
 cp "$pc/tests/power.cpp" tests/pc_power_test.cpp
 cp "$pc"/app/*.hpp src/
 cp "$pc/tests/board.cpp" tests/prime_pc_board.cpp
