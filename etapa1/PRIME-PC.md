@@ -40,3 +40,13 @@ El flujo **Prime PC · placa x86-64 y APK ARM64** restaura las dependencias fija
 El programa de prueba EFI x64 se compila por separado. Sólo escribe en un QSSD de laboratorio con el sector de consentimiento exacto. El ejecutable invitado utiliza EFI Block I/O para escribir GPT, FAT y un segundo programa. Las variantes con ruta propia registran Boot0042 y BootOrder mediante los servicios UEFI. Se sincroniza el disco, se destruye la primera sesión y se crea otra sin descriptor de ISO. Antes del segundo arranque se ejecuta un nuevo diagnóstico y se compara el contenido completo de los contenedores de disco, NVRAM y vídeo. La segunda aplicación debe emitir el mensaje de éxito por COM1. El material de prueba y el paquete auxiliar de instrumentación del AVD quedan fuera de la APK de usuario.
 
 El flujo **Prime PC · regresión física ARM64** prueba Laplace, la ordenación de memoria compartida, las interrupciones, el reloj, la topología multiprocesador, NVMe y la C08 en un anfitrión ARM64. Los artefactos de CI son evidencia del entorno concreto de prueba.
+
+### Pruebas directas del bus, el sonido y la red
+
+En Linux, con el árbol de Prime ya restaurado, ejecuta `bash etapa1/pruebas-placa/probar.sh "$RUNNER_TEMP/laplace-v11/Fuentes/Prime"` desde la raíz del repositorio. Se necesitan Bash, g++, patch y zlib de desarrollo. Sólo se usan archivos temporales. La prueba queda fuera de la APK.
+
+El perfil de QRAM por semilla compacta durante las escrituras. El antiguo perfil packed espera al barrido de la placa. Su prueba original aislada pide páginas compactadas antes de solicitar ese barrido y falla. Este script reutiliza la adaptación qrambus.diff del proyecto, solicita el barrido sólo en packed y vuelve a comparar los 8.192 bytes de cada una de las 63 regiones desde las dos CPU. Conserva las comprobaciones del perfil por semilla.
+
+El programa virtio.cpp negocia las funciones de los dispositivos PCI y configura las colas y los vectores MSI-X en una prueba de componentes. Utiliza memoria por semilla a partir de 48 GiB. Comprueba una solicitud y respuesta ARP con la puerta de enlace virtual, y compara 32.768 bytes de audio estéreo con los que recibió el búfer de salida. La tarjeta de sonido se prueba hasta el búfer. Quedan por verificar el altavoz del teléfono, Internet externo y los controladores de cada invitado.
+
+Las pruebas de la C06 verifican, entre otras funciones, teclas por IRQ1, puntero por IRQ12, RTC, HPET y entrega de interrupciones. El propio ensayo de la placa indica que la cobertura de ACPI y APIC es parcial.
