@@ -655,7 +655,7 @@ index 4a04206..08add37 100644
          << ",\"laplace_private_conflicts\":" << board_->private_law_total(true)
          << ",\"bus_backoffs\":" << threaded.bus_backoffs
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 17a19ac..242795e 100644
+index 17a19ac..835b22e 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -1,4 +1,5 @@
@@ -818,7 +818,7 @@ index 17a19ac..242795e 100644
      std::array<std::uint64_t, kMaxProcessors> progress{};
      const unsigned fixed_jobs = ready[0] == 0;
      const auto next_job = next_threaded_job_ % (jobs - fixed_jobs);
-@@ -3400,7 +3500,41 @@ class PcMotherboardC06 {
+@@ -3400,7 +3500,49 @@ class PcMotherboardC06 {
        for (unsigned position = worker; position < jobs; position += workers) {
          const auto id = ready[infinite_core_smp_.dispatch_job(position, jobs, rotation, fixed_jobs)];
          for (unsigned used = 0; used < grant;) {
@@ -840,6 +840,14 @@ index 17a19ac..242795e 100644
 +              ram_lane_counters_.refusals.fetch_add(1, std::memory_order_relaxed);
 +            }
 +            bus.leave_lane();
++            // The boot processor's steps drive the device clock (PIT, HPET,
++            // APIC timer, TSC before the active clock). Its lane stopped at
++            // the next device edge (batch_limit), so the clock catches up
++            // now, under the bus, before its next instruction.
++            if (lane_steps && id == 0) {
++              const std::lock_guard<cosmic_pc::BusMutex> clock(bus);
++              advance_batch(lane_steps);
++            }
 +            if (lane_steps) {
 +              used += lane_steps;
 +              progress[worker] += lane_steps;
@@ -861,7 +869,7 @@ index 17a19ac..242795e 100644
            auto& wait = bus_wait_[id];
            if ((wait.grants++ & 63U) == 0) {
              ++wait.samples;
-@@ -3417,6 +3551,10 @@ class PcMotherboardC06 {
+@@ -3417,6 +3559,10 @@ class PcMotherboardC06 {
            }
            if (faulted_processor_ || !pc_.guest_execution_available() ||
                (deadline != Clock::time_point::max() && Clock::now() >= deadline)) return;
@@ -872,7 +880,7 @@ index 17a19ac..242795e 100644
            if (wake_pending_.any()) return;
            const auto remaining = grant - used;
            auto& apic = apics_[id];
-@@ -3474,6 +3612,7 @@ class PcMotherboardC06 {
+@@ -3474,6 +3620,7 @@ class PcMotherboardC06 {
          }
        }
      });
@@ -880,7 +888,7 @@ index 17a19ac..242795e 100644
      if (!lanes) return 0;
      if(probe) ++probe_dispatches_;
      if (lanes < jobs) next_threaded_job_ = (next_job + 1U) % (jobs - fixed_jobs);
-@@ -4271,6 +4410,13 @@ class PcMotherboardC06 {
+@@ -4271,6 +4418,13 @@ class PcMotherboardC06 {
      return evidence;
    }
    const ThreadedSmpStats& threaded_smp_stats() const noexcept { return threaded_smp_stats_; }
