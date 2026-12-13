@@ -12,13 +12,14 @@ int main(int argc,char**argv)try{
     if(!std::filesystem::create_directory(dir))throw std::runtime_error("unsafe folder");
     auto profile=Session::terminal_ram_profile(6ULL<<30,300ULL<<20,false);
     const int rounds=std::stoi(argv[3]);
-    for(int n=0;n<rounds;n++)for(int alt=0;alt<3;alt++) {
-        int mode=(alt+n)%3;
+    for(int n=0;n<rounds;n++)for(int alt=0;alt<4;alt++) {
+        int mode=(alt+n)%4;
         bool threaded=mode!=0;
-        const auto tag=std::string(mode==0?"base":mode==1?"threads":"adaptive")+std::to_string(n);
+        const auto tag=std::string(mode==0?"base":mode==1?"threads":mode==2?"adaptive":"circuit")+std::to_string(n);
         const int fd=::open(iso.c_str(),O_RDONLY|O_CLOEXEC);
         auto m=boot(dir,fd,std::filesystem::file_size(iso),profile,threaded);
         ::close(fd);
+        m->enable_laplace_circuit(mode==3);
         if(mode==1)m->enable_adaptive_bus(false);
         m->enable_network(UserNet::Options{});
         m->enable_sound(std::make_shared<AudioRing>());

@@ -15,9 +15,14 @@ git apply --index "$pc/smp.patch"
   GIT_AUTHOR_DATE=2026-12-12T18:00:00Z GIT_COMMITTER_DATE=2026-12-12T18:00:00Z \
     git -c commit.gpgsign=false commit -qm 'Laplace: guarded register-only plans outside shared bus'
   test "$(git rev-parse HEAD)" = 82441a3f0cd1ab14401b28d3f87cc818c2ff82ff
+  git apply --index "$pc/mundo-circuito.patch"
+  GIT_AUTHOR_DATE=2026-12-12T22:29:30-05:00 GIT_COMMITTER_DATE=2026-12-12T22:29:30-05:00 \
+    git -c commit.gpgsign=false commit -qm 'Laplace: compile live register and memory circuits and align complete turns'
+  test "$(git rev-parse HEAD)" = 9d0adcd32547005a51899579aeadee185babdb52
   test -z "$(git status --porcelain)"
 )
 git apply --index "$pc/privado.patch"
+git apply --index "$pc/circuito.patch"
 cp "$pc/tests/power.cpp" tests/pc_power_test.cpp
 cp "$pc"/app/*.hpp src/
 cp "$pc/tests/board.cpp" tests/prime_pc_board.cpp

@@ -1,0 +1,526 @@
+diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
+index 2c8b83d..0cf9bf3 100644
+--- a/android/app/src/main/cpp/terminal_native.cpp
++++ b/android/app/src/main/cpp/terminal_native.cpp
+@@ -40,5 +40,5 @@ Return guarded(JNIEnv* env, Return error_value, Action action) {
+     throw_java(env, "java/lang/IllegalArgumentException", error.what());
+   } catch (const std::bad_alloc&) {
+-    throw_java(env, "java/lang/OutOfMemoryError", "Memoria insuficiente para Linux.");
++    throw_java(env, "java/lang/OutOfMemoryError", "Memoria insuficiente para la PC.");
+   } catch (const std::exception& error) {
+     throw_java(env, "java/lang/IllegalStateException", error.what());
+@@ -124,10 +124,30 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
+ // 0 corre, 1 espera tecla, 2 detenida, 3 fallo, 4 apagada, 5 espera RAM.
+ JNIEXPORT jint JNICALL Java_com_reversewindows_android_TerminalNative_step(
+-    JNIEnv* env, jclass, jlong handle, jlong budget_ns) {
+-  return guarded<jint>(env, 3, [&] {
+-    return with_terminal(handle, [&](Session& machine) {
+-      const auto ns = std::clamp<jlong>(budget_ns, 1'000'000, 8'000'000);
+-      const auto result = machine.step_engine_window(std::chrono::nanoseconds(ns));
+-      if (result == Session::Step::Halted && machine.is_stopped()) return jint{4};
++    JNIEnv* env,jclass,jlong handle,jlong budget_ns,jboolean hot,jlongArray state,
++    jintArray events,jint count) {
++  return guarded<jint>(env,3,[&] {
++    std::array<jint,15*4> input;
++    if(!state || env->GetArrayLength(state)<5 || count<0 || count>15 ||
++       (count && (!events || env->GetArrayLength(events)<4*count)))
++      throw std::invalid_argument("Ventana de la placa inválida");
++    if(count) env->GetIntArrayRegion(events,0,count*4,input.data());
++    if(env->ExceptionCheck()) return jint{3};
++    return with_terminal(handle,[&](Session& machine) {
++      for(int i=0;i<count;++i) {
++        const auto* e=input.data()+4*i;
++        switch(e[0]){
++          case 1: machine.key(unsigned(e[1])&255U,unsigned(e[2]),e[3]!=0); break;
++          case 2: machine.pointer(e[1],e[2],unsigned(e[3])&7U); break;
++          case 3: machine.press_power_button(); break;
++          default: throw std::invalid_argument("Evento de entrada inválido");
++        }
++      }
++      const auto ns=std::clamp<jlong>(budget_ns,1'000'000,8'000'000);
++      const auto result=machine.step_engine_window(std::chrono::nanoseconds(ns),hot==JNI_TRUE);
++      const jlong words[]={jlong(machine.session_steps()),jlong(machine.engine_delay().count()),
++         jlong(machine.kd_serial().available_to_host()),jlong(machine.last_engine_retired()),
++         jlong(machine.host_lane_count())};
++      env->SetLongArrayRegion(state,0,5,words);
++      if(result==Session::Step::Halted && machine.is_stopped()) return jint{4};
+       return static_cast<jint>(result);
+     });
+@@ -135,4 +155,14 @@ JNIEXPORT jint JNICALL Java_com_reversewindows_android_TerminalNative_step(
+ }
+
++JNIEXPORT jintArray JNICALL Java_com_reversewindows_android_TerminalNative_threadIds(
++    JNIEnv* env,jclass,jlong handle) {
++  return guarded<jintArray>(env,nullptr,[&] {
++    const auto ids=with_terminal(handle,[](Session& m){return m.host_thread_ids();});
++    auto result=env->NewIntArray(jsize(ids.size()));
++    if(result && !ids.empty()) env->SetIntArrayRegion(result,0,jsize(ids.size()),ids.data());
++    return result;
++  });
++}
++
+ JNIEXPORT jint JNICALL Java_com_reversewindows_android_TerminalNative_drain(
+     JNIEnv* env, jclass, jlong handle, jbyteArray output) {
+@@ -163,17 +193,4 @@ JNIEXPORT jint JNICALL Java_com_reversewindows_android_TerminalNative_offer(
+ }
+
+-// Lo que falta para la siguiente ventana del motor; 0 si ya toca correr.
+-JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_delayNs(JNIEnv* env, jclass, jlong handle) {
+-  return guarded<jlong>(env, 0, [&] {
+-    return with_terminal(handle, [](Session& machine) { return static_cast<jlong>(machine.engine_delay().count()); });
+-  });
+-}
+-
+-JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_steps(JNIEnv* env, jclass, jlong handle) {
+-  return guarded<jlong>(env, 0, [&] {
+-    return with_terminal(handle, [](Session& machine) { return static_cast<jlong>(machine.session_steps()); });
+-  });
+-}
+-
+ JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_sampleRamPressure(
+     JNIEnv* env, jclass, jlong handle, jlong available, jlong threshold, jboolean low_memory) {
+@@ -201,79 +218,40 @@ JNIEXPORT jintArray JNICALL Java_com_reversewindows_android_TerminalNative_video
+     JNIEnv* env, jclass, jlong handle, jboolean full) {
+   return guarded<jintArray>(env, nullptr, [&]() -> jintArray {
+-    std::vector<jint> words;
+-    with_terminal(handle, [&](Session& machine) {
+-      if (full == JNI_TRUE) machine.retry_video();
+-      else if (!machine.video_pending()) return false;
+-      std::array<std::uint8_t, 4000> cells{};
+-      const auto frame = machine.capture_video(cells.data(), cells.size());
+-      if (!frame.graphics || frame.graphics->empty()) return false;
+-      words.reserve(frame.graphics->size() + 2);
+-      words.push_back(jint(frame.width));
+-      words.push_back(jint(frame.height));
+-      for (const auto w : *frame.graphics) words.push_back(jint(w));
+-      return true;
++    return with_terminal(handle,[&](Session& machine)->jintArray {
++      if(full==JNI_TRUE) machine.retry_video();
++      else if(!machine.video_pending()) return nullptr;
++      std::array<std::uint8_t,4000> cells{};
++      const auto frame=machine.capture_video(cells.data(),cells.size());
++      if(!frame.graphics || frame.graphics->empty()) return nullptr;
++      const auto n=frame.graphics->size();
++      if(n>std::size_t(std::numeric_limits<jsize>::max()-2)) throw std::bad_alloc();
++      auto result=env->NewIntArray(jsize(n+2));
++      if(!result) { machine.retry_video();return nullptr; }
++      const jint header[]={jint(frame.width),jint(frame.height)};
++      env->SetIntArrayRegion(result,0,2,header);
++      // uint32_t and jint are corresponding unsigned/signed types on Android.
++      static_assert(std::is_same_v<std::make_unsigned_t<jint>,std::uint32_t>);
++      if(!env->ExceptionCheck()) env->SetIntArrayRegion(result,2,jsize(n),
++          reinterpret_cast<const jint*>(frame.graphics->data()));
++      if(env->ExceptionCheck()) { machine.retry_video();return nullptr; }
++      return result;
+     });
+-    if (words.empty()) return nullptr;
+-    auto result = env->NewIntArray(jsize(words.size()));
+-    if (!result) {
+-      with_terminal(handle, [](Session& machine) { machine.retry_video(); return true; });
+-      return nullptr;
+-    }
+-    env->SetIntArrayRegion(result, 0, jsize(words.size()), words.data());
+-    return result;
+-  });
+-}
+-
+-// A key for the guest's PS/2 keyboard (set 1 scancode, 0xE0xx for extended).
+-JNIEXPORT jboolean JNICALL Java_com_reversewindows_android_TerminalNative_key(
+-    JNIEnv* env, jclass, jlong handle, jint ascii, jint scancode, jboolean down) {
+-  return guarded<jboolean>(env, JNI_FALSE, [&] {
+-    return with_terminal(handle, [&](Session& machine) {
+-      return machine.key(unsigned(ascii) & 0xffU, unsigned(scancode), down == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+-    });
+-  });
+-}
+-
+-// Sound format the guest chose: {rate, channels, bits, generation}.
+-JNIEXPORT jintArray JNICALL Java_com_reversewindows_android_TerminalNative_audioFormat(
+-    JNIEnv* env, jclass, jlong handle) {
+-  return guarded<jintArray>(env, nullptr, [&]() -> jintArray {
+-    const auto f = audio_of(handle)->format();
+-    const jint words[4] = {jint(f.rate), jint(f.channels), jint(f.bits), jint(f.generation)};
+-    auto result = env->NewIntArray(4);
+-    if (result) env->SetIntArrayRegion(result, 0, 4, words);
+-    return result;
+   });
+ }
+
+-// PCM bytes waiting for the speaker; 0 when the guest is silent.
+ JNIEXPORT jint JNICALL Java_com_reversewindows_android_TerminalNative_audio(
+-    JNIEnv* env, jclass, jlong handle, jbyteArray output) {
+-  return guarded<jint>(env, 0, [&] {
+-    if (!output) throw std::invalid_argument("Búfer nulo.");
+-    const auto room = std::min<jsize>(env->GetArrayLength(output), 16384);
+-    std::array<std::uint8_t, 16384> bytes{};
+-    const auto size = jint(audio_of(handle)->take(bytes.data(), std::size_t(room)));
+-    if (size > 0) env->SetByteArrayRegion(output, 0, size, reinterpret_cast<const jbyte*>(bytes.data()));
+-    return size;
+-  });
+-}
+-
+-JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_powerButton(JNIEnv* env,jclass,jlong handle) {
+-  guarded<bool>(env,false,[&] {
+-    return with_terminal(handle, [&](Session& machine) {
+-      machine.press_power_button();
+-      return true;
+-    });
+-  });
+-}
+-
+-JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_pointer(
+-    JNIEnv* env, jclass, jlong handle, jint dx, jint dy, jint buttons) {
+-  guarded<bool>(env, false, [&] {
+-    return with_terminal(handle, [&](Session& machine) {
+-      machine.pointer(dx,dy,unsigned(buttons)&7);
+-      return true;
+-    });
++    JNIEnv* env,jclass,jlong handle,jbyteArray output,jintArray format) {
++  return guarded<jint>(env,-1,[&] {
++    if(!output || !format || env->GetArrayLength(format)<4) throw std::invalid_argument("Audio inválido");
++    std::array<std::uint8_t,8192> bytes;
++    const auto room=std::min<jsize>(env->GetArrayLength(output),bytes.size());
++    reverse_windows::AudioRing::Format f;
++    const auto n=jint(audio_of(handle)->consume(bytes.data(),room,f,std::chrono::milliseconds(50)));
++    if(n>0) {
++      const jint fmt[]={jint(f.rate),jint(f.channels),jint(f.bits),jint(f.generation)};
++      env->SetIntArrayRegion(format,0,4,fmt);
++      if(!env->ExceptionCheck()) env->SetByteArrayRegion(output,0,n,reinterpret_cast<const jbyte*>(bytes.data()));
++    }
++    return n;
+   });
+ }
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalAudio.java b/android/app/src/main/java/com/reversewindows/android/TerminalAudio.java
+index 5990101..a02019d 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalAudio.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalAudio.java
+@@ -7,5 +7,5 @@ import android.os.SystemClock;
+
+ /**
+- * Saca por el altavoz lo que Linux toca en su tarjeta virtio-snd. El sonido
++ * Saca por el altavoz lo que el invitado envía en su tarjeta virtio-snd. El sonido
+  * espera en un anillo nativo pequeño; este hilo lo pasa a un AudioTrack, que
+  * se bloquea al ritmo real del teléfono, y así marca el ritmo del invitado.
+@@ -18,5 +18,5 @@ final class TerminalAudio implements Runnable {
+     TerminalAudio(long handle) {
+         this.handle = handle;
+-        thread = new Thread(this, "Terminal-X sonido");
++        thread = new Thread(this, "Prime PC audio");
+     }
+
+@@ -39,4 +39,5 @@ final class TerminalAudio implements Runnable {
+         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
+         final byte[] buffer = new byte[8192];
++        final int[] format = new int[4];
+         AudioTrack track = null;
+         int generation = -1, bytesPerSecond = 48000 * 4;
+@@ -44,7 +45,7 @@ final class TerminalAudio implements Runnable {
+         try {
+             while (running) {
+-                int[] format = TerminalNative.audioFormat(handle);
+-                if (format == null || format.length < 4) break;
+-                if (format[3] != generation) {
++                int n = TerminalNative.audio(handle, buffer, format);
++                if (!running || n < 0) break;
++                if (n > 0 && format[3] != generation) {
+                     release(track);
+                     generation = format[3];
+@@ -52,5 +53,4 @@ final class TerminalAudio implements Runnable {
+                     track = open(format[0], format[1], format[2]);
+                 }
+-                int n = TerminalNative.audio(handle, buffer);
+                 long now = SystemClock.elapsedRealtime();
+                 if (n > 0) {
+@@ -72,5 +72,5 @@ final class TerminalAudio implements Runnable {
+                     if (track != null && now - quietSince > 1000
+                             && track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) track.pause();
+-                    sleep(5);
++                    // The native ring already waited for data.
+                 }
+             }
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
+index 4f5c199..0280aad 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
+@@ -15,5 +15,6 @@ final class TerminalNative {
+
+     /** Corre una ventana del motor (1 a 8 ms) y devuelve el estado. */
+-    static native int step(long handle, long budgetNs);
++    static native int step(long handle, long budgetNs, boolean hot, long[] state, int[] events, int count);
++    static native int[] threadIds(long handle);
+
+     /** Bytes que el invitado escribió en COM1 desde la última llamada. */
+@@ -23,9 +24,4 @@ final class TerminalNative {
+     static native int offer(long handle, byte[] input, int offset, int count);
+
+-    static native long steps(long handle);
+-
+-    /** Nanosegundos hasta la siguiente ventana del motor; 0 si ya toca. */
+-    static native long delayNs(long handle);
+-
+     static native String diagnostic(long handle);
+     static native void sampleRamPressure(long handle, long available, long threshold, boolean lowMemory);
+@@ -37,15 +33,6 @@ final class TerminalNative {
+     static native int[] video(long handle, boolean full);
+
+-    /** Tecla PS/2 (scancode del conjunto 1; 0xE0xx para las extendidas). */
+-    static native boolean key(long handle, int ascii, int scancode, boolean down);
+-
+-    /** Formato del sonido que eligió el invitado: {hercios, canales, bits, generación}. */
+-    static native int[] audioFormat(long handle);
+-
+-    /** Bytes PCM que esperan el altavoz; 0 si el invitado está en silencio. */
+-    static native int audio(long handle, byte[] output);
+-
+-    static native void powerButton(long handle);
+-    static native void pointer(long handle,int dx,int dy,int buttons);
++    /** Audio and format share one generation. Only the audio worker waits. */
++    static native int audio(long handle, byte[] output, int[] format);
+     static native void close(long handle);
+ }
+diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
+index 45b8679..e064012 100644
+--- a/config/dependencies.lock.json
++++ b/config/dependencies.lock.json
+@@ -7,5 +7,5 @@
+       "key": "mundo_x",
+       "repository": "guadalupejuan001-code/mundo-X",
+-      "commit": "82441a3f0cd1ab14401b28d3f87cc818c2ff82ff",
++      "commit": "9d0adcd32547005a51899579aeadee185babdb52",
+       "checkout": "deps/mundo-X",
+       "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
+diff --git a/config/integration-manifest.json b/config/integration-manifest.json
+index 673024f..2d7f17e 100644
+--- a/config/integration-manifest.json
++++ b/config/integration-manifest.json
+@@ -7,8 +7,8 @@
+   "application_id": "com.reversewindows.android.eter",
+   "qram_release": {
+-    "version_name": "1.0.0-prime.pc.9",
+-    "version_code": 9,
+-    "package_suffix": ".primepc9",
+-    "label": "Prime PC 9",
++    "version_name": "1.0.0-prime.pc.10",
++    "version_code": 10,
++    "package_suffix": ".primepc10",
++    "label": "Prime PC 10",
+     "base_revision": "0.8.0-esp.12.16-platform",
+     "capabilities": [
+diff --git a/scripts/construir-apk.sh b/scripts/construir-apk.sh
+index 1bfff78..6cb5aac 100755
+--- a/scripts/construir-apk.sh
++++ b/scripts/construir-apk.sh
+@@ -377,5 +377,5 @@ PY
+         --version-code "$version_code" -0 rwntfs -0 rwfat -0 iso "$package/resources.zip"
+     # Only the PC console, serial terminal and I/O. No guest-specific activities.
+-    java_files=("$app/java/com/reversewindows/android"/Terminal{Activity,Machine,Service,Audio,Emulator,Keys,Screen,View,Native}.java)
++    java_files=("$app/java/com/reversewindows/android"/Terminal{Activity,Machine,Service,Audio,Emulator,Keys,Screen,View,Native,Host}.java "$app/java/com/reversewindows/android"/VmPerformanceHint.java)
+     mkdir -p "$package/jni-headers"
+     "$jdk/bin/javac" --release 17 -encoding UTF-8 -cp "$android_jar" -d "$package/classes" \
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index a85cf75..bff4df8 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -1351,4 +1351,5 @@ class AndroidBootSession final {
+   }
+ #ifdef __ANDROID__
++  unsigned host_lane_count() const noexcept { return workers_->size(); }
+   std::vector<int> host_thread_ids() const { return workers_->android_thread_ids(); }
+ #endif
+@@ -1607,4 +1608,5 @@ class AndroidBootSession final {
+   void declare_sse41(){ board_->set_sse41_declared(true); }
+   void press_power_button(){ board_->press_power_button(); }
++  void enable_laplace_circuit(bool on){ board_->enable_laplace_circuit(on); }
+   void enable_adaptive_bus(bool on){ board_->enable_adaptive_bus(on); }
+   void enable_pc_details(){ board_->set_pc_details(true); }
+@@ -2126,4 +2128,5 @@ class AndroidBootSession final {
+     write_laplace_ledger(out, laplace, execution.guest_steps, execution.ether_steps, batched_steps);
+     board_->write_laplace_transfer_stats(out);
++    board_->write_circuit(out);
+     const auto opcode_counts = write_interpreted_opcodes(out);
+     write_processor_identity(out);
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index 5a7965c..2227eec 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -639,4 +639,5 @@ class PcMotherboardC06 {
+   unsigned bus_only_streak_=0, bus_retry_rounds_=0;
+   bool adaptive_bus_=false;
++  std::uint64_t aligned_turns_=0, private_retries_=0;
+   std::uint64_t parallel_register_batches_ = 0, parallel_register_steps_ = 0;
+   std::uint64_t parallel_register_continuations_ = 0;
+@@ -768,4 +769,5 @@ class PcMotherboardC06 {
+     wake_budget_.fill(0);
+     threaded_smp_stats_ = {};
++    aligned_turns_=private_retries_=0;
+     bus_only_streak_=bus_retry_rounds_=0;
+     parallel_register_batches_ = parallel_register_steps_ = 0;
+@@ -3396,5 +3398,7 @@ class PcMotherboardC06 {
+           if (wake_pending_.any()) return;
+           const auto before = processor_steps(id);
+-          const auto steps = std::min(turn_steps(short_grant ? kSmpQuantum : bus_steps), remaining);
++          const auto slice=std::min(turn_steps(short_grant ? kSmpQuantum : bus_steps),remaining);
++          const auto steps=adaptive_bus_ && !short_grant ? apic.cpu->laplace_boundary(slice) : slice;
++          if(steps<slice) ++aligned_turns_;
+           bool pause_yielded = false;
+           if (id) run_secondary(id, steps, deadline, &lock, &pause_yielded, worker, short_grant);
+@@ -3415,4 +3419,7 @@ class PcMotherboardC06 {
+           used += unsigned(retired);
+           if (retired < steps) break;
++          // Leave sub-quantum slack in the board budget. The caller charges
++          // only retired steps and will poll devices before the next wave.
++          if(steps<slice && used<=grant && grant-used<kSmpQuantum) break;
+         }
+       }
+@@ -3937,4 +3944,21 @@ class PcMotherboardC06 {
+     return n;
+   }
++  void enable_laplace_circuit(bool on) {
++    for(unsigned i=0;i<processor_count_;++i) apics_[i].cpu->enable_laplace_circuit(on);
++  }
++  void write_circuit(std::ostream& out) const {
++    std::uint64_t batches=0, regs=0, ram=0, cpus=0;
++    for(unsigned i=0;i<processor_count_;++i){
++      const auto& cpu=*apics_[i].cpu;
++      regs+=cpu.circuit_steps(false);
++      ram+=cpu.circuit_steps(true);
++      batches+=cpu.circuit_batches();
++      cpus+=cpu.circuit_batches()!=0;
++    }
++    out << ",\"laplace_circuit\":{\"batches\":" << batches
++        << ",\"register_steps\":" << regs << ",\"memory_steps\":" << ram
++        << ",\"aligned_turns\":" << aligned_turns_ << ",\"early_retries\":" << private_retries_
++        << ",\"cpus\":" << cpus << "}";
++  }
+   void enable_adaptive_bus(bool on) {
+     adaptive_bus_=on;
+@@ -4758,4 +4782,5 @@ class PcMotherboardC06 {
+       bool parked_during_round = false;
+       bool paused_during_round = false;
++      unsigned independent=0;
+       const auto grants = std::min(chunk, count);
+       unsigned i = 0;
+@@ -4767,8 +4792,11 @@ class PcMotherboardC06 {
+         const auto id = runnable[slot];
+         const auto work = chunk / count + (i < extra);
++        const auto private_before=defer_bus_workers ? apics_[id].cpu->circuit_steps(false) : 0;
+         next_serial_cpu_ = runnable[(slot + 1) % count];
+         bool paused = false;
+         if (id) run_secondary(id, work, deadline, nullptr, pause_aware_coordinator ? &paused : nullptr);
+         else run_bsp(work, deadline, pause_aware_coordinator ? &paused : nullptr);
++        if(defer_bus_workers && work>=kSmpQuantum &&
++           apics_[id].cpu->circuit_steps(false)-private_before>=work/2) ++independent;
+         if (pause_aware_coordinator) {
+           paused_at_steps_[id] = paused ? processor_steps(id) : 0;
+@@ -4783,4 +4811,10 @@ class PcMotherboardC06 {
+         if (wake_pending_.any()) break;
+       }
++      // A burst of shared operations may have ended. Two distinct CPUs
++      // now have independent register work, so try the pool again early.
++      if(independent>=2 && bus_retry_rounds_ && !coordinator_shared_bus) {
++        bus_retry_rounds_=0;
++        ++private_retries_;
++      }
+       if (i == grants) next_serial_cpu_ = runnable[(start + extra) % count];
+       budget -= wake_pending_.any() || parked_during_round || paused_during_round
+diff --git a/src/kd_serial.hpp b/src/kd_serial.hpp
+index fd92be6..82b208e 100644
+--- a/src/kd_serial.hpp
++++ b/src/kd_serial.hpp
+@@ -73,4 +73,5 @@ class KdSerial {
+     update_irq(); return i;
+   }
++  std::size_t available_to_host() const noexcept {return connected_ ? tx_.used : 0;}
+   std::size_t drain(std::uint8_t* data,std::size_t n) noexcept {
+     if(!connected_) return 0;
+diff --git a/src/user_net.hpp b/src/user_net.hpp
+index 6801fd2..5c88958 100644
+--- a/src/user_net.hpp
++++ b/src/user_net.hpp
+@@ -140,6 +140,10 @@ class UserNet final {
+   void poll() {
+     const auto now = Clock::now();
+-    std::vector<pollfd> fds;
+-    std::vector<std::pair<int, Key>> owners;
++    // The board polls from its owner thread. Rebuild descriptors and
++    // associations on every poll, retaining only the allocation.
++    auto& fds=poll_fds_;
++    auto& owners=poll_owners_;
++    fds.clear();
++    owners.clear();
+     for (std::size_t i = 0; i < listeners_.size(); ++i) {
+       fds.push_back({listeners_[i].fd, POLLIN, 0});
+@@ -285,4 +289,6 @@ class UserNet final {
+   std::uint16_t next_forward_port_ = 40000;
+   std::vector<Listener> listeners_;
++  std::vector<pollfd> poll_fds_;
++  std::vector<std::pair<int, Key>> poll_owners_;
+   std::map<std::pair<Addr, std::uint16_t>, PingFlow> ping_;  // remote, guest's echo id
+   // Fragments: source, destination, protocol and identification.
+diff --git a/src/virtio_sound.hpp b/src/virtio_sound.hpp
+index 71907ed..3c09379 100644
+--- a/src/virtio_sound.hpp
++++ b/src/virtio_sound.hpp
+@@ -16,4 +16,6 @@
+
+ #include <algorithm>
++#include <chrono>
++#include <condition_variable>
+ #include <array>
+ #include <cstdint>
+@@ -46,14 +48,27 @@ class AudioRing final {
+   }
+
+-  // Copies up to `max` bytes out; never blocks.
+-  std::size_t take(std::uint8_t* out, std::size_t max) {
+-    std::lock_guard<std::mutex> lock(mutex_);
+-    const auto n = std::min(max, size_);
+-    for (std::size_t i = 0; i < n; ++i) out[i] = data_[(head_ + i) % data_.size()];
+-    head_ = data_.empty() ? 0 : (head_ + n) % data_.size();
+-    size_ -= n;
+-    taken_ += n;
++  // The speaker can park on the ring without holding the board mutex.
++  // Format and PCM are acquired atomically so that reconfiguration cannot
++  // feed samples to a track opened with the previous generation.
++  std::size_t consume(std::uint8_t* out,std::size_t max,Format& format,
++                      std::chrono::milliseconds wait) {
++    std::unique_lock<std::mutex> lock(mutex_);
++    if (!size_ && wait.count()>0)
++      ready_.wait_for(lock,wait,[this]{return size_!=0;});
++    format=format_;
++    const auto n=std::min(max,size_);
++    if (!n) return 0;
++    const auto first=std::min(n,data_.size()-head_);
++    std::memcpy(out,data_.data()+head_,first);
++    if(first<n) std::memcpy(out+first,data_.data(),n-first);
++    head_=(head_+n)%data_.size();
++    size_-=n;
++    taken_+=n;
+     return n;
+   }
++  std::size_t take(std::uint8_t* out,std::size_t max) {
++    Format f;
++    return consume(out,max,f,std::chrono::milliseconds(0));
++  }
+
+   std::uint64_t taken() const {
+@@ -84,6 +99,12 @@ class AudioRing final {
+     std::lock_guard<std::mutex> lock(mutex_);
+     n = std::min(n, data_.size() - size_);
+-    for (std::size_t i = 0; i < n; ++i) data_[(head_ + size_ + i) % data_.size()] = in[i];
++    if(!n) return;
++    const auto start=(head_+size_)%data_.size();
++    const auto first=std::min(n,data_.size()-start);
++    std::memcpy(data_.data()+start,in,first);
++    if(first<n) std::memcpy(data_.data(),in+first,n-first);
++    const bool wake=!size_;
+     size_ += n;
++    if(wake) ready_.notify_one();
+     put_ += n;
+   }
+@@ -95,4 +116,5 @@ class AudioRing final {
+  private:
+   mutable std::mutex mutex_;
++  std::condition_variable ready_;
+   Format format_;
+   std::vector<std::uint8_t> data_;

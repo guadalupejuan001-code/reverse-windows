@@ -29,8 +29,17 @@ static __attribute__((noinline)) void compute(u32 id){
     __asm__ volatile("lock incl %0":"+m"(READY)::"cc","memory");
     while(READY!=16)__asm__ volatile("pause":::"memory");
     u32 x=id,count=ROUNDS;
+#ifdef RAM_PROBE
+    volatile u32 *cell=(volatile u32*)(0x30000ULL+id*4096ULL);
+    *cell=x;
+    __asm__ volatile("1: movl (%2),%0; imull $1103515245,%0,%0; addl $12345,%0;"
+                     "xorl $0x45d9f3b,%0; movl %0,(%2); decl %1; jnz 1b"
+                     :"=&r"(x),"+&r"(count):"r"(cell):"cc","memory");
+    if(*cell!=x)stop("BAD_STORE");
+#else
     __asm__ volatile("1: imull $1664525,%0,%0; addl $1013904223,%0; rorl $9,%0; decl %1; jnz 1b"
                      :"+&r"(x),"+r"(count)::"cc");
+#endif
     RESULT(id)=x;
     __asm__ volatile("lock incl %0":"+m"(DONE)::"cc","memory");
 }

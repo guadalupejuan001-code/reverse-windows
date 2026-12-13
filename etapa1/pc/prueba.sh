@@ -46,6 +46,10 @@ python3 "$PC/tests/tablas.py" evidencia/vendor evidencia/tablas | tee evidencia/
 "$RUNNER_TEMP/host/prime_pc_hosts" "$RUNNER_TEMP/pc-hosts" media/smp.iso 9 | tee evidencia/hilos/tiempo.log
 cp "$RUNNER_TEMP/pc-hosts/"*.json evidencia/hilos/
 python3 "$PC/tests/hosts.py" evidencia/hilos 9
+mkdir -p evidencia/ram
+"$RUNNER_TEMP/host/prime_pc_hosts" "$RUNNER_TEMP/pc-ram" media/ram.iso 9 | tee evidencia/ram/tiempo.log
+cp "$RUNNER_TEMP/pc-ram/"*.json evidencia/ram/
+python3 "$PC/tests/hosts.py" evidencia/ram 9 ram
 sha256sum -c evidencia/iso.sha256
 g++ -std=c++17 -O2 -Wall -Wextra -Werror -I"$prime/src" etapa1/terminalx/ubuntu-real/tests/stream.cpp -lz -o "$RUNNER_TEMP/stream"
 "$RUNNER_TEMP/stream" | tee evidencia/laplace-stream.log

@@ -125,6 +125,7 @@ final class TerminalMachine {
     private void run(Context app,boolean post,Uri uri) {
         long handle=0;
         TerminalAudio sound=null;
+        TerminalHost host=null;
         ParcelFileDescriptor iso=null;
         try {
             String dir=app.getFilesDir().getAbsolutePath();
@@ -164,17 +165,19 @@ final class TerminalMachine {
             if(handle==0) throw new IOException("No se inició la placa.");
             sound=new TerminalAudio(handle);
             sound.start();
-            loop(handle,am,ram);
+            host=new TerminalHost(app);
+            loop(handle,am,ram,host);
         } catch(Throwable e) {
             say("No se pudo iniciar o continuar · "+(e.getMessage()==null?e.toString():e.getMessage()));
         } finally {
             try { if(sound!=null) sound.stop(); } catch(RuntimeException ignored) {}
             if(handle!=0) {
                 try {
-                    report=TerminalNative.diagnostic(handle);
+                    report=host==null?TerminalNative.diagnostic(handle):host.diagnostic(handle);
                     int[] frame=TerminalNative.video(handle,true);
                     if(frame!=null) { lastFrame=frame; Listener l=listener; if(l!=null) l.video(frame); }
                 } catch(Throwable e) { android.util.Log.w("PrimePC","Diagnóstico final",e); }
+                if(host!=null) host.close();
                 try { TerminalNative.close(handle); }
                 catch(Throwable e) { say("Error al guardar el QSSD · "+e.getMessage()); }
             }
@@ -191,10 +194,12 @@ final class TerminalMachine {
             }
         }
     }
-    private void loop(long handle,ActivityManager am,ActivityManager.MemoryInfo ram) {
+    private void loop(long handle,ActivityManager am,ActivityManager.MemoryInfo ram,TerminalHost host) {
         long last=0,frameTime=0,sample=SystemClock.elapsedRealtime(),previous=0;
         byte[] buffer=new byte[4096];
         int offset=0;
+        long[] state=new long[5];
+        int[] input=new int[15*4];
         while(!stop) {
             for (int i=0;i<8;i++){
                 byte[] bytes=serial.peek();
@@ -204,18 +209,27 @@ final class TerminalMachine {
                 if(offset==bytes.length){ serial.poll();offset=0; }
                 else if(n==0) break;
             }
+            // One handoff for keys, pointer, ACPI, CPU execution, clock,
+            // worker count and serial readiness. Preserve FIFO per device.
+            int nInputs=0;
             for(int i=0;i<6;i++) {
                 TerminalKeys.Event k=keys.poll(); if(k==null) break;
-                TerminalNative.key(handle,k.ascii,k.scan,k.down);
+                int ix=4*nInputs++;
+                input[ix]=1;input[ix+1]=k.ascii;input[ix+2]=k.scan;input[ix+3]=k.down?1:0;
             }
             for(int i=0;i<8;i++) {
                 int[] p=mouse.poll(); if(p==null) break;
-                TerminalNative.pointer(handle,p[0],p[1],p[2]);
+                int ix=4*nInputs++;
+                input[ix]=2;input[ix+1]=p[0];input[ix+2]=p[1];input[ix+3]=p[2];
             }
-            if (powerPress.getAndSet(false)) TerminalNative.powerButton(handle);
-            int result=TerminalNative.step(handle,5_000_000L);
+            if(powerPress.getAndSet(false)) input[4*nInputs++]=3;
+            boolean hot=host.before(handle,listener!=null);
+            long start=System.nanoTime();
+            int result=TerminalNative.step(handle,TerminalHost.TARGET,hot,state,input,nInputs);
+            long finished=System.nanoTime();
+            host.after(state,result,finished-start,nInputs);
             long now=SystemClock.elapsedRealtime();
-            if(now-sample>=5000) {
+            if(now-sample>=(result==TerminalNative.WAITING_RAM?250:5000)) {
                 am.getMemoryInfo(ram);
                 TerminalNative.sampleRamPressure(handle,ram.availMem,ram.threshold,ram.lowMemory);
                 sample=now;
@@ -223,7 +237,7 @@ final class TerminalMachine {
             Listener l=listener;
             if(l!=null && save) {
                 save=false;
-                l.snapshot(TerminalNative.diagnostic(handle));
+                l.snapshot(host.diagnostic(handle));
             }
             if(l!=null && !serialMode && (needFrame || now-frameTime>=50)) {
                 boolean full=needFrame;
@@ -233,12 +247,15 @@ final class TerminalMachine {
                 frameTime=now;
             }
             boolean wrote=false;
-            for(int n;(n=TerminalNative.drain(handle,buffer))>0;) {
-                emulator.write(buffer,0,n);wrote=true;
+            for(long left=state[2];left>0;) {
+                int n=TerminalNative.drain(handle,buffer);
+                if(n<=0) break;
+                emulator.write(buffer,0,n);host.received(n);wrote=true;
+                left-=n;
             }
             if(l!=null && wrote) l.output();
             if(now-last>=1000 || last==0) {
-                long steps=TerminalNative.steps(handle);
+                long steps=state[0];
                 String rate=last==0?"":String.format(java.util.Locale.ROOT," · %.1f M/s",
                      (steps-previous)/1000.0/Math.max(1,now-last));
                 say(origin+" · "+steps+" pasos"+rate+
@@ -247,11 +264,14 @@ final class TerminalMachine {
             }
             if(result==TerminalNative.FAULT || result==TerminalNative.HALTED || result==TerminalNative.POWERED_OFF) {
                 say((result==TerminalNative.FAULT?"Fallo":result==TerminalNative.HALTED?"Detenida":"Apagada")+
-                    " · "+origin+" · "+TerminalNative.steps(handle)+" pasos");
+                    " · "+origin+" · "+state[0]+" pasos");
                 return;
             }
-            long wait=TerminalNative.delayNs(handle);
-            if(wait>0 && serial.isEmpty() && keys.isEmpty() && mouse.isEmpty()) LockSupport.parkNanos(Math.min(wait,20_000_000L));
+            long wait=state[1]>0?state[1]-(System.nanoTime()-finished):0;
+            if(result==TerminalNative.WAITING_KEY || result==TerminalNative.WAITING_RAM)
+                wait=Math.max(wait,20_000_000L);
+            if(wait>0 && !stop && !save && !powerPress.get() && serial.isEmpty() && keys.isEmpty() && mouse.isEmpty())
+                LockSupport.parkNanos(Math.min(wait,20_000_000L));
         }
         say("Apagada por el usuario");
     }

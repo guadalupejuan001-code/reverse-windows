@@ -1,0 +1,248 @@
+diff --git a/native/include/mundo_x/laplace/plan.hpp b/native/include/mundo_x/laplace/plan.hpp
+index c8dbcfe..408ea02 100644
+--- a/native/include/mundo_x/laplace/plan.hpp
++++ b/native/include/mundo_x/laplace/plan.hpp
+@@ -107,4 +107,11 @@ class Plan {
+   bool can_run_ordered() const noexcept { return ordered_; }
+
++  // Both evaluators leave the last iteration to the architectural CPU.
++  // The reference evaluator remains usable for differential tests.
++  bool has_circuit() const noexcept { return circuit_.ready; }
++  unsigned live_operations() const noexcept { return unsigned(circuit_.body.size()); }
++  template<class Registers, class Memory>
++  unsigned execute_circuit(Registers&, Memory&, unsigned, unsigned, Decline&, unsigned* = nullptr) const;
++
+   // For FewRounds, short_exit_rounds is the known guest horizon, or zero if
+   // the grant was too short to ask the branch. Neither case retires a step.
+@@ -232,4 +239,25 @@ class Plan {
+   bool binary_doubling_ = false;
+   Ref search_key_ = kNone;
++  // Topological program over the existing Law. Slot zero is the literal
++  // zero for missing operands. No pointer into the graph survives compilation.
++  struct Circuit {
++    using Slot = std::uint16_t;
++    struct Gate {
++      Slot dest, a, b, c;
++      Op op;
++      std::uint8_t bits, a_bits, b_bits;
++      std::uint64_t imm;
++    };
++    struct Bind { Slot reg, slot; };
++    struct Constant { Slot slot; std::uint64_t value; };
++    struct Write { Slot address, value, bytes; };
++    std::vector<Bind> inputs, outputs;
++    std::vector<Constant> fixed;
++    std::vector<Gate> setup, body;
++    std::vector<Write> stores;
++    Slot taken = 0;
++    bool ready = false;
++    void build(const Law&);
++  } circuit_;
+   bool ordered_ = false;
+
+@@ -245,4 +273,126 @@ class Plan {
+ };
+
++inline void Plan::Circuit::build(const Law& law) {
++  // A dead flag expression may disappear. Even a discarded load can
++  // fault, so all memory reads and their original store order are roots.
++  const auto& g=law.graph;
++  std::array<bool,kMaxNodes> live{}, changing{};
++  std::array<bool,16> feedback{};
++  live[law.taken]=true;
++  for (auto r:law.loads) live[r]=true;
++  for (const auto& s:law.stores) live[s.address]=live[s.value]=true;
++  for (const auto& w:law.assigns) if (w.place.space==Space::Register) {
++    if (feedback[w.place.index]) return;
++    feedback[w.place.index]=true;
++    live[w.value]=true;
++  }
++  for (Ref i=Ref(g.size());i-- > 0;) if(live[i])
++    for(auto r:{g[i].a,g[i].b,g[i].c}) if(r!=kNone) live[r]=true;
++  std::array<Slot,kMaxNodes> slots{};
++  const auto slot=[&](Ref r)->Slot { return r==kNone ? 0 : slots[r]; };
++  const auto width=[&](Ref r)->std::uint8_t {return r==kNone ? 0 : std::uint8_t(g.bits(r));};
++  unsigned loads=0;
++  for(Ref i=0;i<g.size();++i) {
++    const auto& n=g[i];
++    if(!live[i]) { if(n.op==Op::Load) return; continue; }
++    if(!n.bits || n.bits>64 || n.op==Op::Opaque) return;
++    slots[i]=Slot(i+1);
++    if(n.op==Op::Input) {
++      const auto r=Place::from_key(n.imm);
++      if(r.space!=Space::Register || r.index>=16 || r.bits!=64) return;
++      changing[i]=feedback[r.index];
++      inputs.push_back({r.index,slot(i)});
++      continue;
++    }
++    if(n.op==Op::Const) { fixed.push_back({slot(i),n.imm & low_mask(n.bits)}); continue; }
++    if(n.op==Op::Load) {
++      if(loads>=law.loads.size() || law.loads[loads++]!=i || n.imm>law.stores.size()) return;
++      for(std::size_t w=0;w<n.imm;++w)
++        if(law.stores[w].address>=i || law.stores[w].value>=i) return;
++      changing[i]=true;
++    }
++    for(auto r:{n.a,n.b,n.c}) if(r!=kNone) changing[i]|=changing[r];
++    if(n.op==Op::ZeroExtend) { slots[i]=slot(n.a); continue; }
++    (changing[i]?body:setup).push_back({slot(i),slot(n.a),slot(n.b),slot(n.c),n.op,
++                                      width(i),width(n.a),width(n.b),n.imm});
++  }
++  if(loads!=law.loads.size()) return;
++  for(const auto& s:law.stores) stores.push_back({slot(s.address),slot(s.value),Slot(s.bits/8)});
++  for(const auto& w:law.assigns) if(w.place.space==Space::Register)
++    outputs.push_back({w.place.index,slot(w.value)});
++  taken=slot(law.taken);
++  ready=true;
++}
++
++template<class Registers,class Memory>
++unsigned Plan::execute_circuit(Registers& tail,Memory& memory,unsigned limit,unsigned minimum,
++                               Decline& why,unsigned* short_exit) const {
++  const auto& c=circuit_;
++  if(!c.ready || tail.size()<16) return resolve_ordered(tail,memory,limit,minimum,why,short_exit);
++  limit=std::min(limit,256U);
++  const auto few=[&](unsigned n){
++    if(short_exit) *short_exit=n;
++    why=Decline::FewRounds;
++    return 0U;
++  };
++  const auto reject=[&](){why=Decline::Guard;return 0U;};
++  if(limit<minimum || !limit) return few(0);
++  std::array<std::uint64_t,kMaxNodes+1> v;
++  v[0]=0;
++  for(auto b:c.fixed) v[b.slot]=b.value;
++  auto state=tail;
++  auto previous=state;
++  const auto bind=[&](){ for(auto b:c.inputs) v[b.slot]=state[b.reg]; };
++  const auto gate=[&](const Circuit::Gate& n) {
++    v[n.dest]=compute(n.op,n.bits,n.a_bits,n.b_bits,v[n.a],v[n.b],v[n.c],n.imm)&low_mask(n.bits);
++  };
++  bind();
++  for(const auto& n:c.setup) gate(n);
++  const bool mem=!c.stores.empty() || !law_.loads.empty();
++  std::size_t previous_prefix=0;
++  for(unsigned round=0;round<limit;++round) {
++    const auto prefix=memory.size();
++    if(round) bind();
++    if(!mem) {
++      for(const auto& n:c.body) gate(n);
++    } else {
++      unsigned stored=0;
++      const auto stage=[&](unsigned end){
++        while(stored<end) {
++          const auto& s=c.stores[stored++];
++          if(!memory.store(v[s.address],s.bytes,v[s.value])) return false;
++        }
++        return true;
++      };
++      bool ok=true;
++      for(const auto& n:c.body) {
++        if(n.op!=Op::Load) gate(n);
++        else {
++          std::uint64_t x=0;
++          if(!stage(unsigned(n.imm)) || !memory.load(v[n.a],n.bits/8,x)) { ok=false;break; }
++          v[n.dest]=x&low_mask(n.bits);
++        }
++      }
++      if(!ok || !stage(unsigned(c.stores.size()))) {
++        if(round<minimum || !round || !memory.commit(previous_prefix)) return reject();
++        tail=previous;
++        return round;
++      }
++      previous=state;
++      previous_prefix=prefix;
++    }
++    if(round+1==limit || !v[c.taken]) {
++      if(round+1<minimum) return few(round+1);
++      if(!memory.commit(prefix)) return reject();
++      tail=state;
++      return round+1;
++    }
++    // Snapshot inputs and separate output slots preserve simultaneous
++    // assignment, even for swaps and cross-register recurrences.
++    for(auto b:c.outputs) state[b.reg]=v[b.slot];
++  }
++  return few(0);
++}
++
+ inline Plan Plan::compile(Law law) {
+   Plan plan;
+@@ -305,4 +455,6 @@ inline Plan Plan::compile(Law law) {
+       });
+
++  if (plan.ordered_) plan.circuit_.build(l);
++
+   // How many times each value is used: by other values, and as a result,
+   // an address, a stored value or the branch.
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index b1321cc..1df5bee 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -1040,4 +1040,17 @@ class Cpu {
+   // or zero with nothing changed.
+   unsigned try_memory_law_batch(unsigned budget, std::unique_lock<std::mutex>* bus=nullptr);
++  // Scheduling hint only. It may shorten a slice, never grant additional
++  // work, read guest RAM, recognize code or retire instructions.
++  unsigned laplace_boundary(unsigned budget) const noexcept {
++    if(!laplace_circuit_ || !last_circuit_width_ || budget<4*last_circuit_width_ ||
++       instructions<last_circuit_boundary_ || instructions-last_circuit_boundary_>=last_circuit_width_)
++      return budget;
++    const auto phase=unsigned(instructions-last_circuit_boundary_);
++    if(!phase && eip!=last_circuit_entry_) return budget;
++    return budget-(budget+phase)%last_circuit_width_;
++  }
++  void enable_laplace_circuit(bool on) noexcept { laplace_circuit_=on; }
++  std::uint64_t circuit_steps(bool memory) const noexcept { return circuit_steps_[memory]; }
++  std::uint64_t circuit_batches() const noexcept { return circuit_batches_; }
+   void enable_private_laws(bool on) noexcept { private_laws_=on; }
+   std::uint64_t private_law_steps() const noexcept { return private_law_steps_; }
+@@ -2567,5 +2580,8 @@ class Cpu {
+   // did, path for path. The session turns the composer on (Mundo X level 4).
+   bool law_composer_ = false, composer_first_ = false;
+-  bool private_laws_=false;
++  unsigned last_circuit_width_=0;
++  std::uint64_t last_circuit_boundary_=0, last_circuit_entry_=0;
++  bool private_laws_=false, laplace_circuit_=true;
++  std::uint64_t circuit_steps_[2]{}, circuit_batches_=0;
+   std::uint64_t private_law_steps_=0, private_law_conflicts_=0;
+   // The interpreted path composes the law of a loop once and keeps it while its bytes stay.
+diff --git a/pc-android/native/x86_memory_law.inc b/pc-android/native/x86_memory_law.inc
+index 72d32e3..3003dd6 100644
+--- a/pc-android/native/x86_memory_law.inc
++++ b/pc-android/native/x86_memory_law.inc
+@@ -522,4 +522,9 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<std:
+       cause == Plan::Decline::NotFixedStep || cause == Plan::Decline::MovingBound;
+   if (!rounds && plan.can_run_ordered() && needs_order) {
++    const auto run_ordered=[&](auto& memory) {
++      return laplace_circuit_ && plan.has_circuit()
++          ? plan.execute_circuit(tail,memory,budget/count,minimum_rounds,cause,&short_exit)
++          : plan.resolve_ordered(tail,memory,budget/count,minimum_rounds,cause,&short_exit);
++    };
+     // One worker exclusively owns this CPU and its cached const plan. Let
+     // independent ordered arithmetic run on a register snapshot. No CPU or
+@@ -540,5 +545,5 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<std:
+       bus->unlock();
+       try {
+-        rounds=plan.resolve_ordered(tail,local,budget/count,minimum_rounds,cause,&short_exit);
++        rounds=run_ordered(local);
+       } catch (...) {
+         bus->lock();
+@@ -562,5 +567,5 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<std:
+         memory.direct_copy = memory.single_store && law.loads.size() == 1 &&
+             law.stores.front().value == law.loads.front() && law.stores.front().bits == law.graph[law.loads.front()].bits;
+-        rounds = plan.resolve_ordered(tail, memory, budget / count, minimum_rounds, cause, &short_exit);
++        rounds = run_ordered(memory);
+         ordered = rounds != 0;
+         if (ordered) memory.count_committed_layout(rounds, count);
+@@ -585,4 +590,11 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<std:
+   const auto before = instructions;
+   const auto projected = (rounds - 1) * count;
++  if (ordered && laplace_circuit_ && plan.has_circuit()) {
++    last_circuit_entry_=eip;
++    last_circuit_boundary_=instructions+projected+count;
++    last_circuit_width_=count;
++    ++circuit_batches_;
++    circuit_steps_[with_memory]+=projected;
++  }
+   regs = tail;
+   retire_guest_work(projected);

@@ -11,18 +11,21 @@ export QRAM_WORK_CLOCK_STEPS_PER_SECOND=128000000 QRAM_CI_MULSUB32_HOOK=OFF QRAM
 export QRAM_ZERO_FILL_BURST_PAGES=64 QRAM_WORK_CLOCK_TURN_STEPS=512
 export QRAM_BUILD_DIR="$RUNNER_TEMP/android-prime-pc"
 mkdir -p entrega
-export QRAM_APK_OUTPUT="$PWD/entrega/Prime-PC-9-arm64-v8a.apk"
+export QRAM_APK_OUTPUT="$PWD/entrega/Prime-PC-10-arm64-v8a.apk"
 prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
 # La compilación local usa su identidad Android fuera del repositorio.
 # En CI la identidad de prueba vive sólo en el runner y nunca se exporta.
+mkdir -p "$RUNNER_TEMP/hint-test"
+javac --release 17 -d "$RUNNER_TEMP/hint-test" "$prime/android/app/src/main/java/com/reversewindows/android/VmPerformanceHint.java" "$prime/tests/VmPerformanceHintTest.java"
+java -cp "$RUNNER_TEMP/hint-test" com.reversewindows.android.VmPerformanceHintTest | tee entrega/hints.txt
 bash "$prime/scripts/construir-apk.sh" "$prime"
 tools="$ANDROID_HOME/build-tools/35.0.0"
 apk="$QRAM_APK_OUTPUT"
 "$tools/apksigner" verify --verbose --print-certs "$apk" > entrega/firma-publica.txt
 "$tools/zipalign" -c -P 16 4 "$apk"
 "$tools/aapt" dump badging "$apk" > entrega/manifest.txt
-grep -F "package: name='com.reversewindows.android.eter.primepc9' versionCode='9'" entrega/manifest.txt
-grep -F "application-label:'Prime PC 9'" entrega/manifest.txt
+grep -F "package: name='com.reversewindows.android.eter.primepc10' versionCode='10'" entrega/manifest.txt
+grep -F "application-label:'Prime PC 10'" entrega/manifest.txt
 grep -F 'TerminalActivity' entrega/manifest.txt
 unzip -p "$apk" assets/integration-manifest.json > entrega/integration-manifest.json
 unzip -p "$apk" assets/dependencies.lock.json > entrega/dependencies.lock.json
@@ -36,7 +39,7 @@ with zipfile.ZipFile(sys.argv[1]) as apk:
     lib=apk.read('lib/arm64-v8a/libreverse_windows_android.so')
     for value in [b'txfresh',b'ubuntu-disco.rqvd',b'linux/terminal-x.iso',b'initrd=\\initrd',b'/system/bin/sh',b'root@mundo-x']:
         assert value not in dex+lib, value
-    for value in (b'TerminalNative_open',b'TerminalNative_powerButton',b'TerminalNative_post',b'TerminalNative_pointer'):
+    for value in (b'TerminalNative_open',b'TerminalNative_threadIds',b'TerminalNative_step',b'TerminalNative_audio',b'TerminalNative_post',b'TerminalNative_pointer'):
         assert value in lib,value
     print('APK_GUEST_FREE_PASS')
 PY

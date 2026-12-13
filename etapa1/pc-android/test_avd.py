@@ -108,11 +108,11 @@ def choose_media():
         raise ValueError(method)
     print('ISO_PICKED',method,flush=True)
 power_case=os.getenv('METHOD')=='power'
-smp_case=os.getenv('METHOD')=='smp'
+smp_case=os.getenv('METHOD') in ('smp','hints')
 seen=set()
 try:
     w,h=map(int,re.findall(r'\d+',adb('shell','wm','size'))[-2:])
-    if os.getenv('METHOD') in ('downloads','power','smp'):sp.run(['bash','etapa1/pc-android/touch.sh'],check=True)
+    if os.getenv('METHOD') in ('downloads','power','smp','hints'):sp.run(['bash','etapa1/pc-android/touch.sh'],check=True)
     print(adb('install','-r',next(Path('apk').glob('*.apk'))))
     if not power_case and not smp_case:
         print(adb('install','-t','fixture/seed-avd.apk'))
@@ -145,6 +145,15 @@ try:
         tap('^Guardar JSON$')
         d=read_report('smp')
         verify.smp(d)
+        host=d['android_host']
+        assert host['windows'] and host['serial_bytes']==len(b'PC_SMP_START PC_SMP_OK')
+        assert host['worker_threads']==d['cpu_topology']['host_workers']
+        assert d['laplace_circuit']['cpus']>0 and d['laplace_circuit']['register_steps']>0
+        if os.getenv('METHOD')=='hints':
+            assert host['api']==34 and host['hint_state']!='API_UNAVAILABLE'
+        else:
+            assert host['api']==30 and host['hint_state']=='API_UNAVAILABLE'
+        print('ANDROID_HOST',host)
         tap('^Ver resultados$')
         shot('hilos')
         print('ANDROID_MULTIPROCESSOR_PASS')

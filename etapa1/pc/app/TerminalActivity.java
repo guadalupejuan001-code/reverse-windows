@@ -90,7 +90,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
     private void powerPanel() {
         home.removeAllViews();
         add(home,label("MUNDO X    /    UEFI  x86-64"),0);
-        add(home,text("Prime PC 9",34,FG,true),3);
+        add(home,text("Prime PC 10",34,FG,true),3);
         info=text(pc.status(),14,pc.status().startsWith("Placa verificada")?MINT:WARN,false);
         add(home,info,4);
         boolean busy=pc.busy();
@@ -161,6 +161,20 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
                     JSONObject state=doc.optJSONObject("mundo_x_state");
                     JSONObject wait=state==null?null:state.optJSONObject("causal_wait");
                     if(wait!=null) b.append("\nEsperas detectadas por Laplace   ").append(wait.optLong("parks"));
+                }
+                JSONObject circuit=doc.optJSONObject("laplace_circuit");
+                if(circuit!=null) {
+                    b.append("\nCPU que usaron el circuito   ").append(circuit.optLong("cpus"));
+                    b.append("\nPasos del circuito en registros   ").append(circuit.optLong("register_steps"));
+                    b.append("\nPasos del circuito en memoria   ").append(circuit.optLong("memory_steps"));
+                    b.append("\nTurnos ajustados al bucle   ").append(circuit.optLong("aligned_turns"));
+                }
+                JSONObject host=doc.optJSONObject("android_host");
+                if(host!=null) {
+                    b.append("\nVentanas de ejecución   ").append(host.optLong("windows"));
+                    b.append("\nConsultas COM1 vacías evitadas   ").append(host.optLong("serial_empty_windows"));
+                    b.append("\nHilos comunicados a Android   ").append(host.optInt("hint_peak_threads"));
+                    b.append("\nInformes de rendimiento   ").append(host.optLong("hint_reports"));
                 }
                 JSONObject p=doc.optJSONObject("pc_power");
                 if(p!=null) {

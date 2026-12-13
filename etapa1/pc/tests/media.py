@@ -8,7 +8,7 @@ tmp=tempfile.TemporaryDirectory()
 D=Path(tmp.name)
 def app(mode):
     source='acpi.c' if mode in ('RESET_PROBE','POWER_PROBE') else 'efi.c'
-    if mode=='SMP_PROBE': source='smp.c'
+    if mode in ('SMP_PROBE','RAM_PROBE'): source='smp.c'
     subprocess.run(['gcc','-std=c11','-Os','-ffreestanding','-fno-builtin','-fno-asynchronous-unwind-tables','-fno-stack-protector','-fshort-wchar','-mno-red-zone','-mabi=ms','-fpie','-fno-ident','-I.', '-D'+mode,'-c',S/source,'-o','fw.o'],check=True,cwd=D)
     subprocess.run(['ld','-mi386pep','--no-insert-timestamp','--subsystem','10','--image-base','0x1000000','--entry','efi_main','-s','fw.o','-o','fw.efi'],check=True,cwd=D)
     return (D/'fw.efi').read_bytes()
@@ -127,3 +127,13 @@ def result(x):
     return x
 (D/'answers.h').write_text('#define ROUNDS '+str(rounds)+'\nstatic const u32 expected[]={'+','.join(str(result(i))+'U' for i in range(16))+'};\n')
 iso(app('SMP_PROBE'),out/'smp.iso')
+
+# Same AP boot and barriers, one dependent stream per CPU. The guest checks
+# both the recurrence and the words it wrote. The CPU never sees an oracle.
+rounds=4096
+def ram_result(x):
+    for _ in range(rounds):
+        x=((x*1103515245+12345)^0x45d9f3b)&0xffffffff
+    return x
+(D/'answers.h').write_text('#define ROUNDS '+str(rounds)+'\nstatic const u32 expected[]={'+','.join(str(ram_result(i))+'U' for i in range(16))+'};\n')
+iso(app('RAM_PROBE'),out/'ram.iso')
