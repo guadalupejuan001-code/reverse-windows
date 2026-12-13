@@ -34,6 +34,7 @@ open(p, 'a').write('\n')
 PY
 git apply "$c/$prime"
 grep -q 'bool ram_lanes_ = true;' src/c06_motherboard.hpp
+grep -q 'bus_batch_candidate' src/c06_motherboard.hpp
 # The APK build requires a clean checkout at one commit.
 git add -A
 GIT_AUTHOR_NAME=Claude GIT_AUTHOR_EMAIL=noreply@anthropic.com GIT_COMMITTER_NAME=Claude \
