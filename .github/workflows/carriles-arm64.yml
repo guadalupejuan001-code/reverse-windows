@@ -1,0 +1,114 @@
+name: Carriles - bus en carriles sobre Prime PC 10 (A/B ARM64)
+'on':
+  push:
+    branches:
+    - ci/terminal-x-arm64
+    paths:
+    - .github/workflows/carriles-arm64.yml
+    - etapa1/carriles/**
+  workflow_dispatch: null
+permissions:
+  contents: read
+env:
+  PC: etapa1/pc
+  SOURCE_ZIP_SHA256: 50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: 33b3c0c965f46ef9dc31724f7723924523e38786
+  MUNDO_X_108_SHA: dae1e9176a139d21f9725f48f712d7c536e4d8cd
+  PRIME_SHA: 3b8f4269dda2beefd94ca984e32cc3b55c9940c4
+  MUNDO_X_SHA: 65b56d9e9dd74f1ea256c88d4d960961098c70c5
+  # Prime PC 10 exactly as ChatGPT left it on work/prime-pc.
+  PC10_SHA: 306fb3ad5cf60f4e59616747217a417a76cab22d
+jobs:
+  media:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.PC10_SHA }}
+        persist-credentials: false
+    - run: python3 "$PC/tests/media.py" media
+    - uses: actions/upload-artifact@v4
+      with:
+        name: test-media
+        path: media/
+        retention-days: 1
+  ab:
+    needs: media
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 330
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.PC10_SHA }}
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+    - uses: actions/download-artifact@v4
+      with:
+        name: test-media
+        path: media
+    - name: Restaurar Prime PC 10 y aplicar los carriles
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y acpica-tools libegl-dev libgles-dev libgl1-mesa-dri bc
+        bash "$PC/restaurar.sh"
+        bash carriles-src/etapa1/carriles/aplicar.sh "$GITHUB_WORKSPACE/carriles-src/etapa1/carriles"
+    - name: Compilar (mismas opciones que la prueba de placa de PC 10)
+      run: |
+        set -euo pipefail
+        prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+        cp "$PC/tests/host.cpp" "$prime/tests/prime_pc_hosts.cpp"
+        cat >> "$prime/CMakeLists.txt" <<'CMAKE'
+
+        add_executable(prime_pc_hosts tests/prime_pc_hosts.cpp
+          qram-lab/src/qram_prime_probe.cpp qram-lab/src/qram_prime_window.cpp
+          "${REVERSE_MUNDO_X_ROOT}/native/src/ether_transform.cpp"
+          "${REVERSE_MUNDO_X_ROOT}/native/src/ether_neon.cpp")
+        target_compile_definitions(prime_pc_hosts PRIVATE MUNDO_X_PC_ETHER_NEXT=1
+          REVERSE_WINDOWS_QRAM_PACKED=1 REVERSE_WINDOWS_QRAM_ISO_REFERENCES=1 REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512=1)
+        target_compile_options(prime_pc_hosts PRIVATE -frounding-math)
+        target_link_libraries(prime_pc_hosts PRIVATE reverse_windows_component_headers)
+        CMAKE
+        cmake -S "$prime" -B "$RUNNER_TEMP/host" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+          -DREVERSE_WINDOWS_GLES_GUEST=ON -DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON \
+          -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=OFF -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=OFF \
+          -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=128000000 -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 \
+          -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512
+        cmake --build "$RUNNER_TEMP/host" --parallel 4 --target prime_pc_hosts reverse_windows_linux_boot_probe_phone
+    - name: '16 CPU: cálculo y memoria, candado único contra carriles'
+      run: |
+        set -euo pipefail
+        mkdir -p evidencia
+        export EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1
+        nproc | tee evidencia/nproc.txt
+        for carga in smp ram; do
+          for ronda in 1 2 3; do
+            for carriles in 0 1; do
+              d="$RUNNER_TEMP/$carga-$carriles-$ronda"
+              MUNDO_X_RAM_LANES=$carriles "$RUNNER_TEMP/host/prime_pc_hosts" "$d" "media/$carga.iso" 3 \
+                > "evidencia/$carga-$carriles-$ronda.log"
+              python3 - "$d" "$carriles" >> "evidencia/$carga-$carriles-$ronda.log" <<'PY'
+        import json, sys
+        from pathlib import Path
+        for f in sorted(Path(sys.argv[1]).glob('*.json')):
+            d = json.loads(f.read_text())
+            print('CARRILES', f.stem, json.dumps(d['cpu_topology'].get('ram_lanes')),
+                  'ley', d['laplace']['steps']['law'], 'interpretados', d['laplace']['steps']['interpreted'])
+        PY
+            done
+          done
+          echo "== $carga" | tee -a evidencia/resumen.txt
+          python3 carriles-src/etapa1/carriles/resumen.py evidencia/$carga-*.log | tee -a evidencia/resumen.txt
+        done
+    - name: 'Linux 6.18 con 4 CPU: cuatro trabajos a la vez, candado único contra carriles'
+      run: bash carriles-src/etapa1/carriles/linux.sh "$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_phone"
+        carriles-src/etapa1/terminalx/linux/terminal-x.iso
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: carriles-arm64
+        path: evidencia/
+        retention-days: 30
