@@ -7,7 +7,8 @@ bash "$C/aplicar.sh" "$base/$C" pc
 bash "$W/aplicar-pc.sh" "$base/$W"
 prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
 cd "$prime"
-test "$(git -C deps/mundo-X rev-parse HEAD)" = f7b302312171ebcf0c524536d1a4fb4f65cb166b
+test "$(git -C deps/mundo-X rev-parse HEAD)" = ec42b4a9dbf3b7150b970a06e632c95161c52679
+test "$(git rev-parse 'HEAD^{tree}')" = 54927bf73c7a05793bed74eafed243863b79839a
 git rev-parse 'HEAD^{tree}' > "$RUNNER_TEMP/registro/prime.tree"
 git -C deps/mundo-X rev-parse HEAD > "$RUNNER_TEMP/registro/mundo.sha"
 sha256sum src/{android_boot_session,c06_motherboard}.hpp deps/mundo-X/pc-android/native/x86_cpu.hpp \
