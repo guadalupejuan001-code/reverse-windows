@@ -1,0 +1,57 @@
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index 433bf6752d340da67d11766a17bc437d3cf5433f..c56f5790d01626830e1efa1d94882b71ae0d5737 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -2910,7 +2910,8 @@ class AndroidBootSession final {
+     // Projected steps include ordered laws. The final scalar rounds and
+     // translated blocks already have their own retirement counters.
+     return d.projected_law_steps + d.routes[cosmic_pc::LaplaceDispatch::Packed].steps + d.extra_counters +
+-           d.secondary_copies + board_->ram_lane_stats().rep_elements;
++           d.secondary_copies + board_->ram_lane_stats().rep_elements +
++           d.control.work[cosmic_pc::LaplaceGovernor::Series].steps;
+   }
+   static std::string laplace_dispatch_json(const cosmic_pc::LaplaceDispatch::Stats& d) {
+     using D = cosmic_pc::LaplaceDispatch;
+@@ -2939,6 +2940,14 @@ class AndroidBootSession final {
+     }
+     using G = cosmic_pc::LaplaceGovernor;
+     const auto& g = d.control;
++    const auto& s = g.series;
++    o << "},\"series\":{\"learned\":" << s.learned << ",\"compiled\":" << s.compiled
++      << ",\"reused\":" << s.reused << ",\"rechecked\":" << s.rechecked << ",\"guards\":" << s.guards
++      << ",\"mulx\":" << s.products << ",\"adx\":" << s.adx << ",\"sha\":" << s.sha
++      << ",\"simd\":" << s.vectors << ",\"other\":" << s.other
++      << ",\"read_bytes\":" << s.reads << ",\"written_bytes\":" << s.writes
++      << ",\"boot\":" << s.paths[D::Boot] << ",\"secondary\":" << s.paths[D::Secondary]
++      << ",\"lane\":" << s.paths[D::Lane] << ",\"cpl0\":" << s.rings[0] << ",\"cpl3\":" << s.rings[1];
+     // Invocation counters overlap the competitive routes. They are not
+     // additional guest retirements or a claim of avoided work.
+     o << "},\"governor\":{\"scope\":\"operator_calls_including_nested\",\"operators\":{";
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index f00c1224cb33816cc9890fcab7703635a0e5e098..4f83b629637a20ce0ca22bf0f388c7656dc19763 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -3113,6 +3113,13 @@ class PcMotherboardC06 {
+           rejected_vector_ip = entry;
+         }
+       }
++      if (accelerate && remaining>1 && cpu.series_candidate() &&
++          !(off & (Machine::kOffSeries|Machine::kOffMulx|Machine::kOffPacked|Machine::kOffSha256|Machine::kOffMovntdq))) {
++        if (const auto n=cpu.try_laplace_series(D::Secondary,secondary_batch_limit(apic,remaining),deadline)) {
++          used+=n;
++          continue;
++        }
++      }
+       const auto result = cpu.step();
+       if (result == cosmic_pc::StepResult::Faulted) faulted_processor_ = id;
+       if (result != cosmic_pc::StepResult::Executed) return;
+@@ -3495,6 +3502,9 @@ class PcMotherboardC06 {
+               if (!ran && native) ran = cpu.try_ether_arm64_block(grant, &held, deadline, nullptr);
+             }
+           }
++          if (!ran && accelerate && !codec && budget-done>1 && cpu.series_candidate() &&
++              !(off & (Machine::kOffSeries|Machine::kOffMulx|Machine::kOffPacked|Machine::kOffSha256|Machine::kOffMovntdq)))
++            ran=cpu.try_laplace_series(D::Lane,budget-done,deadline);
+           if (!ran) {
+             const auto result = cpu.step();
+             stop = result != cosmic_pc::StepResult::Executed;
