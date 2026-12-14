@@ -43,3 +43,4 @@ GIT_COMMITTER_EMAIL=noreply@anthropic.com GIT_AUTHOR_DATE=2026-12-13T12:00:00Z G
   git -c commit.gpgsign=false commit -qm "Carriles ($variant): RAM lanes always on"
 test -z "$(git status --porcelain)"
 echo "Carriles ($variant) siempre activos. Mundo X: $sha"
+bash "$c/director/aplicar.sh" "$c/director" "$variant"

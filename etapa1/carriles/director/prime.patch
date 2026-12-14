@@ -1,0 +1,282 @@
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index 2ea867c..cf6e3e8 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -1931,6 +1931,7 @@ class AndroidBootSession final {
+         << ",\"entry_waits\":" << board_->ram_lane_stats().entry_waits
+         << ",\"rep_batches\":" << board_->ram_lane_stats().rep_batches
+         << ",\"rep_elements\":" << board_->ram_lane_stats().rep_elements << "}"
++        << ",\"laplace_dispatch\":" << laplace_dispatch_json(board_->laplace_dispatch_totals())
+         << ",\"laplace_codec\":" << laplace_codec_json(board_->laplace_codec_totals())
+         << ",\"unimplemented_as_ud\":" << board_->unimplemented_ud_json()
+         << ",\"rep_refusals\":" << board_->rep_refusals_json()
+@@ -2128,7 +2129,8 @@ class AndroidBootSession final {
+         secondary_crypto.ci_mulsub32.steps +
+         boot_work.affine_ram_rotate_steps + boot_work.movntdq_store_steps + board_->secondary_store_steps() +
+         board_->secondary_rep_elements() + board_->secondary_scan_steps() + board_->secondary_shift_steps() +
+-        board_->secondary_zero_steps() + board_->secondary_multiply_steps() + execution.state_vector_interpreter_steps;
++        board_->secondary_zero_steps() + board_->secondary_multiply_steps() +
++        execution.state_vector_interpreter_steps + additional_batch_steps();
+     const auto laplace = board_->laplace_cycle_totals();
+     const auto accelerated_steps = execution.ether_steps + batched_steps + laplace.cycles.jumped_steps;
+     out << ",\"ether_coverage\":{\"phase_steps\":" << execution.guest_steps
+@@ -2880,6 +2882,42 @@ class AndroidBootSession final {
+     return std::min(physical, high_ram_profile(physical) ? kPrimeResidentCeilingBytes : kMaxResidentBytes);
+   }
+
++  std::uint64_t additional_batch_steps() const noexcept {
++    // Existing operators already contribute to their original columns.
++    const auto d = board_->laplace_dispatch_totals();
++    return d.routes[cosmic_pc::LaplaceDispatch::Packed].steps + d.extra_counters +
++           d.secondary_copies + board_->ram_lane_stats().rep_elements;
++  }
++  static std::string laplace_dispatch_json(const cosmic_pc::LaplaceDispatch::Stats& d) {
++    using D = cosmic_pc::LaplaceDispatch;
++    static constexpr const char* paths[] = {"boot", "secondary", "lane"};
++    static constexpr const char* routes[] = {"counter", "packed", "memory", "ether", "registers"};
++    static_assert(sizeof(paths) / sizeof(*paths) == D::Paths && sizeof(routes) / sizeof(*routes) == D::Count);
++    std::ostringstream o;
++    o << "{\"scope\":\"directed_candidates\",\"reranked\":" << d.reranked
++      << ",\"trials\":" << d.trials << ",\"fallback\":" << d.fallback
++      << ",\"missed_handoffs\":" << d.missed_handoffs << ",\"avoided_handoffs\":" << d.avoided_handoffs
++      << ",\"cached_declines\":" << d.cached_declines << ",\"secondary_copy_steps\":" << d.secondary_copies
++      << ",\"extra_counter_steps\":" << d.extra_counters << ",\"paths\":{";
++    for (unsigned i = 0; i < D::Paths; ++i)
++      o << (i ? "," : "") << '"' << paths[i] << "\":{\"decisions\":" << d.decisions[i]
++        << ",\"steps\":" << d.retired[i] << "}";
++    o << "},\"routes\":{";
++    for (unsigned i = 0; i < D::Count; ++i) {
++      const auto& a = d.routes[i];
++      o << (i ? "," : "") << '"' << routes[i] << "\":{\"attempts\":" << a.attempts
++        << ",\"hits\":" << a.hits << ",\"steps\":" << a.steps << ",\"deferred\":" << a.deferred
++        << ",\"samples\":" << a.samples << ",\"sample_ns\":" << a.ns
++        << ",\"sample_steps\":" << a.measured_steps << "}";
++    }
++    o << "},\"early_laws\":" << d.early_laws << ",\"scalar_samples\":{";
++    for (unsigned i = 0; i < cosmic_pc::retirement::size; ++i) {
++      const auto& a = d.scalar[i];
++      o << (i ? "," : "") << '"' << cosmic_pc::retirement::ids[i] << "\":{\"samples\":" << a.samples
++        << ",\"ns\":" << a.ns << ",\"slow\":" << a.slow << "}";
++    }
++    return o.str() + "}}";
++  }
+   static std::string laplace_codec_json(const cosmic_pc::Cpu::LaplaceCodecStats& c) {
+     std::ostringstream o;
+     o << "{\"sampled\":" << c.sampled << ",\"long_calls\":" << c.long_calls << ",\"evaluated\":" << c.evaluated
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index a6c59c7..3547c2c 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -3013,8 +3013,11 @@ class PcMotherboardC06 {
+       observe_guest_mode(cpu);
+       const auto remaining = budget - used;
+       using Machine = cosmic_pc::PcMachine;
++      using D = cosmic_pc::LaplaceDispatch;
++      const bool codec = cpu.laplace_codec_stop(cpu.eip);
++      const bool accelerate = !codec && pc_.boot_acceleration_enabled();
+       const auto off = Machine::disabled_batches();  // diagnosis only (PROBE_NOBATCH)
+-      if (pc_.boot_acceleration_enabled() && !(off & Machine::kOffRep) && cpu.rep_batch_candidate()) {
++      if (accelerate && !(off & Machine::kOffRep) && cpu.rep_batch_candidate()) {
+         if (const auto elements = cpu.try_rep_batch(secondary_batch_limit(apic, remaining))) {
+           secondary_rep_elements_ += elements;
+           secondary_rep_bytes_ += cpu.last_rep_batch_bytes();
+@@ -3022,13 +3025,13 @@ class PcMotherboardC06 {
+           continue;
+         }
+       }
+-      if (pc_.boot_acceleration_enabled() && !(off & Machine::kOffChecksum) && cpu.pe_checksum_loop_batch_candidate()) {
++      if (accelerate && !(off & Machine::kOffChecksum) && cpu.pe_checksum_loop_batch_candidate()) {
+         if (const auto steps = cpu.try_pe_checksum_loop_batch(secondary_batch_limit(apic, remaining), deadline)) {
+           used += steps;
+           continue;
+         }
+       }
+-      if (pc_.boot_acceleration_enabled() && !(off & Machine::kOffMulx) && remaining >= cosmic_pc::Cpu::kMulxAdxChainSteps &&
++      if (accelerate && !(off & Machine::kOffMulx) && remaining >= cosmic_pc::Cpu::kMulxAdxChainSteps &&
+           cpu.mulx_adx_chain_candidate() && (!timed || Clock::now() < deadline)) {
+         if (const auto steps = cpu.try_mulx_adx_chain(secondary_batch_limit(apic, remaining))) {
+           used += steps;
+@@ -3037,7 +3040,7 @@ class PcMotherboardC06 {
+       }
+       constexpr unsigned grouped_off = Machine::kOffScan | Machine::kOffShift | Machine::kOffZero |
+                                        Machine::kOffCounter | Machine::kOffSha256;
+-      if (pc_.boot_acceleration_enabled() && !(off & grouped_off) && grouped_loop_candidate(cpu)) {
++      if (accelerate && !(off & grouped_off) && grouped_loop_candidate(cpu)) {
+         constexpr auto budget_reject = unsigned(cosmic_pc::Cpu::CiMulSub32Stats::Reject::Budget);
+         const auto short_rows = cpu.ci_mulsub32_stats().rejects[budget_reject];
+         if (const auto steps = retire_secondary_loop(cpu, secondary_batch_limit(apic, remaining), deadline)) {
+@@ -3049,7 +3052,7 @@ class PcMotherboardC06 {
+       }
+       // Apply the same one-page XMM store coalescer as the boot CPU. Shared
+       // writes stay inside the scheduler's bus grant in threaded mode.
+-      if (pc_.boot_acceleration_enabled() && !(off & Machine::kOffMovntdq) && cpu.movntdq_store_batch_candidate()) {
++      if (accelerate && !(off & Machine::kOffMovntdq) && cpu.movntdq_store_batch_candidate()) {
+         if (const auto stores = cpu.try_movntdq_store_batch(secondary_batch_limit(apic, remaining))) {
+           ++secondary_store_batches_;
+           secondary_store_steps_ += stores;
+@@ -3057,41 +3060,58 @@ class PcMotherboardC06 {
+           continue;
+         }
+       }
+-      // Laplace 11: a loop whose composed law reads and stores memory, made
+-      // effective as regions inside this bus grant, like the store batch above.
+-      if (pc_.boot_acceleration_enabled() && !(off & Machine::kOffMemoryLaw) && cpu.memory_law_candidate()) {
+-        if (const auto law_steps = cpu.try_memory_law_batch(secondary_batch_limit(apic, remaining),bus)) {
+-          used += law_steps;
++      if (accelerate && !(off & Machine::kOffForwardCopy) && cpu.directing() &&
++          cpu.forward_copy_loop_batch_candidate()) {
++        if (const auto copied = cpu.try_forward_copy_loop_batch(secondary_batch_limit(apic, remaining))) {
++          cpu.note_laplace_secondary_copy(copied);
++          used += copied;
+           continue;
+         }
+       }
+-      // A block Éter already declined goes straight to the interpreter: no
+-      // dispatch, no device-time grant computed for it.
+-      if (remaining > 1 && !(off & Machine::kOffArm64) && cpu.ether_arm64_block_candidate() &&
+-          !cpu.ether_arm64_known_decline()) {
+-        // A scheduler turn can span a local timer edge. Native blocks do not
+-        // poll the APIC internally, so bound their grant when IF is set.
+-        const auto limit = cpu.flag(cosmic_pc::Cpu::IF) ? secondary_batch_limit(apic, remaining) : remaining;
+-        if (const auto native_steps = cpu.try_ether_arm64_block(limit, bus, deadline, pause_yielded)) {
+-          used += native_steps;
+-          // Laplace proved a closed cycle while other processors run. End this
+-          // turn like a PAUSE does; the processor resumes at the same boundary.
++      if (cpu.laplace_bus_pending()) cpu.laplace_bus_fallback(secondary_batch_limit(apic, remaining));
++      const bool law = accelerate && !(off & Machine::kOffMemoryLaw) && cpu.memory_law_candidate();
++      const bool vector = accelerate && !(off & Machine::kOffStateVector) &&
++                          cpu.state_vector_batch_candidate() && rejected_vector_ip != cpu.eip;
++      const bool simple = accelerate && !(off & Machine::kOffCounter) && cpu.laplace_short_counter();
++      const bool packed = accelerate && !(off & Machine::kOffPacked) && cpu.laplace_packed_candidate();
++      const bool native = !codec && remaining > 1 && !(off & Machine::kOffArm64) &&
++                         cpu.ether_arm64_block_candidate() && !cpu.ether_arm64_known_decline();
++      if (remaining == 1) cpu.note_short_ether_grant();
++      if (remaining > 1 && (simple || packed || law || vector) &&
++          cpu.laplace_cycle_mode() != cosmic_pc::Cpu::LaplaceCycleMode::Off) {
++        const auto entry = cpu.eip;
++        const auto result = cpu.try_directed_batch(D::Secondary, secondary_batch_limit(apic, remaining),
++                                                    simple, packed, law, native, vector, bus, deadline, pause_yielded);
++        if ((result.attempted & D::bit(D::Registers)) && result.route != D::Registers)
++          rejected_vector_ip = entry;
++        if (result.steps) {
++          used += result.steps;
+           if (pause_yielded && *pause_yielded) return;
+           continue;
+         }
+-      } else if (remaining == 1) {
+-        cpu.note_short_ether_grant();
+-      }
+-      if (pc_.boot_acceleration_enabled() && !(off & Machine::kOffStateVector) && cpu.state_vector_batch_candidate() &&
+-          rejected_vector_ip != cpu.eip) {
+-        const auto entry = cpu.eip;
+-        if (const auto vector_steps = cpu.try_state_vector_batch(secondary_batch_limit(apic, remaining), deadline)) {
+-          used += vector_steps;
+-          continue;
++      } else {
++        if (law) {
++          if (const auto steps = cpu.try_memory_law_batch(secondary_batch_limit(apic, remaining),bus)) {
++            used += steps;
++            continue;
++          }
++        }
++        if (native) {
++          const auto limit = cpu.flag(cosmic_pc::Cpu::IF) ? secondary_batch_limit(apic, remaining) : remaining;
++          if (const auto steps = cpu.try_ether_arm64_block(limit, bus, deadline, pause_yielded)) {
++            used += steps;
++            if (pause_yielded && *pause_yielded) return;
++            continue;
++          }
++        }
++        if (vector) {
++          const auto entry = cpu.eip;
++          if (const auto steps = cpu.try_state_vector_batch(secondary_batch_limit(apic, remaining), deadline)) {
++            used += steps;
++            continue;
++          }
++          rejected_vector_ip = entry;
+         }
+-        // Do not decode the same rejected loop on every backedge of this grant.
+-        // Scalar execution remains exact, and the next grant retries changed code or state.
+-        rejected_vector_ip = entry;
+       }
+       const auto result = cpu.step();
+       if (result == cosmic_pc::StepResult::Faulted) faulted_processor_ = id;
+@@ -3408,7 +3428,8 @@ class PcMotherboardC06 {
+     // against 1312 s for the Ubuntu validation).
+     return pc_.boot_acceleration_enabled() &&
+            (cpu.pe_checksum_loop_batch_candidate() || cpu.mulx_adx_chain_candidate() ||
+-            grouped_loop_candidate(cpu) || cpu.movntdq_store_batch_candidate());
++            grouped_loop_candidate(cpu) || cpu.movntdq_store_batch_candidate() ||
++            (cpu.forward_copy_loop_batch_candidate() && cpu.directing()));
+   }
+
+   // One RAM lane run. The processor executes without the control bus and stops
+@@ -3427,8 +3448,11 @@ class PcMotherboardC06 {
+     const auto start = processor_steps(id);
+     const bool interrupts = cpu.flag(cosmic_pc::Cpu::IF);
+     auto& counters = ram_lane_counters_;
+-    const bool rep_batches_on_lane = pc_.boot_acceleration_enabled() &&
+-        !(cosmic_pc::PcMachine::disabled_batches() & cosmic_pc::PcMachine::kOffRep);
++    using Machine = cosmic_pc::PcMachine;
++    using D = cosmic_pc::LaplaceDispatch;
++    const auto off = Machine::disabled_batches();
++    const bool accelerate = pc_.boot_acceleration_enabled();
++    const bool rep_batches_on_lane = accelerate && !(off & Machine::kOffRep);
+     {
+       const cosmic_pc::Cpu::RamLane lane(cpu);
+       for (unsigned done = 0; done < budget;) {
+@@ -3441,23 +3465,36 @@ class PcMotherboardC06 {
+         bool stop = false;
+         try {
+           unsigned ran = 0;
+-          if (bus_batch_candidate(cpu)) {
++          const bool codec = cpu.laplace_codec_stop(cpu.eip);
++          if (!codec && bus_batch_candidate(cpu) && cpu.laplace_request_bus()) {
+             counters.batch_handoffs.fetch_add(1, std::memory_order_relaxed);
+             break;
+           }
+           // A REP string over lane pages moves a page at a time here, as on
+           // the bus path; element by element it was a quarter of all
+           // interpreted steps of the Ubuntu boot (STOSB 244 M, MOVSB 75 M).
+-          if (budget - done >= 2 && rep_batches_on_lane && cpu.rep_batch_candidate()) {
++          if (!codec && budget - done >= 2 && rep_batches_on_lane && cpu.rep_batch_candidate()) {
+             ran = cpu.try_rep_batch(budget - done);
+             if (ran) {
+               counters.rep_batches.fetch_add(1, std::memory_order_relaxed);
+               counters.rep_elements.fetch_add(ran, std::memory_order_relaxed);
+             }
+           }
+-          // Laplace first, as on the bus path: its laws commit as a transaction.
+-          if (!ran && budget - done >= 2 && cpu.memory_law_candidate()) ran = cpu.try_memory_law_batch(budget - done, &held);
+-          if (!ran && budget - done >= 2) ran = cpu.try_ether_arm64_block(budget - done, &held, deadline, nullptr);
++          if (!ran && !codec && budget - done >= 2) {
++            const auto grant = budget - done;
++            const bool simple = accelerate && !(off & Machine::kOffCounter) && cpu.laplace_short_counter();
++            const bool packed = accelerate && !(off & Machine::kOffPacked) && cpu.laplace_packed_candidate();
++            const bool law = accelerate && !(off & Machine::kOffMemoryLaw) && cpu.memory_law_candidate();
++            const bool native = !(off & Machine::kOffArm64) && cpu.ether_arm64_block_candidate();
++            if ((simple || packed || law) && cpu.laplace_cycle_mode() != cosmic_pc::Cpu::LaplaceCycleMode::Off) {
++              // The grant already ends at the next interrupt. Only register
++              // counters and transactional memory laws may run without the bus.
++              ran = cpu.try_directed_batch(D::Lane, grant, simple, packed, law, native, false, &held, deadline).steps;
++            } else {
++              if (law) ran = cpu.try_memory_law_batch(grant, &held);
++              if (!ran && native) ran = cpu.try_ether_arm64_block(grant, &held, deadline, nullptr);
++            }
++          }
+           if (!ran) {
+             const auto result = cpu.step();
+             stop = result != cosmic_pc::StepResult::Executed;
+@@ -4446,6 +4483,12 @@ class PcMotherboardC06 {
+   }
+   const ThreadedSmpStats& threaded_smp_stats() const noexcept { return threaded_smp_stats_; }
+   bool ram_lanes() const noexcept { return ram_lanes_; }
++  cosmic_pc::LaplaceDispatch::Stats laplace_dispatch_totals() const noexcept {
++    cosmic_pc::LaplaceDispatch::Stats out{};
++    for (unsigned i = 0; i < processor_count_; ++i)
++      if (apics_[i].cpu) out.add(apics_[i].cpu->laplace_dispatch_stats());
++    return out;
++  }
+   // Laplace answering the decoders of the guest (x86_laplace_codec.inc), all processors.
+   cosmic_pc::Cpu::LaplaceCodecStats laplace_codec_totals() const noexcept {
+     cosmic_pc::Cpu::LaplaceCodecStats t{};
