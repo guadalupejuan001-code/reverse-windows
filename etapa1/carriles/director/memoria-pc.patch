@@ -1,0 +1,65 @@
+diff --git a/pc-android/native/x86_memory_law.inc b/pc-android/native/x86_memory_law.inc
+index fbcd4f8..c669ca0 100644
+--- a/pc-android/native/x86_memory_law.inc
++++ b/pc-android/native/x86_memory_law.inc
+@@ -260,7 +260,7 @@ inline bool Cpu::law_memory_collapse(const mundo_x::laplace::Plan::Region* regio
+       return false;
+     }
+   }
+-  // Region fills and copies are not transactions: on a RAM lane they wait for the bus.
++  // Other region fills and copies need the bus. LawMemory handles single lane fills.
+   if (ram_lane_) return false;
+   auto& runs = law_runs_;
+   auto& order = law_run_order_;
+@@ -542,6 +542,11 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+       (composed.single_register_block && plan.resolvable() && ether_arm64_block_candidate())) return not_here();
+   auto& site = memory_law_site_for(eip);
+
++  if (composed.guard.stride && !directing()) return 0;
++  const unsigned round_limit = composed.guard.limit(regs.data(), budget / count);
++  // Re-evaluate the live bounds at the next entry. A short remainder here
++  // must not suppress a long run with different inputs at the same site.
++  if (composed.guard.stride && round_limit < minimum_rounds) return 0;
+   auto cause = Plan::Decline::None;
+   auto tail = regs;
+   LawMemory law_memory{*this, code_bus, length};
+@@ -550,10 +555,9 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+   const unsigned canonical_cost = ether_arm64_block_candidate() ? 2 : 24;
+   const bool with_memory = !plan.law().loads.empty() || !plan.law().stores.empty();
+   unsigned short_exit = 0;
+-  // On a RAM lane, a closed law with memory may only fold to one word
+-  // (law_memory_collapse): that commit is a transaction.
++  // RAM lanes admit transactional words and single-page fills only.
+   auto rounds = plan.resolvable()
+-      ? ether_laws::resolve_registers_and_memory(plan, regs.data(), tail, law_memory, budget / count,
++      ? ether_laws::resolve_registers_and_memory(plan, regs.data(), tail, law_memory, round_limit,
+                                                 minimum_rounds, &cause, canonical_cost, &short_exit)
+       : 0U;
+   bool ordered = false;
+@@ -563,14 +567,14 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+   if (!rounds && plan.can_run_ordered() && needs_order) {
+     const auto run_ordered=[&](auto& memory) {
+       return laplace_circuit_ && plan.has_circuit()
+-          ? plan.execute_circuit(tail,memory,budget/count,minimum_rounds,cause,&short_exit)
+-          : plan.resolve_ordered(tail,memory,budget/count,minimum_rounds,cause,&short_exit);
++          ? plan.execute_circuit(tail,memory,round_limit,minimum_rounds,cause,&short_exit)
++          : plan.resolve_ordered(tail,memory,round_limit,minimum_rounds,cause,&short_exit);
+     };
+     // One worker exclusively owns this CPU and its cached const plan. Let
+     // independent ordered arithmetic run on a register snapshot. No CPU or
+     // RAM callbacks are reachable through the private memory adapter.
+     const bool eligible=private_laws_ && bus && bus->owns_lock() && !with_memory &&
+-        !probe_user_retirement_ && a20_enabled && budget/count>=minimum_rounds;
++        !probe_user_retirement_ && a20_enabled && round_limit>=minimum_rounds;
+     const auto epoch=eligible ? memory.page_table_epoch() : 0;
+     const auto version=epoch ? memory.watch_code_page(code_bus) : 0;
+     if (version) {
+@@ -643,6 +647,8 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+   }
+   regs = tail;
+   retire_guest_work(projected);
++  dispatch_.stats.projected_law_steps += projected;
++  if (composed.guard.stride) dispatch_.stats.dual_limit_steps += projected;
+   // Every projected round completed the whole body. A data-dependent exit
+   // belongs to the scalar tail and is counted only by its successful step().
+   for (unsigned i = 0; i < composed.family_mix.size(); ++i)

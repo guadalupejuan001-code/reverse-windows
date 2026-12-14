@@ -1,0 +1,225 @@
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index 039515c..ea3413f 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -2880,6 +2880,7 @@ class Cpu {
+     unsigned length = 0;
+     std::array<std::uint8_t, ether_arm64::Block::kMaxBytes> bytes{};
+     std::unique_ptr<const mundo_x::laplace::Plan> plan;
++    ether_laws::EarlyExit guard{};
+     unsigned memory_family_mask = 0;
+     unsigned count = 0;                  // instructions of one round; zero when Ether does not decode the loop whole
+     bool single_register_block = false;  // one block on registers alone: the older path asks for it
+@@ -2897,8 +2898,10 @@ class Cpu {
+   const mundo_x::laplace::Plan& composed_law(const ether_arm64::Block& block, const std::uint8_t* code, unsigned length) {
+     auto& slot = composed_laws_[((eip >> 1) ^ (eip >> 7)) & 63U];
+     if (slot.plan && slot.rip == eip && slot.length == length && std::equal(code, code + length, slot.bytes.begin())) {
+-      ++evolution_stats_.laws_reused;
+-      return *slot.plan;
++      if (!slot.guard.stride) {
++        ++evolution_stats_.laws_reused;
++        return *slot.plan;
++      }
+     }
+     auto plan = mundo_x::laplace::Plan::compile(ether_laws::block_law(block));
+     ++evolution_stats_.laws_compiled;
+@@ -2907,6 +2910,7 @@ class Cpu {
+     slot.length = length;
+     std::copy_n(code, length, slot.bytes.begin());
+     slot.plan = std::make_unique<const mundo_x::laplace::Plan>(std::move(plan));
++    slot.guard = {};
+     slot.memory_family_mask = 0;
+     slot.count = block.count;
+     slot.describe_families(block);
+@@ -2920,8 +2924,13 @@ class Cpu {
+       ++evolution_stats_.laws_reused;
+       return slot;
+     }
+-    const auto loop = ether_laws::decode_loop(code, length, eip);
++    ether_laws::EarlyExit guard;
++    auto loop = ether_laws::decode_loop(code, length, eip, &guard);
++    // Keep the original instruction mix. The interior conditional has no
++    // effect inside the proven horizon, so the usual composer owns the rest.
++    if (guard.stride) loop.instructions[guard.branch].kind = ether_arm64::Instruction::Nop;
+     auto plan = loop.whole ? mundo_x::laplace::Plan::compile(ether_laws::loop_law(loop)) : mundo_x::laplace::Plan();
++    if (guard.stride) loop.instructions[guard.branch].kind = ether_arm64::Instruction::Conditional;
+     if (loop.whole) {
+       ++evolution_stats_.laws_compiled;
+       ++evolution_stats_.laws_rejected[std::size_t(plan.reject())];
+@@ -2930,6 +2939,7 @@ class Cpu {
+     slot.length = length;
+     std::copy_n(code, length, slot.bytes.begin());
+     slot.plan = std::make_unique<const mundo_x::laplace::Plan>(std::move(plan));
++    slot.guard = guard;
+     slot.memory_family_mask = ether_laws::memory_family_mask(slot.plan->law());
+     slot.count = loop.whole ? loop.count : 0;
+     slot.describe_families(loop);
+@@ -3101,7 +3111,16 @@ class Cpu {
+     unsigned code_bytes = 0;
+     bool layout_conflict = false, sum_closed = true;  // AND of all successful reductions in this dispatch
+     bool load(std::uint64_t address, unsigned bits, std::uint64_t& value) { return cpu.law_memory_load(address, bits, value); }
++    bool single_lane_fill = false;
+     unsigned admit(const mundo_x::laplace::Plan::Span* spans, unsigned count, unsigned rounds) {
++      // Keep both the projected prefix and the scalar tail on one page.
++      // Only an aligned, forward, consecutive stream with no reads qualifies.
++      if (cpu.ram_lane_ && cpu.directing() && count == 1 && spans[0].store &&
++          spans[0].bytes && spans[0].step == spans[0].bytes && !(spans[0].first % spans[0].bytes)) {
++        single_lane_fill = true;
++        const auto left = MemoryFabric::kPageSize - spans[0].first % MemoryFabric::kPageSize;
++        rounds = std::min(rounds, unsigned(left / spans[0].bytes));
++      }
+       return cpu.law_memory_admit(spans, count, rounds, code, code_bytes);
+     }
+     bool search_closed = false;
+@@ -3114,6 +3133,29 @@ class Cpu {
+       return true;
+     }
+     bool collapse(const mundo_x::laplace::Plan::Region* regions, unsigned count) {
++      using Region = mundo_x::laplace::Plan::Region;
++      if (single_lane_fill && count == 1 && regions[0].kind == Region::Fill && !regions[0].folded_word) {
++        const auto& r = regions[0];
++        constexpr auto page = MemoryFabric::kPageSize;
++        if (!r.bytes || !r.period || r.period > r.pattern.size() || r.bytes > page - r.address % page)
++          return false;
++        const auto dest = cpu.law_memory_piece(r.address, unsigned(r.bytes), true, code, code_bytes, nullptr);
++        if (!dest || tls_lane_violation || r.bytes > page - *dest % page) return false;
++        try {
++          // The same all-or-nothing lane write as REP. No representation
++          // changes, watched pages, page tables, I/O or speculative stores.
++          cpu.memory.prepare_write(*dest, r.bytes);
++          std::array<std::uint8_t, page> block;
++          const auto n = std::min<std::size_t>(r.period, r.bytes);
++          std::copy_n(r.pattern.data(), n, block.data());
++          mundo_x::ether_next::repeat_byte_prefix(block.data(), n, r.bytes);
++          cpu.memory.write_block(*dest, block.data(), r.bytes);
++          cpu.evolution_stats_.memory_fill_bytes += r.bytes;
++          ++cpu.evolution_stats_.memory_regions;
++          cpu.dispatch_.stats.lane_fill_bytes += r.bytes;
++          return true;
++        } catch (const std::exception&) { return false; }
++      }
+       return cpu.law_memory_collapse(regions, count, code, code_bytes, layout_conflict);
+     }
+   };
+diff --git a/pc-android/native/x86_laplace_dispatch.hpp b/pc-android/native/x86_laplace_dispatch.hpp
+index 781a114..a38f387 100644
+--- a/pc-android/native/x86_laplace_dispatch.hpp
++++ b/pc-android/native/x86_laplace_dispatch.hpp
+@@ -28,13 +28,16 @@ class LaplaceDispatch {
+   };
+   struct Stats {
+     std::array<Scalar, retirement::size> scalar{};
+-    std::uint64_t early_laws = 0;
++    std::uint64_t early_laws = 0, projected_law_steps = 0, dual_limit_steps = 0, lane_fill_bytes = 0;
+     std::array<Sample, Count> routes{};
+     std::array<std::uint64_t, Paths> decisions{}, retired{};
+     std::uint64_t reranked = 0, trials = 0, fallback = 0, missed_handoffs = 0, avoided_handoffs = 0;
+     std::uint64_t cached_declines = 0, secondary_copies = 0, extra_counters = 0;
+     void add(const Stats& o) noexcept {
+       early_laws += o.early_laws;
++      projected_law_steps += o.projected_law_steps;
++      dual_limit_steps += o.dual_limit_steps;
++      lane_fill_bytes += o.lane_fill_bytes;
+       for (unsigned i = 0; i < retirement::size; ++i) {
+         scalar[i].samples += o.scalar[i].samples;
+         scalar[i].ns += o.scalar[i].ns;
+diff --git a/pc-android/native/x86_laws.hpp b/pc-android/native/x86_laws.hpp
+index f241a77..681d183 100644
+--- a/pc-android/native/x86_laws.hpp
++++ b/pc-android/native/x86_laws.hpp
+@@ -279,16 +279,71 @@ inline lp::Law block_law(const Block& block, lp::Graph::Budget budget = {}) {
+ // them is convenient (after a multiplication, before a DEC that follows a
+ // carry, at four stores); the instructions are the same either way, so the
+ // loop is the blocks one after another and its law is the law of that run.
+-// Only its last instruction may be a branch, and it must come back to the
+-// start: a loop with a way out in the middle is not one law yet.
++// A caller able to bound the grant can also compose the straight path
++// through an interior conditional. All other clients still require one exit.
++struct EarlyExit {
++  unsigned branch = 0, counter = 0, bound = 0;
++  std::uint64_t stride = 0;
++  bool descending = false, inclusive = false;
++  unsigned limit(const std::uint64_t* regs, unsigned grant) const noexcept {
++    if (!stride) return grant;
++    // Compare before subtracting. Never project through a wrap, including
++    // the canonical last round. Leave the first uncertain round to x86.
++    const auto low = regs[descending ? bound : counter];
++    const auto high = regs[descending ? counter : bound];
++    if (high <= low) return 0;
++    return unsigned(std::min<std::uint64_t>(grant, (high - low - !inclusive) / stride));
++  }
++};
+ struct Loop {
+   static constexpr unsigned kMaxInstructions = 32;
+   std::array<Instruction, kMaxInstructions> instructions{};
+   unsigned count = 0, blocks = 0;
+   bool whole = false, register_only = true;
+ };
+-inline Loop decode_loop(const std::uint8_t* code, unsigned length, std::uint64_t rip) {
++// Prove a monotonically updated unsigned 64-bit counter compared to
++// an invariant register. No implicit writers, value guesses or RIP list.
++inline bool prove_early_exit(const Loop& loop, unsigned at, EarlyExit& out) noexcept {
++  if (at < 2 || at + 1 >= loop.count) return false;
++  const auto& cmp = loop.instructions[at - 1];
++  const unsigned cc = loop.instructions[at].opcode & 15U;
++  if (cmp.kind != Instruction::Compare || cmp.width != 8 || cmp.lhs.memory ||
++      cmp.rhs.memory || cmp.lhs.immediate || cmp.rhs.immediate ||
++      cmp.lhs.reg >= 16 || cmp.rhs.reg >= 16 || cmp.lhs.reg == cmp.rhs.reg ||
++      (cc != 2 && cc != 3 && cc != 6 && cc != 7)) return false;
++  EarlyExit proof{at, cmp.lhs.reg, cmp.rhs.reg, 0, cc == 2 || cc == 6, cc == 2 || cc == 7};
++  for (unsigned i = 0; i < loop.count; ++i) {
++    const auto& op = loop.instructions[i];
++    if (op.stack_adjust) return false;
++    switch (op.kind) {
++      case Instruction::Nop: case Instruction::Compare: case Instruction::Test:
++      case Instruction::Conditional: case Instruction::Jump: continue;
++      case Instruction::Move: case Instruction::Lea: case Instruction::Add:
++      case Instruction::Subtract: case Instruction::Increment: case Instruction::Decrement:
++        if (op.lhs.memory) continue;
++        if (op.lhs.high_byte || op.lhs.reg == proof.bound) return false;
++        if (op.lhs.reg != proof.counter) continue;
++        if (proof.stride || i >= at - 1 || op.width != 8) return false;
++        if (op.kind == (proof.descending ? Instruction::Decrement : Instruction::Increment))
++          proof.stride = 1;
++        else if (op.kind == (proof.descending ? Instruction::Subtract : Instruction::Add) &&
++                 op.rhs.immediate && op.rhs.immediate_value > 0 && op.rhs.immediate_value <= 0x7fffffffU)
++          proof.stride = op.rhs.immediate_value;
++        else return false;
++        break;
++      default: return false;
++    }
++  }
++  if (!proof.stride) return false;
++  out = proof;
++  return true;
++}
++
++inline Loop decode_loop(const std::uint8_t* code, unsigned length, std::uint64_t rip,
++                        EarlyExit* guard = nullptr) {
+   Loop loop;
++  unsigned interior = Loop::kMaxInstructions;
++  if (guard) *guard = {};
+   for (unsigned at = 0; at < length;) {
+     const auto block = ether_arm64::decode(code + at, length - at, rip + at, true);
+     if (!block.count || !block.size || loop.count + block.count > Loop::kMaxInstructions) return loop;
+@@ -296,13 +351,19 @@ inline Loop decode_loop(const std::uint8_t* code, unsigned length, std::uint64_t
+       const auto& op = block.instructions[i];
+       const bool branch = op.kind == Instruction::Conditional || op.kind == Instruction::Jump;
+       const bool last = at + block.size == length && i + 1 == block.count;
+-      if (branch != last || (last && block.target != rip)) return loop;
++      if (last && (!branch || block.target != rip)) return loop;
++      if (branch && !last) {
++        if (!guard || op.kind != Instruction::Conditional || interior != Loop::kMaxInstructions)
++          return loop;
++        interior = loop.count;
++      }
+       loop.instructions[loop.count++] = op;
+     }
+     loop.register_only = loop.register_only && block.register_only;
+     ++loop.blocks;
+     at += block.size;
+   }
++  if (interior != Loop::kMaxInstructions && !prove_early_exit(loop, interior, *guard)) return loop;
+   loop.whole = loop.count >= 2;
+   return loop;
+ }

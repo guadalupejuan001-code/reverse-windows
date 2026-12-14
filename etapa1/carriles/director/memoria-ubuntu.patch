@@ -1,0 +1,56 @@
+diff --git a/pc-android/native/x86_memory_law.inc b/pc-android/native/x86_memory_law.inc
+index 28c7a1c..0d97876 100644
+--- a/pc-android/native/x86_memory_law.inc
++++ b/pc-android/native/x86_memory_law.inc
+@@ -260,7 +260,7 @@ inline bool Cpu::law_memory_collapse(const mundo_x::laplace::Plan::Region* regio
+       return false;
+     }
+   }
+-  // Region fills and copies are not transactions: on a RAM lane they wait for the bus.
++  // Other region fills and copies need the bus. LawMemory handles single lane fills.
+   if (ram_lane_) return false;
+   auto& runs = law_runs_;
+   auto& order = law_run_order_;
+@@ -507,6 +507,11 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget) {
+       (composed.single_register_block && plan.resolvable() && ether_arm64_block_candidate())) return not_here();
+   auto& site = memory_law_site_for(eip);
+
++  if (composed.guard.stride && !directing()) return 0;
++  const unsigned round_limit = composed.guard.limit(regs.data(), budget / count);
++  // Re-evaluate the live bounds at the next entry. A short remainder here
++  // must not suppress a long run with different inputs at the same site.
++  if (composed.guard.stride && round_limit < minimum_rounds) return 0;
+   auto cause = Plan::Decline::None;
+   auto tail = regs;
+   LawMemory law_memory{*this, code_bus, length};
+@@ -515,10 +520,9 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget) {
+   const unsigned canonical_cost = ether_arm64_block_candidate() ? 2 : 24;
+   const bool with_memory = !plan.law().loads.empty() || !plan.law().stores.empty();
+   unsigned short_exit = 0;
+-  // On a RAM lane, a closed law with memory may only fold to one word
+-  // (law_memory_collapse): that commit is a transaction.
++  // RAM lanes admit transactional words and single-page fills only.
+   auto rounds = plan.resolvable()
+-      ? ether_laws::resolve_registers_and_memory(plan, regs.data(), tail, law_memory, budget / count,
++      ? ether_laws::resolve_registers_and_memory(plan, regs.data(), tail, law_memory, round_limit,
+                                                 minimum_rounds, &cause, canonical_cost, &short_exit)
+       : 0U;
+   bool ordered = false;
+@@ -532,7 +536,7 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget) {
+       memory.single_store = law.stores.size() == 1;
+       memory.direct_copy = memory.single_store && law.loads.size() == 1 &&
+           law.stores.front().value == law.loads.front() && law.stores.front().bits == law.graph[law.loads.front()].bits;
+-      rounds = plan.resolve_ordered(tail, memory, budget / count, minimum_rounds, cause, &short_exit);
++      rounds = plan.resolve_ordered(tail, memory, round_limit, minimum_rounds, cause, &short_exit);
+       ordered = rounds != 0;
+       if (ordered) memory.count_committed_layout(rounds, count);
+     } catch (const std::exception&) {
+@@ -556,6 +560,8 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget) {
+   const auto projected = (rounds - 1) * count;
+   regs = tail;
+   retire_guest_work(projected);
++  dispatch_.stats.projected_law_steps += projected;
++  if (composed.guard.stride) dispatch_.stats.dual_limit_steps += projected;
+   // Every projected round completed the whole body. A data-dependent exit
+   // belongs to the scalar tail and is counted only by its successful step().
+   for (unsigned i = 0; i < composed.family_mix.size(); ++i)
