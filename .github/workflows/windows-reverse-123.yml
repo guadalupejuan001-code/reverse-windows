@@ -187,7 +187,7 @@ jobs:
         mkdir -p "$delivery/evidence"
         cp "$apk" "$RUNNER_TEMP/badging.txt" "$delivery/"
         cp -r "$evidence"/. "$delivery/evidence/"
-        cp "$RUNNER_TEMP"/{prime-runtime-and-package.txt,package-only.diff} "$delivery/evidence/"
+        cp "$RUNNER_TEMP"/{prime-runtime-and-package.txt,package-only.diff,host-tests.txt} "$delivery/evidence/"
         grep -Fx "$(sed -n 2p "$RUNNER_TEMP/prime-runtime-and-package.txt")" "$delivery/evidence/build-source.txt"
         cd "$delivery"
         sha256sum *.apk > SHA256SUMS.txt
@@ -233,6 +233,13 @@ jobs:
         "$RUNNER_TEMP/host/reverse_windows_smp_memory_order_test" | tail -2 | tee -a arm.txt
         "$RUNNER_TEMP/host/reverse_windows_smp_guest_test" | grep -E "RAM_VIEW_SAMPLE|SMP_PASS" | tee -a arm.txt
         mx="$prime/deps/mundo-X/pc-android/native"
+        # Run the same lane and watched-page checks on the ARM64 worker.
+        cmake -S "$mx/.." -B "$RUNNER_TEMP/mx" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+        cmake --build "$RUNNER_TEMP/mx" --parallel 2 --target x86_lane_rep_batch_test x86_laplace_user_page_test
+        "$RUNNER_TEMP/mx/x86_lane_rep_batch_test" | tee -a arm.txt
+        "$RUNNER_TEMP/mx/x86_laplace_user_page_test" | tee -a arm.txt
+        grep -q X86_LANE_REP_BATCH_PASS arm.txt
+        grep -q X86_LAPLACE_USER_PAGE_PASS arm.txt
         g++ -O2 -DMUNDO_X_PC_STATE_RAM=1 -std=c++17 -w -frounding-math -I"$mx" -I"$mx/../../native/include" "$mx/tests/x86_ether_arm64_test.cpp" -o "$RUNNER_TEMP/ether_arm64_test" -lpthread
         "$RUNNER_TEMP/ether_arm64_test" --segment-alu | tail -4 | tee -a arm.txt
         grep -q PRIME_ETHER_SEGMENT_ALU_PASS arm.txt
@@ -288,9 +295,10 @@ jobs:
         git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
         git add -A
         git commit -q -m "Windows Reverse 123 en el emulador (corrida $GITHUB_RUN_ID)"
-        git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" evidencia/w123
-      if: always()
+        bash "$GITHUB_WORKSPACE/etapa1/carriles/publicar-rama.sh" evidencia/w123
+      if: ${{ !cancelled() && github.ref == 'refs/heads/ci/terminal-x-arm64' }}
   publish:
+    if: github.ref == 'refs/heads/ci/terminal-x-arm64'
     name: Publish the APK (branch and release)
     runs-on: ubuntu-24.04
     needs:
@@ -300,14 +308,20 @@ jobs:
     permissions:
       contents: write
     steps:
+    - uses: actions/checkout@v4
+      with:
+        sparse-checkout: etapa1/carriles/publicar-rama.sh
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
     - uses: actions/download-artifact@v4
       with:
         name: Windows-Reverse-123-arm64
         path: entrega
-    - shell: bash
+    - name: Actualizar la APK de Windows si la revisión sigue vigente
+      id: windows
+      shell: bash
       env:
         GITHUB_TOKEN: ${{ github.token }}
-        GH_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
         cd entrega
@@ -315,15 +329,25 @@ jobs:
         mkdir ../rama
         cp *.apk SHA256SUMS.txt badging.txt ../rama/
         cd ../rama
-        printf '%s\n' 'Windows Reverse 123: la 122 y el JIT ARM64 ya no recompila el codigo del kernel al cambiar de proceso' '(mismo codigo bajo otro CR3) y publica cada bloque sin mprotect (dos vistas de la misma memoria).' 'Se instala al lado de las otras, no las reemplaza.' "Compilada por la corrida $GITHUB_RUN_ID de ci/terminal-x-arm64 (commit $GITHUB_SHA)." > LEEME.md
+        printf '%s\n' 'Windows Reverse 123 JIT con REP por carriles y escritura de Laplace por el bus de control.' \
+          'Usa el mismo paquete m123. Si hay conflicto de firma, conserva la instalación anterior y su disco.' \
+          "Compilada por la corrida $GITHUB_RUN_ID de ci/terminal-x-arm64 (commit $GITHUB_SHA)." > LEEME.md
         git init -q -b apk/windows-reverse-123
         git config user.name 'github-actions[bot]'
         git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
         git add -A
         git commit -q -m "Windows Reverse 123 JIT (corrida $GITHUB_RUN_ID)"
-        git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" apk/windows-reverse-123
+        bash "$GITHUB_WORKSPACE/etapa1/carriles/publicar-rama.sh" apk/windows-reverse-123
+    - name: Crear la entrega verificada
+      if: steps.windows.outputs.vigente == 'true'
+      shell: bash
+      working-directory: rama
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
         gh release create "windows-reverse-123-$GITHUB_RUN_ID" *.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-          --title "Windows Reverse 123 (corrida $GITHUB_RUN_ID)" --notes "La 122 y el JIT ARM64 conserva su codigo entre procesos y publica sin mprotect. Paquete m123: se instala al lado de las otras."
+          --title "Windows Reverse 123 (corrida $GITHUB_RUN_ID)" --notes "JIT ARM64, REP por carriles y corrección de páginas de Laplace. Paquete m123. Conserva el disco anterior si Android indica un conflicto de firma."
         sha256sum *.apk | tee -a "$GITHUB_STEP_SUMMARY"
 concurrency:
   group: windows-reverse-123-${{ github.ref }}

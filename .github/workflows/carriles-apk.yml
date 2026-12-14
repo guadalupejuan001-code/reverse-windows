@@ -209,9 +209,10 @@ jobs:
         lanes = c['ram_lanes']
         print('CARRILES', json.dumps(lanes), 'pasos', d['laplace']['steps']['phase'], 'hilos', c.get('host_workers'))
         assert lanes['enabled'] and lanes['steps'] > 0
+        assert lanes['rep_batches'] > 0 and lanes['rep_elements'] >= 2 * lanes['rep_batches']
         PY
     - name: Publicar la evidencia
-      if: always()
+      if: ${{ !cancelled() }}
       env:
         GITHUB_TOKEN: ${{ github.token }}
       run: |
@@ -278,7 +279,7 @@ jobs:
         timeout 14700 "$RUNNER_TEMP/host/prime_pc_iso" "$RUNNER_TEMP/pc" "$RUNNER_TEMP/iso/$ISO_NAME" 14400 \
           2>&1 | tee "$RUNNER_TEMP/iso.log" || true
     - name: Publicar la evidencia
-      if: always()
+      if: ${{ !cancelled() }}
       env:
         GITHUB_TOKEN: ${{ github.token }}
       run: |
@@ -298,6 +299,12 @@ jobs:
     permissions:
       contents: write
     steps:
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        sparse-checkout: etapa1/carriles/publicar-rama.sh
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
     - uses: actions/download-artifact@v4
       with:
         name: Terminal-X-Ubuntu-carriles
@@ -306,10 +313,11 @@ jobs:
       with:
         name: Prime-PC-carriles
         path: pc
-    - shell: bash
+    - name: Publicar la APK de Prime si la revisión sigue vigente
+      id: prime
+      shell: bash
       env:
         GITHUB_TOKEN: ${{ github.token }}
-        GH_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
         (cd pc && sha256sum -c SHA256SUMS)
@@ -328,9 +336,15 @@ jobs:
         git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
         git add -A
         git commit -q -m "Prime PC 10 con carriles (corrida $GITHUB_RUN_ID)"
-        git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" apk/carriles
-        cd ..
+        bash "$GITHUB_WORKSPACE/$C/publicar-rama.sh" apk/carriles
+    - name: Crear la entrega de la revisión vigente
+      if: steps.prime.outputs.vigente == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
         gh release create "carriles-$GITHUB_RUN_ID" ubuntu/*.apk pc/*.apk --repo "$GITHUB_REPOSITORY" \
           --target "$GITHUB_SHA" --prerelease --title "Carriles siempre activos (corrida $GITHUB_RUN_ID)" \
-          --notes "Prime PC 10 y Terminal-X Ubuntu con carriles de RAM siempre activos; Ubuntu validado completo con 16 CPU en hilos. Firmadas con la llave de prueba del runner: desinstala la versión anterior antes de instalar."
+          --notes "Prime PC 10 y Terminal-X Ubuntu con carriles de RAM siempre activos; Ubuntu validado completo con 16 CPU en hilos. Si Android indica un conflicto de firma, respalda primero el disco virtual y los datos de la versión anterior."
         sha256sum pc/*.apk ubuntu/*.apk | tee -a "$GITHUB_STEP_SUMMARY"
