@@ -1240,10 +1240,10 @@ index 42be3f4..84ca572 100644
  }
  void two_contexts_fxstate(){
 diff --git a/pc-android/native/tests/x86_ether_arm64_test.cpp b/pc-android/native/tests/x86_ether_arm64_test.cpp
-index 219bc3d..a0d5ced 100644
+index 219bc3d..4f27a9e 100644
 --- a/pc-android/native/tests/x86_ether_arm64_test.cpp
 +++ b/pc-android/native/tests/x86_ether_arm64_test.cpp
-@@ -1095,6 +1095,57 @@ void live_signed_loop_projection_contract() {
+@@ -1095,6 +1095,143 @@ void live_signed_loop_projection_contract() {
    std::cout << "PRIME_ETHER_SIGNED_BOOT_PROJECTION_PASS cases=10 smp_grant=32 irq_step=1502 expired_deadline=1\n";
  }
  
@@ -1298,10 +1298,96 @@ index 219bc3d..a0d5ced 100644
 +  std::cout << "PRIME_ETHER_SEGMENT_ALU_PASS add=1 sub=1 xor=1 or=1 cmp=1 rmw_refused=1\n";
 +}
 +
++// NOT, NEG and SETcc, which the Linux boot left to the interpreter (110 M
++// steps): the translated loop must give the interpreter's registers and flags.
++void not_neg_setcc_contract() {
++  constexpr std::uint8_t loop[] = {
++      0x48,0x89,0xd8,        // MOV RAX,RBX
++      0x48,0xf7,0xd0,        // NOT RAX
++      0x48,0x01,0xc8,        // ADD RAX,RCX
++      0x48,0xf7,0xd8,        // NEG RAX        (flags of SUB 0,RAX)
++      0x0f,0x92,0xc2,        // SETB DL        (ends the block)
++      0x48,0x01,0xd7,        // ADD RDI,RDX
++      0x40,0x0f,0x95,0xc6,   // SETNE SIL
++      0x49,0x01,0xf3,        // ADD R11,RSI
++      0x4c,0x01,0xc3,        // ADD RBX,R8
++      0x41,0x83,0xe9,0x01,   // SUB R9D,1
++      0x75,0xde,0xf4};       // JNZ; HLT
++  const auto translated = arm64::decode_jit(loop, sizeof(loop), code, true, true);
++  require(translated.count == 5 && translated.instructions[4].kind == arm64::Instruction::SetCondition &&
++          translated.instructions[1].kind == arm64::Instruction::Not &&
++          translated.instructions[3].kind == arm64::Instruction::Negate &&
++          translated.flag_op == arm64::Instruction::Subtract,
++          "NOT/NEG/SETcc must form one translated block that ends at SETcc");
++  require(arm64::decode(loop, sizeof(loop), code).count < 5,
++          "the interpreter's own batches must not see the translator-only forms");
++  constexpr std::uint8_t high_byte[] = {0x0f,0x94,0xc4, 0x90,0xf4};  // SETE AH
++  require(!arm64::decode_jit(high_byte, sizeof(high_byte), code, true, true).count,
++          "SETcc of a high byte register must stay with the interpreter");
++  if (!Cpu::ether_arm64_host()) return;
++  constexpr unsigned rounds = 10000, per_round = 11;
++  PcMachine fast, scalar;
++  boot(fast, true);
++  boot(scalar, false);
++  for (auto* m : {&fast,&scalar}) {
++    auto& cpu = m->cpu;
++    cpu.memory.write_block(code, loop, sizeof(loop));
++    cpu.eip = code; cpu.halted = false;
++    cpu.regs[Cpu::EBX] = 0x123456789ULL;
++    cpu.regs[Cpu::ECX] = 0x1000;
++    cpu.regs[Cpu::R8] = 0x9e3779b97f4a7c15ULL;
++    cpu.regs[Cpu::EDX] = 0x5500;
++    cpu.regs[Cpu::ESI] = 0x6600;
++    cpu.regs[Cpu::EDI] = 0; cpu.regs[Cpu::R11] = 0;
++    cpu.regs[Cpu::R9] = rounds;
++    for (unsigned left = rounds * per_round + 1; left && !cpu.halted;) {
++      const auto slice = std::min(left, PcMachine::kDefaultRunSteps);
++      m->run(slice);
++      left -= slice;
++    }
++    require(cpu.halted && !cpu.fault, "NOT/NEG/SETcc loop did not finish");
++  }
++  require(capture(fast.cpu) == capture(scalar.cpu), "NOT/NEG/SETcc scalar state differs");
++  // NEG of a nonzero value sets CF; the ADD before SETNE leaves ZF clear.
++  require(fast.cpu.regs[Cpu::EDI] == 0x5501ULL * rounds && fast.cpu.regs[Cpu::R11] == 0x6601ULL * rounds,
++          "SETB after NEG or SETNE after ADD wrote the wrong byte");
++  require(fast.cpu.ether_arm64_stats().steps >= rounds * per_round * 8 / 10 && !scalar.cpu.ether_arm64_stats().steps,
++          "NOT/NEG/SETcc loop missed native execution");
++  // Every condition after NEG of edge values, 32 and 64 bits: SETcc reads the
++  // flags NEG recorded as SUB 0,r (CF, OF, SF, ZF, AF, PF).
++  const std::uint64_t values[] = {0, 1, ~0ULL, 0x8000000000000000ULL, 0x80000000ULL, 0x7fffffffULL,
++                                  0x10, 0x123456789abcdef0ULL};
++  unsigned cases = 0;
++  const auto native_before = fast.cpu.ether_arm64_stats().steps;
++  for (const bool wide : {false, true})
++    for (unsigned cc = 0; cc < 16; ++cc)
++      for (const auto value : values) {
++        // NEG RAX/EAX; NOT RBX; SETcc CL; HLT
++        const std::uint8_t probe[] = {std::uint8_t(wide ? 0x48 : 0x40), 0xf7, 0xd8,
++                                      0x48, 0xf7, 0xd3, 0x0f, std::uint8_t(0x90 + cc), 0xc1, 0xf4};
++        for (auto* m : {&fast,&scalar}) {
++          auto& cpu = m->cpu;
++          cpu.memory.write_block(code, probe, sizeof(probe));
++          cpu.eip = code; cpu.halted = false;
++          cpu.regs[Cpu::EAX] = value; cpu.regs[Cpu::EBX] = value ^ 0x55; cpu.regs[Cpu::ECX] = 0xabcdef00;
++          cpu.eflags = 2;
++          for (unsigned i = 0; i < 4 && !cpu.halted; ++i) m->run(4);
++          require(cpu.halted && !cpu.fault, "NEG/SETcc probe did not finish");
++        }
++        require(capture(fast.cpu) == capture(scalar.cpu) &&
++                (fast.cpu.eflags & 0x8d5U) == (scalar.cpu.eflags & 0x8d5U),
++                "NEG flags or SETcc differ from the interpreter");
++        ++cases;
++      }
++  require(fast.cpu.ether_arm64_stats().steps > native_before, "the NEG/SETcc probes never ran natively");
++  std::cout << "PRIME_ETHER_NOT_NEG_SETCC_PASS not=1 neg=1 setb=1 setne=1 high_byte_refused=1 native_steps="
++            << fast.cpu.ether_arm64_stats().steps << " flag_cases=" << cases << "\n";
++}
++
  // The two GS encodings below occurred in the Windows boot scalar profile.
  void segment_load_contract() {
    constexpr std::uint8_t loop[] = {
-@@ -2929,8 +2980,8 @@ void add_rotate_zero_loop_contract() {
+@@ -2929,8 +3066,8 @@ void add_rotate_zero_loop_contract() {
    compare_steps(5 * round);
    require(native.cpu.ether_arm64_loop_length(Cpu::EtherLoopAccess::ReadOnlyRam) == 0,
            "the serial-only repetition became eligible for a parallel grant");
@@ -1312,22 +1398,24 @@ index 219bc3d..a0d5ced 100644
    require(native.cpu.try_ether_arm64_block(5 * round, &lease) == round,
            "a shared-bus grant changed its one-round service");
    compare_steps(round);
-@@ -3171,6 +3222,10 @@ int main(int argc, char** argv) {
+@@ -3171,6 +3308,11 @@ int main(int argc, char** argv) {
        std::cout << "JIT_GENERATION_LIFETIME_PASS arena_wrap=1 probe=1 joint=1\n";
        return 0;
      }
 +    if (argc == 2 && std::string(argv[1]) == "--segment-alu") {
 +      segment_alu_contract();
++      not_neg_setcc_contract();
 +      return 0;
 +    }
      if (argc == 2 && std::string(argv[1]) == "--generation-histogram") {
        if (!Cpu::ether_arm64_host()) return 77;
        generation_histogram_contract();
-@@ -3205,6 +3260,7 @@ int main(int argc, char** argv) {
+@@ -3205,6 +3347,8 @@ int main(int argc, char** argv) {
                "Native translation must end before a synchronization instruction");
      }
      segment_load_contract();
 +    segment_alu_contract();
++    not_neg_setcc_contract();
      countdown_carry_contract();
      projection_window_contract();
      register_shift_contract();
@@ -2351,10 +2439,63 @@ index 4d1f0dd..cff7dee 100644
      case 0xce: if (flag(OF)) interrupt(4); return;
      case 0xcf: {
 diff --git a/pc-android/native/x86_ether_arm64.hpp b/pc-android/native/x86_ether_arm64.hpp
-index 221af64..a64a20f 100644
+index 221af64..c9bb185 100644
 --- a/pc-android/native/x86_ether_arm64.hpp
 +++ b/pc-android/native/x86_ether_arm64.hpp
-@@ -364,7 +364,11 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+@@ -111,7 +111,12 @@ struct Instruction {
+     Add, Subtract, And, Or, Xor, ShiftLeft, ShiftRight, ShiftArithmetic,
+     RotateLeft, RotateRight, SignedMultiply, ConditionalMove, Conditional, Jump,
+     // Near CALL rel32 (stores the return address at [RSP-8]) and RET (loads it).
+-    Call, Return
++    Call, Return,
++    // Translator-only forms (decode_jit): NOT r and NEG r (F7 /2, /3, 32/64-bit
++    // registers) and SETcc r8 (0F 90-9F), which ends its block and is completed
++    // after the x86 flags are committed, like CMOVcc. NEG's flags are those of
++    // SUB 0,r, recorded through the Subtract machinery with left = 0.
++    Not, Negate, SetCondition
+   };
+   Kind kind = Move;
+   Operand lhs, rhs;
+@@ -132,7 +137,7 @@ struct Instruction {
+   }
+   static bool sets_auxiliary(Kind kind) noexcept {
+     return kind == Add || kind == Subtract || kind == Compare ||
+-        kind == Increment || kind == Decrement;
++        kind == Increment || kind == Decrement || kind == Negate;
+   }
+   bool definitely_writes_flags() const noexcept {
+     if (sets_auxiliary(kind) || logical(kind) || kind == SignedMultiply) return true;
+@@ -169,6 +174,9 @@ inline constexpr retirement::Family instruction_family(Instruction::Kind kind, u
+     case I::ShiftLeft: case I::ShiftRight: case I::ShiftArithmetic:
+     case I::RotateLeft: case I::RotateRight: return F::Bits;
+     case I::ConditionalMove: case I::Conditional: case I::Jump: case I::Call: case I::Return: return F::Control;
++    case I::Negate: return F::Arithmetic;
++    case I::Not: return F::Logic;
++    case I::SetCondition: return F::Control;
+     case I::Unsupported: return F::Unknown;
+   }
+   return F::Unknown;
+@@ -224,7 +232,8 @@ struct Block {
+     // A limit on the translator can cut straight-line code without a guest
+     // control transfer. Keep explicit exits on their existing paths.
+     return (count == kMaxInstructions || size == kMaxBytes) &&
+-        kind != Instruction::ConditionalMove && kind != Instruction::SignedMultiply;
++        kind != Instruction::ConditionalMove && kind != Instruction::SignedMultiply &&
++        kind != Instruction::SetCondition;
+   }
+ 
+   // A long-mode block with memory operands that may also link into a native
+@@ -238,7 +247,8 @@ struct Block {
+     if (kind == Instruction::Conditional || kind == Instruction::Jump ||
+         kind == Instruction::Call || kind == Instruction::Return) return true;
+     return (count == kMaxInstructions || size == kMaxBytes || writes == kMaxWrites) &&
+-        kind != Instruction::ConditionalMove && kind != Instruction::SignedMultiply;
++        kind != Instruction::ConditionalMove && kind != Instruction::SignedMultiply &&
++        kind != Instruction::SetCondition;
+   }
+   // Either kind of chain link; see chainable() and memory_chainable().
+   bool links() const noexcept { return chainable() || memory_chainable(); }
+@@ -364,11 +374,16 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
        rex = opcode;
        opcode = bytes[pos++];
      }
@@ -2367,8 +2508,120 @@ index 221af64..a64a20f 100644
      if (opcode == 0xf0 || (opcode == 0x0f && pos < size && bytes[pos] == 0xae)) break;
      if (opcode == 0x0f && pos < size &&
          ((bytes[pos] & 0xfeU) == 0xb6U || (bytes[pos] & 0xfeU) == 0xbeU ||
+-         (bytes[pos] & 0xf0U) == 0x40U || bytes[pos] == 0xaf || bytes[pos] == 0x18 || bytes[pos] == 0x1f))
++         (bytes[pos] & 0xf0U) == 0x40U || bytes[pos] == 0xaf || bytes[pos] == 0x18 || bytes[pos] == 0x1f ||
++         (allow_segment_loads && (bytes[pos] & 0xf0U) == 0x90U)))
+       opcode = 0x0f00U | bytes[pos++];
+     const auto form = opcode & 7;
+     const auto direct_alu = opcode <= 0x3d && form <= 5
+@@ -379,6 +394,7 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+         (long_mode && opcode == 0x63 && (rex & 8));
+     const bool move_byte = opcode == 0x88 || opcode == 0x8a;
+     const bool conditional_move = (opcode & 0xfff0U) == 0x0f40U;
++    const bool set_condition = (opcode & 0xfff0U) == 0x0f90U;  // only reached through decode_jit
+     const bool group_immediate = opcode == 0x80 || opcode == 0x81 || opcode == 0x83;
+     const bool move_immediate = opcode == 0xc6 || opcode == 0xc7;
+     const bool test_immediate = opcode == 0xf6 || opcode == 0xf7;
+@@ -440,7 +456,8 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+       op.kind = Instruction::Nop;
+     } else if (opcode == 0x8b || opcode == 0x89 || opcode == 0x8d || opcode == 0x84 ||
+         opcode == 0x85 || opcode == 0xff || zero_extend || sign_extend_move || move_byte || binary_alu ||
+-        group_immediate || move_immediate || test_immediate || shift || multiply || conditional_move) {
++        group_immediate || move_immediate || test_immediate || shift || multiply || conditional_move ||
++        set_condition) {
+       if (pos == size) break;
+       const auto modrm = bytes[pos++];
+       const auto mod = modrm >> 6;
+@@ -495,6 +512,20 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+         // Memory sources must be evaluated even when the condition is false.
+         if (other.memory || op.width < 4) break;
+         op.kind = Instruction::ConditionalMove;
++      } else if (set_condition) {
++        // SETcc r8 in a low byte register (AH-BH stay with the interpreter).
++        if (other.memory || word || (!rex && other.reg >= 4)) break;
++        op.lhs = other;
++        op.rhs = {};
++        op.width = 1;
++        op.condition = opcode & 15U;
++        op.kind = Instruction::SetCondition;
++      } else if (test_immediate && allow_segment_loads && opcode == 0xf7 && (group == 2 || group == 3)) {
++        // NOT r32/r64 changes no flag; NEG sets them as SUB 0,r.
++        if (other.memory || op.width < 4) break;
++        op.lhs = other;
++        op.rhs = {};
++        op.kind = group == 2 ? Instruction::Not : Instruction::Negate;
+       } else if (opcode == 0x8d) {
+         if (!other.memory) break;
+         op.kind = Instruction::Lea;
+@@ -669,7 +700,7 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+     const bool inc_dec = op.kind == Instruction::Increment || op.kind == Instruction::Decrement;
+     if (op.kind == Instruction::Compare || Instruction::logical(op.kind) || Instruction::shift(op.kind) || inc_dec ||
+         op.kind == Instruction::Add || op.kind == Instruction::Subtract ||
+-        op.kind == Instruction::SignedMultiply) {
++        op.kind == Instruction::SignedMultiply || op.kind == Instruction::Negate) {
+       // INC/DEC can stay with an earlier carry producer if a later
+       // operation in this block replaces the carry before it is observed.
+       if (!inc_dec) carry_boundary = 0;
+@@ -697,7 +728,7 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+         }
+       }
+       block.flag_width = op.width;
+-      block.flag_op = op.kind;
++      block.flag_op = op.kind == Instruction::Negate ? Instruction::Subtract : op.kind;
+       block.flag_index = block.count;
+       block.rotate_carry_index = block.rotate_overflow_index = Block::kNoFlagSource;
+       if (Instruction::sets_auxiliary(op.kind)) block.auxiliary_index = block.count;
+@@ -729,7 +760,8 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+       block.ram_adds += op.kind == Instruction::Add;
+       if (++block.writes == Block::kMaxWrites || (legacy_store && !chain_stack_store)) break;
+     }
+-    if (op.transfers() || op.kind == Instruction::SignedMultiply || op.kind == Instruction::ConditionalMove) break;
++    if (op.transfers() || op.kind == Instruction::SignedMultiply || op.kind == Instruction::ConditionalMove ||
++        op.kind == Instruction::SetCondition) break;
+   }
+   if (carry_boundary) return decode(bytes, carry_boundary, rip, long_mode, allow_segment_loads);
+   // A read-only round can validate a new address with the guarded loader.
+@@ -737,6 +769,11 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+   // Legacy execution can repeat only when no segment or memory is accessed.
+   block.repeats = (long_mode || block.register_only) && block.target == rip && block.uses_arm_condition() &&
+       (!block.writes || fixed_loop_addresses(block));
++  // The loop projections and composed laws know the older forms only: a loop
++  // that uses NOT or NEG runs round by round in native code instead.
++  for (unsigned i = 0; i < block.count && block.repeats; ++i)
++    if (block.instructions[i].kind == Instruction::Not || block.instructions[i].kind == Instruction::Negate)
++      block.repeats = false;
+   return block;
+ }
+ 
+@@ -759,7 +796,7 @@ inline Block decode_jit(const std::uint8_t* bytes, unsigned size, std::uint64_t
+     const auto& last = block.instructions[block.count - 1];
+     if (last.transfers() ||
+         last.kind == Instruction::ConditionalMove || last.kind == Instruction::SignedMultiply ||
+-        block.writes == Block::kMaxWrites ||
++        last.kind == Instruction::SetCondition || block.writes == Block::kMaxWrites ||
+         (!long_mode && last.writes_ram() && !last.writes_esp_dword())) return block;
+   }
+   const auto next = bytes[block.size];
+@@ -1485,6 +1522,17 @@ class Emitter {
+         // The condition is evaluated after the x86 flags have been committed.
+         read(op.rhs, op.width);
+         store(9, offsetof(Frame, conditional_source));
++      } else if (op.kind == Instruction::Not) {
++        read(op.lhs, op.width);
++        emit(op.width == 8 ? 0xaa2903e9U : 0x2a2903e9U); // MVN X/W9,X/W9
++        store(9, op.lhs.reg * 8);
++      } else if (op.kind == Instruction::Negate) {
++        read(op.lhs, op.width);
++        if (flag_slot) store_flag_operands(31, 9, flag_slot); // the operands of SUB 0,r
++        emit(op.width == 8 ? 0xcb0903e9U : 0x4b0903e9U); // NEG X/W9,X/W9
++        store(9, op.lhs.reg * 8);
++      } else if (op.kind == Instruction::SetCondition) {
++        // Completed after the x86 flags have been committed, like CMOVcc.
+       } else if (op.kind == Instruction::SignedMultiply) {
+         // The last operation commits through the CPU's exact signed
+         // multiplication, including its partial flag update.
 diff --git a/pc-android/native/x86_ether_arm64.inc b/pc-android/native/x86_ether_arm64.inc
-index 0e49c0e..2dbe9fe 100644
+index 0e49c0e..094e254 100644
 --- a/pc-android/native/x86_ether_arm64.inc
 +++ b/pc-android/native/x86_ether_arm64.inc
 @@ -14,7 +14,7 @@ inline bool Cpu::ether_arm64_block_candidate() const noexcept {
@@ -2390,6 +2643,15 @@ index 0e49c0e..2dbe9fe 100644
      if (!bus && ether_branch_mode_ == EtherBranchMode::Live &&
          ((opcode_ >= 0x70 && opcode_ <= 0x7f) || (opcode_ >= 0x0f80 && opcode_ <= 0x0f8f))) {
        const auto result = try_ether_superposed_paths(limit - completed, deadline, ether_branch_dispatch_);
+@@ -337,7 +340,7 @@ inline Cpu::EtherSuperposedPaths Cpu::try_ether_superposed_paths(unsigned budget
+     const auto& block = work[i].entry_->block();
+     const auto last = block.instructions[block.count - 1].kind;
+     if (block.repeats || last == ether_arm64::Instruction::ConditionalMove ||
+-        last == ether_arm64::Instruction::SignedMultiply) return {};
++        last == ether_arm64::Instruction::SignedMultiply || last == ether_arm64::Instruction::SetCondition) return {};
+     for (unsigned j = 0; j < block.count; ++j) {
+       const auto& instruction = block.instructions[j];
+       if (instruction.writes_register()) {
 @@ -629,7 +632,7 @@ inline bool Cpu::ether_joint_pair_ready(const ether_arm64::Cache::Entry& entry,
  }
  #endif
@@ -2425,7 +2687,16 @@ index 0e49c0e..2dbe9fe 100644
      auto& link = current->links[cpu.ip_written_ ? 1 : 0];
      if (!link || !link->occupied || link->rip != cpu.eip || !link->code)
        link = cpu.ether_arm64_cache_->find_compiled(cpu.eip);
-@@ -1280,6 +1284,7 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+@@ -1260,6 +1264,8 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+     else if (last.width == 4 && (efer & 0x400U))
+       put_reg(last.lhs.reg, last.width, get_reg(last.lhs.reg, last.width));
+   }
++  if (last.kind == ether_arm64::Instruction::SetCondition)  // a low byte register (decode refuses AH-BH)
++    regs[last.lhs.reg] = (regs[last.lhs.reg] & ~std::uint64_t{0xff}) | std::uint64_t(condition(last.opcode & 15));
+   // Parity and conditions with inherited flags use the x86 condition.
+   const bool taken = last.kind == ether_arm64::Instruction::Conditional && !block.uses_arm_condition()
+       ? condition(last.opcode & 15) : outcome == 2;
+@@ -1280,6 +1286,7 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
      // the recent-call evidence of a boot fault.
      const auto return_ip = origin + last.end;
      last_relative_call_return_ip_ = return_ip;
