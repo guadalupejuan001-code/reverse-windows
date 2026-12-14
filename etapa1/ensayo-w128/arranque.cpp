@@ -6,6 +6,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
+#include <atomic>
 #include <thread>
 #include <fcntl.h>
 #include <unistd.h>
@@ -92,17 +94,42 @@ int main(int argc,char** argv) try{
     ram.ram_seed=0;
     using Cpu=cosmic_pc::Cpu;
     using Board=reverse_windows::PcMotherboardC06;
+    Bus bus;
+    Clock::time_point t0;
+    auto ms=[&]{return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-t0).count();};
+    std::atomic<long long> exit_ms{-1};
+    // Guardar los códigos de finalización, sin copiar paquetes ni archivos del huésped.
+    std::mutex lock;
+    unsigned logged=0, normal=0;
+    std::ofstream storage(out/"operaciones.csv");
+    storage<<"ms,device,phase,unit,opcode,status,rejected,detail,usb_value,usb_index,usb_length,nvme_lid,nvme_cdw10"<<std::endl;
     Session session(disk/"qssd.rqvd",0,Session::BootSource::UefiUsbInstaller,iso,bytes,
         ram,{},disk/"vram.rqvd",{},Session::kPrimeCpuTopology,true,Session::kPrimeCpuClock,
         Session::kPrimeQssdBytes,Session::OpticalAccess::EtherConnectors,false,{},true,
         Board::RtcClock::Standard,Cpu::EtherBranchMode::Prepare,Cpu::LaplaceCycleMode::Act,4,4);
-    Bus bus;
-    const auto t0=Clock::now();
-    auto ms=[&]{return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-t0).count();};
-    std::atomic<long long> exit_ms{-1};
+    t0=Clock::now();
     session.set_boot_trace([&](const auto& e){
         if(!e.runtime && e.service==26 && e.status==0 && exit_ms.load()<0)exit_ms.store(ms());
-    },[](const auto&){});
+    },[&](const reverse_windows::PrimeStorageTraceEvent& e) {
+        std::lock_guard<std::mutex> guard(lock);
+        if(logged>=4096 || (!e.rejected && normal>=160 && !e.usb_control))return;
+        if(!e.rejected)++normal;
+        ++logged;
+        storage<<ms()<<','<<e.device<<','<<e.phase<<','<<e.unit<<',';
+        if(e.opcode)storage<<*e.opcode;
+        storage<<',';
+        if(e.status)storage<<*e.status;
+        storage<<','<<e.rejected<<',';
+        if(e.detail)storage<<*e.detail;
+        storage<<',';
+        if(e.usb_control)storage<<e.usb_control->value<<','<<e.usb_control->index<<','<<e.usb_control->length;
+        else storage<<",,";
+        storage<<',';
+        if(e.nvme_log)storage<<e.nvme_log->lid;
+        storage<<',';
+        if(e.nvme_feature)storage<<e.nvme_feature->cdw10;
+        storage<<std::endl;
+    });
     auto step=Session::Step::Running;
     auto next=1s,until=std::chrono::seconds(seconds);
     unsigned n=0;
@@ -139,8 +166,7 @@ int main(int argc,char** argv) try{
             handoff=exit_ms.load()>=0;
             if(user && *user)userspace=true;
             capture(false);
-            if(fs::exists(disk/"detener")) break;
-        if(end-t0>=next) next=next<30s?30s:next+60s;
+            if(end-t0>=next) next=next<30s?30s:next+60s;
         }
     }
     capture(true);

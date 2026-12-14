@@ -8,7 +8,7 @@ out = root / "capturas"
 work = root / "disco"
 dest = root / "registro"
 limit = int(sys.argv[1])
-stop = time.monotonic() + (limit or 6000) + 180
+stop = time.monotonic() + (limit or 9300) + 180
 started = time.monotonic()
 while True:
     finished = (root / "retorno").exists()
@@ -29,19 +29,20 @@ while True:
                 frame.save(target / "pantalla.png")
             if boot["stage"] == "windows_userspace":
                 try:
-                    result = subprocess.run(["tesseract", str(target / "pantalla.png"), "stdout", "-l", "spa"],
+                    result = subprocess.run(["tesseract", str(target / "pantalla.png"), "stdout", "-l", "spa", "--psm", "11"],
                                             stdout=subprocess.PIPE, timeout=12, text=True)
                     text = result.stdout
                     (target / "ocr.txt").write_text(text)
                     recogn = text.casefold()
                     # Parar solo si se reconocen los controles del instalador. Sin pulsaciones.
                     if (("idioma" in recogn and "teclado" in recogn and "siguiente" in recogn) or
-                        ("instalar ahora" in recogn and "reparar" in recogn)):
+                        ("instalar ahora" in recogn and "reparar" in recogn) or
+                        ("teclado" in recogn and "idioma" in recogn and "formato" in recogn)):
                         (work / "detener").touch()
                 except (OSError, subprocess.TimeoutExpired):
                     print("No se pudo leer el texto. Se conserva la captura.")
         shutil.copyfile(shot / "estado.json", target / "estado.json")
-    for name in ("tiempos.csv", "ultimo", "fin"):
+    for name in ("tiempos.csv", "operaciones.csv", "ultimo", "fin"):
         if (out / name).exists():
             shutil.copyfile(out / name, dest / name)
     if finished:
