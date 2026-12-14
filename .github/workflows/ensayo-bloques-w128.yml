@@ -1,0 +1,101 @@
+name: Windows 10 es-MX · descompresión WIM con Laplace en 127 y 128
+'on':
+  push:
+    branches:
+    - test/w128-bloques-esmx
+    paths:
+    - .github/workflows/ensayo-bloques-w128.yml
+    - etapa1/ensayo-w128/**
+permissions:
+  contents: read
+env:
+  SOURCE_ZIP_SHA256: 50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: 33b3c0c965f46ef9dc31724f7723924523e38786
+  MUNDO_X_108_SHA: dae1e9176a139d21f9725f48f712d7c536e4d8cd
+  PRIME_SHA: 3b8f4269dda2beefd94ca984e32cc3b55c9940c4
+  MUNDO_X_SHA: 65b56d9e9dd74f1ea256c88d4d960961098c70c5
+  APP_VERSION_CODE: '128'
+  APP_PACKAGE: com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa1.m128
+  PC10_SHA: 306fb3ad5cf60f4e59616747217a417a76cab22d
+  PC: etapa1/pc
+  C: carriles-src/etapa1/carriles
+  W: carriles-src/etapa1/w128
+  D: carriles-src/etapa1/ensayo-w128
+  EGL_PLATFORM: surfaceless
+  LIBGL_ALWAYS_SOFTWARE: '1'
+  OMP_THREAD_LIMIT: '1'
+jobs:
+  win10:
+    name: Validar las dos imágenes WIM en ARM64 y medir las llamadas Win64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.PC10_SHA }}
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+        ref: ${{ github.sha }}
+    - name: Preparar ARM64, placa y observación
+      shell: bash
+      run: 'set -euo pipefail
+
+        test "$(uname -m)" = aarch64
+
+        mkdir "$RUNNER_TEMP/registro"
+
+        bash "$C/paquetes.sh" git python3 python3-pil aria2 curl build-essential autoconf automake libtool pkg-config perl unzip zip util-linux cmake ninja-build zlib1g-dev libssl-dev libegl-dev libgles-dev libegl-mesa0 libgl1-mesa-dri libudfread0
+        libwim-dev 7zip
+
+        echo "$GITHUB_SHA" > "$RUNNER_TEMP/registro/ensayo.sha"
+
+        # Los ficheros grandes solo existen durante este trabajo. Verificación previa al arranque.
+
+        nohup bash -c ''bash "$1/medio.sh" "$1"; echo $? > "$RUNNER_TEMP/descarga.rc"'' _ "$GITHUB_WORKSPACE/$D" </dev/null >"$RUNNER_TEMP/descarga.log" 2>&1 &
+
+        '
+    - name: Restaurar el motor y aislar los dos descodificadores
+      shell: bash
+      run: "set -euo pipefail\nbase=\"$PWD\"\nbash \"$PC/restaurar.sh\"\nbash \"$C/aplicar.sh\" \"$base/$C\" pc\nbash \"$W/aplicar-pc.sh\" \"$base/$W\"\nprime=\"$RUNNER_TEMP/laplace-v11/Fuentes/Prime\"\ncd \"$prime\"\ntest \"$(git -C deps/mundo-X\
+        \ rev-parse HEAD)\" = f7b302312171ebcf0c524536d1a4fb4f65cb166b\ngit rev-parse 'HEAD^{tree}' > \"$RUNNER_TEMP/registro/prime.tree\"\ngit -C deps/mundo-X rev-parse HEAD > \"$RUNNER_TEMP/registro/mundo.sha\"\nmkdir \"$RUNNER_TEMP/m127\"\n\
+        git -C deps/mundo-X archive HEAD | tar -x -C \"$RUNNER_TEMP/m127\"\n(cd \"$RUNNER_TEMP/m127\" && git apply -R \"$base/$C/director/control.patch\")\npython3 \"$base/$D/huesped.py\" \"$base/$W/../w126/wim_test.cpp\" \"$RUNNER_TEMP/huesped.cpp\"\
+        \nsha256sum tests/data/laplace_codec/guest.bin > \"$RUNNER_TEMP/registro/huesped.sha256\"\nfor v in 127 128; do\n  root=\"$RUNNER_TEMP/m127\"\n  if [[ $v == 128 ]];then root=\"$prime/deps/mundo-X\";fi\n  inc=\"$root/pc-android/native\"\
+        \n  (cd \"$inc\" && sha256sum x86_cpu.hpp x86_laplace_codec.inc laplace_codecs.hpp) > \"$RUNNER_TEMP/registro/codec$v.sha256\"\n  g++ -std=c++17 -O3 -fPIC -shared -fvisibility=hidden -I\"$inc\" \"$base/$D/directo.cpp\" -o \"$RUNNER_TEMP/leer$v.so\"\
+        \n  g++ -O3 -DNDEBUG -DMUNDO_X_PC_STATE_RAM=1 -DREV=\"$v\" -std=c++17 -w -frounding-math \\\n    -I\"$inc\" -I\"$root/native/include\" \"$RUNNER_TEMP/huesped.cpp\" -o \"$RUNNER_TEMP/test$v\" -pthread -lz\ndone\ndpkg-query -W libudfread0\
+        \ libwim-dev g++ > \"$RUNNER_TEMP/registro/dependencias.txt\""
+    - name: Verificar la ISO es-MX de 5,827,438,592 bytes y su SHA-256
+      shell: bash
+      run: 'cd "$RUNNER_TEMP"
+
+        timeout 1200 bash -c ''until [[ -s descarga.rc ]]; do sleep 4; done''
+
+        tail -c 1000 descarga.log
+
+        test "$(cat descarga.rc)" = 0
+
+        cat registro/iso.sha256
+
+        '
+    - name: Verificar cada bloque comprimido frente a wimlib y las huellas de recursos
+      shell: bash
+      run: 'set -euo pipefail
+
+        (cd "$RUNNER_TEMP" && sha256sum -c registro/iso.sha256)
+
+        python3 -u "$D/extraer.py"'
+    - name: Comparar los mismos bloques Win64 en una pasada y con repeticiones
+      shell: bash
+      run: 'set -euo pipefail
+
+        python3 -u "$D/medir.py"'
+    - name: Publicar solo resultados numéricos y huellas
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: bloques-wim
+        path: ${{ runner.temp }}/registro/
+        retention-days: 10
