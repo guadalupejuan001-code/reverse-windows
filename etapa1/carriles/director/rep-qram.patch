@@ -1,0 +1,116 @@
+diff --git a/pc-android/native/ether_state_ram.hpp b/pc-android/native/ether_state_ram.hpp
+index db780e7..0f0555f 100644
+--- a/pc-android/native/ether_state_ram.hpp
++++ b/pc-android/native/ether_state_ram.hpp
+@@ -744,10 +744,13 @@ class EtherStateRam {
+   // accounting, a backing copy, a compaction candidate or a quantum binding:
+   // the page is dense, owned by one guest page, dirty, and the write is small.
+   // The map itself changes only under the bus, which waits for every lane.
++  std::size_t lane_write_limit() const noexcept {
++    return field_writes() ? std::min<std::size_t>(kPageSize, EtherPageConnector::kFragmentBytes) - 1
++                          : kPageSize - 1;
++  }
+   bool lane_writable(std::uint64_t address, std::size_t count) const noexcept {
+     const auto inside = static_cast<std::size_t>(address % kPageSize);
+-    if (!count || address >= size() || count > kPageSize - inside || count >= kPageSize) return false;
+-    if (field_writes() && count >= EtherPageConnector::kFragmentBytes) return false;
++    if (!count || address >= size() || count > kPageSize - inside || count > lane_write_limit()) return false;
+     if (quantum_intersects(address, count)) return false;
+     const auto* page = find_page(address / kPageSize);
+     if (!page || !page->writable() || page->clean() || page->spilled || page->connector || page->from_media())
+diff --git a/pc-android/native/memory_fabric.hpp b/pc-android/native/memory_fabric.hpp
+index c0180b4..b955ab6 100644
+--- a/pc-android/native/memory_fabric.hpp
++++ b/pc-android/native/memory_fabric.hpp
+@@ -250,6 +250,14 @@ class MemoryFabric {
+     return ram_.seeded_field();
+ #else
+     return false;
++#endif
++  }
++  // Geometry only. Permission and ownership are still checked on every write.
++  std::size_t lane_write_limit() const noexcept {
++#if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
++    return ram_.lane_write_limit();
++#else
++    return 0;
+ #endif
+   }
+   bool field_writes() const noexcept {
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index ea3413f..addcde9 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -3120,6 +3120,10 @@ class Cpu {
+         single_lane_fill = true;
+         const auto left = MemoryFabric::kPageSize - spans[0].first % MemoryFabric::kPageSize;
+         rounds = std::min(rounds, unsigned(left / spans[0].bytes));
++        // Only the prefix is written as a batch. The final scalar store
++        // still needs to fit the page and the original scheduler grant.
++        if (rounds) rounds = 1 + LaplaceDispatch::lane_elements(
++            rounds - 1, spans[0].bytes, cpu.memory.lane_write_limit());
+       }
+       return cpu.law_memory_admit(spans, count, rounds, code, code_bytes);
+     }
+@@ -6355,6 +6359,12 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+       elements = unsigned(std::min<std::uint64_t>(elements, limit_from(ES, dst, Access::Write)));
+     if(copying||(pio&&!input))
+       elements = unsigned(std::min<std::uint64_t>(elements, limit_from(data_segment(), src, Access::Read)));
++    // The seeded field does not allow a fragment-sized lane write. Bound
++    // the transfer before preflight. The existing physical page guards and
++    // exact forward/backward overlap semantics apply to this prefix.
++    const auto offered = elements;
++    if (lane && directing())
++      elements = LaplaceDispatch::lane_elements(elements, width_bytes, memory.lane_write_limit());
+     const auto port=reg16(EDX);
+     if (pio) {
+       lane_board();
+@@ -6461,6 +6471,10 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+     retire_guest_work(elements);
+     batch_families_.note(retirement::classify(opcode_), elements);
+     last_rep_batch_bytes_ = bytes;
++    if (lane && elements < offered) {
++      ++dispatch_.stats.sized_rep_batches;
++      dispatch_.stats.sized_rep_elements += elements;
++    }
+     return elements;
+   } catch (const std::exception&) {
+     // Range checks, or the all-or-nothing preparation of one destination
+diff --git a/pc-android/native/x86_laplace_dispatch.hpp b/pc-android/native/x86_laplace_dispatch.hpp
+index a38f387..cda5e20 100644
+--- a/pc-android/native/x86_laplace_dispatch.hpp
++++ b/pc-android/native/x86_laplace_dispatch.hpp
+@@ -29,6 +29,7 @@ class LaplaceDispatch {
+   struct Stats {
+     std::array<Scalar, retirement::size> scalar{};
+     std::uint64_t early_laws = 0, projected_law_steps = 0, dual_limit_steps = 0, lane_fill_bytes = 0;
++    std::uint64_t sized_rep_batches = 0, sized_rep_elements = 0;
+     std::array<Sample, Count> routes{};
+     std::array<std::uint64_t, Paths> decisions{}, retired{};
+     std::uint64_t reranked = 0, trials = 0, fallback = 0, missed_handoffs = 0, avoided_handoffs = 0;
+@@ -38,6 +39,8 @@ class LaplaceDispatch {
+       projected_law_steps += o.projected_law_steps;
+       dual_limit_steps += o.dual_limit_steps;
+       lane_fill_bytes += o.lane_fill_bytes;
++      sized_rep_batches += o.sized_rep_batches;
++      sized_rep_elements += o.sized_rep_elements;
+       for (unsigned i = 0; i < retirement::size; ++i) {
+         scalar[i].samples += o.scalar[i].samples;
+         scalar[i].ns += o.scalar[i].ns;
+@@ -52,6 +55,16 @@ class LaplaceDispatch {
+     }
+   } stats;
+
++  // Take a whole number of elements and avoid stranding a single scalar
++  // element at the end of a grant. No grant is carried across an interrupt.
++  static unsigned lane_elements(unsigned available, unsigned width, std::size_t max_bytes) noexcept {
++    if (!width) return 0;
++    const auto fit = max_bytes / width;
++    if (fit >= available) return available;
++    if (fit < 2) return 0;
++    return unsigned(fit - (available == fit + 1 && fit > 2));
++  }
++
+   // Vary the interval to avoid sampling the same instruction of a loop
+   // forever. The clock runs only around one in about 512 scalar instructions.
+   std::uint64_t start_scalar() noexcept {
