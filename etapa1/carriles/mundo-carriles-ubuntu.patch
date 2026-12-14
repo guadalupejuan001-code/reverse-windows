@@ -19,7 +19,7 @@ index bb079f5..d7b2733 100644
 +    set_tests_properties(x86_alu64_oracle x86_enter_oracle x86_x87_transcendental PROPERTIES SKIP_RETURN_CODE 77)
  endif()
 diff --git a/pc-android/native/ether_state_ram.hpp b/pc-android/native/ether_state_ram.hpp
-index acb9385..01007e9 100644
+index acb9385..db780e7 100644
 --- a/pc-android/native/ether_state_ram.hpp
 +++ b/pc-android/native/ether_state_ram.hpp
 @@ -5,6 +5,7 @@
@@ -30,7 +30,30 @@ index acb9385..01007e9 100644
  #include "ram_bus.hpp"
  #include "sparse_ram.hpp"  // Shared host-backing contracts, not a SparseRam instance.
  #include "mundo_x/state/immutable_space.hpp"
-@@ -508,6 +509,8 @@ class EtherStateRam {
+@@ -275,7 +276,13 @@ class EtherStateRam {
+   };
+   static constexpr std::size_t kMaxCacheLines = 512;
+   static constexpr std::size_t kCacheHintSlots = 2048;
++  // Hints from a page index to its map entry. The table starts at 1024
++  // slots and grows with the page map, up to 2^18 slots (2 MiB, 1 GiB of hot
++  // guest pages), so pages found by find_page() rarely walk the ordered map.
++  // With a fixed 1024 slots (4 MiB of RAM) the ARM64 profile of the Ubuntu
++  // desktop spent 3.6% of its time in find_page.
+   static constexpr std::size_t kPageLookupSlots = 1024;
++  static constexpr std::size_t kMaxPageLookupSlots = std::size_t(1) << 18;
+   static_assert(kMaxCacheLines <= UINT16_MAX);
+   using PageMap = std::map<std::uint64_t, BasisPage>;
+   using PageEntry = PageMap::value_type;
+@@ -300,7 +307,7 @@ class EtherStateRam {
+     MediaCopyStats media_copy_stats;
+     // Parallel readers may replace a hint. The owner joins them before
+     // changing the page map, so a loaded entry remains valid for the read.
+-    mutable std::array<PageLookupSlot, kPageLookupSlots> page_lookup;
++    mutable std::vector<PageLookupSlot> page_lookup = std::vector<PageLookupSlot>(kPageLookupSlots);
+     // Map entries stay stable until explicitly erased. Clean eviction visits
+     // this compact index instead of walking spilled and dirty guest pages.
+     std::vector<PageMap::value_type*> clean_pages;
+@@ -508,6 +515,8 @@ class EtherStateRam {
      state().backing = std::move(backing);
    }
    [[nodiscard]] WritePins pin_writes() noexcept {
@@ -39,7 +62,25 @@ index acb9385..01007e9 100644
      auto& s = state();
      if (s.pin_depth++ == 0) {
        if (++s.pin_epoch == 0) {
-@@ -728,6 +731,65 @@ class EtherStateRam {
+@@ -626,7 +635,8 @@ class EtherStateRam {
+         (field_writes() ? kPageSize : 0) + (state().media ? sizeof(MediaSource) : 0) +
+         state().field.range_bytes() +
+         state().cache.capacity() * sizeof(CacheLine) +
+-        state().clean_pages.capacity() * sizeof(PageMap::value_type*);
++        state().clean_pages.capacity() * sizeof(PageMap::value_type*) +
++        state().page_lookup.size() * sizeof(PageLookupSlot);
+   }
+   Metrics metrics() const noexcept {
+     auto result = Metrics{};
+@@ -645,6 +655,7 @@ class EtherStateRam {
+     result.backing_cache_capacity_bytes = state().cache.size() * kPageSize;
+     result.backing_overwrite_pages = state().backing_overwrites;
+     result.page_state_vectors = state().pages.size();
++    result.point_lookup_slots = state().page_lookup.size();
+     result.backing_clean_pages = clean_backing_pages();
+     result.backing_clean_reclaims = state().clean_reclaims;
+     result.pattern_delta_pages = state().pattern_delta_pages.load(std::memory_order_relaxed);
+@@ -728,6 +739,65 @@ class EtherStateRam {
      return packed_span(address, count) != nullptr;
    }
  
@@ -105,7 +146,16 @@ index acb9385..01007e9 100644
   private:
    const Bytes* packed_span(std::uint64_t address, std::size_t count) const noexcept {
      if (!count || address >= size() || count > size() - address ||
-@@ -1101,7 +1163,7 @@ class EtherStateRam {
+@@ -1018,7 +1088,7 @@ class EtherStateRam {
+     reserve_clean_slots(promotions);
+     for (const auto& item : prepared) {
+       if (!find_page(item.index)) {
+-        auto result = state().pages.try_emplace(item.index);
++        auto result = emplace_page(item.index);
+         add_accounting(result.first->second);
+       }
+     }
+@@ -1101,7 +1171,7 @@ class EtherStateRam {
    }
  
    void finish_bulk_writes() noexcept {
@@ -114,12 +164,129 @@ index acb9385..01007e9 100644
      auto& completed = state().completed_page_count;
      while (completed) {
        const auto index = state().completed_pages[--completed];
+@@ -1169,7 +1239,7 @@ class EtherStateRam {
+       const auto first = address / kPageSize, last = (end - 1) / kPageSize;
+       ensure_space(additional, first, last, 0);
+       if (value) for (auto index : full_pages) if (!find_page(index)) {
+-        const auto result = state().pages.try_emplace(index);
++        const auto result = emplace_page(index);
+         add_accounting(result.first->second);
+       }
+       if (!updates.empty()) state().quantum->write(updates);
+@@ -1359,7 +1429,7 @@ class EtherStateRam {
+     const auto released = current ? current->released_payload() : 0;
+     ensure_space(needs_rule && released < kPatternSize ? kPatternSize - released : 0, index, index, 0);
+     if (needs_rule && !current) {
+-      const auto result = state().pages.try_emplace(index);
++      const auto result = emplace_page(index);
+       add_accounting(result.first->second);
+     }
+     set_rule(index, pattern);
+@@ -1403,7 +1473,7 @@ class EtherStateRam {
+     const auto* old = find_page(index);
+     const auto released = old ? old->released_payload() : 0;
+     ensure_space(payload > released ? payload - released : 0, index, index, !old && needs_page);
+-    if (!old && needs_page) state().pages.try_emplace(index);
++    if (!old && needs_page) emplace_page(index);
+     install_rule(index, rule, std::move(changes));
+     return true;
+   }
+@@ -1481,7 +1551,7 @@ class EtherStateRam {
+     if (limit < kPageSize || allocated_bytes() > limit - kPageSize) return false;
+     auto payload = state().dense_pages_pool.allocate();
+     *payload = *from->packed;
+-    auto& page = state().pages.try_emplace(index).first->second;
++    auto& page = emplace_page(index).first->second;
+     page.packed = std::move(payload);
+     set_changes(page, std::move(page.changes));
+     add_accounting(page);
+@@ -1709,7 +1779,7 @@ class EtherStateRam {
+ 
+   void reset_zero() noexcept {
+     std::vector<PageMap::value_type*>{}.swap(state().clean_pages);
+-    for (auto& slot : state().page_lookup) slot.entry.store(nullptr, std::memory_order_relaxed);
++    std::vector<PageLookupSlot>(kPageLookupSlots).swap(state().page_lookup);
+     state().pages.clear();
+     state().pattern_delta_pages.store(0, std::memory_order_relaxed);
+     state().pattern_delta_bytes.store(0, std::memory_order_relaxed);
+@@ -1969,6 +2039,7 @@ class EtherStateRam {
+     }
+     ensure_space(additional, first, first + count - 1, new_nodes.size());
+     state().pages.merge(new_nodes);
++    grow_page_lookup();
+     for (std::size_t i = 0; i < count; ++i) {
+       auto& update = updates[i];
+       const auto index = first + i;
+@@ -2123,8 +2194,25 @@ class EtherStateRam {
+     if (address > size() || static_cast<std::uint64_t>(count) > size() - address)
+       throw std::out_of_range("EtherStateRam address outside logical RAM");
+   }
+-  static std::size_t page_lookup_slot(std::uint64_t index) noexcept {
+-    return (index ^ (index >> 10) ^ (index >> 20)) & (kPageLookupSlots - 1);
++  std::size_t page_lookup_slot(std::uint64_t index) const noexcept {
++    return (index ^ (index >> 10) ^ (index >> 20)) & (state().page_lookup.size() - 1);
++  }
++  // Pages enter the map only with parallel readers joined (see page_lookup),
++  // so the hint table can be replaced here. Old hints are simply dropped.
++  std::pair<PageMap::iterator, bool> emplace_page(std::uint64_t index) {
++    auto result = state().pages.try_emplace(index);
++    if (result.second) grow_page_lookup();
++    return result;
++  }
++  void grow_page_lookup() noexcept {
++    auto& s = state();
++    const auto slots = s.page_lookup.size();
++    if (slots >= kMaxPageLookupSlots || s.pages.size() <= 2 * slots) return;
++    try {
++      std::vector<PageLookupSlot>(std::min(kMaxPageLookupSlots, 4 * slots)).swap(s.page_lookup);
++    } catch (const std::bad_alloc&) {
++      // Keep the smaller table: it only holds hints.
++    }
+   }
+   BasisPage* find_page(std::uint64_t index) noexcept {
+     return const_cast<BasisPage*>(std::as_const(*this).find_page(index));
+@@ -2633,7 +2721,7 @@ class EtherStateRam {
+     const auto payload = (page ? page->rule_bytes() : kPatternSize) +
+         std::max(capacity, grown.capacity()) * sizeof(Patch);
+     ensure_space(payload - (page ? page->payload() : 0), index, index, !page);
+-    if (!page) page = &state().pages.try_emplace(index).first->second;
++    if (!page) page = &emplace_page(index).first->second;
+     remove_accounting(*page);
+     auto changes = grown.capacity() ? std::move(grown) : std::move(page->changes);
+     mark_write(index, *page);
+@@ -2661,7 +2749,7 @@ class EtherStateRam {
+     return true;
+   }
+   void share_packed(const BasisPage& source, std::uint64_t index) {
+-    auto& target = state().pages.try_emplace(index).first->second;
++    auto& target = emplace_page(index).first->second;
+     if (target.packed == source.packed) return;
+     remove_accounting(target);
+     target.packed = source.packed;
+@@ -2778,7 +2866,7 @@ class EtherStateRam {
+     const auto released = old ? old->released_payload() : 0;
+     constexpr auto bytes = sizeof(offset);
+     ensure_space(bytes > released ? bytes - released : 0, index, index, !old);
+-    auto& page = state().pages.try_emplace(index).first->second;
++    auto& page = emplace_page(index).first->second;
+     install_media(index, page, offset);
+   }
+   // Which form a whole page of this piece can take in this RAM.
+@@ -2820,7 +2908,7 @@ class EtherStateRam {
+     const auto released = old ? old->released_payload() : 0;
+     const std::uint64_t bytes = sizeof(CoordinateRule) + changes.size() * sizeof(Patch);
+     ensure_space(bytes > released ? bytes - released : 0, index, index, !old);
+-    state().pages.try_emplace(index);
++    emplace_page(index);
+     install_rule(index, rule, std::move(changes));
+   }
+   // One page that is a word rule with sparse XOR corrections. false if it
 diff --git a/pc-android/native/lane_bus.hpp b/pc-android/native/lane_bus.hpp
 new file mode 100644
-index 0000000..2347927
+index 0000000..1d426f1
 --- /dev/null
 +++ b/pc-android/native/lane_bus.hpp
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,148 @@
 +#pragma once
 +
 +// Carriles (lanes) of the virtual board.
@@ -182,6 +349,27 @@ index 0000000..2347927
 +#endif
 +}
 +
++// A pause hint for a spin loop: it delays the thread a little without
++// leaving the core (ISB on ARM64, PAUSE on x86).
++inline void cpu_relax() noexcept {
++#if defined(__aarch64__)
++  asm volatile("isb" ::: "memory");
++#elif defined(__x86_64__) || defined(__i386__)
++  __builtin_ia32_pause();
++#endif
++}
++
++// Waits while busy() holds. A bus turn lasts microseconds: spin on the core
++// first, and only then give the host core away. Each sched_yield is a system
++// call; the profile on ARM64 showed a third of the time in them.
++template <class Busy>
++inline void lane_wait(Busy&& busy) noexcept {
++  for (unsigned spins = 0; busy(); ++spins) {
++    if (spins < 2048) cpu_relax();
++    else std::this_thread::yield();
++  }
++}
++
 +class BusMutex {
 + public:
 +  void lock() {
@@ -219,9 +407,7 @@ index 0000000..2347927
 +  void wait_for_lanes() noexcept {
 +    if (lanes_.load(std::memory_order_seq_cst) == 0) return;
 +    lane_waits_.fetch_add(1, std::memory_order_relaxed);
-+    for (unsigned spins = 0; lanes_.load(std::memory_order_seq_cst) != 0; ++spins) {
-+      if (spins >= 64) std::this_thread::yield();
-+    }
++    lane_wait([this] { return lanes_.load(std::memory_order_seq_cst) != 0; });
 +  }
 +  std::mutex mutex_;
 +  std::atomic<bool> held_{false};
@@ -1192,7 +1378,7 @@ index 6f51ca5..c0180b4 100644
      if (may_touch_page_tables(offset, count)) invalidate_page_tables();
      if (write_watch_ && count) write_watch_->note(offset, count);
 diff --git a/pc-android/native/pc_machine.hpp b/pc-android/native/pc_machine.hpp
-index 8a2e4fc..caa207b 100644
+index 8a2e4fc..35ad80d 100644
 --- a/pc-android/native/pc_machine.hpp
 +++ b/pc-android/native/pc_machine.hpp
 @@ -370,7 +370,7 @@ class PcMachine {
@@ -1213,6 +1399,74 @@ index 8a2e4fc..caa207b 100644
                            RunClock::time_point deadline, bool* yield_turn=nullptr) {
      // Both verified loops retain their guest retirement and device grant.
      // Count these steps separately from sampled individual instructions.
+@@ -1023,6 +1023,7 @@ class PcMachine {
+     // individually so its address and bytes remain exact.
+     if(!rep&&boot_hotspots_)limit=std::min(limit,boot_hotspots_->steps_before_sample());
+     if(limit<2) {
++      if(rep)cpu.note_rep_refusal(Cpu::RepRefusal::Grant);
+       if(arm64)cpu.note_short_ether_grant();
+       return 0;
+     }
+diff --git a/pc-android/native/sparse_ram.hpp b/pc-android/native/sparse_ram.hpp
+index 8899945..48035ed 100644
+--- a/pc-android/native/sparse_ram.hpp
++++ b/pc-android/native/sparse_ram.hpp
+@@ -113,6 +113,8 @@ public:
+         std::size_t page_state_vectors;
+         std::size_t backing_clean_pages;
+         std::uint64_t backing_clean_reclaims;
++        // Hint slots from page index to page state (EtherStateRam only).
++        std::size_t point_lookup_slots = 0;
+     };
+ 
+     // Cumulative counts and wall-clock timings since reset_zero(), sampled by
+diff --git a/pc-android/native/tests/ether_state_ram_test.cpp b/pc-android/native/tests/ether_state_ram_test.cpp
+index 30f420b..d20282c 100644
+--- a/pc-android/native/tests/ether_state_ram_test.cpp
++++ b/pc-android/native/tests/ether_state_ram_test.cpp
+@@ -1122,6 +1122,34 @@ void test_resident_point_lookup() {
+        "RAM reset left entries in the point lookup table");
+ }
+ 
++// The point-lookup hints grow with the page map: thousands of resident pages
++// keep exact contents, and the larger table is charged as metadata.
++void test_page_lookup_growth() {
++  Fabric ram(64ULL << 30, 4096 * page_size);
++  constexpr unsigned pages = 3000;
++  const auto before = ram.metadata_bytes();
++  for (unsigned i = 0; i < pages; ++i) {
++    auto data = varied(i % 251);
++    data[0] = std::uint8_t(i);
++    data[1] = std::uint8_t(i >> 8);
++    ram.write_block(std::uint64_t(i) * 7 * page_size, data.data(), page_size);
++  }
++  bool exact = true;
++  for (unsigned pass = 0; pass < 2; ++pass)
++    for (unsigned i = 0; i < pages; ++i) {
++      Page restored{};
++      ram.read_block(std::uint64_t(i) * 7 * page_size, restored.data(), restored.size());
++      auto expected = varied(i % 251);
++      expected[0] = std::uint8_t(i);
++      expected[1] = std::uint8_t(i >> 8);
++      exact = exact && restored == expected;
++    }
++  need(exact, "a page read through the grown lookup table returned other bytes");
++  need(ram.metrics().point_lookup_slots == 4096 &&
++           ram.metadata_bytes() >= before + (4096 - 1024) * sizeof(void*),
++       "the page lookup table did not grow with the page map");
++}
++
+ void test_shared_basis_projections() {
+   constexpr std::uint64_t logical = 64ULL << 30;
+   constexpr auto target = logical - page_size;
+@@ -1681,6 +1709,7 @@ int main(int argc, char** argv) {
+     test_full_overwrite_and_lazy_shared_cache();
+     test_decoded_cache_hints();
+     test_resident_point_lookup();
++    test_page_lookup_growth();
+     test_shared_basis_projections();
+     test_compact_guest_writes();
+     test_compact_512_bit_store();
 diff --git a/pc-android/native/tests/x86_c09r1_fxstate_test.cpp b/pc-android/native/tests/x86_c09r1_fxstate_test.cpp
 index 42be3f4..84ca572 100644
 --- a/pc-android/native/tests/x86_c09r1_fxstate_test.cpp
@@ -1240,10 +1494,21 @@ index 42be3f4..84ca572 100644
  }
  void two_contexts_fxstate(){
 diff --git a/pc-android/native/tests/x86_ether_arm64_test.cpp b/pc-android/native/tests/x86_ether_arm64_test.cpp
-index 219bc3d..4f27a9e 100644
+index 219bc3d..c5e8d75 100644
 --- a/pc-android/native/tests/x86_ether_arm64_test.cpp
 +++ b/pc-android/native/tests/x86_ether_arm64_test.cpp
-@@ -1095,6 +1095,143 @@ void live_signed_loop_projection_contract() {
+@@ -1000,6 +1000,10 @@ void live_signed_loop_projection_contract() {
+     };
+     for (auto* cpu : {&native.cpu, &scalar.cpu}) {
+       cpu->memory.write_block(code, bytes.data(), bytes.size());
++      // A HLT after the loop: a native chain may otherwise run on into the
++      // following bytes, which is valid execution but not this contract.
++      const std::uint8_t halt = 0xf4;
++      cpu->memory.write_block(code + bytes.size(), &halt, 1);
+       reset(*cpu, 100000, 7);
+     }
+     warm_block(native.cpu, code, per_round);
+@@ -1095,7 +1099,226 @@ void live_signed_loop_projection_contract() {
    std::cout << "PRIME_ETHER_SIGNED_BOOT_PROJECTION_PASS cases=10 smp_grant=32 irq_step=1502 expired_deadline=1\n";
  }
  
@@ -1385,9 +1650,92 @@ index 219bc3d..4f27a9e 100644
 +}
 +
  // The two GS encodings below occurred in the Windows boot scalar profile.
++// Code is published through a writable view and run from an executable
++// view of the same memory: no mprotect per block. A flushed arena reused at
++// the same address runs the new words, never the old ones.
++void code_arena_views_contract() {
++  arm64::CodeArena arena(1 << 20);
++  require(arena.dual_mapped(), "the code arena fell back to one view with mprotect per block");
++  for (std::uint32_t round = 1; round <= 3; ++round) {
++    const std::uint32_t words[] = {0x52800000U | (round << 5), 0xd65f03c0U};  // MOV W0,#round; RET
++    const auto allocation = arena.publish(words, 2, true);
++    require(allocation.entry && reinterpret_cast<int (*)()>(allocation.entry)() == int(round),
++            "a reused code arena ran stale words");
++    arena.reset();
++  }
++  std::cout << "PRIME_ETHER_CODE_ARENA_VIEWS_PASS dual=1 reuse=3\n";
++}
++
++// The same kernel code reached through another process's CR3 keeps its
++// translation (same RIP, physical page and bytes); a CR3 that maps the RIP
++// to another physical page runs that page's own code.
++void cr3_adoption_contract() {
++  PcMachine native, scalar;
++  boot(native, true);
++  boot(scalar, false);
++  constexpr std::uint64_t same = 0x40000, other = 0x50000, moved = 0x60000, switcher = 0xb000;
++  const auto original = native.cpu.cr3;
++  for (auto* cpu : {&native.cpu, &scalar.cpu}) {
++    emit(*cpu, code, {0x48,0x83,0xc0,0x01, 0x48,0x83,0xc0,0x02, 0xf4});   // ADD RAX,1; ADD RAX,2; HLT
++    emit(*cpu, moved, {0x48,0x83,0xc0,0x10, 0x48,0x83,0xc0,0x20, 0xf4});  // the other process's page
++    emit(*cpu, switcher, {0x0f,0x22,0xd8, 0xf4});                          // MOV CR3,RAX; HLT
++    // Two hierarchies with 4 KiB pages: an identical identity map, and one
++    // whose code page points to another physical page. Accessed and dirty
++    // bits are already set, as for code the kernel has run before.
++    for (const auto base : {same, other}) {
++      cpu->write64(base, (base + 0x1000) | 0x63);
++      cpu->write64(base + 0x1000, (base + 0x2000) | 0x63);
++      cpu->write64(base + 0x2000, (base + 0x3000) | 0x63);
++      for (std::uint64_t i = 0; i < 512; ++i) {
++        const auto physical = base == other && i == code / 0x1000 ? moved : i * 0x1000;
++        cpu->write64(base + 0x3000 + i * 8, physical | 0x63);
++      }
++    }
++  }
++  const auto load_cr3 = [](Cpu& cpu, std::uint64_t value) {
++    cpu.eip = switcher;
++    cpu.regs[Cpu::EAX] = value;
++    require(cpu.step() == StepResult::Executed && cpu.cr3 == value, "MOV CR3 fixture faulted");
++  };
++  const auto run = [&](std::uint64_t cr3, std::uint64_t expected) {
++    load_cr3(native.cpu, cr3);
++    load_cr3(scalar.cpu, cr3);
++    native.cpu.eip = scalar.cpu.eip = code;
++    native.cpu.regs[Cpu::EAX] = scalar.cpu.regs[Cpu::EAX] = 0;
++    unsigned executed = 0, translated = 0;
++    for (unsigned attempt = 0; executed < 2; ++attempt) {
++      if (const auto retired = native.cpu.try_ether_arm64_block(2 - executed)) {
++        executed += retired;
++        translated += retired;
++      } else if (attempt >= 3) {
++        require(native.cpu.step() == StepResult::Executed, "CR3 native recovery faulted");
++        ++executed;
++      }
++    }
++    for (unsigned i = 0; i < 2; ++i)
++      require(scalar.cpu.step() == StepResult::Executed, "CR3 scalar reference faulted");
++    require(native.cpu.regs[Cpu::EAX] == expected && capture(native.cpu) == capture(scalar.cpu),
++            "a CR3 switch changed what the translated block computed");
++    return translated;
++  };
++  require(run(original, 3) == 2, "the block was not translated");
++  const auto compiled = native.cpu.ether_arm64_stats().translated;
++  const auto adopted = native.cpu.ether_arm64_stats().mapping_adoptions;
++  require(run(same, 3) == 2, "the identical mapping did not run natively");
++  require(native.cpu.ether_arm64_stats().translated == compiled &&
++          native.cpu.ether_arm64_stats().mapping_adoptions == adopted + 1,
++          "the same code under another CR3 was compiled again");
++  require(run(other, 0x30) == 2 && native.cpu.ether_arm64_stats().translated > compiled,
++          "a CR3 that maps another physical page reused the old translation");
++  require(run(original, 3) == 2, "returning to the first CR3 did not run its own code");
++  std::cout << "PRIME_ETHER_CR3_ADOPTION_PASS adopted=1 recompiles="
++            << native.cpu.ether_arm64_stats().translated - compiled << "\n";
++}
++
  void segment_load_contract() {
    constexpr std::uint8_t loop[] = {
-@@ -2929,8 +3066,8 @@ void add_rotate_zero_loop_contract() {
+       0x65,0x8b,0x0c,0x25,0xa4,1,0,0,       // MOV ECX,GS:[1a4h]
+@@ -2929,8 +3152,8 @@ void add_rotate_zero_loop_contract() {
    compare_steps(5 * round);
    require(native.cpu.ether_arm64_loop_length(Cpu::EtherLoopAccess::ReadOnlyRam) == 0,
            "the serial-only repetition became eligible for a parallel grant");
@@ -1398,24 +1746,28 @@ index 219bc3d..4f27a9e 100644
    require(native.cpu.try_ether_arm64_block(5 * round, &lease) == round,
            "a shared-bus grant changed its one-round service");
    compare_steps(round);
-@@ -3171,6 +3308,11 @@ int main(int argc, char** argv) {
+@@ -3171,6 +3394,13 @@ int main(int argc, char** argv) {
        std::cout << "JIT_GENERATION_LIFETIME_PASS arena_wrap=1 probe=1 joint=1\n";
        return 0;
      }
 +    if (argc == 2 && std::string(argv[1]) == "--segment-alu") {
 +      segment_alu_contract();
 +      not_neg_setcc_contract();
++      cr3_adoption_contract();
++      code_arena_views_contract();
 +      return 0;
 +    }
      if (argc == 2 && std::string(argv[1]) == "--generation-histogram") {
        if (!Cpu::ether_arm64_host()) return 77;
        generation_histogram_contract();
-@@ -3205,6 +3347,8 @@ int main(int argc, char** argv) {
+@@ -3205,6 +3435,10 @@ int main(int argc, char** argv) {
                "Native translation must end before a synchronization instruction");
      }
      segment_load_contract();
 +    segment_alu_contract();
 +    not_neg_setcc_contract();
++    cr3_adoption_contract();
++    code_arena_views_contract();
      countdown_carry_contract();
      projection_window_contract();
      register_shift_contract();
@@ -1721,7 +2073,7 @@ index 0000000..f40003a
 +
 +#endif
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index e53d7cd..0f27e39 100644
+index e53d7cd..cb729a7 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -37,10 +37,12 @@
@@ -1737,7 +2089,15 @@ index e53d7cd..0f27e39 100644
  #include "x86_sha256_compress.hpp"
  #include "x86_byte_range_scan.hpp"
  #include "mundo_x/infinite_core.hpp"
-@@ -384,7 +386,7 @@ class Cpu {
+@@ -226,6 +228,7 @@ class Cpu {
+     std::uint64_t invalidated = 0, data_fallbacks = 0;
+     std::uint64_t compiled_evictions = 0, native_compile_ns = 0;
+     std::uint64_t code_version_hits = 0, code_byte_checks = 0, code_bytes_read = 0;
++    std::uint64_t mapping_adoptions = 0;
+     std::uint64_t off_bus_register_steps = 0;
+     std::uint64_t off_bus_ram_blocks = 0, off_bus_ram_steps = 0, ram_view_conflicts = 0;
+     std::uint64_t staged_ram_blocks = 0, staged_ram_steps = 0, coalesced_ram_writes = 0;
+@@ -384,7 +387,7 @@ class Cpu {
    bool ether_arm64_known_decline() noexcept;
    // yield_turn: the caller can hand this processor's turn to another one. See
    // LaplaceCycleMode::Act for when it is set.
@@ -1746,7 +2106,7 @@ index e53d7cd..0f27e39 100644
        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
        bool* yield_turn = nullptr);
  
-@@ -542,7 +544,7 @@ class Cpu {
+@@ -542,7 +545,7 @@ class Cpu {
    unsigned retire_ether_arm64_register_loop(EtherRegisterWork& work) {
      return retire_ether_arm64_loop(work);
    }
@@ -1755,7 +2115,7 @@ index e53d7cd..0f27e39 100644
    // Eight physical 80-bit x87 registers. Full x87 tags are stored in
    // physical order (R0..R7); status[13:11] records TOP. No host stack.
    using Extended80 = std::array<std::uint8_t,10>;
-@@ -557,6 +559,50 @@ class Cpu {
+@@ -557,6 +560,50 @@ class Cpu {
    bool halted = false;
    std::optional<Fault> fault;
    std::uint64_t instructions = 0;
@@ -1806,7 +2166,7 @@ index e53d7cd..0f27e39 100644
    std::uint64_t wbinvd_retired = 0;
    // Diagnostic counter: one increment per actual IA-32e page-table walk.
    // Used to prove that multi-byte accesses do not repeat the same walk.
-@@ -616,20 +662,38 @@ class Cpu {
+@@ -616,20 +663,38 @@ class Cpu {
    using LaplaceReply = std::array<std::uint32_t,4>;
    std::function<LaplaceReply(Cpu&,std::uint32_t)> laplace_request;
    std::uint64_t laplace_periodic_bytes = 0, laplace_periodic_blocks = 0;
@@ -1854,7 +2214,15 @@ index e53d7cd..0f27e39 100644
    }
  
    // Narrow observer for one ring-3 address. It runs when an instruction
-@@ -1039,6 +1103,42 @@ class Cpu {
+@@ -853,6 +918,7 @@ class Cpu {
+     streaming_zero_loop_steps_ = 0;
+     streaming_pattern_fill_bytes_ = 0;
+     overlapping_rep_copy_bytes_ = 0;
++    rep_refusals_ = {};
+     aligned_fill_loop_steps_ = 0;
+     counted_call_loop_.reset();
+     affine_ram_rotate_block_.reset();
+@@ -1039,6 +1105,42 @@ class Cpu {
    // together, within `budget` instructions. Returns the instructions retired,
    // or zero with nothing changed.
    unsigned try_memory_law_batch(unsigned budget);
@@ -1897,7 +2265,29 @@ index e53d7cd..0f27e39 100644
    // Retired instructions between two first examinations of loops (tests set zero to examine every loop at once).
    void set_memory_law_examine_pace(std::uint64_t pace) noexcept { memory_law_examine_pace_ = pace; }
    // Laplace 11. Off: only the laws of Laplace 10 answer loops.
-@@ -1383,6 +1483,32 @@ class Cpu {
+@@ -1074,6 +1176,21 @@ class Cpu {
+     return totals;
+   }
+   unsigned last_rep_batch_bytes() const noexcept { return last_rep_batch_bytes_; }
++  // Why a REP string element stayed scalar: one count per refused batch.
++  enum class RepRefusal : unsigned {
++    Grant, State, Paging, Decode, Short, PortIo, Code, PageEdge, TargetMmio,
++    SourceMmio, CodeOverlap, Overlap, PageTables, Exception, Count
++  };
++  static constexpr const char* rep_refusal_name(unsigned why) noexcept {
++    constexpr const char* names[] = {"concesion", "estado", "paginacion", "decodificacion", "corto",
++        "puertos", "codigo", "borde_de_pagina", "destino_no_ram", "origen_no_ram",
++        "pisa_el_codigo", "solapado", "tablas_de_paginas", "excepcion"};
++    return why < unsigned(RepRefusal::Count) ? names[why] : "?";
++  }
++  const std::array<std::uint64_t, unsigned(RepRefusal::Count)>& rep_refusals() const noexcept {
++    return rep_refusals_;
++  }
++  void note_rep_refusal(RepRefusal why) noexcept { ++rep_refusals_[unsigned(why)]; }
+   unsigned last_rep_direct_page_copy_bytes() const noexcept { return last_rep_direct_page_copy_bytes_; }
+   bool rep_batch_candidate() const noexcept {
+     return repeat_ && start_ip_ == eip && start_cs_ == segments[CS] &&
+@@ -1383,6 +1500,32 @@ class Cpu {
      if (value) eflags |= bit; else eflags &= ~bit;
      eflags |= 2;
    }
@@ -1930,7 +2320,7 @@ index e53d7cd..0f27e39 100644
    [[noreturn]] void fail(const std::string& reason,
                           FaultCode code = FaultCode::HostError, std::uint32_t error = 0) const {
      Trap trap{code, reason};
-@@ -1504,6 +1630,29 @@ class Cpu {
+@@ -1504,6 +1647,29 @@ class Cpu {
    // Éter cannot read it: anything but what the scheduler must see at once.
    // Decodes only legacy prefixes, REX and the opcode; an unknown or truncated
    // form is refused.
@@ -1960,7 +2350,7 @@ index e53d7cd..0f27e39 100644
    static bool director_plain_form(const std::uint8_t* b, unsigned n, bool long_mode) noexcept {
      unsigned i = 0;
      bool rep = false;
-@@ -1655,6 +1804,7 @@ class Cpu {
+@@ -1655,6 +1821,7 @@ class Cpu {
    std::uint8_t read8(std::uint64_t address) const {
      const auto bus=bus_address(address);
      if (mmio_claim_hook && may_decode_device(bus) && mmio_claim_hook(bus)) {
@@ -1968,7 +2358,7 @@ index e53d7cd..0f27e39 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (mmio_read_hook) {
-@@ -1671,6 +1821,7 @@ class Cpu {
+@@ -1671,6 +1838,7 @@ class Cpu {
    void write8(std::uint64_t address, std::uint8_t value) {
      const auto bus=bus_address(address);
      if (mmio_claim_hook && may_decode_device(bus) && mmio_claim_hook(bus)) {
@@ -1976,7 +2366,7 @@ index e53d7cd..0f27e39 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (!mmio_write_hook || !mmio_write_hook(bus,value))
-@@ -1725,6 +1876,7 @@ class Cpu {
+@@ -1725,6 +1893,7 @@ class Cpu {
        ~FinishBulkWrites() noexcept { memory.finish_bulk_writes(); }
      } bulk_writes{memory};
      const auto memory_writes = memory.pin_writes();
@@ -1984,7 +2374,7 @@ index e53d7cd..0f27e39 100644
      auto before = snapshot(false);
      admit_user_execution_probe();
      // SYSCALL and software interrupts may leave ring 3 in this same
-@@ -1779,6 +1931,7 @@ class Cpu {
+@@ -1779,6 +1948,7 @@ class Cpu {
      pending_simd_flags_=0;
      pending_gpu_access_ = pending_ipi_command_ = false;
      pending_io_debug_=0;
@@ -1992,7 +2382,7 @@ index e53d7cd..0f27e39 100644
      try {
        if (!is_real_mode() && cpl() != 0 && cpl() != 3)
          fail("only CPL0/CPL3 are modeled", FaultCode::UnsupportedState);
-@@ -1810,7 +1963,10 @@ class Cpu {
+@@ -1810,7 +1980,10 @@ class Cpu {
        if (!preserves_floating_state(op)) before.floating.emplace(snapshot_floating());
        const auto op_index = decoded_.size()-1;
        const bool source_long_mode = is_long_mode();
@@ -2003,7 +2393,7 @@ index e53d7cd..0f27e39 100644
        if (fault) fail(fault->reason, fault->code);
        if ((before.eflags | eflags) & TF) {
          const bool software_interrupt = opcode_ == 0xcc || opcode_ == 0xcd ||
-@@ -1879,6 +2035,13 @@ class Cpu {
+@@ -1879,6 +2052,13 @@ class Cpu {
          }
        }
        if (opcode_ == 0x72) observe_pe_checksum_loop_iterations(1);
@@ -2017,7 +2407,7 @@ index e53d7cd..0f27e39 100644
        if (pending_io_debug_ || single_step_debug) {
          dr6_ |= pending_io_debug_ | (single_step_debug ? (1U << 14) : 0U);
          dr7_ &= ~0x2000U; // The debug handler can access DRn.
-@@ -1888,11 +2051,20 @@ class Cpu {
+@@ -1888,11 +2068,20 @@ class Cpu {
          throw debug;
        }
        return halted ? StepResult::Halted : StepResult::Executed;
@@ -2038,7 +2428,7 @@ index e53d7cd..0f27e39 100644
        // Debug traps preserve the retired instruction and any device effects
        // even if delivery of #DB faults.
        const auto retired = t.after_instruction ? std::optional<Snapshot>{snapshot()} : std::nullopt;
-@@ -1910,10 +2082,11 @@ class Cpu {
+@@ -1910,10 +2099,11 @@ class Cpu {
          recent_page_faults_[raised_page_faults_++ % kRecentPageFaults] =
              {start_ip_, t.address, cr3, instructions, t.error, start_cs_};
        }
@@ -2051,7 +2441,7 @@ index e53d7cd..0f27e39 100644
        if (is_real_mode() && real_exception) {
          // Deliver architectural exceptions regardless of IF or BIOS hooks.
          // An empty or inaccessible vector preserves the terminal diagnostic.
-@@ -1997,9 +2170,11 @@ class Cpu {
+@@ -1997,9 +2187,11 @@ class Cpu {
        }
      } catch (const MemoryFabric::BudgetExceeded& e) {
        rollback(before);
@@ -2063,7 +2453,15 @@ index e53d7cd..0f27e39 100644
        fault = Fault{FaultCode::HostError, start_cs_, start_ip_, opcode_, decoded_, e.what()};
      }
      attach_idt_attempts();
-@@ -2153,6 +2328,8 @@ class Cpu {
+@@ -2111,6 +2303,7 @@ class Cpu {
+   bool nmi_blocked_ = false;
+   unsigned last_rep_batch_bytes_ = 0;
+   unsigned last_rep_direct_page_copy_bytes_ = 0;
++  std::array<std::uint64_t, unsigned(RepRefusal::Count)> rep_refusals_{};
+   std::array<IdtAttempt, Fault::kMaxIdtAttempts> failed_idt_attempts_{};
+   unsigned failed_idt_count_ = 0;
+   std::optional<IdtLoad> last_idt_load_;
+@@ -2153,6 +2346,8 @@ class Cpu {
    const std::atomic<bool>* user_probe_enabled_ = nullptr;
    UserExecution user_execution_{};
    bool probe_user_retirement_ = false, await_user_probe_gate_ = false;
@@ -2072,7 +2470,7 @@ index e53d7cd..0f27e39 100644
    std::uint64_t last_user_probe_cr3_ = UINT64_MAX, last_user_probe_step_ = 0;
  
    void reset_user_execution_probe() noexcept {
-@@ -2413,6 +2590,8 @@ class Cpu {
+@@ -2413,6 +2608,8 @@ class Cpu {
    }
    retirement::Escapes retired_escapes_{};
    unsigned pending_io_debug_ = 0;
@@ -2081,7 +2479,7 @@ index e53d7cd..0f27e39 100644
    unsigned io_breakpoint_mask(std::uint16_t port, unsigned bytes) const noexcept;
  
    void reserve_execution_state() {
-@@ -2501,7 +2680,11 @@ class Cpu {
+@@ -2501,7 +2698,11 @@ class Cpu {
    StateVectorInterpreterStats state_vector_interpreter_stats_{};
    std::uint64_t unknown_msr_reads_ = 0, unknown_msr_writes_ = 0;
    bool open_bus_ = false;
@@ -2094,7 +2492,7 @@ index e53d7cd..0f27e39 100644
    std::uint64_t open_bus_reads_ = 0, open_bus_writes_ = 0;
    // Every MMIO or port access the processor made (see the Laplace director).
    mutable std::uint64_t device_touches_ = 0;
-@@ -2945,12 +3128,12 @@ class Cpu {
+@@ -2945,12 +3146,12 @@ class Cpu {
                                               unsigned budget, Dispatch&& dispatch);
    const ether_arm64::Cache::Entry* cached_ether_arm64_work(EtherLoopAccess access, bool loop_only,
                                                           std::uint64_t rip) const noexcept;
@@ -2109,7 +2507,7 @@ index e53d7cd..0f27e39 100644
    unsigned commit_ether_arm64_result(const ether_arm64::Cache::Entry& entry, const ether_arm64::Frame& frame,
                                        unsigned rounds, unsigned outcome, bool direct_regs, bool private_frame);
    static const void* ether_arm64_chain_next(ether_arm64::Frame* frame, unsigned outcome) noexcept;
-@@ -2991,7 +3174,10 @@ class Cpu {
+@@ -2991,7 +3192,10 @@ class Cpu {
    std::uint64_t tsc_offset_ = 0;
    std::uint64_t idle_clock_steps_ = 0;
    std::uint64_t timestamp_counter() const {
@@ -2121,7 +2519,7 @@ index e53d7cd..0f27e39 100644
      return sampled_tsc();
    }
    bool tsc_deadline_available() const noexcept {
-@@ -3205,7 +3391,8 @@ class Cpu {
+@@ -3205,7 +3409,8 @@ class Cpu {
    std::optional<Word> read_mmio(std::uint64_t address,
        const std::function<std::optional<Word>(std::uint64_t)>& hook) const {
      if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return std::nullopt;
@@ -2131,7 +2529,7 @@ index e53d7cd..0f27e39 100644
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      return hook(bus_address(address));
    }
-@@ -3213,7 +3400,8 @@ class Cpu {
+@@ -3213,7 +3418,8 @@ class Cpu {
    bool write_mmio(std::uint64_t address, Word value,
                    const std::function<std::optional<bool>(std::uint64_t, Word)>& hook) {
      if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return false;
@@ -2141,7 +2539,7 @@ index e53d7cd..0f27e39 100644
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto written = hook(bus_address(address), value);
      if (!written) return false;
-@@ -3757,8 +3945,11 @@ class Cpu {
+@@ -3757,8 +3963,11 @@ class Cpu {
                                (overflow?0x0200U:0U));
      if(!(fpu_control&1U))fpu_status|=0x8080U; // ES+B
    }
@@ -2154,7 +2552,7 @@ index e53d7cd..0f27e39 100644
      fpu_status=std::uint16_t((fpu_status&~0x0200U) | (result.rounded_up?0x0200U:0U) |
                               result.exceptions);
      const auto unmasked=result.exceptions&~fpu_control&0x3fU;
-@@ -3770,19 +3961,19 @@ class Cpu {
+@@ -3770,19 +3979,19 @@ class Cpu {
      fpu_tag_set(slot,classify_ext(result.value));
      if(pop) fpu_retire_pop();
    }
@@ -2177,7 +2575,7 @@ index e53d7cd..0f27e39 100644
        if(!(fpu_control&1U))return; // unmasked: no TOP/data update
        value=x87_indefinite(); // masked: push Intel indefinite 80-bit
      } else fpu_status=std::uint16_t(fpu_status&~0x0200U);
-@@ -3914,9 +4105,12 @@ class Cpu {
+@@ -3914,9 +4123,12 @@ class Cpu {
        if(save_simd)
          for(unsigned i=0;i<xmm_count();++i)
            for(unsigned j=0;j<16;++j)buffer[160+16*i+j]=xmm[i][j];
@@ -2193,7 +2591,7 @@ index e53d7cd..0f27e39 100644
          write8(indices[i],buffer[i]);
        }
      }
-@@ -4908,6 +5102,7 @@ class Cpu {
+@@ -4908,6 +5120,7 @@ class Cpu {
      jump(target, bytes);
      push(return_ip, bytes);
      if (opcode_ == 0xe8) last_relative_call_return_ip_ = return_ip;
@@ -2201,7 +2599,7 @@ index e53d7cd..0f27e39 100644
      // Only kernel-half calls are needed for the boot fault evidence.
      if ((start_ip_ >> 63) && is_long_mode() && cpl() == 0) {
        record_near_call({start_ip_, eip, return_ip, regs[ESP], {regs[ECX], regs[EDX], regs[R8], regs[R9]}});
-@@ -4960,7 +5155,8 @@ class Cpu {
+@@ -4960,7 +5173,8 @@ class Cpu {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for IN (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
      if (!in_hook) fail("IN has no port backend", FaultCode::UnsupportedPort);
@@ -2211,7 +2609,7 @@ index e53d7cd..0f27e39 100644
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto value = in_hook(port, bytes);
      if (!value) {
-@@ -4976,7 +5172,8 @@ class Cpu {
+@@ -4976,7 +5190,8 @@ class Cpu {
    void port_out(std::uint16_t port, unsigned bytes, std::uint32_t value) {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for OUT (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
@@ -2221,7 +2619,7 @@ index e53d7cd..0f27e39 100644
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto payload = std::uint32_t(value & mask(bytes));
      const bool handled = firmware_out_hook && firmware_out_hook(*this, port, bytes, payload);
-@@ -5017,6 +5214,7 @@ class Cpu {
+@@ -5017,6 +5232,7 @@ class Cpu {
      }
      eip = cursor_ & code_mask(); ip_written_ = true;
      if (interrupt_hook) {
@@ -2229,7 +2627,7 @@ index e53d7cd..0f27e39 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (interrupt_hook(*this, vector)) return;
-@@ -5039,6 +5237,9 @@ class Cpu {
+@@ -5039,6 +5255,9 @@ class Cpu {
        case FaultCode::DivideError: return 0;      // #DE
        case FaultCode::DebugException: return 1;  // #DB
        case FaultCode::InvalidInstruction: return 6;
@@ -2239,7 +2637,7 @@ index e53d7cd..0f27e39 100644
        case FaultCode::DeviceNotAvailable: return 7; // #NM
        case FaultCode::SimdFloatingPoint: return 19; // #XM/#XF
        case FaultCode::X87FloatingPoint: return 16; // #MF deferred x87 error
-@@ -5580,6 +5781,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
+@@ -5580,6 +5799,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
  }
  
  inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
@@ -2247,7 +2645,7 @@ index e53d7cd..0f27e39 100644
    if (number == kTscMsr) return timestamp_counter();
    if (number == kTscDeadlineMsr) {
      if (!tsc_deadline_available()) fail("IA32_TSC_DEADLINE is unavailable", FaultCode::ProtectionFault);
-@@ -5610,6 +5812,7 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
+@@ -5610,6 +5830,7 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
  }
  
  inline void Cpu::write_msr(std::uint32_t number, std::uint64_t value) {
@@ -2255,7 +2653,7 @@ index e53d7cd..0f27e39 100644
    if (number == kTscMsr) {
      tsc_offset_ += value - timestamp_counter();
      if (after_timestamp_write_hook) after_timestamp_write_hook();
-@@ -5836,7 +6039,11 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -5836,7 +6057,11 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
          return UINT64_MAX;
        }
        if constexpr (!ParallelRead)
@@ -2268,7 +2666,7 @@ index e53d7cd..0f27e39 100644
      }
      if (leaf) {
        const auto physical = (entry & address_mask & ~std::uint64_t(offset_mask)) | (address & offset_mask);
-@@ -5847,11 +6054,17 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -5847,11 +6072,17 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
        if (!ParallelRead && set && reusable) {
          // Register every level after A/D-bit updates. All subsequent stores
          // through the MemoryFabric can then invalidate the cached result.
@@ -2291,15 +2689,154 @@ index e53d7cd..0f27e39 100644
        }
        if (mapping_bytes_left) *mapping_bytes_left = offset_mask + 1 - unsigned(address & offset_mask);
        return physical;
-@@ -5957,6 +6170,7 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+@@ -5896,14 +6127,17 @@ inline void Cpu::capture_interrupt_origin() noexcept {
+ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+   last_rep_batch_bytes_ = 0;
+   last_rep_direct_page_copy_bytes_ = 0;
+-  if (budget < 2 || !rep_batch_candidate() || fault || halted || transaction_ ||
++  // Every refusal costs one scalar element: count it by cause.
++  const auto refuse = [this](RepRefusal why) { ++rep_refusals_[unsigned(why)]; return 0U; };
++  if (budget < 2) return refuse(RepRefusal::Grant);
++  if (!rep_batch_candidate() || fault || halted || transaction_ ||
+       interrupt_shadow_ || (eflags & (TF | 0x20000U)) ||
+       (cpl() != 0 && cpl() != 3) || step_trace_hook || irq_trace_hook || lock_prefix_)
+-    return 0;
++    return refuse(RepRefusal::State);
+   const bool paged = (cr0 & 0x80000000U) != 0;
+   if (paged && (!page_translation_cache_enabled_ || !a20_enabled ||
+                 (mmio_claim_hook && !mmio_range_claim_hook) ||
+-                !(efer & 0x400U) || !(cr4 & 0x20U))) return 0;
++                !(efer & 0x400U) || !(cr4 & 0x20U))) return refuse(RepRefusal::Paging);
+ 
+   // Only use decoded state from a matching scalar iteration. The guest can
+   // mutate its own instructions, even through an A20 alias.
+@@ -5911,15 +6145,15 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+   const bool default32 = long_mode || cache_[CS].big;
+   const bool current_addr32 = long_mode ? address_override_ : cache_[CS].big != address_override_;
+   if (op32_ != (default32 != operand_override_) || addr32_ != current_addr32 || (rex_ && !long_mode))
+-    return 0;
++    return refuse(RepRefusal::Decode);
+ 
+   const auto remaining = index(ECX);
+-  if (remaining < 2) return 0;
++  if (remaining < 2) return refuse(RepRefusal::Short);
+   const bool backward = flag(DF);
+   const bool copying = (opcode_ & 0xfeU) == 0xa4;
+   const bool pio = opcode_ >= 0x6c && opcode_ <= 0x6f;
+   const bool input = (opcode_ & 0xfeU) == 0x6c;
+-  if (pio && (backward || cpl() > ((eflags >> 12) & 3U))) return 0;
++  if (pio && (backward || cpl() > ((eflags >> 12) & 3U))) return refuse(RepRefusal::PortIo);
+   const unsigned width_bytes = opcode_ & 1U ? (pio ? (op32_ ? 4 : 2) : width()) : 1;
+   const auto src = index(ESI), dst = index(EDI);
+   const auto index_limit = mask(address_width());
+@@ -5929,16 +6163,16 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+   try {
+     const auto length = unsigned(decoded_.size());
+     const auto linear_code = segment_linear(CS, eip, length, Access::Execute);
+-    if (!long_mode && length - 1 > UINT32_MAX - linear_code) return 0;
+-    if (paged && length > page_bytes - linear_code % page_bytes) return 0;
++    if (!long_mode && length - 1 > UINT32_MAX - linear_code) return refuse(RepRefusal::Code);
++    if (paged && length > page_bytes - linear_code % page_bytes) return refuse(RepRefusal::Code);
+     // A read-only walk can refill a translation discarded by the last A/D
+     // update. Missing access bits or invalid mappings use the scalar path.
+     const auto physical_code = paged ? translate(linear_code, Access::Execute, nullptr, true) : linear_code;
+-    if (!bulk_ram_range(physical_code, length)) return 0;
++    if (!bulk_ram_range(physical_code, length)) return refuse(RepRefusal::Code);
+     const auto code = bus_address(physical_code);
+     std::array<std::uint8_t, 15> observed;
+     memory.read_block(code, observed.data(), length);
+-    if (!std::equal(decoded_.begin(), decoded_.end(), observed.begin())) return 0;
++    if (!std::equal(decoded_.begin(), decoded_.end(), observed.begin())) return refuse(RepRefusal::Code);
+ 
+     const auto limit_from = [&](unsigned seg, std::uint64_t offset, Access access) {
+       const auto linear = segment_linear(seg, offset, width_bytes, access);
+@@ -5957,10 +6191,11 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
        elements = unsigned(std::min<std::uint64_t>(elements, limit_from(data_segment(), src, Access::Read)));
      const auto port=reg16(EDX);
      if (pio) {
+-      if (io_breakpoint_mask(port, width_bytes)) return 0;
 +      lane_board();
-       if (io_breakpoint_mask(port, width_bytes)) return 0;
++      if (io_breakpoint_mask(port, width_bytes)) return refuse(RepRefusal::PortIo);
        elements = std::min(elements, pio_batch_limit_hook(port, width_bytes, input, elements));
      }
-@@ -6055,6 +6269,7 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+-    if (elements < 2) return 0;
++    if (elements < 2) return refuse(pio ? RepRefusal::PortIo : RepRefusal::PageEdge);
+ 
+     const auto bytes = elements * width_bytes;
+     const auto back = backward ? bytes - width_bytes : 0;
+@@ -5969,43 +6204,44 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+     const auto target_offset=pio&&!input?src:dst;
+     const auto dst_linear = segment_linear(target_segment, target_offset - back, bytes, target_access);
+     const auto dst_physical = paged ? translate(dst_linear, target_access, nullptr, true) : dst_linear;
+-    if (!bulk_ram_range(dst_physical, bytes)) return 0;
++    if (!bulk_ram_range(dst_physical, bytes))
++      return refuse(pio && !input ? RepRefusal::SourceMmio : RepRefusal::TargetMmio);
+     const auto target = bus_address(dst_physical);
+-    if(bytes>page_bytes-target%page_bytes)return 0;
++    if(bytes>page_bytes-target%page_bytes)return refuse(RepRefusal::PageEdge);
+     const auto overlaps = [](std::uint64_t first, unsigned first_bytes,
+                              std::uint64_t second, unsigned second_bytes) {
+       return first < second + second_bytes && second < first + first_bytes;
+     };
+-    if ((!pio||input)&&overlaps(target, bytes, code, length)) return 0;
++    if ((!pio||input)&&overlaps(target, bytes, code, length)) return refuse(RepRefusal::CodeOverlap);
+ 
+     const auto within_page = target % page_bytes;
+     const bool completes_page = backward ? within_page == 0 : within_page + bytes == page_bytes;
+     if(pio){
+       std::array<std::uint8_t,MemoryFabric::kPageSize> buffer;
+       if(input){
+-        if(paged&&memory.may_touch_page_tables(target,bytes))return 0;
++        if(paged&&memory.may_touch_page_tables(target,bytes))return refuse(RepRefusal::PageTables);
+         memory.prepare_write(target,bytes);
+       }else memory.read_block(target,buffer.data(),bytes);
+-      if(!pio_batch_transfer_hook(port,width_bytes,input,buffer.data(),elements))return 0;
++      if(!pio_batch_transfer_hook(port,width_bytes,input,buffer.data(),elements))return refuse(RepRefusal::PortIo);
+       if(input)memory.write_block(target,buffer.data(),bytes);
+       else put_index(ESI,src+bytes);
+     }else if (copying) {
+       const auto src_linear = segment_linear(data_segment(), src - back, bytes, Access::Read);
+       const auto src_physical = paged ? translate(src_linear, Access::Read, nullptr, true) : src_linear;
+-      if (!bulk_ram_range(src_physical, bytes)) return 0;
++      if (!bulk_ram_range(src_physical, bytes)) return refuse(RepRefusal::SourceMmio);
+       const auto source = bus_address(src_physical);
+       const bool overlapping = overlaps(target, bytes, source, bytes);
+       if (overlapping && (target == source || (dr7_ & 0xffU) ||
+           memory.intersects_quantum_bytes(source, bytes) ||
+-          memory.intersects_quantum_bytes(target, bytes))) return 0;
+-      if (paged && memory.may_touch_page_tables(target, bytes)) return 0;
++          memory.intersects_quantum_bytes(target, bytes))) return refuse(RepRefusal::Overlap);
++      if (paged && memory.may_touch_page_tables(target, bytes)) return refuse(RepRefusal::PageTables);
+       if (overlapping && (backward ? target < source : target > source)) {
+         // A write becomes a future read, as in an LZ back-reference. When
+         // the gap is an integral number of elements, the first gap bytes
+         // determine the entire result. For DF=1 the seed is at the high end.
+         const auto gap = unsigned(backward ? source-target : target-source);
+         if (laplace_mode_!=LaplaceCycleMode::Act || gap%width_bytes ||
+-            bytes>page_bytes-source%page_bytes) return 0;
++            bytes>page_bytes-source%page_bytes) return refuse(RepRefusal::Overlap);
+         std::array<std::uint8_t,MemoryFabric::kPageSize> result;
+         const unsigned start = backward ? bytes-gap : 0;
+         memory.read_block(source+start,result.data()+start,gap);
+@@ -6025,7 +6261,7 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+       if (overlapping) overlapping_rep_copy_bytes_ += bytes;
+       put_index(ESI, src + (backward ? -std::uint64_t(bytes) : bytes));
+     } else {
+-      if (paged && memory.may_touch_page_tables(target, bytes)) return 0;
++      if (paged && memory.may_touch_page_tables(target, bytes)) return refuse(RepRefusal::PageTables);
+       mundo_x::ether_next::repeat_ram_value(memory, target, get_reg(EAX, width_bytes), width_bytes, bytes);
+     }
+     // Keep sparse deltas for RAM maintenance. At the end of a hot REP
+@@ -6043,7 +6279,7 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+     // Range checks, or the all-or-nothing preparation of one destination
+     // page, can fail before altering any bytes. Let the scalar path commit
+     // individually up to the precise failing element.
+-    return 0;
++    return refuse(RepRefusal::Exception);
+   }
+ }
+ 
+@@ -6055,6 +6291,7 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
  #include "x86_movntdq_store_batch.inc"
  #include "x86_streaming_zero_loop.inc"
  #include "x86_memory_law.inc"
@@ -2307,7 +2844,7 @@ index e53d7cd..0f27e39 100644
  #include "x86_bitmap_zero_scan.inc"
  #include "x86_byte_range_scan.inc"
  #include "x86_wide_multiply_loop.inc"
-@@ -6954,7 +7169,7 @@ inline void Cpu::group3(const ModRM& m, unsigned bytes) {
+@@ -6954,7 +7191,7 @@ inline void Cpu::group3(const ModRM& m, unsigned bytes) {
      });
      return;
    }
@@ -2316,7 +2853,7 @@ index e53d7cd..0f27e39 100644
      const auto value = arithmetic_immediate(bytes); // RIP base follows the complete instruction.
      (void)alu(4, get(m.rm, bytes), value, bytes); return;
    }
-@@ -6963,7 +7178,6 @@ inline void Cpu::group3(const ModRM& m, unsigned bytes) {
+@@ -6963,7 +7200,6 @@ inline void Cpu::group3(const ModRM& m, unsigned bytes) {
    const auto bits = bytes * 8U;
    const auto maximum = mask(bytes);
    switch (m.group) {
@@ -2324,7 +2861,7 @@ index e53d7cd..0f27e39 100644
      case 4: case 5: {
        std::uint64_t product;
        bool overflow;
-@@ -7071,8 +7285,10 @@ inline void Cpu::extended() {
+@@ -7071,8 +7307,10 @@ inline void Cpu::extended() {
    }
    if (op >= 0x90 && op <= 0x9f) { const auto m = modrm(); put(m.rm, 1, condition(op & 15) ? 1 : 0); return; }
    if (op >= 0xc8 && op <= 0xcf) {
@@ -2336,7 +2873,7 @@ index e53d7cd..0f27e39 100644
      put_reg(r, bytes, reverse_bytes(get_reg(r, bytes), bytes));
      return;
    }
-@@ -7474,9 +7690,8 @@ inline void Cpu::extended() {
+@@ -7474,9 +7712,8 @@ inline void Cpu::extended() {
        }else write_linear(address,4,mxcsr);
        return;
      }
@@ -2348,7 +2885,7 @@ index e53d7cd..0f27e39 100644
        return; // Decode the full operand without accessing its address.
      }
      case 0x19: case 0x1a: case 0x1b: case 0x1c: case 0x1d: case 0x1e:
-@@ -7485,16 +7700,15 @@ inline void Cpu::extended() {
+@@ -7485,16 +7722,15 @@ inline void Cpu::extended() {
        // (F3 0F 1E FA) and ENDBR32 included, which every CET-built binary carries.
        (void)modrm();
        return;
@@ -2369,7 +2906,7 @@ index e53d7cd..0f27e39 100644
        // PREFETCHW is a non-faulting hint. Decode the effective address but
        // do NOT read or materialize any RAM, page tables, QSSD or MMIO.
        (void)operand_offset(m.rm);
-@@ -7615,6 +7829,41 @@ inline void Cpu::extended() {
+@@ -7615,6 +7851,41 @@ inline void Cpu::extended() {
        set_flag(ZF,equal);
        return;
      }
@@ -2411,7 +2948,7 @@ index e53d7cd..0f27e39 100644
      case 0x03: { // LSL: inspect a segment limit without loading the segment.
        if (is_real_mode() || flag(1U << 17))
          fail("LSL requires protected mode outside virtual-8086 mode", FaultCode::InvalidInstruction);
-@@ -7934,6 +8183,7 @@ inline void Cpu::extended() {
+@@ -7934,6 +8205,7 @@ inline void Cpu::extended() {
        };
        if (requested_leaf==0x4c505831U && laplace_request && laplace_mode_==LaplaceCycleMode::Act &&
            cpl()==3 && is_long_mode() && !supervisor_internal_ && (cr0 & 0x80000000U)) {
@@ -2419,7 +2956,7 @@ index e53d7cd..0f27e39 100644
          ++device_touches_;
          auto reply=laplace_request(*this,subleaf);
          eax=reply[0]; ebx=reply[1]; ecx=reply[2]; edx=reply[3];
-@@ -8055,6 +8305,8 @@ inline void Cpu::extended() {
+@@ -8055,6 +8327,8 @@ inline void Cpu::extended() {
        put_reg(m.reg, bytes, (op & 8U) ? std::uint64_t(signed_value(value, source_width)) : value); return;
      }
      case 0x0b: fail("UD2 invalid opcode", FaultCode::InvalidInstruction);
@@ -2428,7 +2965,7 @@ index e53d7cd..0f27e39 100644
      default: fail("two-byte opcode is not implemented", FaultCode::UnsupportedOpcode);
    }
  }
-@@ -8287,6 +8539,7 @@ inline void Cpu::execute(std::uint8_t op) {
+@@ -8287,6 +8561,7 @@ inline void Cpu::execute(std::uint8_t op) {
        far_return(bytes, adjustment); return;
      }
      case 0xcc: interrupt(3); return;
@@ -2437,10 +2974,20 @@ index e53d7cd..0f27e39 100644
      case 0xce: if (flag(OF)) interrupt(4); return;
      case 0xcf: {
 diff --git a/pc-android/native/x86_ether_arm64.hpp b/pc-android/native/x86_ether_arm64.hpp
-index 221af64..c9bb185 100644
+index 221af64..9f6b474 100644
 --- a/pc-android/native/x86_ether_arm64.hpp
 +++ b/pc-android/native/x86_ether_arm64.hpp
-@@ -111,7 +111,12 @@ struct Instruction {
+@@ -17,6 +17,9 @@ static_assert(MUNDO_X_ETHER_UNIFIED_READ_PROBE == 0 || MUNDO_X_ETHER_UNIFIED_REA
+     defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+ #define MUNDO_X_ETHER_ARM64_BLOCKS 1
+ #include <sys/mman.h>
++#include <sys/syscall.h>
++#include <dlfcn.h>
++#include <fcntl.h>
+ #include <unistd.h>
+ #include <cstring>
+ #include <exception>
+@@ -111,7 +114,12 @@ struct Instruction {
      Add, Subtract, And, Or, Xor, ShiftLeft, ShiftRight, ShiftArithmetic,
      RotateLeft, RotateRight, SignedMultiply, ConditionalMove, Conditional, Jump,
      // Near CALL rel32 (stores the return address at [RSP-8]) and RET (loads it).
@@ -2454,7 +3001,7 @@ index 221af64..c9bb185 100644
    };
    Kind kind = Move;
    Operand lhs, rhs;
-@@ -132,7 +137,7 @@ struct Instruction {
+@@ -132,7 +140,7 @@ struct Instruction {
    }
    static bool sets_auxiliary(Kind kind) noexcept {
      return kind == Add || kind == Subtract || kind == Compare ||
@@ -2463,7 +3010,7 @@ index 221af64..c9bb185 100644
    }
    bool definitely_writes_flags() const noexcept {
      if (sets_auxiliary(kind) || logical(kind) || kind == SignedMultiply) return true;
-@@ -169,6 +174,9 @@ inline constexpr retirement::Family instruction_family(Instruction::Kind kind, u
+@@ -169,6 +177,9 @@ inline constexpr retirement::Family instruction_family(Instruction::Kind kind, u
      case I::ShiftLeft: case I::ShiftRight: case I::ShiftArithmetic:
      case I::RotateLeft: case I::RotateRight: return F::Bits;
      case I::ConditionalMove: case I::Conditional: case I::Jump: case I::Call: case I::Return: return F::Control;
@@ -2473,7 +3020,7 @@ index 221af64..c9bb185 100644
      case I::Unsupported: return F::Unknown;
    }
    return F::Unknown;
-@@ -224,7 +232,8 @@ struct Block {
+@@ -224,7 +235,8 @@ struct Block {
      // A limit on the translator can cut straight-line code without a guest
      // control transfer. Keep explicit exits on their existing paths.
      return (count == kMaxInstructions || size == kMaxBytes) &&
@@ -2483,7 +3030,7 @@ index 221af64..c9bb185 100644
    }
  
    // A long-mode block with memory operands that may also link into a native
-@@ -238,7 +247,8 @@ struct Block {
+@@ -238,7 +250,8 @@ struct Block {
      if (kind == Instruction::Conditional || kind == Instruction::Jump ||
          kind == Instruction::Call || kind == Instruction::Return) return true;
      return (count == kMaxInstructions || size == kMaxBytes || writes == kMaxWrites) &&
@@ -2493,7 +3040,7 @@ index 221af64..c9bb185 100644
    }
    // Either kind of chain link; see chainable() and memory_chainable().
    bool links() const noexcept { return chainable() || memory_chainable(); }
-@@ -364,11 +374,16 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+@@ -364,11 +377,16 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
        rex = opcode;
        opcode = bytes[pos++];
      }
@@ -2512,7 +3059,7 @@ index 221af64..c9bb185 100644
        opcode = 0x0f00U | bytes[pos++];
      const auto form = opcode & 7;
      const auto direct_alu = opcode <= 0x3d && form <= 5
-@@ -379,6 +394,7 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+@@ -379,6 +397,7 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
          (long_mode && opcode == 0x63 && (rex & 8));
      const bool move_byte = opcode == 0x88 || opcode == 0x8a;
      const bool conditional_move = (opcode & 0xfff0U) == 0x0f40U;
@@ -2520,7 +3067,7 @@ index 221af64..c9bb185 100644
      const bool group_immediate = opcode == 0x80 || opcode == 0x81 || opcode == 0x83;
      const bool move_immediate = opcode == 0xc6 || opcode == 0xc7;
      const bool test_immediate = opcode == 0xf6 || opcode == 0xf7;
-@@ -440,7 +456,8 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+@@ -440,7 +459,8 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
        op.kind = Instruction::Nop;
      } else if (opcode == 0x8b || opcode == 0x89 || opcode == 0x8d || opcode == 0x84 ||
          opcode == 0x85 || opcode == 0xff || zero_extend || sign_extend_move || move_byte || binary_alu ||
@@ -2530,7 +3077,7 @@ index 221af64..c9bb185 100644
        if (pos == size) break;
        const auto modrm = bytes[pos++];
        const auto mod = modrm >> 6;
-@@ -495,6 +512,20 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+@@ -495,6 +515,20 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
          // Memory sources must be evaluated even when the condition is false.
          if (other.memory || op.width < 4) break;
          op.kind = Instruction::ConditionalMove;
@@ -2551,7 +3098,7 @@ index 221af64..c9bb185 100644
        } else if (opcode == 0x8d) {
          if (!other.memory) break;
          op.kind = Instruction::Lea;
-@@ -669,7 +700,7 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+@@ -669,7 +703,7 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
      const bool inc_dec = op.kind == Instruction::Increment || op.kind == Instruction::Decrement;
      if (op.kind == Instruction::Compare || Instruction::logical(op.kind) || Instruction::shift(op.kind) || inc_dec ||
          op.kind == Instruction::Add || op.kind == Instruction::Subtract ||
@@ -2560,7 +3107,7 @@ index 221af64..c9bb185 100644
        // INC/DEC can stay with an earlier carry producer if a later
        // operation in this block replaces the carry before it is observed.
        if (!inc_dec) carry_boundary = 0;
-@@ -697,7 +728,7 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+@@ -697,7 +731,7 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
          }
        }
        block.flag_width = op.width;
@@ -2569,7 +3116,7 @@ index 221af64..c9bb185 100644
        block.flag_index = block.count;
        block.rotate_carry_index = block.rotate_overflow_index = Block::kNoFlagSource;
        if (Instruction::sets_auxiliary(op.kind)) block.auxiliary_index = block.count;
-@@ -729,7 +760,8 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+@@ -729,7 +763,8 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
        block.ram_adds += op.kind == Instruction::Add;
        if (++block.writes == Block::kMaxWrites || (legacy_store && !chain_stack_store)) break;
      }
@@ -2579,7 +3126,7 @@ index 221af64..c9bb185 100644
    }
    if (carry_boundary) return decode(bytes, carry_boundary, rip, long_mode, allow_segment_loads);
    // A read-only round can validate a new address with the guarded loader.
-@@ -737,6 +769,11 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+@@ -737,6 +772,11 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
    // Legacy execution can repeat only when no segment or memory is accessed.
    block.repeats = (long_mode || block.register_only) && block.target == rip && block.uses_arm_condition() &&
        (!block.writes || fixed_loop_addresses(block));
@@ -2591,7 +3138,7 @@ index 221af64..c9bb185 100644
    return block;
  }
  
-@@ -759,7 +796,7 @@ inline Block decode_jit(const std::uint8_t* bytes, unsigned size, std::uint64_t
+@@ -759,7 +799,7 @@ inline Block decode_jit(const std::uint8_t* bytes, unsigned size, std::uint64_t
      const auto& last = block.instructions[block.count - 1];
      if (last.transfers() ||
          last.kind == Instruction::ConditionalMove || last.kind == Instruction::SignedMultiply ||
@@ -2600,7 +3147,7 @@ index 221af64..c9bb185 100644
          (!long_mode && last.writes_ram() && !last.writes_esp_dword())) return block;
    }
    const auto next = bytes[block.size];
-@@ -1485,6 +1522,17 @@ class Emitter {
+@@ -1485,6 +1525,17 @@ class Emitter {
          // The condition is evaluated after the x86 flags have been committed.
          read(op.rhs, op.width);
          store(9, offsetof(Frame, conditional_source));
@@ -2618,8 +3165,119 @@ index 221af64..c9bb185 100644
        } else if (op.kind == Instruction::SignedMultiply) {
          // The last operation commits through the CPU's exact signed
          // multiplication, including its partial flag update.
+@@ -1912,13 +1963,24 @@ class CodeArena {
+         capacity_(round_up(std::max(bytes, page_size_), page_size_)),
+         stripe_bytes_(std::max(kProtectionStripeBytes, page_size_)) {
+     if (!capacity_ || capacity_ < bytes) throw CodeArenaError("Invalid ARM64 JIT code arena capacity");
++    if (map_twice()) return;
+     auto* mapping = mmap(nullptr, capacity_, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+     if (mapping == MAP_FAILED) throw CodeArenaError("ARM64 JIT code arena reservation failed");
+     base_ = static_cast<char*>(mapping);
+   }
+   CodeArena(const CodeArena&) = delete;
+   CodeArena& operator=(const CodeArena&) = delete;
+-  ~CodeArena() { munmap(base_, capacity_); }
++  ~CodeArena() {
++    munmap(base_, capacity_);
++    if (writer_) munmap(writer_, capacity_);
++  }
++  // Two views of one memory file: code is written through a read/write view
++  // and run from a read/execute view. Publishing a block is then a copy and
++  // a cache flush, without the two mprotect calls (and the process-wide
++  // memory-map lock they take from every other vCPU thread) per block.
++  // Kernels or policies that refuse an executable view of a memory file keep
++  // the protected single view below.
++  bool dual_mapped() const noexcept { return writer_ != nullptr; }
+ 
+   std::size_t bytes_used() const noexcept { return used_; }
+   std::size_t capacity() const noexcept { return capacity_; }
+@@ -1954,6 +2016,12 @@ class CodeArena {
+ 
+     const auto offset = *end - occupied;
+     auto* start = base_ + offset;
++    if (writer_) {
++      std::memcpy(writer_ + offset, words, bytes);
++      __builtin___clear_cache(start, start + bytes);
++      used_ = *end;
++      return {start, generation_};
++    }
+     // Change permissions only at fixed boundaries. Even if Linux does not
+     // merge adjacent mappings, at most one RX VMA per stripe can remain.
+     const auto stripe_start = offset / stripe_bytes_ * stripe_bytes_;
+@@ -1995,10 +2063,61 @@ class CodeArena {
+     throw CodeArenaError(error_);
+   }
+ 
++  // Android apps get shared memory from ASharedMemory_create (API 26),
++  // looked up at run time so no extra library is linked; Linux uses memfd.
++  static int shared_memory_file(std::size_t bytes) noexcept {
++#if defined(__ANDROID__)
++    using Create = int (*)(const char*, std::size_t);
++    auto create = reinterpret_cast<Create>(dlsym(RTLD_DEFAULT, "ASharedMemory_create"));
++    if (!create) {
++      if (void* library = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL))
++        create = reinterpret_cast<Create>(dlsym(library, "ASharedMemory_create"));
++    }
++    if (create) {
++      const int fd = create("mundo-x-jit", bytes);
++      if (fd >= 0) return fd;
++    }
++#endif
++#if defined(SYS_memfd_create)
++    const int fd = int(syscall(SYS_memfd_create, "mundo-x-jit", 1U /* MFD_CLOEXEC */));
++    if (fd < 0) return -1;
++    if (ftruncate(fd, off_t(bytes)) == 0) return fd;
++    close(fd);
++#endif
++    (void)bytes;
++    return -1;
++  }
++
++  bool map_twice() noexcept {
++    const int fd = shared_memory_file(capacity_);
++    if (fd < 0) return false;
++    void* runner = mmap(nullptr, capacity_, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
++    void* writer = runner == MAP_FAILED ? MAP_FAILED :
++        mmap(nullptr, capacity_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (runner == MAP_FAILED || writer == MAP_FAILED) {
++      if (runner != MAP_FAILED) munmap(runner, capacity_);
++      return false;
++    }
++    base_ = static_cast<char*>(runner);
++    writer_ = static_cast<char*>(writer);
++    return true;
++  }
++
+   void discard_code() noexcept {
+     if (!used_ || error_) return;
+     ++generation_;
+     const auto length = std::min(capacity_, round_up(used_, stripe_bytes_));
++    if (writer_) {
++      // Release the old generation; a stale entry would find zero words
++      // (UDF #0) instead of old code. Handles are checked by generation.
++      if (madvise(writer_, length, MADV_REMOVE) != 0) {
++        std::memset(writer_, 0, length);
++        __builtin___clear_cache(base_, base_ + length);
++      }
++      used_ = 0;
++      return;
++    }
+     if (mprotect(base_, length, PROT_NONE) != 0) {
+       error_ = "ARM64 JIT code arena could not invalidate its old generation";
+       return;
+@@ -2008,7 +2127,8 @@ class CodeArena {
+   }
+ 
+   const std::size_t page_size_, capacity_, stripe_bytes_;
+-  char* base_;
++  char* base_ = nullptr;
++  char* writer_ = nullptr;
+   const char* error_ = nullptr;
+   std::size_t used_ = 0;
+   std::uint64_t generation_ = 1, flushes_ = 0;
 diff --git a/pc-android/native/x86_ether_arm64.inc b/pc-android/native/x86_ether_arm64.inc
-index 2e131cc..216bd08 100644
+index 2e131cc..faf45aa 100644
 --- a/pc-android/native/x86_ether_arm64.inc
 +++ b/pc-android/native/x86_ether_arm64.inc
 @@ -14,7 +14,7 @@ inline bool Cpu::ether_arm64_block_candidate() const noexcept {
@@ -2677,7 +3335,46 @@ index 2e131cc..216bd08 100644
                                               ether_arm64::ResidentReadPages& resident, bool projection_only,
                                               EtherLoopWork::Clock::time_point deadline) {
    const auto decline = [&](Fallback reason, const ether_arm64::Cache::Entry* evidence = nullptr) {
-@@ -1084,6 +1087,7 @@ inline const void* Cpu::ether_arm64_chain_next(ether_arm64::Frame* frame, unsign
+@@ -795,19 +798,32 @@ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_bud
+       return decline(Fallback::FetchGuard);
+     }
+     const auto privilege = cpl();
+-    const bool same_mapping = entry.checked_bytes && entry.physical == physical &&
+-                              entry.cr3 == cr3 && entry.cpl == privilege &&
+-                              entry.long_mode == long_mode;
++    // A translation depends on the RIP, the bytes and the privilege, never
++    // on CR3: generated code reaches memory through linear addresses
++    // translated at run time. The same kernel page reached from another
++    // process (same RIP, same physical page, same bytes) keeps its native
++    // code and only adopts the new CR3, which every chained edge still
++    // checks, instead of being decoded and compiled again.
++    const bool same_code = entry.checked_bytes && entry.physical == physical &&
++                           entry.cpl == privilege && entry.long_mode == long_mode;
++    const auto adopt_mapping = [&] {
++      if (entry.cr3 == cr3) return;
++      entry.cr3 = cr3;
++      ++ether_arm64_stats_.mapping_adoptions;
++    };
+     const auto version = memory.code_page_version(physical);
+-    if (same_mapping && version && version == entry.code_version) {
++    if (same_code && version && version == entry.code_version) {
+       ++ether_arm64_stats_.code_version_hits;
++      adopt_mapping();
+     } else {
+       ++ether_arm64_stats_.code_byte_checks;
+       std::array<std::uint8_t, ether_arm64::Block::kMaxBytes> actual;
+-      const auto length = same_mapping ? entry.checked_bytes : width;
++      const auto length = same_code ? entry.checked_bytes : width;
+       memory.read_block(physical, actual.data(), length);
+       ether_arm64_stats_.code_bytes_read += length;
+-      if (!same_mapping || std::memcmp(actual.data(), entry.bytes.data(), length) != 0) {
++      if (same_code && std::memcmp(actual.data(), entry.bytes.data(), length) == 0) {
++        adopt_mapping();
++      } else {
+         if (entry.code) ++ether_arm64_stats_.invalidated;
+         entry.invalidate(eip);
+         if (length < width) {
+@@ -1084,6 +1100,7 @@ inline const void* Cpu::ether_arm64_chain_next(ether_arm64::Frame* frame, unsign
  
      // Validate the cached edge's identity even when its slot has been reused.
      // Targets are acquired only from existing compiled entries, never probes.
@@ -2685,7 +3382,7 @@ index 2e131cc..216bd08 100644
      auto& link = current->links[cpu.ip_written_ ? 1 : 0];
      if (!link || !link->occupied || link->rip != cpu.eip || !link->code)
        link = cpu.ether_arm64_cache_->find_compiled(cpu.eip);
-@@ -1257,6 +1261,8 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+@@ -1257,6 +1274,8 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
      else if (last.width == 4 && (efer & 0x400U))
        put_reg(last.lhs.reg, last.width, get_reg(last.lhs.reg, last.width));
    }
@@ -2694,7 +3391,7 @@ index 2e131cc..216bd08 100644
    // Parity and conditions with inherited flags use the x86 condition.
    const bool taken = last.kind == ether_arm64::Instruction::Conditional && !block.uses_arm_condition()
        ? condition(last.opcode & 15) : outcome == 2;
-@@ -1277,6 +1283,7 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+@@ -1277,6 +1296,7 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
      // the recent-call evidence of a boot fault.
      const auto return_ip = origin + last.end;
      last_relative_call_return_ip_ = return_ip;
