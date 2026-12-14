@@ -33,6 +33,7 @@ json.dump(d, open(p, 'w'), indent=2)
 open(p, 'a').write('\n')
 PY
 git apply "$c/$prime"
+git apply "$c/muestras.patch"
 grep -q 'bool ram_lanes_ = true;' src/c06_motherboard.hpp
 grep -q 'bus_batch_candidate' src/c06_motherboard.hpp
 # The APK build requires a clean checkout at one commit.
