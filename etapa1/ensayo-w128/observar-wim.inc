@@ -54,6 +54,10 @@ void trcheck(){
        if(std::uint32_t(val)==w.ref.result)o<<" size";
     }
   }
+  TrWord n=0;
+  if(w.args[5]==w.sp+0x90 || w.args[5]==w.sp+0xc8){
+    if(trread(w.args[5],&n,8))o<<" length="<<unsigned(n)<<" upper_equal="<<(n>>32==w.origin>>32)<<" ctx_equal="<<(trsum(w.args[0],512)==w.tag);
+  }
   tracelog(o.str());
 }
 void trcall(TrWord site,TrWord ret){
@@ -97,6 +101,10 @@ void trcall(TrWord site,TrWord ret){
       for(unsigned s=0;s<8;++s){
         w.before[s]=trsum(a[s],64);
         o<<std::hex<<" "<<a[s];
+      }
+      if(a[5]==w.sp+0x90 || a[5]==w.sp+0xc8){
+        w.tag=trsum(a[0],512);
+        if(trread(a[5],&w.origin,8))o<<std::dec<<" length="<<unsigned(w.origin);
       }
       tracelog(o.str());traces_.push_back(w);return;
     }
