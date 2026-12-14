@@ -1,0 +1,92 @@
+name: Los ojos de Laplace - perfil en segundos de Ubuntu en ARM64
+'on':
+  push:
+    branches:
+    - ci/terminal-x-arm64
+    paths:
+    - .github/workflows/perfil-ubuntu-arm64.yml
+    - etapa1/perfil/**
+  workflow_dispatch: null
+permissions:
+  contents: read
+env:
+  PC: etapa1/pc
+  TX: etapa1/terminalx/ubuntu-real
+  SOURCE_ZIP_SHA256: 50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: 33b3c0c965f46ef9dc31724f7723924523e38786
+  MUNDO_X_108_SHA: dae1e9176a139d21f9725f48f712d7c536e4d8cd
+  PRIME_SHA: 3b8f4269dda2beefd94ca984e32cc3b55c9940c4
+  MUNDO_X_SHA: 65b56d9e9dd74f1ea256c88d4d960961098c70c5
+  PC10_SHA: 306fb3ad5cf60f4e59616747217a417a76cab22d
+  C: carriles-src/etapa1/carriles
+jobs:
+  iso:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.PC10_SHA }}
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+    - name: Ubuntu Noble con su kernel EFI (la misma ISO de Terminal-X Ubuntu)
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y debootstrap squashfs-tools xorriso dosfstools mtools cpio kmod zstd
+        cp carriles-src/etapa1/carriles/laplace-gzip.c "$TX/laplace-gzip.c"
+        TX_HEADERS_ONLY=1 bash "$TX/restaurar.sh"
+        sudo bash "$TX/crear-iso.sh" "$PWD/iso" "$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: Ubuntu-Mundo-X
+        path: iso/
+        compression-level: 0
+        retention-days: 7
+        if-no-files-found: error
+  perfil:
+    name: 'perf en ARM64 mientras Ubuntu arranca y se valida (16 CPU, carriles)'
+    needs: iso
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 290
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.PC10_SHA }}
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+    - uses: actions/download-artifact@v4
+      with:
+        name: Ubuntu-Mundo-X
+        path: iso
+    - name: Restaurar y activar los carriles
+      run: |
+        (cd iso && sha256sum -c SHA256SUMS)
+        bash "$TX/restaurar.sh"
+        bash "$C/aplicar.sh" "$GITHUB_WORKSPACE/$C" ubuntu
+    - name: Perfil en segundos
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y libegl-dev libgles-dev libgl1-mesa-dri
+        # The validation run of the lanes workflow, with frame pointers so perf
+        # can tell who calls the expensive functions.
+        sed 's/ PROBE_THREADS=off//; s|-DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512|-DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512 -DCMAKE_CXX_FLAGS=-fno-omit-frame-pointer|' "$TX/prueba.sh" > "$RUNNER_TEMP/prueba-perfil.sh"
+        grep -q fno-omit-frame-pointer "$RUNNER_TEMP/prueba-perfil.sh"
+        bash carriles-src/etapa1/perfil/perfil-ubuntu.sh "$RUNNER_TEMP/prueba-perfil.sh" evidencia
+        cat evidencia/perfil.txt | head -300 >> "$GITHUB_STEP_SUMMARY"
+        cp "$RUNNER_TEMP/prueba/diagnostic.json" evidencia/ 2>/dev/null || true
+    - name: Publicar el perfil
+      if: always()
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        mkdir -p evidencia
+        bash "$C/evidencia.sh" evidencia evidencia/perfil-ubuntu
