@@ -1,0 +1,171 @@
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index 4159a01..5f58998 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -1293,17 +1293,27 @@ class AndroidBootSession final {
+     engine_requested_ = engine_clock_.window(start, deadline).cycles();
+     engine_retired_ = 0;
+     auto status = Step::Running;
++    bool early_poll = false;
+     do {
+       const auto remaining = engine_requested_ - engine_retired_;
+-      const auto chunk = static_cast<unsigned>(std::min<std::uint64_t>(remaining, 0x7fffffff));
++      const auto offered = static_cast<unsigned>(std::min<std::uint64_t>(remaining, 0x7fffffff));
++      // The owner has joined every worker at this boundary. Allow one
++      // earlier device service on late windows without extending the grant.
++      const auto chunk = engine_retired_ ? offered : pc_.cpu.laplace_window_limit(offered);
+       status = step(chunk, deadline, coordinator_shared_bus);
+       const auto retired = session_steps() - before;
+       const bool progressed = retired > engine_retired_;
+       engine_retired_ = retired;
+       if (status != Step::Running || !progressed || retired >= engine_requested_) break;
++      if (chunk < offered && restarts_ == restarts_before && Clock::now() + duration/8 < deadline) {
++        board_->service_network(); // network and sound, no guest steps
++        early_poll = true;
++      }
+     } while (Clock::now() < deadline);
+     board_->service_network();
+     engine_elapsed_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
++    if (restarts_ == restarts_before)
++      pc_.cpu.laplace_window_result(duration.count(), engine_elapsed_ns_, engine_retired_, early_poll);
+     ++engine_windows_;
+     engine_total_retired_ += engine_retired_;
+     engine_peak_retired_ = std::max(engine_peak_retired_, engine_retired_);
+@@ -2893,6 +2903,26 @@ class AndroidBootSession final {
+         << ",\"samples\":" << a.samples << ",\"sample_ns\":" << a.ns
+         << ",\"sample_steps\":" << a.measured_steps << "}";
+     }
++    using G = cosmic_pc::LaplaceGovernor;
++    const auto& g = d.control;
++    // Invocation counters overlap the competitive routes. They are not
++    // additional guest retirements or a claim of avoided work.
++    o << "},\"governor\":{\"scope\":\"operator_calls_including_nested\",\"operators\":{";
++    for (unsigned i = 0; i < G::Works; ++i) {
++      const auto& m = g.work[i];
++      o << (i ? "," : "") << '"' << G::names[i] << "\":{\"attempts\":" << m.attempts
++        << ",\"hits\":" << m.hits << ",\"steps\":" << m.steps << ",\"deferred\":" << m.deferred << "}";
++    }
++    o << "},\"cold_skips\":" << g.cold_skips << ",\"probes\":" << g.probes
++      << ",\"recovered\":" << g.recovered << ",\"simd_extra\":" << g.simd_extra
++      << ",\"codec_priority\":" << g.codec_priority << ",\"codec_decodes\":" << g.codec_decodes
++      << ",\"lane_retries\":" << g.lane_retries << ",\"lane_reentries\":" << g.lane_reentries
++      << ",\"pressure\":" << g.pressure << ",\"bus_limits\":" << g.bus_limits
++      << ",\"io_slices\":" << g.io_slices << ",\"io_commands\":" << g.io_commands
++      << ",\"io_backlog\":" << g.io_backlog << ",\"io_limits\":" << g.io_limits
++      << ",\"io_stalls\":" << g.io_stalls
++      << ",\"windows\":" << g.windows << ",\"overruns\":" << g.overruns
++      << ",\"split_windows\":" << g.split_windows << ",\"early_polls\":" << g.early_polls;
+     o << "},\"early_laws\":" << d.early_laws << ",\"scalar_samples\":{";
+     for (unsigned i = 0; i < cosmic_pc::retirement::size; ++i) {
+       const auto& a = d.scalar[i];
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index 3a7098e..c365a17 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -3450,6 +3450,7 @@ class PcMotherboardC06 {
+     const cosmic_pc::MemoryFabric::ExclusiveRamReads exclusive(pc_.cpu.memory);
+     cosmic_pc::BusMutex bus;
+     std::array<std::uint64_t, kMaxProcessors> progress{};
++    const bool retry_lane = ram_lanes_ && pc_.cpu.directing();
+     const unsigned fixed_jobs = ready[0] == 0;
+     const auto next_job = next_threaded_job_ % (jobs - fixed_jobs);
+     const auto lanes = workers_->try_run(std::min(jobs, host_workers_capacity()), [&](unsigned worker, unsigned workers) {
+@@ -3474,7 +3475,18 @@ class PcMotherboardC06 {
+             cosmic_pc::lane_wait([&bus] { return bus.held(); });
+             if (deadline != Clock::time_point::max() && Clock::now() >= deadline) return;
+           }
+-          if (ram_lanes_ && bus.enter_lane()) {
++          // If another processor took the bus between held() and
++          // enter_lane(), retry once instead of joining the exclusive
++          // queue and forcing every lane to give way a second time.
++          bool entered = ram_lanes_ && bus.enter_lane();
++          const bool retried = retry_lane && !entered;
++          if (retried) {
++            cosmic_pc::lane_wait([&bus] { return bus.held(); });
++            if (deadline != Clock::time_point::max() && Clock::now() >= deadline) return;
++            entered = bus.enter_lane();
++            if (entered) apics_[id].cpu->laplace_lane_retry(true);
++          }
++          if (entered) {
+             unsigned lane_steps = 0;
+             if (ram_lane_ready(id)) {
+               auto& apic = apics_[id];
+@@ -3484,6 +3496,7 @@ class PcMotherboardC06 {
+             } else {
+               ram_lane_counters_.refusals.fetch_add(1, std::memory_order_relaxed);
+             }
++            apics_[id].cpu->laplace_lane_result(lane_steps, gave_way);
+             bus.leave_lane();
+             // Before the active clock, the boot processor's steps drive the
+             // device clock (PIT, HPET, APIC timer, TSC). Its lane stopped at
+@@ -3527,6 +3540,7 @@ class PcMotherboardC06 {
+           }
+           if (faulted_processor_ || !pc_.guest_execution_available() ||
+               (deadline != Clock::time_point::max() && Clock::now() >= deadline)) return;
++          if (retried && !entered) apics_[id].cpu->laplace_lane_retry(false);
+           // The lane stopped on a page in another form: make it a plain page
+           // now, under the bus, so this processor's next writes stay on its lane.
+           if (lane_miss && pc_.cpu.memory.promote_lane_page(lane_miss - 1))
+@@ -3561,7 +3575,8 @@ class PcMotherboardC06 {
+           }
+           if (wake_pending_.any()) return;
+           const auto before = processor_steps(id);
+-          const auto steps = std::min(turn_steps(short_grant ? kSmpQuantum : bus_steps), remaining);
++          const auto offer = std::min(turn_steps(short_grant ? kSmpQuantum : bus_steps), remaining);
++          const auto steps = short_grant ? offer : apic.cpu->laplace_bus_limit(offer);
+           bool pause_yielded = false;
+           if (id) run_secondary(id, steps, deadline, &lock, &pause_yielded, worker, short_grant);
+           else run_bsp_grant(steps, deadline, &lock, &pause_yielded, worker);
+@@ -4749,6 +4764,17 @@ class PcMotherboardC06 {
+     for (unsigned id = 0; id < processor_count_; ++id) steps += processor_steps(id);
+     return steps;
+   }
++  // DMA still runs between grants and uses the controller's original
++  // 4-command / 1 MiB bound, CQ ownership and MSI-X delivery sequence.
++  void service_laplace_io() {
++    const auto done = installer_nvme_->service_pending_io();
++    if (pc_.cpu.directing() && (done || installer_nvme_->has_pending_io()))
++      pc_.cpu.laplace_io_result(done, installer_nvme_->has_pending_io());
++  }
++  unsigned laplace_io_window(unsigned budget, unsigned cpus) {
++    return installer_nvme_ && installer_nvme_->has_pending_io()
++        ? pc_.cpu.laplace_io_limit(budget, cpus) : budget;
++  }
+   void run(unsigned budget, cosmic_pc::PcMachine::RunClock::time_point deadline=
+            cosmic_pc::PcMachine::RunClock::time_point::max(), bool coordinator_shared_bus = false) {
+     // Firmware input pauses the whole VM even if a secondary CPU is first
+@@ -4768,11 +4794,11 @@ class PcMotherboardC06 {
+     if (!secondary_can_run() && wake_pending_.none()) {
+       supervisor_regular_grant_due_ = false;
+       if (budget && (!timed || Clock::now() < deadline) && installer_nvme_)
+-        installer_nvme_->service_pending_io();
+-      run_bsp(budget, deadline);
++        service_laplace_io();
++      run_bsp(laplace_io_window(budget, 1), deadline);
+       if (budget && !faulted_processor_ && !powered_off_ && pc_.guest_execution_available() &&
+           (!timed || Clock::now() < deadline) && installer_nvme_)
+-        installer_nvme_->service_pending_io();
++        service_laplace_io();
+       refresh_parked_processor(0);
+       poll_parked_processors();
+       return;
+@@ -4784,7 +4810,7 @@ class PcMotherboardC06 {
+       if(timed&&Clock::now()>=deadline)return;
+       // Worker grants have ended. Transfer a small DMA slice and post its CQs
+       // without holding the workers' shared bus or extending a doorbell store.
+-      if (installer_nvme_) installer_nvme_->service_pending_io();
++      if (installer_nvme_) service_laplace_io();
+       refresh_parked_processors();
+       poll_parked_processors();
+       // A wake survives a short run() or an exhausted host deadline. Service
+@@ -4843,8 +4869,8 @@ class PcMotherboardC06 {
+         budget -= wake_pending_.any() ? retired : grant;
+         continue;
+       }
+-      const auto dispatch_budget = sleeping && !active_clock_running_
+-          ? std::min(budget, count * kSmpQuantum) : budget;
++      const auto dispatch_budget = laplace_io_window(sleeping && !active_clock_running_
++          ? std::min(budget, count * kSmpQuantum) : budget, count);
+       // Retire the urgent CPU through the normal IRQ path before granting a
+       // block to its peers. Follow each priority grant with regular work so a
+       // stream of IRQs cannot starve the rest of the guest, even across run(1).

@@ -109,6 +109,11 @@ Run run(const std::vector<std::uint8_t>& guest, const std::vector<Case>& once, u
   std::cout << "AB_WIM v=" << REV << " native=" << native << " elapsed_ms=" << millis;
 #if REV >= 125
   const auto& d=cpu.laplace_dispatch_stats();
+#if REV >= 128
+  require(d.control.codec_priority > 0 && d.control.codec_decodes >= 12, "decoder feedback not exercised");
+  std::cout << " priority=" << d.control.codec_priority << " decode_trials=" << d.control.codec_decodes
+            << " cold_skips=" << d.control.cold_skips;
+#endif
 #if REV >= 126
   if (!native) require(d.dual_limit_steps > 0, "guest never projected a bounded loop");
   std::cout << " projected="<< d.projected_law_steps << " dual="<< d.dual_limit_steps;

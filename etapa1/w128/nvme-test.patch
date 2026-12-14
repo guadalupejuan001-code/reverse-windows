@@ -1,0 +1,32 @@
+diff --git a/tests/qssd_nvme_msix_guest_test.cpp b/tests/qssd_nvme_msix_guest_test.cpp
+index 1c81fec..153e2e2 100644
+--- a/tests/qssd_nvme_msix_guest_test.cpp
++++ b/tests/qssd_nvme_msix_guest_test.cpp
+@@ -306,6 +306,27 @@ void verify_msix(bool arena_pressure) {
+                 board.lapic_vector_stats()[vectors[i]].eois == count(i),
+                 "LAPIC EOI did not match a real guest ISR");
+     std::cout << "NVME_MSIX_X64_PASS vectors=3 cq=2 msix=4 msi=1 eoi=5 cooperative=1 rejected=" << rejected << '\n';
++    if (!arena_pressure) {
++        // The two earlier CQ1 entries have completed. Ring a live queue
++        // longer than three DMA slices and verify each CQE through guest RAM.
++        board.set_laplace_cycle_mode(Cpu::LaplaceCycleMode::Act);
++        guest.store(doorbells+12,2);
++        for (unsigned i = 2; i < 15; ++i) submit(sq1,i,2,100+i,1,data1,8,0,7);
++        guest.store(doorbells+8,15);
++        run();
++        for (unsigned i = 2; i < 15; ++i) await_completion(cq1,i,1,100+i);
++        const auto totals = board.laplace_dispatch_totals().control;
++        require(totals.io_commands == 13 && totals.io_slices == 4 && totals.io_limits &&
++                !controller->has_pending_io(), "Laplace did not schedule the live DMA queue");
++        require(controller->evidence().io_service_max_commands <= QssdNvme::io_service_quantum &&
++                controller->evidence().io_service_max_bytes <= QssdNvme::io_service_byte_budget,
++                "DMA quota exceeded");
++        cpu.memory.read_block(data1,data.data(),data.size());
++        for (unsigned i = 0; i < data.size(); ++i)
++            require(data[i] == Disk::pattern(8*512U + i),"Queued DMA data mismatch");
++        std::cout << "LAPLACE_NVME_PASS commands=" << totals.io_commands << " slices=" << totals.io_slices
++                  << " backlog=" << totals.io_backlog << " limits=" << totals.io_limits << '\n';
++    }
+     if (arena_pressure) {
+         const auto stats = cpu.ether_arm64_virtual_stats();
+         std::cout << "NVME_MSIX_ARENA_PRESSURE_PASS"
