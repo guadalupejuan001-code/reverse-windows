@@ -15,6 +15,13 @@ sha256sum src/{android_boot_session,c06_motherboard,laplace_wim_media}.hpp deps/
   android/app/src/main/{cpp/native_machine.cpp,java/com/reversewindows/android/VmBusPolicy.java} > "$RUNNER_TEMP/registro/fuentes.sha256"
 python3 "$prueba/perfil.py"
 sha256sum deps/mundo-X/pc-android/native/x86_cpu.hpp > "$RUNNER_TEMP/registro/cpu-de-muestreo.sha256"
+git -C deps/mundo-X add pc-android/native/x86_cpu.hpp
+GIT_AUTHOR_DATE=2026-12-14T22:36:00Z GIT_COMMITTER_DATE=2026-12-14T22:36:00Z git -C deps/mundo-X -c user.name=Codex -c user.email=codex@users.noreply.github.com -c commit.gpgsign=false commit -q -m "Sample scalar forms for 129 measurements only"
+observada=$(git -C deps/mundo-X rev-parse HEAD)
+test "$observada" = d0882613de7d6eaa48556629c64473efb6eab8ca
+sed -i "s/d16be47d49162bdb553ec3dca5787e28137716c8/$observada/" config/dependencies.lock.json
+echo "$observada" > "$RUNNER_TEMP/registro/mundo-perfil.sha"
+sha256sum src/{android_boot_session,c06_motherboard,laplace_wim_media}.hpp deps/mundo-X/pc-android/native/{x86_cpu.hpp,x86_laplace_wim.inc,x86_ether_arm64.inc,laplace_codecs.hpp,x86_laplace_governor.hpp} android/app/src/main/{cpp/native_machine.cpp,java/com/reversewindows/android/VmBusPolicy.java} > "$RUNNER_TEMP/registro/fuentes-perfil.sha256"
 PRIME_BUILD_JOBS=4 bash scripts/build_prime_tpm_dependencies.sh "$RUNNER_TEMP/tpm"
 # Nuevo ejecutable de banco en la copia de compilación, sin tocar fuentes del motor.
 cp "$prueba/arranque.cpp" tests/arranque128.cpp
