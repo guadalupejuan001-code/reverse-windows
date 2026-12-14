@@ -1,5 +1,5 @@
 diff --git a/pc-android/CMakeLists.txt b/pc-android/CMakeLists.txt
-index bb079f5..df39704 100644
+index bb079f5..0d42bee 100644
 --- a/pc-android/CMakeLists.txt
 +++ b/pc-android/CMakeLists.txt
 @@ -27,7 +27,7 @@ if (BUILD_TESTING)
@@ -11,7 +11,17 @@ index bb079f5..df39704 100644
              x86_enter_oracle boot_media pc_machine pc_bios_keyboard pc_8042 pc_iso pc_memory pc_memory_fabric
              pc_video pc_quantum pc_autonomous)
          add_executable(${name}_test native/tests/${name}_test.cpp)
-@@ -65,5 +65,5 @@ if (BUILD_TESTING)
+@@ -37,7 +37,8 @@ if (BUILD_TESTING)
+         elseif (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+             target_compile_options(${name}_test PRIVATE -Wall -Wextra -Wpedantic -frounding-math)
+         endif()
+-        if(name STREQUAL "ether_state_ram_ranges" OR name STREQUAL "x86_mulx_adx_chain")
++        if(name STREQUAL "ether_state_ram_ranges" OR name STREQUAL "x86_mulx_adx_chain"
++           OR name STREQUAL "x86_lane_rep_batch")
+             target_compile_definitions(${name}_test PRIVATE MUNDO_X_PC_STATE_RAM=1)
+         endif()
+         if(name STREQUAL "pc_autonomous" OR name STREQUAL "ether_state_ram" OR name STREQUAL "ether_state_ram_ranges"
+@@ -65,5 +66,5 @@ if (BUILD_TESTING)
      endif()
      add_test(NAME x86_ether_seeded_reads COMMAND x86_ether_seeded_reads_test)
      set_tests_properties(x86_ether_seeded_reads PROPERTIES SKIP_RETURN_CODE 77)
@@ -1773,10 +1783,10 @@ index 219bc3d..c5e8d75 100644
      register_shift_contract();
 diff --git a/pc-android/native/tests/x86_lane_rep_batch_test.cpp b/pc-android/native/tests/x86_lane_rep_batch_test.cpp
 new file mode 100644
-index 0000000..93b526d
+index 0000000..00fb848
 --- /dev/null
 +++ b/pc-android/native/tests/x86_lane_rep_batch_test.cpp
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,166 @@
 +// REP STOS and REP MOVS on a RAM lane (no control bus) move a page at a
 +// time, with the same bytes and registers as element by element, and only
 +// over pages the lane may write. A page that is not the lane's stays with the
@@ -1796,6 +1806,7 @@ index 0000000..93b526d
 +using cosmic_pc::PcMachine;
 +using cosmic_pc::StepResult;
 +
++static_assert(MemoryFabric::kUsesStateRam, "RAM lanes require the same EtherStateRam backend as Prime");
 +unsigned checks = 0;
 +void check(bool ok, const char* reason) {
 +  ++checks;
@@ -1815,11 +1826,14 @@ index 0000000..93b526d
 +  machine.enable_boot_acceleration();
 +  // Dense, private, dirty pages: what a lane may write.
 +  std::vector<std::uint8_t> seed(4 * MemoryFabric::kPageSize);
-+  for (std::size_t i = 0; i < seed.size(); ++i) seed[i] = std::uint8_t(i * 7 + 3);
 +  for (const auto base : {kTarget, kSource}) {
++    // A no-op MOVSB must fail the byte comparison.
++    for (std::size_t i = 0; i < seed.size(); ++i)
++      seed[i] = std::uint8_t(i * 7 + (base == kSource ? 97 : 3));
 +    cpu.memory.write_block(base, seed.data(), seed.size());
 +    for (std::uint64_t page = 0; page < 4; ++page)
-+      cpu.memory.promote_lane_page(base + page * MemoryFabric::kPageSize);
++      check(cpu.memory.promote_lane_page(base + page * MemoryFabric::kPageSize),
++            "fixture page is not lane-writable");
 +  }
 +}
 +
@@ -1842,7 +1856,7 @@ index 0000000..93b526d
 +  return out;
 +}
 +
-+void compare(std::uint8_t opcode) {
++void compare(std::uint8_t opcode, bool backward = false, unsigned budget = 1U << 16) {
 +  PcMachine lane_machine, scalar_machine;
 +  boot(lane_machine);
 +  boot(scalar_machine);
@@ -1850,6 +1864,13 @@ index 0000000..93b526d
 +  auto& scalar = scalar_machine.cpu;
 +  start(lane_cpu, opcode, kTarget);
 +  start(scalar, opcode, kTarget);
++  if (backward) {
++    for (auto* cpu : {&lane_cpu, &scalar}) {
++      cpu->regs[Cpu::EDI] += kBytes - 1;
++      cpu->regs[Cpu::ESI] += kBytes - 1;
++      cpu->set_flag(Cpu::DF, true);
++    }
++  }
 +  while (scalar.regs[Cpu::ECX]) check(scalar.step() == StepResult::Executed, "scalar REP faulted");
 +
 +  unsigned batches = 0, elements = 0;
@@ -1857,7 +1878,8 @@ index 0000000..93b526d
 +    const Cpu::RamLane lane(lane_cpu);
 +    for (unsigned guard = 0; lane_cpu.regs[Cpu::ECX] && guard < 100000; ++guard) {
 +      if (lane_cpu.rep_batch_candidate()) {
-+        if (const auto done = lane_cpu.try_rep_batch(1U << 16)) {
++        if (const auto done = lane_cpu.try_rep_batch(budget)) {
++          check(done <= budget && lane_cpu.last_rep_batch_bytes() == done, "batch exceeded its grant");
 +          ++batches;
 +          elements += done;
 +          continue;
@@ -1869,31 +1891,48 @@ index 0000000..93b526d
 +  check(lane_cpu.regs[Cpu::ECX] == 0 && batches >= 3 && elements > kBytes - 16,
 +        "the lane did not move the REP string a page at a time");
 +  check(bytes(lane_cpu, kTarget) == bytes(scalar, kTarget), "a lane batch wrote other bytes");
-+  check(lane_cpu.regs[Cpu::EDI] == scalar.regs[Cpu::EDI] && lane_cpu.regs[Cpu::ESI] == scalar.regs[Cpu::ESI] &&
-+        lane_cpu.eip == scalar.eip, "a lane batch left other registers");
++  check(lane_cpu.regs == scalar.regs && lane_cpu.eflags == scalar.eflags && lane_cpu.eip == scalar.eip,
++        "a lane batch left other registers");
++  check(lane_cpu.instructions == scalar.instructions, "a lane batch retired the wrong number of steps");
 +}
 +
-+void fresh_page_stays_scalar() {
++void refused_page_needs_bus(bool watched) {
 +  PcMachine machine;
 +  boot(machine);
 +  auto& cpu = machine.cpu;
-+  start(cpu, 0xaa, kFresh);  // an implicit page: the lane may not materialize it
-+  const auto before = bytes(cpu, kFresh);
-+  const Cpu::RamLane lane(cpu);
++  // Decode REP on the last byte of the previous page. The very next byte
++  // belongs to an implicit page, or to a dense page with a page-table watch.
++  const auto destination = watched ? kTarget + MemoryFabric::kPageSize : kFresh;
++  start(cpu, 0xaa, destination - 1);
++  check(cpu.step() == StepResult::Executed && cpu.rep_batch_candidate() &&
++        cpu.regs[Cpu::EDI] == destination, "did not reach the page boundary");
++  if (watched) cpu.memory.watch_page_table(destination);
++  const auto before = bytes(cpu, destination);
++  const auto regs = cpu.regs;
++  const auto ip = cpu.eip;
++  const auto steps = cpu.instructions;
++  const auto reason = unsigned(Cpu::RepRefusal::Lane);
++  const auto refusals = cpu.rep_refusals()[reason];
 +  bool escalated = false;
-+  try {
-+    check(cpu.step() == StepResult::Executed, "first element faulted");
-+  } catch (const LaneEscalation&) {
-+    escalated = true;
++  {
++    const Cpu::RamLane lane(cpu);
++    // A short grant avoids the separate restriction on full-page stores.
++    check(!cpu.try_rep_batch(127), "a batch wrote a page requiring the bus");
++    check(cpu.rep_refusals()[reason] == refusals + 1, "missing lane refusal");
++    try {
++      cpu.step();
++    } catch (const LaneEscalation&) {
++      escalated = true;
++    }
 +  }
-+  if (!escalated) {
-+    check(cpu.rep_batch_candidate() && !cpu.try_rep_batch(1U << 16),
-+          "a lane batch wrote a page that is not the lane's");
-+    check(cpu.rep_refusals()[unsigned(Cpu::RepRefusal::Lane)] > 0, "the refusal was not counted as a lane refusal");
-+  }
-+  std::vector<std::uint8_t> after(kBytes + 64);
-+  cpu.memory.read_block(kFresh - 32, after.data(), after.size());
-+  check(escalated || after[32 + 1] == before[32 + 1], "bytes beyond the first element changed on the lane");
++  check(escalated, "the scalar retry did not request the bus");
++  check(cpu.regs == regs && cpu.eip == ip && cpu.instructions == steps && !cpu.fault,
++        "a refused operation changed guest state");
++  check(bytes(cpu, destination) == before, "a refused operation modified RAM");
++  if (watched) check(cpu.memory.page_table_watched(destination), "lane dropped the page-table watch");
++  check(cpu.step() == StepResult::Executed && cpu.regs[Cpu::EDI] == destination + 1 &&
++        cpu.regs[Cpu::ECX] == regs[Cpu::ECX] - 1 && cpu.memory.read_byte(destination) == value,
++        "the bus did not replay exactly one element");
 +}
 +}  // namespace
 +
@@ -1904,7 +1943,9 @@ index 0000000..93b526d
 +    compare(0xaa);
 +    value = 0x5a;
 +    compare(0xa4);  // REP MOVSB
-+    fresh_page_stays_scalar();
++    compare(0xa4, true, 127);  // backwards with a short scheduler grant
++    refused_page_needs_bus(false);
++    refused_page_needs_bus(true);
 +    std::cout << "X86_LANE_REP_BATCH_PASS checks=" << checks << "\n";
 +    return 0;
 +  } catch (const std::exception& error) {
