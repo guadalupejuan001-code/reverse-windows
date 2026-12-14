@@ -1,5 +1,5 @@
 diff --git a/tests/laplace_codec_guest_test.cpp b/tests/laplace_codec_guest_test.cpp
-index beb854d..1ca7fe8 100644
+index beb854d..c1f9561 100644
 --- a/tests/laplace_codec_guest_test.cpp
 +++ b/tests/laplace_codec_guest_test.cpp
 @@ -34,7 +34,7 @@ constexpr std::uint64_t kMagic = 0x4c41504c41434521ULL;
@@ -11,7 +11,18 @@ index beb854d..1ca7fe8 100644
    std::vector<Case> cases;
    for (unsigned r = 0; r < repeat; ++r) cases.insert(cases.end(), once.begin(), once.end());
    PcMachine pc(32U << 20);
-@@ -86,8 +86,50 @@ Run run(bool laplace, const std::vector<std::uint8_t>& guest, const std::vector<
+@@ -51,7 +51,9 @@ Run run(bool laplace, const std::vector<std::uint8_t>& guest, const std::vector<
+   const bool native = Cpu::ether_arm64_host();
+   if (native) { cpu.enable_page_translation_cache(); cpu.enable_ether_arm64_blocks(); }
+   cpu.enable_laplace_codecs(laplace);
+-  cpu.set_laplace_codec_sampling(1);
++  // Keep a fully sampled reference, but exercise real production sampling
++  // for the 216 lane calls. A qualifying shape is only a hint to observe.
++  if (!lanes) cpu.set_laplace_codec_sampling(1);
+   cpu.memory.write_block(0x100000, guest.data(), guest.size());
+   std::uint64_t in = kInputs, out = kOutputs;
+   std::vector<std::uint64_t> where(cases.size());
+@@ -86,8 +88,62 @@ Run run(bool laplace, const std::vector<std::uint8_t>& guest, const std::vector<
    cpu.eip = 0xa000;
    for (unsigned step = 0; step < 6; ++step) require(cpu.step() == StepResult::Executed, "IRETQ to ring 3");
    require(cpu.cpl() == 3 && cpu.eip == 0x100000, "guest did not enter ring 3");
@@ -21,6 +32,17 @@ index beb854d..1ca7fe8 100644
 +    // or return address at the handoff must drop the pending sample.
 +    const auto sp = cpu.regs[Cpu::ESP], address_space = cpu.cr3;
 +    const auto saved = cpu.read64(sp);
++    const auto saved_regs = cpu.regs;
++    cpu.regs[Cpu::ECX] = kInputs; cpu.regs[Cpu::EDX] = 1024;
++    cpu.regs[Cpu::R8] = kOutputs; cpu.regs[Cpu::R9] = 8192;
++    require(cpu.codec_chunk_args(), "Win64 chunk not selected");
++    cpu.regs[Cpu::R8] = kInputs + 8;
++    require(!cpu.codec_chunk_args(), "overlapping buffers selected");
++    cpu.regs[Cpu::R8] = kOutputs; cpu.regs[Cpu::R9] = 8191;
++    require(!cpu.codec_chunk_args(), "non-chunk selected");
++    cpu.regs[Cpu::R9] = (64ULL << 20) + 1;
++    require(!cpu.codec_chunk_args(), "oversize chunk selected");
++    cpu.regs[Cpu::R9] = 8192;
 +    for (unsigned changed = 0; changed < 3; ++changed) {
 +      {
 +        const Cpu::RamLane lane(cpu);
@@ -35,6 +57,7 @@ index beb854d..1ca7fe8 100644
 +      cpu.cr3 = address_space; cpu.regs[Cpu::ESP] = sp;
 +    }
 +    cpu.write64(sp, saved);
++    cpu.regs = saved_regs;
 +  }
 +  unsigned calls_on_lane = 0;
    const auto start = cpu.instructions;
@@ -62,7 +85,7 @@ index beb854d..1ca7fe8 100644
      if (native && cpu.try_ether_arm64_block(4096)) continue;
      require(cpu.step() == StepResult::Executed, "guest stopped at RIP " + std::to_string(cpu.eip));
    }
-@@ -98,6 +140,7 @@ Run run(bool laplace, const std::vector<std::uint8_t>& guest, const std::vector<
+@@ -98,6 +154,7 @@ Run run(bool laplace, const std::vector<std::uint8_t>& guest, const std::vector<
      require(out == cases[i].out, "wrong bytes in chunk " + std::to_string(i));
      require(cpu.read64(kStatus + 8 + 8 * i) == cases[i].out.size(), "wrong return value in chunk " + std::to_string(i));
    }
@@ -70,7 +93,7 @@ index beb854d..1ca7fe8 100644
    return {cpu.instructions - start, cpu.laplace_codec_stats()};
  }
  }  // namespace
-@@ -137,6 +180,14 @@ int main(int argc, char** argv) {
+@@ -137,6 +194,14 @@ int main(int argc, char** argv) {
              std::to_string(m.gates) + " verified=" + std::to_string(m.verified) + " mismatches=" +
              std::to_string(m.mismatches) + " released=" + std::to_string(m.released) + " takeovers=" +
              std::to_string(m.takeovers) + " declined=" + std::to_string(m.declined));
@@ -79,7 +102,7 @@ index beb854d..1ca7fe8 100644
 +    require(a.lane_samples == 12 && a.gates == 3 && a.verified == 3 && !a.mismatches &&
 +            !a.declined && !a.released && a.takeovers == m.takeovers && a.takeover_bytes == m.takeover_bytes,
 +            "learning on RAM lanes differs from the control bus");
-+    std::cout << "LAPLACE_CODEC_LANE_PASS calls=216 samples=" << a.lane_samples << " gates=" << a.gates
++    std::cout << "LAPLACE_CODEC_LANE_PASS default_sampling=1 calls=216 samples=" << a.lane_samples << " gates=" << a.gates
 +              << " takeovers=" << a.takeovers << " bytes=" << a.takeover_bytes << " verified=" << a.verified
 +              << " mismatches=" << a.mismatches << " steps=" << lane.steps << '\n';
      std::cout << "LAPLACE_CODEC_GUEST_PASS native=" << Cpu::ether_arm64_host() << " calls_216_steps=" << many.steps
