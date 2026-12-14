@@ -136,6 +136,22 @@ int main(int argc,char** argv) try{
     bool handoff=false,userspace=false;
     std::ofstream timeline(out/"tiempos.csv");
     timeline<<"id,ms,steps,exit_ms,step,coordinator,trials,lanes_per_s,alone_per_s"<<std::endl;
+    using Machine=cosmic_pc::PcMachine;
+    const unsigned saved=Machine::disabled_batches();
+    if(saved) throw std::runtime_error("Máscara inicial no vacía");
+    std::ofstream ab(out/"control.csv");
+    ab<<"group,index,on,steps,ns,turns,bus,elapsed_ms"<<std::endl;
+    bool measuring=false, enabled=false, done=false;
+    u64 work=0,ns=0,turns=0,coord=0;
+    unsigned seq=0,seed=1302026,first=0;
+    auto select_next=[&] {
+        if(!(seq%4)) {
+            seed=seed*1664525U+1013904223U;
+            first=(seed>>31)&1;
+        }
+        enabled=bool(first ^ (seq%4==1 || seq%4==2));
+        Machine::set_disabled_batches(enabled?0U:unsigned(Machine::kOffSeries));
+    };
     auto capture=[&](bool final){
         auto time=ms(); auto steps=session.session_steps();
         auto tag=std::string("c")+std::to_string(10000+n++).substr(1);
@@ -143,6 +159,11 @@ int main(int argc,char** argv) try{
         auto dir=out/tag;
         fs::create_directory(dir);
         emit(dir/"estado.json",json);
+        if(!measuring && !final && json.find("\"windows_userspace\"")!=std::string::npos) {
+            measuring=true;
+            emit(out/"inicio-control",tag);
+            select_next();
+        }
         if(final)emit(dir/"detalle.json",session.diagnostic(true,true));
         save_screen(session,dir);
         timeline<<tag<<','<<time<<','<<steps<<','<<exit_ms.load()<<','<<int(step)<<','
@@ -153,6 +174,7 @@ int main(int argc,char** argv) try{
                  <<" estado="<<int(step)<<" final="<<final<<std::endl;
     };
     while(Clock::now()-t0<until && session.session_steps()<limit){
+        const auto was_coordinator=bus.coordinator();
         auto start=Clock::now();
         step=session.step_engine_window(Session::kDefaultEngineWindow,bus.coordinator());
         auto end=Clock::now();
@@ -160,6 +182,17 @@ int main(int argc,char** argv) try{
             bus.record(std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count(),session.last_engine_retired());
         if(step==Session::Step::Fault || step==Session::Step::Halted || session.is_stopped()) break;
         if(step==Session::Step::WaitingKey || step==Session::Step::WaitingRam)std::this_thread::sleep_for(10ms);
+        if(measuring && step==Session::Step::Running) {
+            work+=session.last_engine_retired();
+            ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count();
+            ++turns; coord+=was_coordinator;
+            if(work>=2000000) {
+                ab<<seq/4<<','<<seq%4<<','<<enabled<<','<<work<<','<<ns<<','<<turns<<','<<coord<<','<<ms()<<std::endl;
+                work=ns=turns=coord=0;
+                if(++seq==4096) { done=true; break; }
+                select_next();
+            }
+        }
         auto user=session.sample_userspace_processors();
         if(fs::exists(disk/"detener")) break;
         if(end-t0>=next || (!handoff && exit_ms.load()>=0) || (!userspace && user && *user)){
@@ -169,8 +202,9 @@ int main(int argc,char** argv) try{
             if(end-t0>=next) next=next<30s?30s:next+60s;
         }
     }
+    Machine::set_disabled_batches(saved);
     capture(true);
     emit(out/"fin",step==Session::Step::Fault?"fault":session.is_stopped()?"stopped":
-        fs::exists(disk/"detener")?"screen_observed":session.session_steps()>=limit?"step_limit":"time_limit");
+        done?"control_complete":session.session_steps()>=limit?"step_limit":"time_limit");
     return step==Session::Step::Fault?3:0;
 } catch(const std::exception& e) {std::cerr<<"Prueba interrumpida: "<<e.what()<<std::endl;return 2;}
