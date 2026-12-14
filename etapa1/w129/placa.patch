@@ -1,0 +1,149 @@
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index f57213f..433bf67 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -14,6 +14,7 @@
+ #include "boot_profile.hpp"
+ #include "c09r_guest_vga_fabric.hpp"
+ #include "ether_iso_connectors.hpp"
++#include "laplace_wim_media.hpp"
+ #include "ether_x86_check.hpp"
+ #include "guest_vbe_fabric.hpp"
+ #include "qssd_disk.hpp"
+@@ -389,7 +390,7 @@ class AndroidBootSession final {
+       case BootSource::UefiNvmeInstaller:
+       case BootSource::UefiUsbInstaller:
+         iso_ = std::make_shared<OpticalReader>(iso_fd, iso_bytes, OpticalAccess::Direct);
+-        prepare_install_media();
++        prepare_install_media(laplace_cycles==cosmic_pc::Cpu::LaplaceCycleMode::Act);
+         break;
+       case BootSource::Disk:
+       case BootSource::UefiDisk:
+@@ -522,6 +523,9 @@ class AndroidBootSession final {
+     pc_.cpu.enable_ether_arm64_blocks();
+     if (!self_test) board_->configure_ether_branches(ether_branches);
+     if (!self_test) board_->set_laplace_cycle_mode(laplace_cycles);
++    if(wim_media_)board_->set_boot_wim([media=wim_media_](const auto* data,unsigned bytes,unsigned output) {
++      return media->contains(data,bytes,output);
++    });
+     if (!self_test) start_boot_profile();
+ #if defined(MUNDO_X_PC_ETHER_NEXT)
+     pc_.cpu.enable_ether_next();
+@@ -1947,6 +1951,7 @@ class AndroidBootSession final {
+         << ",\"rep_batches\":" << board_->ram_lane_stats().rep_batches
+         << ",\"rep_elements\":" << board_->ram_lane_stats().rep_elements << "}"
+         << ",\"laplace_dispatch\":" << laplace_dispatch_json(board_->laplace_dispatch_totals())
++        << ",\"boot_wim_indexed\":" << (wim_media_ ? wim_media_->indexed() : 0)
+         << ",\"laplace_codec\":" << laplace_codec_json(board_->laplace_codec_totals())
+         << ",\"unimplemented_as_ud\":" << board_->unimplemented_ud_json()
+         << ",\"rep_refusals\":" << board_->rep_refusals_json()
+@@ -2968,6 +2973,23 @@ class AndroidBootSession final {
+       << ",\"lane_samples\":" << c.lane_samples
+       << ",\"matched\":" << c.matched << ",\"unsafe\":" << c.unsafe << ",\"gates\":" << c.gates
+       << ",\"xpress\":" << c.xpress << ",\"lzx\":" << c.lzx << ",\"lzms\":" << c.lzms
++      << ",\"wim_entries\":" << c.wim_entries
++      << ",\"wim_blocks\":" << c.wim_blocks
++      << ",\"wim_bytes\":" << c.wim_bytes
++      << ",\"wim_partial_blocks\":" << c.wim_partial_blocks
++      << ",\"wim_partial_bytes\":" << c.wim_partial_bytes
++      << ",\"wim_reused\":" << c.wim_reused
++      << ",\"wim_reused_bytes\":" << c.wim_reused_bytes
++      << ",\"wim_stores\":" << c.wim_stores
++      << ",\"wim_observed\":" << c.wim_observed
++      << ",\"wim_confirmed\":" << c.wim_confirmed
++      << ",\"wim_verified\":" << c.wim_verified
++      << ",\"wim_misses\":" << c.wim_misses
++      << ",\"wim_declined\":" << c.wim_declined
++      << ",\"wim_code_misses\":" << c.wim_code_misses
++      << ",\"wim_invalidated\":" << c.wim_invalidated
++      << ",\"wim_saved_steps\":" << c.wim_saved_steps
++      << ",\"wim_lane\":" << c.wim_lane
+       << ",\"takeovers\":" << c.takeovers
+       << ",\"takeover_bytes\":" << c.takeover_bytes << ",\"saved_steps\":" << c.saved_steps
+       << ",\"verified\":" << c.verified << ",\"mismatches\":" << c.mismatches
+@@ -3473,6 +3495,7 @@ class AndroidBootSession final {
+         mount_iso();
+       }
+       source_=next;
++      if (next!=BootSource::UefiNvmeInstaller && next!=BootSource::UefiUsbInstaller) board_->set_boot_wim({});
+       windows_boot_.reset();
+       platform_handoff_counters_.reset();
+       if (tpm_) board_->install_firmware_input();
+@@ -3515,8 +3538,12 @@ class AndroidBootSession final {
+     attach_immutable_space(false);
+   }
+
+-  void prepare_install_media() {
+-    auto reader=[source=iso_](auto off,auto* dst,auto count) { return source->read(off,dst,count); };
++  void prepare_install_media(bool accelerate) {
++    auto reader=[this,source=iso_](auto off,auto* dst,auto count) {
++      if(!source->read(off,dst,count))return false;
++      if(wim_media_)wim_media_->observe(off,dst,count);
++      return true;
++    };
+     // Hybrid images already describe their USB layout. Do not substitute a
+     // filesystem or change sector addresses used by a bootloader or kernel.
+     if (usb_installer_ && iso_->size()%512==0 && iso_->size()>=68*512) {
+@@ -3528,6 +3555,16 @@ class AndroidBootSession final {
+       }
+     }
+     installer_media_=std::make_unique<QssdInstallerMedia>(iso_->size(),reader);
++    // The optional index uses the original ISO address space. An unsupported
++    // container, layout, incomplete read or stale identity leaves Windows in charge.
++    if(accelerate && iso_->can_reference() && installer_media_->filesystem()) {
++      try {
++        auto index=std::make_shared<LaplaceWimMedia>();
++        if(index->open(installer_media_->files(),[iso=iso_](auto off,auto* dst,auto count) {
++              return iso->read_reference(off,dst,count);
++            }))wim_media_=std::move(index);
++      } catch(const std::exception&) { wim_media_.reset(); }
++    }
+     // Some optical discs keep the EFI executable only inside El Torito's
+     // embedded FAT, separate from the ISO9660/UDF tree. Expose that same ESP.
+     if (!installer_media_->filesystem() ||
+@@ -3793,6 +3830,7 @@ class AndroidBootSession final {
+   const unsigned worker_capacity_;
+   std::shared_ptr<SmpWorkers> workers_ = std::make_shared<SmpWorkers>(worker_capacity_);
+   std::shared_ptr<OpticalReader> iso_;
++  std::shared_ptr<LaplaceWimMedia> wim_media_;
+   std::unique_ptr<QssdInstallerMedia> installer_media_;
+   std::unique_ptr<QssdSystemEsp> usb_esp_;
+   const bool usb_installer_;
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index 3c64c69..f00c122 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -4504,12 +4504,33 @@ class PcMotherboardC06 {
+       if (apics_[i].cpu) out.add(apics_[i].cpu->laplace_dispatch_stats());
+     return out;
+   }
++  void set_boot_wim(const cosmic_pc::Cpu::WimSource& source) {
++    for(unsigned i=0;i<processor_count_;++i)
++      if(apics_[i].cpu)apics_[i].cpu->set_boot_wim(source);
++  }
+   // Laplace answering the decoders of the guest (x86_laplace_codec.inc), all processors.
+   cosmic_pc::Cpu::LaplaceCodecStats laplace_codec_totals() const noexcept {
+     cosmic_pc::Cpu::LaplaceCodecStats t{};
+     for (unsigned i = 0; i < processor_count_; ++i) {
+       if (!apics_[i].cpu) continue;
+       const auto& s = apics_[i].cpu->laplace_codec_stats();
++      t.wim_entries += s.wim_entries;
++      t.wim_blocks += s.wim_blocks;
++      t.wim_bytes += s.wim_bytes;
++      t.wim_partial_blocks += s.wim_partial_blocks;
++      t.wim_partial_bytes += s.wim_partial_bytes;
++      t.wim_reused += s.wim_reused;
++      t.wim_reused_bytes += s.wim_reused_bytes;
++      t.wim_stores += s.wim_stores;
++      t.wim_observed += s.wim_observed;
++      t.wim_confirmed += s.wim_confirmed;
++      t.wim_verified += s.wim_verified;
++      t.wim_misses += s.wim_misses;
++      t.wim_declined += s.wim_declined;
++      t.wim_code_misses += s.wim_code_misses;
++      t.wim_invalidated += s.wim_invalidated;
++      t.wim_saved_steps += s.wim_saved_steps;
++      t.wim_lane += s.wim_lane;
+       t.lane_samples += s.lane_samples;
+       t.sampled += s.sampled; t.long_calls += s.long_calls; t.evaluated += s.evaluated;
+       t.matched += s.matched; t.unsafe += s.unsafe; t.gates += s.gates; t.takeovers += s.takeovers;

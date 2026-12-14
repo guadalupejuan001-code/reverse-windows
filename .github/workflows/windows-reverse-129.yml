@@ -1,0 +1,430 @@
+name: Windows Reverse 129 - Laplace conecta los bloques LZX del instalador de Windows
+'on':
+  push:
+    branches:
+    - ci/terminal-x-arm64
+    paths:
+    - .github/workflows/windows-reverse-129.yml
+    - etapa1/w129/**
+    - etapa1/w128/gobierno_test.cpp
+    - etapa1/w128/nvme-test.patch
+    - etapa1/w127/rep_qram.cpp
+    - etapa1/w126/director_test.cpp
+    - etapa1/w126/wim_test.cpp
+    - etapa1/w124/guest-lanes.patch
+    - etapa1/w124/comparar.sh
+    - etapa1/w124/codec_comparison.cpp
+    - etapa1/w123/windows-app.patch
+    - etapa1/w123/captura.py
+    - etapa1/carriles/**
+  workflow_dispatch: {}
+permissions:
+  contents: write
+  actions: read
+env:
+  SOURCE_ZIP_SHA256: 50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: 33b3c0c965f46ef9dc31724f7723924523e38786
+  MUNDO_X_108_SHA: dae1e9176a139d21f9725f48f712d7c536e4d8cd
+  PRIME_SHA: 3b8f4269dda2beefd94ca984e32cc3b55c9940c4
+  MUNDO_X_SHA: 65b56d9e9dd74f1ea256c88d4d960961098c70c5
+  APP_VERSION_CODE: '129'
+  APP_PACKAGE: com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa1.m129
+  PC10_SHA: 306fb3ad5cf60f4e59616747217a417a76cab22d
+  PC: etapa1/pc
+  C: carriles-src/etapa1/carriles
+  W: carriles-src/etapa1/w129
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      APK: Windows-Reverse-129-Laplace-arm64-v8a.apk
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.PC10_SHA }}
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        ref: 7e51346e9dbc448b3f8d016da97837b2f173ebd6
+        path: v123
+        sparse-checkout: etapa1/carriles/mundo-carriles.patch
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '21'
+    - name: Install build dependencies
+      run: |
+        bash "$C/paquetes.sh" git python3 curl build-essential autoconf automake libtool pkg-config perl unzip zip util-linux cmake ninja-build zlib1g-dev
+    - name: Set up Android SDK and pinned native toolchain
+      uses: android-actions/setup-android@v3
+      with:
+        cmdline-tools-version: '12266719'
+        packages: platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1
+    - name: Verify Android toolchain
+      run: |
+        test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+        test -x "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
+        test -x "$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+        test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+    - name: Newest base, lanes, Laplace decoders, then the Windows app
+      shell: bash
+      run: |
+        set -euo pipefail
+        bash "$PC/restaurar.sh"
+        bash "$C/aplicar.sh" "$GITHUB_WORKSPACE/$C" pc
+        bash "$W/aplicar-pc.sh" "$GITHUB_WORKSPACE/$W"
+        cd "$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+        git show --no-ext-diff --format=fuller HEAD -- config/integration-manifest.json > "$RUNNER_TEMP/package-only.diff"
+        git rev-parse HEAD~1 HEAD > "$RUNNER_TEMP/prime-runtime-and-package.txt"
+        git -C deps/mundo-X rev-parse HEAD >> "$RUNNER_TEMP/prime-runtime-and-package.txt"
+        cat "$RUNNER_TEMP/prime-runtime-and-package.txt"
+        git rev-parse 'HEAD^{tree}' > "$RUNNER_TEMP/prime.tree"
+        sha256sum src/{android_boot_session,c06_motherboard,laplace_wim_media}.hpp deps/mundo-X/pc-android/native/{x86_cpu.hpp,x86_laplace_wim.inc,x86_ether_arm64.inc,laplace_codecs.hpp,x86_laplace_governor.hpp} \
+          android/app/src/main/{cpp/native_machine.cpp,java/com/reversewindows/android/VmBusPolicy.java} > "$RUNNER_TEMP/fuentes.sha256"
+        sha256sum -c "$GITHUB_WORKSPACE/$W/fuentes-iso.sha256"
+    - name: 'Host tests: diagnostic RAM, SMP with lanes, Laplace and a guest decoder'
+      shell: bash
+      run: |
+        prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+        cmake -S "$prime" -B "$RUNNER_TEMP/host" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DREVERSE_WINDOWS_GLES_GUEST=OFF -DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=OFF -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512
+        cmake --build "$RUNNER_TEMP/host" --parallel 4 --target reverse_windows_android_boot_session_test reverse_windows_seeded_boot_test reverse_windows_qssd_nvme_msix_test reverse_windows_qssd_nvme_stream_test reverse_windows_smp_memory_order_test reverse_windows_smp_guest_test reverse_windows_laplace_codec_guest_test
+        ctest --test-dir "$RUNNER_TEMP/host" --output-on-failure -R "reverse_windows_android_(synthetic_iso|bios_iso_qssd|prime_2tb_iso|seeded_field|ram_pressure_diagnostic)" | tee "$RUNNER_TEMP/host-tests.txt"
+        grep -q DIAGNOSTIC_GUEST_RAM_PASS "$RUNNER_TEMP/host/Testing/Temporary/LastTest.log"
+        "$RUNNER_TEMP/host/reverse_windows_smp_memory_order_test" | tee -a "$RUNNER_TEMP/host-tests.txt"
+        "$RUNNER_TEMP/host/reverse_windows_smp_guest_test" | tee -a "$RUNNER_TEMP/host-tests.txt"
+        grep -q SMP_MEMORY_ORDER_PASS "$RUNNER_TEMP/host-tests.txt"
+        grep -q "SMP_PASS .*atomic_shared_ram=1" "$RUNNER_TEMP/host-tests.txt"
+        "$RUNNER_TEMP/host/reverse_windows_laplace_codec_guest_test" "$prime/tests/data/laplace_codec/guest.bin" "$prime/tests/data/laplace_codec/casos.bin" | tee -a "$RUNNER_TEMP/host-tests.txt"
+        grep -q LAPLACE_CODEC_GUEST_PASS "$RUNNER_TEMP/host-tests.txt"
+        grep -q "LAPLACE_CODEC_LANE_PASS default_sampling=1 calls=216 samples=12 gates=3 takeovers=201" "$RUNNER_TEMP/host-tests.txt"
+        bash "$W/../w124/comparar.sh" v123/etapa1/carriles/mundo-carriles.patch | tee -a "$RUNNER_TEMP/host-tests.txt"
+        bash "$W/probar.sh" "$prime" | tee -a "$RUNNER_TEMP/host-tests.txt"
+        "$RUNNER_TEMP/host/reverse_windows_qssd_nvme_msix_test" | tee -a "$RUNNER_TEMP/host-tests.txt"
+        "$RUNNER_TEMP/host/reverse_windows_qssd_nvme_stream_test" | tee -a "$RUNNER_TEMP/host-tests.txt"
+        grep -q 'LAPLACE_NVME_PASS commands=13 slices=4' "$RUNNER_TEMP/host-tests.txt"
+        grep -q WIM_MEDIA_PASS "$RUNNER_TEMP/host-tests.txt"
+        grep -q 'WIM_ENTRY_PASS .* partial=9 reused=125 verified=1 intentional_mismatch=2' "$RUNNER_TEMP/host-tests.txt"
+        grep -q LAPLACE_CONTROL_PASS "$RUNNER_TEMP/host-tests.txt"
+        grep -q "REP_QRAM_PASS cases=288" "$RUNNER_TEMP/host-tests.txt"
+        grep -q LAPLACE_DUAL_PASS "$RUNNER_TEMP/host-tests.txt"
+        grep -q LAPLACE_DISPATCH_PASS "$RUNNER_TEMP/host-tests.txt"
+        # The CPU inspected against this runner's own processor.
+        mx="$prime/deps/mundo-X/pc-android"
+        cmake -S "$mx" -B "$RUNNER_TEMP/mx" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+        cmake --build "$RUNNER_TEMP/mx" --parallel 4 --target x86_unimplemented_ud_test x86_x87_transcendental_test x86_c09r1_fxstate_test x86_x87_state_test x86_cpu_test x86_laplace_user_page_test x86_lane_rep_batch_test x86_cpu_profile_test x86_rdtscp_test x86_ether_arm64_test
+        ctest --test-dir "$RUNNER_TEMP/mx" --output-on-failure -R '^(x86_cpu_profile|x86_rdtscp|x86_ether_arm64)$' | tee -a "$RUNNER_TEMP/host-tests.txt"
+        "$RUNNER_TEMP/mx/x86_unimplemented_ud_test" | tee -a "$RUNNER_TEMP/host-tests.txt"
+        "$RUNNER_TEMP/mx/x86_laplace_user_page_test" | tee -a "$RUNNER_TEMP/host-tests.txt"
+        "$RUNNER_TEMP/mx/x86_lane_rep_batch_test" | tee -a "$RUNNER_TEMP/host-tests.txt"
+        "$RUNNER_TEMP/mx/x86_c09r1_fxstate_test" | tail -1 | tee -a "$RUNNER_TEMP/host-tests.txt"
+        "$RUNNER_TEMP/mx/x86_x87_state_test" | tail -1 | tee -a "$RUNNER_TEMP/host-tests.txt"
+        "$RUNNER_TEMP/mx/x86_cpu_test" | tail -1 | tee -a "$RUNNER_TEMP/host-tests.txt"
+        set +e; "$RUNNER_TEMP/mx/x86_x87_transcendental_test" | tee -a "$RUNNER_TEMP/host-tests.txt"; rc=${PIPESTATUS[0]}; set -e
+        test "$rc" = 0 -o "$rc" = 77
+        grep -q X86_UNIMPLEMENTED_UD_PASS "$RUNNER_TEMP/host-tests.txt"
+        grep -q X86_LAPLACE_USER_PAGE_PASS "$RUNNER_TEMP/host-tests.txt"
+        grep -q X86_LANE_REP_BATCH_PASS "$RUNNER_TEMP/host-tests.txt"
+        grep -q REVERSE_WINDOWS_C09R1_FPU_FXSTATE_PASS "$RUNNER_TEMP/host-tests.txt"
+        grep -q REVERSE_WINDOWS_X87_STATE_PASS "$RUNNER_TEMP/host-tests.txt"
+    - name: Java policies of the VM worker
+      shell: bash
+      run: |
+        prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+        sources="$prime/android/app/src/main/java/com/reversewindows/android"
+        mkdir -p "$RUNNER_TEMP/worker-tests"
+        javac -d "$RUNNER_TEMP/worker-tests" "$sources"/{VmHostPacing,VmBusPolicy,VmHostCores,VmBootOptions}.java \
+          "$prime"/tests/{VmHostPacingTest,VmBusPolicyTest,VmHostCoresTest,VmBootOptionsTest}.java
+        for test in VmHostPacingTest VmBusPolicyTest VmHostCoresTest VmBootOptionsTest; do
+          java -cp "$RUNNER_TEMP/worker-tests" "com.reversewindows.android.$test"
+        done
+    - name: Build and verify signed APK
+      shell: bash
+      env:
+        ALPHA_KEYSTORE_B64: ${{ secrets.ALPHA_KEYSTORE_B64 }}
+        ALPHA_KEYSTORE_PASSWORD: ${{ secrets.ALPHA_KEYSTORE_PASSWORD }}
+      run: |
+        export ANDROID_SDK_ROOT="$ANDROID_HOME"
+        export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+        export QRAM_CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+        export QRAM_RAM_BUS_BITS=512 QRAM_EXPERIMENTAL_RAM_READ_SPANS=OFF QRAM_EXPERIMENTAL_VRAM_BUS512=ON QRAM_BUILD_JOBS=4
+        export QRAM_RAM_BUS512_BULK=ON QRAM_VRAM_BUS512_BULK=ON
+        export QRAM_ETHER_BULK_RULE_READ=ON QRAM_ETHER_DENSE_WRITE_REUSE=ON QRAM_QSSD_READ_EXTENTS=ON QRAM_QSSD_REPEAT_HASH=OFF
+        export QRAM_NVME_PRP_SCRATCH=ON QRAM_GPU_CONTIGUOUS_COPY=OFF QRAM_GPU_RESIDENT_PRESENT=ON
+        export QRAM_QSSD_DIGEST8=ON QRAM_GPU_READ_VIEW=ON QRAM_GPU_WRITE_VIEW=ON
+        export QRAM_WORK_CLOCK_STEPS_PER_SECOND=32000000 QRAM_CI_MULSUB32_HOOK=ON QRAM_JIT_CACHE_BUDGET_MIB=512
+        export QRAM_ZERO_FILL_BURST_PAGES=64 QRAM_WORK_CLOCK_TURN_STEPS=512
+        export QRAM_BUILD_DIR="$RUNNER_TEMP/salida-android"
+        export QRAM_APK_OUTPUT="$QRAM_BUILD_DIR/$APK"
+        mkdir -p "$QRAM_BUILD_DIR" "$RUNNER_TEMP/firma"
+        # Sin secretos, clave desechable del runner: Android no deja actualizar
+        # sobre una APK firmada con otra clave y hay que desinstalar la anterior.
+        export QRAM_KEYSTORE="$RUNNER_TEMP/firma/alpha.p12" QRAM_KEY_ALIAS=alpha
+        if [ -n "${ALPHA_KEYSTORE_B64:-}" ] && [ -n "${ALPHA_KEYSTORE_PASSWORD:-}" ]; then
+          # Clave fija guardada como secretos del repositorio (alias "alpha"):
+          # las APK firmadas con ella se actualizan una sobre otra sin
+          # desinstalar, y el disco virtual se conserva.
+          printf '%s' "$ALPHA_KEYSTORE_B64" | base64 -d > "$QRAM_KEYSTORE"
+          QRAM_SIGNING_PASSWORD="$ALPHA_KEYSTORE_PASSWORD"
+          echo "SIGNING_KEY fixed"
+        else
+          QRAM_SIGNING_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+          export QRAM_SIGNING_PASSWORD
+          keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$QRAM_KEYSTORE" -alias "$QRAM_KEY_ALIAS" \
+            -dname 'CN=Windows Reverse 129' -keyalg RSA -keysize 3072 \
+            -validity 3650 -storepass:env QRAM_SIGNING_PASSWORD -keypass:env QRAM_SIGNING_PASSWORD
+          echo "SIGNING_KEY disposable"
+        fi
+        export QRAM_SIGNING_PASSWORD
+        prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+        bash "$prime/scripts/construir-apk.sh" "$prime"
+        apk="$QRAM_APK_OUTPUT"
+        test -s "$apk"
+        python3 - "$apk" <<'PYCODE'
+        import sys, zipfile, json
+        with zipfile.ZipFile(sys.argv[1]) as apk:
+            dep=json.loads(apk.read('assets/dependencies.lock.json'))
+            cpu=next(e['commit'] for e in dep['components'] if e['key']=='mundo_x')
+            assert cpu=='d16be47d49162bdb553ec3dca5787e28137716c8'
+            lib=apk.read('lib/arm64-v8a/libreverse_windows_android.so')
+            for field in ('boot_wim_indexed','wim_blocks','wim_partial_bytes','wim_reused','wim_verified','wim_invalidated'):
+                assert field.encode() in lib,field
+            print('WIM_ANDROID_PASS',cpu)
+        PYCODE
+        tools="$ANDROID_HOME/build-tools/35.0.0"
+        "$tools/apksigner" verify --verbose --print-certs "$apk"
+        "$tools/zipalign" -c -P 16 4 "$apk"
+        "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/badging.txt"
+        grep -F "package: name='com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa1.m129' versionCode='129' versionName='1.0.0-alpha.1-laplace.12-etapa.1.19-wim'" "$RUNNER_TEMP/badging.txt"
+        grep -F "application-label:'Windows Reverse 129 Laplace'" "$RUNNER_TEMP/badging.txt"
+        unzip -l "$apk" | grep -F 'lib/arm64-v8a/libreverse_windows_android.so'
+        unzip -l "$apk" | grep -F 'res/mipmap-xxxhdpi'
+        evidence=$(find "$QRAM_BUILD_DIR/evidence" -mindepth 1 -maxdepth 1 -type d | head -1)
+        grep -F 'REVERSE_WINDOWS_RAM_BUS_BITS:STRING=512' "$evidence/CMakeCache.txt"
+        grep -F 'REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS:BOOL=OFF' "$evidence/CMakeCache.txt"
+        for on in ETHER_BULK_RULE_READ ETHER_DENSE_WRITE_REUSE QSSD_READ_EXTENTS NVME_PRP_SCRATCH GPU_RESIDENT_PRESENT ETHER_UNIFIED_READ_PROBE QSSD_DIGEST8 GPU_READ_VIEW GPU_WRITE_VIEW RAM_BUS512_BULK VRAM_BUS512_BULK RAM_BUS512_REFINEMENT VRAM_BUS512_REFINEMENT; do grep -F "REVERSE_WINDOWS_$on:BOOL=ON" "$evidence/CMakeCache.txt"; done
+        for off in QSSD_REPEAT_HASH GPU_CONTIGUOUS_COPY; do grep -F "REVERSE_WINDOWS_$off:BOOL=OFF" "$evidence/CMakeCache.txt"; done
+        grep -F 'REVERSE_WINDOWS_EXPERIMENTAL_VRAM_BUS512:BOOL=ON' "$evidence/CMakeCache.txt"
+        # Every native translation unit carries the same bus.
+        python3 - "$evidence/build-flags.json" <<'PY'
+        import json, sys
+        flags = json.load(open(sys.argv[1]))
+        definitions = flags['compile_definitions']
+        assert definitions['MUNDO_X_RAM_BUS_BITS'] == 512 and definitions['MUNDO_X_RAM_BUS512_BULK'] == 1, definitions
+        assert definitions['REVERSE_WINDOWS_VRAM_BUS512_BULK'] == 1 and flags['vram_bus512_compiled'] is True, flags
+        print('BUS512_BUILD_FLAGS_PASS units=%d' % flags['translation_units_verified'])
+        PY
+        grep -F 'REVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND:STRING=32000000' "$evidence/CMakeCache.txt"
+        grep -F 'REVERSE_WINDOWS_CI_MULSUB32_HOOK:BOOL=ON' "$evidence/CMakeCache.txt"
+        grep -F 'REVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB:STRING=512' "$evidence/CMakeCache.txt"
+        grep -F 'REVERSE_WINDOWS_ZERO_FILL_BURST_PAGES:STRING=64' "$evidence/CMakeCache.txt"
+        grep -F 'REVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS:STRING=512' "$evidence/CMakeCache.txt"
+        delivery="$RUNNER_TEMP/entrega"
+        mkdir -p "$delivery/evidence"
+        cp "$apk" "$RUNNER_TEMP/badging.txt" "$delivery/"
+        cp -r "$evidence"/. "$delivery/evidence/"
+        cp "$RUNNER_TEMP"/{prime-runtime-and-package.txt,package-only.diff,host-tests.txt,prime.tree,fuentes.sha256} "$delivery/evidence/"
+        grep -Fx "$(sed -n 2p "$RUNNER_TEMP/prime-runtime-and-package.txt")" "$delivery/evidence/build-source.txt"
+        cd "$delivery"
+        sha256sum *.apk > SHA256SUMS.txt
+        cat SHA256SUMS.txt
+    - uses: actions/upload-artifact@v4
+      with:
+        name: Windows-Reverse-129-arm64
+        path: ${{ runner.temp }}/entrega/
+        if-no-files-found: error
+        retention-days: 30
+  laplace-arm64:
+    name: Laplace and the guest decoder on ARM64 (translated blocks)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.PC10_SHA }}
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        ref: 7e51346e9dbc448b3f8d016da97837b2f173ebd6
+        path: v123
+        sparse-checkout: etapa1/carriles/mundo-carriles.patch
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+    - name: Tools
+      run: |
+        bash "$C/paquetes.sh" git python3 curl build-essential autoconf automake libtool pkg-config perl unzip zip cmake ninja-build zlib1g-dev
+    - name: Sources
+      shell: bash
+      run: |
+        set -euo pipefail
+        bash "$PC/restaurar.sh"
+        bash "$C/aplicar.sh" "$GITHUB_WORKSPACE/$C" pc
+        bash "$W/aplicar-pc.sh" "$GITHUB_WORKSPACE/$W"
+    - name: Guest decoder, memory order and SMP with translated blocks
+      shell: bash
+      run: |
+        set -euo pipefail
+        prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+        cmake -S "$prime" -B "$RUNNER_TEMP/host" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DREVERSE_WINDOWS_GLES_GUEST=OFF -DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=OFF
+        cmake --build "$RUNNER_TEMP/host" --parallel 4 --target reverse_windows_laplace_codec_guest_test reverse_windows_qssd_nvme_msix_test reverse_windows_qssd_nvme_stream_test reverse_windows_smp_memory_order_test reverse_windows_smp_guest_test
+        "$RUNNER_TEMP/host/reverse_windows_laplace_codec_guest_test" "$prime/tests/data/laplace_codec/guest.bin" "$prime/tests/data/laplace_codec/casos.bin" | tee arm.txt
+        "$RUNNER_TEMP/host/reverse_windows_smp_memory_order_test" | tail -2 | tee -a arm.txt
+        "$RUNNER_TEMP/host/reverse_windows_smp_guest_test" | grep -E "RAM_VIEW_SAMPLE|SMP_PASS" | tee -a arm.txt
+        mx="$prime/deps/mundo-X/pc-android/native"
+        # Run the same lane and watched-page checks on the ARM64 worker.
+        cmake -S "$mx/.." -B "$RUNNER_TEMP/mx" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+        cmake --build "$RUNNER_TEMP/mx" --parallel 2 --target x86_lane_rep_batch_test x86_laplace_user_page_test
+        "$RUNNER_TEMP/mx/x86_lane_rep_batch_test" | tee -a arm.txt
+        "$RUNNER_TEMP/mx/x86_laplace_user_page_test" | tee -a arm.txt
+        grep -q X86_LANE_REP_BATCH_PASS arm.txt
+        grep -q X86_LAPLACE_USER_PAGE_PASS arm.txt
+        g++ -O2 -DMUNDO_X_PC_STATE_RAM=1 -std=c++17 -w -frounding-math -I"$mx" -I"$mx/../../native/include" "$mx/tests/x86_ether_arm64_test.cpp" -o "$RUNNER_TEMP/ether_arm64_test" -lpthread
+        "$RUNNER_TEMP/ether_arm64_test" --segment-alu | tail -5 | tee -a arm.txt
+        grep -q PRIME_ETHER_SEGMENT_ALU_PASS arm.txt
+        grep -q PRIME_ETHER_NOT_NEG_SETCC_PASS arm.txt
+        grep -q PRIME_ETHER_CR3_ADOPTION_PASS arm.txt
+        grep -q PRIME_ETHER_CODE_ARENA_VIEWS_PASS arm.txt
+        grep -q "LAPLACE_CODEC_GUEST_PASS native=1" arm.txt
+        grep -q "LAPLACE_CODEC_LANE_PASS default_sampling=1 calls=216 samples=12 gates=3 takeovers=201" arm.txt
+        grep -q PRIME_ETHER_BIT_SCAN_PASS arm.txt
+        bash "$W/../w124/comparar.sh" v123/etapa1/carriles/mundo-carriles.patch | tee -a arm.txt
+        bash "$W/probar.sh" "$prime" | tee -a arm.txt
+        "$RUNNER_TEMP/host/reverse_windows_qssd_nvme_msix_test" | tee -a arm.txt
+        "$RUNNER_TEMP/host/reverse_windows_qssd_nvme_stream_test" | tee -a arm.txt
+        grep -q 'LAPLACE_NVME_PASS commands=13 slices=4' arm.txt
+        grep -q WIM_MEDIA_PASS arm.txt
+        grep -q 'WIM_ENTRY_PASS .* partial=9 reused=125 verified=1 intentional_mismatch=2' arm.txt
+        grep -q LAPLACE_CONTROL_PASS arm.txt
+        grep -q "REP_QRAM_PASS cases=288" arm.txt
+        grep -q LAPLACE_DUAL_PASS arm.txt
+        grep -q LAPLACE_DISPATCH_PASS arm.txt
+        grep -q SMP_MEMORY_ORDER_PASS arm.txt
+        grep -q "SMP_PASS .*atomic_shared_ram=1" arm.txt
+        cat arm.txt >> "$GITHUB_STEP_SUMMARY"
+  apk-test:
+    name: Android APK button and JNI
+    runs-on: ubuntu-24.04
+    needs: build
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/download-artifact@v4
+      with:
+        name: Windows-Reverse-129-arm64
+        path: apk
+    - name: Enable runner KVM for the Android emulator
+      run: sudo chmod a+rw /dev/kvm
+    - uses: reactivecircus/android-emulator-runner@v2
+      with:
+        api-level: 30
+        target: google_apis
+        arch: x86_64
+        profile: pixel_4
+        disable-animations: true
+        script: python3 etapa0/siguiente/android_probe.py && python3 etapa1/w123/captura.py
+    - uses: actions/upload-artifact@v4
+      with:
+        name: android-result-129
+        path: |-
+          android-result.txt
+          capturas/
+        retention-days: 7
+    - name: Keep the screenshots on a branch
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        mkdir ev
+        cp -r capturas android-result.txt ev/ 2>/dev/null || true
+        test -n "$(ls ev)"
+        cd ev
+        git init -q -b evidencia/w129
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git add -A
+        git commit -q -m "Windows Reverse 129 en el emulador (corrida $GITHUB_RUN_ID)"
+        bash "$GITHUB_WORKSPACE/etapa1/carriles/publicar-rama.sh" evidencia/w129
+      if: ${{ !cancelled() && github.ref == 'refs/heads/ci/terminal-x-arm64' }}
+  publish:
+    if: github.ref == 'refs/heads/ci/terminal-x-arm64'
+    name: Publish the APK (branch and release)
+    runs-on: ubuntu-24.04
+    needs:
+    - build
+    - apk-test
+    - laplace-arm64
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        sparse-checkout: etapa1/carriles/publicar-rama.sh
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+    - uses: actions/download-artifact@v4
+      with:
+        name: Windows-Reverse-129-arm64
+        path: entrega
+    - name: Actualizar la APK de Windows si la revisión sigue vigente
+      id: windows
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        cd entrega
+        sha256sum -c SHA256SUMS.txt
+        mkdir ../rama
+        cp *.apk SHA256SUMS.txt badging.txt ../rama/
+        cd ../rama
+        printf '%s\n' 'Windows Reverse 129 con Laplace activo y comprobación de los bloques de boot.wim.' \
+          'El paquete m129 se instala junto a la 128 y tiene su propio disco. Conserva tu instalación anterior.' \
+          "Compilada por la corrida $GITHUB_RUN_ID de ci/terminal-x-arm64 (commit $GITHUB_SHA)." > LEEME.md
+        git init -q -b apk/windows-reverse-129
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git add -A
+        git commit -q -m "Windows Reverse 129 Laplace (corrida $GITHUB_RUN_ID)"
+        bash "$GITHUB_WORKSPACE/etapa1/carriles/publicar-rama.sh" apk/windows-reverse-129
+    - name: Crear la entrega verificada
+      if: steps.windows.outputs.vigente == 'true'
+      shell: bash
+      working-directory: rama
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        sha=$(sha256sum *.apk | cut -d' ' -f1)
+        cat > notas.md <<EOF
+        Laplace comprueba los bloques LZX de boot.wim con la ISO de solo lectura. Compara las salidas con Windows y admite también bloques cortos y resultados repetidos exactos.
+
+        El paquete m129 para Android ARM64 se instala junto a m128. Usa un disco virtual independiente. El perfil de inicio activa Laplace automáticamente.
+
+        [Prueba de Windows 10 es-MX](https://github.com/$GITHUB_REPOSITORY/actions/runs/49335985710) · [Comparación de arranque en ARM64](https://github.com/$GITHUB_REPOSITORY/actions/runs/49337825062)
+
+        SHA-256 de la APK
+
+            $sha
+        EOF
+        gh release create "windows-reverse-129-$GITHUB_RUN_ID" *.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+          --title "Windows Reverse 129 (corrida $GITHUB_RUN_ID)" --notes-file notas.md
+        sha256sum *.apk | tee -a "$GITHUB_STEP_SUMMARY"
+concurrency:
+  group: windows-reverse-129-${{ github.ref }}
+  cancel-in-progress: true

@@ -1,0 +1,108 @@
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index f4a7fdd..c3279e2 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -429,7 +429,7 @@ class Cpu {
+     std::uint64_t longest_cycle = 0;   // steps in the longest proven cycle
+   };
+   void set_laplace_cycle_mode(LaplaceCycleMode mode) noexcept {
+-    if (laplace_mode_ != mode) dispatch_.clear_hints();
++    if (laplace_mode_ != mode) { dispatch_.clear_hints(); clear_wim(); }
+     laplace_mode_ = mode;
+     laplace_stage_ = LaplaceStage::None;
+     laplace_skip_ = laplace_progress_ = 0;
+@@ -633,11 +633,34 @@ class Cpu {
+   std::optional<Fault> fault;
+   std::uint64_t instructions = 0;
+   struct LaplaceCodecStats {
++    std::uint64_t wim_entries = 0;
++    std::uint64_t wim_blocks = 0;
++    std::uint64_t wim_bytes = 0;
++    std::uint64_t wim_partial_blocks = 0;
++    std::uint64_t wim_partial_bytes = 0;
++    std::uint64_t wim_reused = 0;
++    std::uint64_t wim_reused_bytes = 0;
++    std::uint64_t wim_stores = 0;
++    std::uint64_t wim_observed = 0;
++    std::uint64_t wim_confirmed = 0;
++    std::uint64_t wim_verified = 0;
++    std::uint64_t wim_misses = 0;
++    std::uint64_t wim_declined = 0;
++    std::uint64_t wim_code_misses = 0;
++    std::uint64_t wim_invalidated = 0;
++    std::uint64_t wim_saved_steps = 0;
++    std::uint64_t wim_lane = 0;
++
+     std::uint64_t lane_samples = 0;  // sampled CALLs carried from a lane to the control bus
+     std::uint64_t sampled = 0, long_calls = 0, evaluated = 0, matched = 0, unsafe = 0, gates = 0;
+     std::uint64_t takeovers = 0, takeover_bytes = 0, saved_steps = 0, verified = 0, mismatches = 0;
+     std::uint64_t declined = 0, released = 0, xpress = 0, lzx = 0, lzms = 0;
+   };
++  using WimSource = std::function<bool(const std::uint8_t*,unsigned,unsigned)>;
++  void set_boot_wim(WimSource source) {
++    wim_source_=std::move(source);
++    clear_wim();
++  }
+   struct CodecHypothesis {
+     std::uint8_t format = 0;  // 1 XPRESS Huffman, 2 LZX (WIM), 3 LZMS (ESD)
+     std::uint8_t in = 0, in_len = 0, out = 0, out_len = 0;
+@@ -943,6 +966,7 @@ class Cpu {
+     laplace_stage_ = LaplaceStage::None;
+     laplace_skip_ = laplace_progress_ = 0;
+     // A new guest can reuse the previous virtual addresses and CR3.
++    clear_wim();
+     codec_armed_ = codec_acting_ = codec_lane_pending_ = false;
+     codec_watch_ = {}; codec_candidates_ = {}; codec_gates_ = {}; codec_misses_ = {};
+     codec_gate_count_ = codec_learning_ = codec_miss_next_ = 0;
+@@ -1210,6 +1234,7 @@ class Cpu {
+   void enable_laplace_codecs(bool on) noexcept {
+     codec_enabled_ = on;
+     if (!on) {
++      clear_wim();
+       codec_lane_pending_ = codec_watch_.active = false;
+       dispatch_.governor.results.clear();
+     }
+@@ -1220,6 +1245,7 @@ class Cpu {
+     codec_countdown_ = codec_sample_every_;
+   }
+   bool laplace_codec_stop(std::uint64_t rip) const noexcept {
++    if (wim_stop_ && rip==wim_stop_) return true;
+     if (!codec_armed_) return false;
+     if (codec_lane_pending_ && rip == codec_watch_.target) return true;
+     if (codec_watch_.active && rip == codec_watch_.ret) return true;
+@@ -2079,6 +2105,7 @@ class Cpu {
+       ~FinishBulkWrites() noexcept { memory.finish_bulk_writes(); }
+     } bulk_writes{memory};
+     const auto memory_writes = memory.pin_writes();
++    if (wim_stop_ && eip==wim_stop_ && wim_step()) return StepResult::Executed;
+     if (laplace_codec_stop(eip) && laplace_codec_step()) return StepResult::Executed;
+     auto before = snapshot(false);
+     admit_user_execution_probe();
+@@ -2696,6 +2723,7 @@ class Cpu {
+   std::uint8_t apic_task_priority_ = 0;
+   static constexpr std::uint64_t kApicBsp = 1U << 8, kApicEnable = 1U << 11;
+   enum class Access { Read, Write, Execute };
++#include "x86_laplace_wim.inc"
+   std::optional<std::uint64_t> counted_loop_ram_address(unsigned segment, std::uint64_t offset,
+                                                         unsigned bytes, Access access,
+                                                         RamProbeReject* why = nullptr);
+@@ -5403,6 +5431,7 @@ class Cpu {
+     push(return_ip, bytes);
+     if (opcode_ == 0xe8) last_relative_call_return_ip_ = return_ip;
+     if (codec_enabled_ && cpl() == 3) laplace_codec_call(eip, return_ip);
++    else if (wim_source_ && codec_enabled_ && cpl()==0) wim_call(eip,return_ip);
+     // Only kernel-half calls are needed for the boot fault evidence.
+     if ((start_ip_ >> 63) && is_long_mode() && cpl() == 0) {
+       record_near_call({start_ip_, eip, return_ip, regs[ESP], {regs[ECX], regs[EDX], regs[R8], regs[R9]}});
+diff --git a/pc-android/native/x86_ether_arm64.inc b/pc-android/native/x86_ether_arm64.inc
+index d721290..9d655c2 100644
+--- a/pc-android/native/x86_ether_arm64.inc
++++ b/pc-android/native/x86_ether_arm64.inc
+@@ -1323,6 +1323,7 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+     const auto return_ip = origin + last.end;
+     last_relative_call_return_ip_ = return_ip;
+     if (codec_enabled_ && cpl() == 3) laplace_codec_call(eip, return_ip);
++    else if (wim_source_ && codec_enabled_ && cpl()==0) wim_call(eip,return_ip);
+     if (((origin + last.begin) >> 63) && cpl() == 0)
+       record_near_call({origin + last.begin, eip, return_ip, regs[ESP], {regs[ECX], regs[EDX], regs[R8], regs[R9]}});
+   }
