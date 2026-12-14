@@ -41,10 +41,10 @@ index eced40b..cbde419 100644
      static String resolution(Context context) {
          return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(RESOLUTION, "1280x720");
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index 547a63a..cb7836f 100644
+index 547a63a..b537c84 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
-@@ -1909,6 +1909,20 @@ class AndroidBootSession final {
+@@ -1909,6 +1909,22 @@ class AndroidBootSession final {
          << ",\"host_workers_peak_dispatch\":" << threaded.peak_workers
          << ",\"threaded_dispatches\":" << threaded.dispatches
          << ",\"threaded_guest_steps\":" << threaded.guest_steps
@@ -58,14 +58,16 @@ index 547a63a..cb7836f 100644
 +        << ",\"bus_lane_waits\":" << board_->ram_lane_stats().bus_lane_waits
 +        << ",\"promotions\":" << board_->ram_lane_stats().promotions
 +        << ",\"batch_handoffs\":" << board_->ram_lane_stats().batch_handoffs
-+        << ",\"entry_waits\":" << board_->ram_lane_stats().entry_waits << "}"
++        << ",\"entry_waits\":" << board_->ram_lane_stats().entry_waits
++        << ",\"rep_batches\":" << board_->ram_lane_stats().rep_batches
++        << ",\"rep_elements\":" << board_->ram_lane_stats().rep_elements << "}"
 +        << ",\"laplace_codec\":" << laplace_codec_json(board_->laplace_codec_totals())
 +        << ",\"unimplemented_as_ud\":" << board_->unimplemented_ud_json()
 +        << ",\"rep_refusals\":" << board_->rep_refusals_json()
          << ",\"coordinator_shared_bus_rounds\":" << threaded.coordinator_shared_bus_rounds
          << ",\"pause_yields\":" << threaded.pause_yields
          << ",\"phase_x86_steps\":" << execution.guest_steps
-@@ -2842,6 +2856,18 @@ class AndroidBootSession final {
+@@ -2842,6 +2858,18 @@ class AndroidBootSession final {
      return std::min(physical, high_ram_profile(physical) ? kPrimeResidentCeilingBytes : kMaxResidentBytes);
    }
  
@@ -110,7 +112,7 @@ index 9224d48..effe810 100644
        {"invalidated", &Stats::invalidated},
        {"executed_blocks", &Stats::blocks},
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index f81bd58..d4d8c01 100644
+index f81bd58..a17a3bf 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -1,4 +1,5 @@
@@ -128,18 +130,19 @@ index f81bd58..d4d8c01 100644
 +  struct RamLaneStats {
 +    std::uint64_t runs = 0, steps = 0, escalations = 0, bus_requests = 0, state_stops = 0, refusals = 0;
 +    std::uint64_t bus_lane_waits = 0, promotions = 0, batch_handoffs = 0;
-+    std::uint64_t entry_waits = 0;
++    std::uint64_t entry_waits = 0, rep_batches = 0, rep_elements = 0;
 +  };
    struct ParallelResidentRamStats {
      std::uint64_t attempts = 0, fewer_than_two_ready = 0, pending_events = 0;
      std::uint64_t short_windows = 0, insufficient_cached_readers = 0;
-@@ -630,6 +638,14 @@ class PcMotherboardC06 {
+@@ -630,6 +638,15 @@ class PcMotherboardC06 {
    std::shared_ptr<SmpWorkers> workers_;
    std::unique_ptr<EtherX86Sessions> ether_x86_sessions_;
    ThreadedSmpStats threaded_smp_stats_;
 +  struct alignas(64) RamLaneCounters {
 +    std::atomic<std::uint64_t> runs{0}, steps{0}, escalations{0}, bus_requests{0}, state_stops{0}, refusals{0};
 +    std::atomic<std::uint64_t> promotions{0}, batch_handoffs{0}, entry_waits{0};
++    std::atomic<std::uint64_t> rep_batches{0}, rep_elements{0};
 +  };
 +  RamLaneCounters ram_lane_counters_;
 +  std::uint64_t ram_lane_bus_waits_ = 0;
@@ -148,7 +151,7 @@ index f81bd58..d4d8c01 100644
    std::uint64_t parallel_register_batches_ = 0, parallel_register_steps_ = 0;
    std::uint64_t parallel_register_continuations_ = 0;
    std::uint64_t parallel_mixed_register_steps_ = 0;
-@@ -2522,6 +2538,8 @@ class PcMotherboardC06 {
+@@ -2522,6 +2539,8 @@ class PcMotherboardC06 {
      }
    }
    static constexpr unsigned kSmpQuantum = 32;
@@ -157,7 +160,7 @@ index f81bd58..d4d8c01 100644
    static constexpr unsigned kTimedSmpGrant = 512;
    static constexpr unsigned kExtendedSmpQuantum = 4096;
    // The 32- and 64-step turns bound how long a parked or waiting processor
-@@ -2870,7 +2888,7 @@ class PcMotherboardC06 {
+@@ -2870,7 +2889,7 @@ class PcMotherboardC06 {
    // little left ends there, so the next dispatch starts on the row and
    // run_bounded_loop_with_sleeping_peers can retire it whole.
    void run_secondary(unsigned id, unsigned budget, Clock::time_point deadline,
@@ -166,7 +169,7 @@ index f81bd58..d4d8c01 100644
                       unsigned worker_lane = 0, bool sleeping_peers = false) {
      end_causal_wait(id, WaitEnd::Run);
      // Count actual guest work on the coordinator too, not just worker-pool
-@@ -3236,7 +3254,7 @@ class PcMotherboardC06 {
+@@ -3236,7 +3255,7 @@ class PcMotherboardC06 {
    }
  
    void run_bsp_grant(unsigned budget, cosmic_pc::PcMachine::RunClock::time_point deadline,
@@ -175,7 +178,7 @@ index f81bd58..d4d8c01 100644
      if (!infinite_core_smp_.permits_execution(0))
        throw std::logic_error("InfiniteCore BSP execution without activation");
      end_causal_wait(0, WaitEnd::Run);
-@@ -3279,6 +3297,91 @@ class PcMotherboardC06 {
+@@ -3279,6 +3298,103 @@ class PcMotherboardC06 {
        infinite_core_worker_lanes_[id] |= 1U << worker;
    }
  
@@ -221,6 +224,8 @@ index f81bd58..d4d8c01 100644
 +    const auto start = processor_steps(id);
 +    const bool interrupts = cpu.flag(cosmic_pc::Cpu::IF);
 +    auto& counters = ram_lane_counters_;
++    const bool rep_batches_on_lane = pc_.boot_acceleration_enabled() &&
++        !(cosmic_pc::PcMachine::disabled_batches() & cosmic_pc::PcMachine::kOffRep);
 +    {
 +      const cosmic_pc::Cpu::RamLane lane(cpu);
 +      for (unsigned done = 0; done < budget;) {
@@ -237,8 +242,18 @@ index f81bd58..d4d8c01 100644
 +            counters.batch_handoffs.fetch_add(1, std::memory_order_relaxed);
 +            break;
 +          }
++          // A REP string over lane pages moves a page at a time here, as on
++          // the bus path; element by element it was a quarter of all
++          // interpreted steps of the Ubuntu boot (STOSB 244 M, MOVSB 75 M).
++          if (budget - done >= 2 && rep_batches_on_lane && cpu.rep_batch_candidate()) {
++            ran = cpu.try_rep_batch(budget - done);
++            if (ran) {
++              counters.rep_batches.fetch_add(1, std::memory_order_relaxed);
++              counters.rep_elements.fetch_add(ran, std::memory_order_relaxed);
++            }
++          }
 +          // Laplace first, as on the bus path: its laws commit as a transaction.
-+          if (budget - done >= 2 && cpu.memory_law_candidate()) ran = cpu.try_memory_law_batch(budget - done);
++          if (!ran && budget - done >= 2 && cpu.memory_law_candidate()) ran = cpu.try_memory_law_batch(budget - done);
 +          if (!ran && budget - done >= 2) ran = cpu.try_ether_arm64_block(budget - done, &held, deadline, nullptr);
 +          if (!ran) {
 +            const auto result = cpu.step();
@@ -267,7 +282,7 @@ index f81bd58..d4d8c01 100644
    unsigned run_threaded_smp(const std::array<unsigned, kMaxProcessors>& ready, unsigned jobs,
                              unsigned budget, Clock::time_point deadline) {
      if (!threaded_smp_enabled_ || !pc_.guest_execution_available()) return 0;
-@@ -3295,7 +3398,7 @@ class PcMotherboardC06 {
+@@ -3295,7 +3411,7 @@ class PcMotherboardC06 {
      // devices and IRQ delivery. Native blocks can release it for private
      // registers or a validated private view of fixed-address RAM words.
      const cosmic_pc::MemoryFabric::ExclusiveRamReads exclusive(pc_.cpu.memory);
@@ -276,7 +291,7 @@ index f81bd58..d4d8c01 100644
      std::array<std::uint64_t, kMaxProcessors> progress{};
      const unsigned fixed_jobs = ready[0] == 0;
      const auto next_job = next_threaded_job_ % (jobs - fixed_jobs);
-@@ -3304,7 +3407,60 @@ class PcMotherboardC06 {
+@@ -3304,7 +3420,60 @@ class PcMotherboardC06 {
        for (unsigned position = worker; position < jobs; position += workers) {
          const auto id = ready[infinite_core_smp_.dispatch_job(position, jobs, rotation, fixed_jobs)];
          for (unsigned used = 0; used < grant;) {
@@ -338,7 +353,7 @@ index f81bd58..d4d8c01 100644
            auto& wait = bus_wait_[id];
            if ((wait.grants++ & 63U) == 0) {
              ++wait.samples;
-@@ -3321,6 +3477,10 @@ class PcMotherboardC06 {
+@@ -3321,6 +3490,10 @@ class PcMotherboardC06 {
            }
            if (faulted_processor_ || !pc_.guest_execution_available() ||
                (deadline != Clock::time_point::max() && Clock::now() >= deadline)) return;
@@ -349,7 +364,7 @@ index f81bd58..d4d8c01 100644
            if (wake_pending_.any()) return;
            const auto remaining = grant - used;
            auto& apic = apics_[id];
-@@ -3373,6 +3533,7 @@ class PcMotherboardC06 {
+@@ -3373,6 +3546,7 @@ class PcMotherboardC06 {
          }
        }
      });
@@ -357,7 +372,7 @@ index f81bd58..d4d8c01 100644
      if (!lanes) return 0;
      if (lanes < jobs) next_threaded_job_ = (next_job + 1U) % (jobs - fixed_jobs);
      std::uint64_t retired = 0;
-@@ -4104,6 +4265,83 @@ class PcMotherboardC06 {
+@@ -4104,6 +4278,83 @@ class PcMotherboardC06 {
      return evidence;
    }
    const ThreadedSmpStats& threaded_smp_stats() const noexcept { return threaded_smp_stats_; }
@@ -436,7 +451,7 @@ index f81bd58..d4d8c01 100644
 +    const auto& c = ram_lane_counters_;
 +    return {c.runs.load(), c.steps.load(), c.escalations.load(), c.bus_requests.load(),
 +            c.state_stops.load(), c.refusals.load(), ram_lane_bus_waits_, c.promotions.load(),
-+            c.batch_handoffs.load(), c.entry_waits.load()};
++            c.batch_handoffs.load(), c.entry_waits.load(), c.rep_batches.load(), c.rep_elements.load()};
 +  }
    std::uint64_t pause_yields() const noexcept { return threaded_smp_stats_.pause_yields; }
    void configure_ether_x86_sessions(unsigned workers, unsigned max_sessions_per_vcpu) {
