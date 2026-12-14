@@ -22,6 +22,7 @@ PY
 grep -q 'android:name="com.reversewindows.android.MainActivity"' android/app/src/main/AndroidManifest.xml
 grep -q 'native_machine.cpp' scripts/construir-apk.sh
 grep -q 'Atajos de Windows' android/app/src/main/java/com/reversewindows/android/ConsoleDeck.java
+grep -q 'verified_codec_exact_input' src/android_boot_session.hpp
 grep -q 'laplace_io_window' src/c06_motherboard.hpp
 grep -q 'LAPLACE_PREF, VmBootOptions.LAPLACE_ACT' android/app/src/main/java/com/reversewindows/android/MainActivity.java
 grep -q 'laplace_integer_extra' deps/mundo-X/pc-android/native/x86_cpu.hpp

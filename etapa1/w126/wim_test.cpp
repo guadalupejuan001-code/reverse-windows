@@ -111,6 +111,10 @@ Run run(const std::vector<std::uint8_t>& guest, const std::vector<Case>& once, u
   const auto& d=cpu.laplace_dispatch_stats();
 #if REV >= 128
   require(d.control.codec_priority > 0 && d.control.codec_decodes >= 12, "decoder feedback not exercised");
+  require(d.control.reuse_hits > 0 && d.control.reuse_hits + d.control.reuse_stores <= 201,
+          "verified block reuse not exercised");
+  std::cout << " reuse=" << d.control.reuse_hits << " reuse_bytes=" << d.control.reuse_bytes
+            << " stores=" << d.control.reuse_stores;
   std::cout << " priority=" << d.control.codec_priority << " decode_trials=" << d.control.codec_decodes
             << " cold_skips=" << d.control.cold_skips;
 #endif

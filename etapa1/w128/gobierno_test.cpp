@@ -18,6 +18,41 @@ static void check(bool ok, const char* why) {
   ++checks;
   if (!ok) throw std::runtime_error(why);
 }
+static void reuse() {
+  using Memo = LaplaceResults;
+  using V = Memo::Bytes;
+  D d;
+  auto& memo = d.governor.results;
+  const Memo::Key k{0x5000,0x7000,2,1024};
+  V in(256,7), out(k.size,9);
+  auto first = memo.lookup(k,in);
+  check(!first.bytes && !first.admit && !memo.allocated(),"retained a one-off input");
+  check(memo.lookup(k,in).admit, "failed admission");
+  memo.remember(k,V(in),V(out));
+  const auto result = memo.lookup(k,in);
+  check(result.bytes && *result.bytes == out && !result.admit,"missing exact match");
+  for (unsigned i = 0; i < in.size(); ++i) {
+    in[i] ^= 1;
+    check(!memo.lookup(k,in).bytes, "changed byte used old output");
+    in[i] ^= 1;
+  }
+  for (auto other : std::array<Memo::Key,4>{{{1,k.target,2,1024}, {k.root,2,2,1024},
+                                             {k.root,k.target,3,1024}, {k.root,k.target,2,512}}})
+    check(!memo.lookup(other,in).bytes, "reused across a different call");
+  auto large = k;
+  large.size = Memo::capacity;
+  check(!memo.lookup(large,in).admit, "oversize admission");
+  large.size = 65536;
+  for (unsigned i = 0; i < 256; ++i) {
+    memo.remember(large,V(1024,std::uint8_t(i)),V(large.size,std::uint8_t(i)));
+    check(memo.allocated() <= Memo::capacity, "memo exceeded limit");
+  }
+  check(!memo.lookup(k,in).bytes, "old entry not evicted");
+  d.clear_hints();
+  check(!memo.allocated() && !memo.lookup(large,V(1024,255)).bytes, "reset did not clear");
+  std::cout << "LAPLACE_REUSE_PASS changes=256 boundaries=4 insertions=256 limit_bytes=" << Memo::capacity << "\n";
+}
+
 static void feedback() {
   D d;
   auto& t = d.stats.control;
@@ -204,6 +239,7 @@ static void bench() {
 }
 int main() {
   try {
+    reuse();
     feedback();
     simd();
     bench();

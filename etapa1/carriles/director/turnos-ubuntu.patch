@@ -1,8 +1,49 @@
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index 4159a01..5f58998 100644
+index 4159a01..7f2bfd5 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
-@@ -1293,17 +1293,27 @@ class AndroidBootSession final {
+@@ -823,7 +823,7 @@ class AndroidBootSession final {
+   // Laplace's ledger: where every retired step of this phase came from, in
+   // the order the processor decides it. 1 a known law (an exact operator),
+   // 2 a proven cycle (handed over or answered in closed form), 3 reuse of a
+-  // result seen before (not connected yet), 4 new work (JIT or interpreter),
++  // verified independent decoder result, 4 new work (JIT or interpreter),
+   // 5 an outside event (turns handed over at PAUSE, halted processors, idle
+   // host time). Counts only; nothing here changes how the guest runs.
+   void write_laplace_ledger(std::ostream& out, const PcMotherboardC06::LaplaceCycleTotals& laplace,
+@@ -832,7 +832,11 @@ class AndroidBootSession final {
+     using Mode = cosmic_pc::Cpu::LaplaceCycleMode;
+     const auto mode = board_->laplace_cycle_mode();
+     const auto& cycles = laplace.cycles;
+-    const auto known = translated_steps + law_steps + cycles.jumped_steps;
++    // A gated decoder call retires one step before scalar accounting.
++    // Its estimated savings are never a second credit to guest work.
++    const auto answers = board_->laplace_codec_totals().takeovers;
++    const auto reused = board_->laplace_dispatch_totals().control.reuse_hits;
++    const auto known = translated_steps + law_steps + cycles.jumped_steps + answers;
+     unsigned started = 0, halted = 0;
+     for (unsigned id = 0; id < board_->logical_processors(); ++id) {
+       const std::string_view state = board_->processor_state(id);
+@@ -844,7 +848,8 @@ class AndroidBootSession final {
+         << "\",\"steps\":{\"phase\":" << phase_steps
+         << ",\"law\":" << law_steps
+         << ",\"cycle_closed_form\":" << cycles.jumped_steps
+-        << ",\"reuse\":0"
++        << ",\"reuse\":" << reused
++        << ",\"codec_fresh\":" << answers - reused
+         << ",\"translated\":" << translated_steps
+         << ",\"interpreted\":";
+     if (known <= phase_steps) out << phase_steps - known;
+@@ -861,7 +866,7 @@ class AndroidBootSession final {
+         << ",\"processors_started\":" << started
+         << ",\"processors_halted\":" << halted
+         << ",\"idle_host_ns\":" << clock.idle_ns
+-        << "},\"reuse\":\"not-connected\"}";
++        << "},\"reuse\":\"verified_codec_exact_input\"}";
+   }
+
+   // What the processor declares and how often Windows took it up, summed
+@@ -1293,17 +1298,27 @@ class AndroidBootSession final {
      engine_requested_ = engine_clock_.window(start, deadline).cycles();
      engine_retired_ = 0;
      auto status = Step::Running;
@@ -31,7 +72,25 @@ index 4159a01..5f58998 100644
      ++engine_windows_;
      engine_total_retired_ += engine_retired_;
      engine_peak_retired_ = std::max(engine_peak_retired_, engine_retired_);
-@@ -2893,6 +2903,26 @@ class AndroidBootSession final {
+@@ -2114,7 +2129,8 @@ class AndroidBootSession final {
+         board_->secondary_zero_steps() + board_->secondary_multiply_steps() +
+         execution.state_vector_interpreter_steps + additional_batch_steps();
+     const auto laplace = board_->laplace_cycle_totals();
+-    const auto accelerated_steps = execution.ether_steps + batched_steps + laplace.cycles.jumped_steps;
++    const auto codec_steps = board_->laplace_codec_totals().takeovers;
++    const auto accelerated_steps = execution.ether_steps + batched_steps + laplace.cycles.jumped_steps + codec_steps;
+     out << ",\"ether_coverage\":{\"phase_steps\":" << execution.guest_steps
+         << ",\"translated_steps\":" << execution.ether_steps
+         << ",\"batched_steps\":" << batched_steps
+@@ -2126,6 +2142,7 @@ class AndroidBootSession final {
+         << ",\"interpreter_decoded_batch_limit_steps\":" << cosmic_pc::Cpu::kMaxDecodedRegisterBatchSteps
+         << ",\"interpreter_bitwise_projected_steps\":" << execution.interpreter_bitwise_steps
+         << ",\"projected_steps\":" << execution.projected_steps
++        << ",\"codec_steps\":" << codec_steps
+         << ",\"laplace_jumped_steps\":" << laplace.cycles.jumped_steps
+         << ",\"interpreted_steps\":";
+     if (accelerated_steps <= execution.guest_steps) out << execution.guest_steps - accelerated_steps;
+@@ -2893,6 +2910,28 @@ class AndroidBootSession final {
          << ",\"samples\":" << a.samples << ",\"sample_ns\":" << a.ns
          << ",\"sample_steps\":" << a.measured_steps << "}";
      }
@@ -53,6 +112,8 @@ index 4159a01..5f58998 100644
 +      << ",\"io_slices\":" << g.io_slices << ",\"io_commands\":" << g.io_commands
 +      << ",\"io_backlog\":" << g.io_backlog << ",\"io_limits\":" << g.io_limits
 +      << ",\"io_stalls\":" << g.io_stalls
++      << ",\"reuse_hits\":" << g.reuse_hits << ",\"reuse_bytes\":" << g.reuse_bytes
++      << ",\"reuse_stores\":" << g.reuse_stores
 +      << ",\"windows\":" << g.windows << ",\"overruns\":" << g.overruns
 +      << ",\"split_windows\":" << g.split_windows << ",\"early_polls\":" << g.early_polls;
      o << "},\"early_laws\":" << d.early_laws << ",\"scalar_samples\":{";

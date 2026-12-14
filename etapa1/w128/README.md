@@ -18,6 +18,14 @@ Las 14 familias de CPU agrupan instrucciones para medirlas. Los cinco caminos de
 
 Los operadores producen el estado y los bytes reales. El aprendizaje no predice valores de memoria ni respuestas de dispositivos. Una operación que ya bloqueó al anfitrión debe volver antes de que Laplace pueda actuar. Las IRQ, el orden de memoria, los permisos, la autenticación, los límites de página y los cambios de código conservan sus comprobaciones.
 
+## Reutilización exacta de bloques
+
+La entrada de resultados ya está conectada a XPRESS, LZX y LZMS para bloques independientes. Un primer indicio conserva una huella de ocho bytes mezclada con el tamaño y el formato. Si vuelve a aparecer, Laplace puede guardar los dos búferes de una descodificación válida. Una huella coincidente nunca basta para devolver datos. Se comparan todos los bytes comprimidos con la entrada guardada, la longitud de salida, el formato, CR3 y la dirección de la función. El código, los permisos y los destinos se verifican como en una descodificación nueva. Se mantienen las verificaciones periódicas por el huésped.
+
+El límite por vCPU es de 32 resultados y 640 KiB de capacidad combinada en búferes de entrada y salida. Las entradas antiguas se expulsan en orden. Al cambiar de modo de Laplace, reiniciar, desactivar los códecs o detectar una discrepancia se vacían los búferes. El consumo máximo conjunto de dichos búferes con 16 procesadores es de 10 MiB. Conseguir un acierto depende de que haya repeticiones reales.
+
+Una llamada que Laplace responde cuenta como un solo paso. El diagnóstico distingue `laplace.steps.codec_fresh` de `laplace.steps.reuse`. Ambos forman `ether_coverage.codec_steps`. Las estimaciones de ahorro se conservan aparte.
+
 ## Trabajo adicional en CPU
 
 Los lotes de registros admiten 47 códigos de operación adicionales, con 55 formas al distinguir los prefijos de movimientos y operaciones lógicas PS y PD. Incluyen empaquetado, desempaquetado, aritmética con saturación, productos, promedios, mínimos y máximos, suma de diferencias y desplazamientos por registro. Comparten las operaciones enteras del intérprete. Las formas con memoria, MMX o punto flotante escalar quedan fuera de esta extensión. Las dos formas precisas F3 0F 1E FA y FB se contabilizan como las NOP de CPU-04 en este modelo de CPU. Esta corrección solo afecta la clasificación.
