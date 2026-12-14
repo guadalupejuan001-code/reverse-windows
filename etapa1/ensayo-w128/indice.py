@@ -98,7 +98,7 @@ def verify(filename,length,get):
                     stats["uncompressed"]+=1;h.update(src);continue
                 assert decode(src,len(src),ref,n,ctx)==0
                 raw=ref.raw[:n]
-                if len(src)>=16:index.write(struct.pack("<8sQQII",src[:8],hash64(src),hash64(raw),len(src),n))
+                if len(src)>=16:index.write(struct.pack("<8sQQII",src[:8],hash64(src,len(src)),hash64(raw,len(raw)),len(src),n))
                 h.update(raw)
                 for v,fn in motors.items():
                     ct.memset(buf,0xA5,n)
