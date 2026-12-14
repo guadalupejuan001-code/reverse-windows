@@ -1,0 +1,151 @@
+diff --git a/pc-android/native/pc_machine.hpp b/pc-android/native/pc_machine.hpp
+index b71d6cd331d2213a0f57259cdd1dcf38c639a252..b8e4b9a4d68570c2d5c75099910afb060b9f1ff1 100644
+--- a/pc-android/native/pc_machine.hpp
++++ b/pc-android/native/pc_machine.hpp
+@@ -119,7 +119,7 @@ class PcMachine {
+     kOffChecksum=1u<<0, kOffSha256=1u<<1, kOffMulx=1u<<2, kOffProjection=1u<<3, kOffRep=1u<<4,
+     kOffShift=1u<<5, kOffScan=1u<<6, kOffZero=1u<<7, kOffForwardCopy=1u<<8, kOffMovntdq=1u<<9,
+     kOffAffine=1u<<10, kOffCounter=1u<<11, kOffMemoryLaw=1u<<12, kOffArm64=1u<<13,
+-    kOffStateVector=1u<<14, kOffCompaction=1u<<15, kOffPacked=1u<<16 };
++    kOffStateVector=1u<<14, kOffCompaction=1u<<15, kOffPacked=1u<<16, kOffSeries=1u<<17 };
+   static void set_disabled_batches(unsigned mask) noexcept { disabled_batches_.store(mask, std::memory_order_relaxed); }
+   static unsigned disabled_batches() noexcept { return disabled_batches_.load(std::memory_order_relaxed); }
+   bool boot_acceleration_enabled() const noexcept { return boot_acceleration_enabled_; }
+@@ -417,7 +417,18 @@ class PcMachine {
+         const auto batch_start=sample ? BootTiming::Clock::now() : BootTiming::Clock::time_point{};
+         const auto native_before=sample ? boot_acceleration_.arm64_block_steps : 0;
+         auto batch_sample = BatchSample::DecodedInstruction;
+-        const auto completed=run_boot_batch(budget-i,bus,batch_sample,deadline,pause_yielded);
++        auto completed=run_boot_batch(budget-i,bus,batch_sample,deadline,pause_yielded);
++        if (!completed && cpu.series_candidate() && !(disabled_batches() & (kOffSeries|kOffMulx|kOffPacked|kOffSha256|kOffMovntdq))) {
++          auto grant=budget-i;
++          if (boot_hotspots_) grant=std::min(grant,boot_hotspots_->steps_before_sample());
++          if (device_step_hook) grant=device_batch_limit_hook && device_batch_advance_hook
++              ? std::min(grant,device_batch_limit_hook(grant)) : 0;
++          completed=cpu.try_laplace_series(LaplaceDispatch::Boot,grant,deadline);
++          if (completed) {
++            if (device_step_hook) device_batch_advance_hook(completed-1);
++            batch_sample=BatchSample::RegisterProjection;
++          }
++        }
+         if(sample) {
+           const auto elapsed=BootTiming::Clock::now()-batch_start;
+           sample->record(completed ? BootTimePart::BatchExecute : BootTimePart::BatchDispatch,elapsed);
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index c3279e2e7418af80254ee846acdd32434582dccd..2cfa97f6afeda4823c16b059b1838ddffd0d5fb4 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -429,12 +429,13 @@ class Cpu {
+     std::uint64_t longest_cycle = 0;   // steps in the longest proven cycle
+   };
+   void set_laplace_cycle_mode(LaplaceCycleMode mode) noexcept {
+-    if (laplace_mode_ != mode) { dispatch_.clear_hints(); clear_wim(); }
++    if (laplace_mode_ != mode) { dispatch_.clear_hints(); forget_series(); clear_wim(); }
+     laplace_mode_ = mode;
+     laplace_stage_ = LaplaceStage::None;
+     laplace_skip_ = laplace_progress_ = 0;
+   }
+   LaplaceCycleMode laplace_cycle_mode() const noexcept { return laplace_mode_; }
++#include "x86_laplace_series.hpp"
+   const LaplaceDispatch::Stats& laplace_dispatch_stats() const noexcept { return dispatch_.stats; }
+   bool directing() const noexcept {
+     return laplace_mode_ == LaplaceCycleMode::Act && laplace_director_level() >= 2;
+@@ -960,7 +961,7 @@ class Cpu {
+ 
+   // Reset architectural state; deliberately preserve loaded RAM and hooks.
+   void reset(std::uint16_t cs = 0, std::uint64_t ip = 0x7c00) {
+-    dispatch_.clear_hints();
++    dispatch_.clear_hints(); forget_series();
+     pending_fallback_.reason = retirement::ScalarFallback::NoOrdinaryAttempt;
+     ether_lazy_flags_.clear();
+     laplace_stage_ = LaplaceStage::None;
+@@ -2233,6 +2234,10 @@ class Cpu {
+       const auto family = unsigned(call_return && !lock_prefix_ ? retirement::Family::Control :
+           retirement::classify(op, second, third, part(3), lock_prefix_, repeat_, source_long_mode));
+       ++scalar_families_[family];
++      // Only successful scalar retirements supply hints. A hint never authorizes execution.
++      if (source_long_mode && (op == 0xc4 || op == 0x0f || op == 0x8b || op == 0x89) &&
++          source != Fallback::CanonicalLawTail && directing())
++        learn_series(before.eip, op, second, third, part(3));
+       if (sampled_at) dispatch_.scalar(family, LaplaceDispatch::now() - sampled_at,
+                                        before.eip, before.cr3, before.segments[CS], instructions);
+       record_scalar_fallback(retirement::Family(family), fallback);
+@@ -4452,6 +4457,9 @@ class Cpu {
+       fail("SSE2 task-switched CR0.TS",FaultCode::DeviceNotAvailable);
+   }
+   void sha_extension(unsigned opcode_map, unsigned opcode);
++  void sha_words(unsigned opcode, unsigned function, bool sha1_rounds,
++                 std::array<std::uint8_t,16>& destination,
++                 const std::array<std::uint8_t,16>& source);
+   void aes_extension(unsigned opcode_map, unsigned opcode);
+ #if defined(MUNDO_X_PC_ETHER_NEXT)
+   bool try_ether_next(const ModRM& operands) {
+@@ -6638,6 +6646,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+ #include "x86_causal_wait.inc"
+ #include "x86_movntdq_store_batch.inc"
+ #include "x86_laplace_dispatch.inc"
++#include "x86_laplace_series.inc"
+ #include "x86_streaming_zero_loop.inc"
+ #include "x86_memory_law.inc"
+ #include "x86_laplace_codec.inc"
+diff --git a/pc-android/native/x86_laplace_governor.hpp b/pc-android/native/x86_laplace_governor.hpp
+index 0e4828b2f16f822fac2d2526b66d2d71ada0923c..9939b787639a94af9411c22bc6b2bddb1820761e 100644
+--- a/pc-android/native/x86_laplace_governor.hpp
++++ b/pc-android/native/x86_laplace_governor.hpp
+@@ -71,10 +71,10 @@ class LaplaceGovernor {
+  public:
+   LaplaceResults results;
+   enum Work : unsigned { Rep, Scan, Shift, Zero, Copy, Stream, Affine, Checksum,
+-                         Sha, Mulx, CiRow, Projection, Counted, NativeBlock, Works };
++                         Sha, Mulx, CiRow, Projection, Counted, NativeBlock, Series, Works };
+   inline static constexpr const char* names[Works] = {
+       "rep","scan","shift","zero","copy","movntdq","affine","pe","sha256",
+-      "mulx_adx","ci_row","projection","counted","native_block"};
++      "mulx_adx","ci_row","projection","counted","native_block","series"};
+   struct Meter {
+     std::uint64_t attempts = 0, hits = 0, steps = 0, deferred = 0;
+     void add(const Meter& o) noexcept {
+@@ -86,10 +86,24 @@ class LaplaceGovernor {
+     std::uint64_t cold_skips = 0, probes = 0, recovered = 0, codec_priority = 0, codec_decodes = 0;
+     std::uint64_t lane_retries = 0, lane_reentries = 0, bus_limits = 0, pressure = 0;
+     std::uint64_t io_slices = 0, io_commands = 0, io_backlog = 0, io_limits = 0, io_stalls = 0;
++    struct SeriesStats {
++      std::uint64_t learned=0, compiled=0, reused=0, rechecked=0, guards=0;
++      std::uint64_t products=0, adx=0, sha=0, vectors=0, other=0, reads=0, writes=0;
++      std::array<std::uint64_t,3> paths{};
++      std::array<std::uint64_t,2> rings{};
++      void add(const SeriesStats& s) noexcept {
++        learned+=s.learned; compiled+=s.compiled; reused+=s.reused; rechecked+=s.rechecked;
++        guards+=s.guards; products+=s.products; adx+=s.adx; sha+=s.sha; vectors+=s.vectors;
++        other+=s.other; reads+=s.reads; writes+=s.writes;
++        for(unsigned i=0;i<3;++i) paths[i]+=s.paths[i];
++        for(unsigned i=0;i<2;++i) rings[i]+=s.rings[i];
++      }
++    } series;
+     std::uint64_t simd_extra = 0;
+     std::uint64_t reuse_hits = 0, reuse_bytes = 0, reuse_stores = 0;
+     std::uint64_t windows = 0, overruns = 0, split_windows = 0, early_polls = 0;
+     void add(const Totals& o) noexcept {
++      series.add(o.series);
+       for (unsigned i = 0; i < Works; ++i) work[i].add(o.work[i]);
+       reuse_hits += o.reuse_hits; reuse_bytes += o.reuse_bytes; reuse_stores += o.reuse_stores;
+       windows += o.windows; overruns += o.overruns;
+diff --git a/pc-android/native/x86_sha.inc b/pc-android/native/x86_sha.inc
+index c7446a2f1894f58bf0794571d03bd5fdec8b670b..3664960642701fa709022cdc4a07cb85bcd001a4 100644
+--- a/pc-android/native/x86_sha.inc
++++ b/pc-android/native/x86_sha.inc
+@@ -8,7 +8,13 @@ inline void Cpu::sha_extension(unsigned opcode_map, unsigned opcode) {
+   const bool sha1_rounds = opcode_map == 0x3a;
+   const unsigned function = sha1_rounds ? fetch8() & 3U : 0;
+   const auto source = read_xmm_operand(operands.rm, true);
+-  auto& destination = xmm[operands.reg];
++  sha_words(opcode, function, sha1_rounds, xmm[operands.reg], source);
++}
++
++// Both paths use the existing SHA semantics, including implicit XMM0.
++inline void Cpu::sha_words(unsigned opcode, unsigned function, bool sha1_rounds,
++                          std::array<std::uint8_t,16>& destination,
++                          const std::array<std::uint8_t,16>& source) {
+   using Word = std::uint32_t;
+   using Lanes = std::array<Word, 4>;
+   Lanes left, right, result;
