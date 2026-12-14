@@ -634,10 +634,10 @@ index ceecce7..a35e26d 100644
      void resetZoom() { zoom = 1f; clampPan(); invalidate(); }
  
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index 4a04206..953d8e1 100644
+index 4a04206..ff7f91a 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
-@@ -1918,6 +1918,17 @@ class AndroidBootSession final {
+@@ -1918,6 +1918,18 @@ class AndroidBootSession final {
          << ",\"multi_worker_dispatches\":" << threaded.multi_worker_dispatches
          << ",\"multi_worker_guest_steps\":" << threaded.multi_worker_guest_steps
          << ",\"worker_private_steps\":" << threaded.worker_private_steps
@@ -652,10 +652,11 @@ index 4a04206..953d8e1 100644
 +        << ",\"promotions\":" << board_->ram_lane_stats().promotions
 +        << ",\"batch_handoffs\":" << board_->ram_lane_stats().batch_handoffs << "}"
 +        << ",\"laplace_codec\":" << laplace_codec_json(board_->laplace_codec_totals())
++        << ",\"unimplemented_as_ud\":" << board_->unimplemented_ud_json()
          << ",\"laplace_private_steps\":" << board_->private_law_total()
          << ",\"laplace_private_conflicts\":" << board_->private_law_total(true)
          << ",\"bus_backoffs\":" << threaded.bus_backoffs
-@@ -2864,6 +2875,18 @@ class AndroidBootSession final {
+@@ -2864,6 +2876,18 @@ class AndroidBootSession final {
      return std::min(physical, high_ram_profile(physical) ? kPrimeResidentCeilingBytes : kMaxResidentBytes);
    }
  
@@ -675,7 +676,7 @@ index 4a04206..953d8e1 100644
      if (!profile.resident_ceiling && !high_ram_profile(profile.physical_bytes)) return profile.backing_bytes;
      return std::min<std::uint64_t>(profile.backing_bytes,resident_ceiling_for(profile));
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 17a19ac..e5be891 100644
+index 17a19ac..787ae4d 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -1,4 +1,5 @@
@@ -911,7 +912,7 @@ index 17a19ac..e5be891 100644
      if (!lanes) return 0;
      if(probe) ++probe_dispatches_;
      if (lanes < jobs) next_threaded_job_ = (next_job + 1U) % (jobs - fixed_jobs);
-@@ -4271,6 +4421,27 @@ class PcMotherboardC06 {
+@@ -4271,6 +4421,65 @@ class PcMotherboardC06 {
      return evidence;
    }
    const ThreadedSmpStats& threaded_smp_stats() const noexcept { return threaded_smp_stats_; }
@@ -929,6 +930,44 @@ index 17a19ac..e5be891 100644
 +      t.xpress += s.xpress; t.lzx += s.lzx; t.lzms += s.lzms;
 +    }
 +    return t;
++  }
++  // Encodings a processor does not implement reach the guest as #UD, as on a
++  // physical CPU. Each distinct one (opcode and privilege) is named here once.
++  std::string unimplemented_ud_json() const {
++    struct Kind { std::uint16_t opcode = 0; unsigned cpl = 0; std::uint64_t count = 0, rip = 0;
++                  std::string bytes, reason; };
++    std::vector<Kind> kinds;
++    std::uint64_t total = 0;
++    for (unsigned i = 0; i < processor_count_; ++i) {
++      if (!apics_[i].cpu) continue;
++      const auto& cpu = *apics_[i].cpu;
++      total += cpu.unimplemented_ud_total();
++      for (const auto& e : cpu.unimplemented_ud()) {
++        if (!e.count) continue;
++        auto it = std::find_if(kinds.begin(), kinds.end(), [&](const Kind& k) {
++          return k.opcode == e.opcode && k.cpl == (e.cs & 3U); });
++        if (it != kinds.end()) { it->count += e.count; continue; }
++        Kind k;
++        k.opcode = e.opcode; k.cpl = e.cs & 3U; k.count = e.count; k.rip = e.rip;
++        static const char* hex = "0123456789abcdef";
++        for (unsigned j = 0; j < e.length; ++j) {
++          if (j) k.bytes += ' ';
++          k.bytes += hex[e.bytes[j] >> 4]; k.bytes += hex[e.bytes[j] & 15];
++        }
++        for (const char c : e.reason) if (c >= 0x20 && c != '"' && c != '\\') k.reason += c;
++        kinds.push_back(std::move(k));
++      }
++    }
++    std::ostringstream o;
++    o << "{\"total\":" << total << ",\"kinds\":[";
++    for (std::size_t i = 0; i < kinds.size(); ++i) {
++      const auto& k = kinds[i];
++      o << (i ? "," : "") << "{\"opcode\":\"" << std::hex << k.opcode << std::dec << "\",\"cpl\":" << k.cpl
++        << ",\"count\":" << k.count << ",\"rip\":\"0x" << std::hex << k.rip << std::dec
++        << "\",\"bytes\":\"" << k.bytes << "\",\"reason\":\"" << k.reason << "\"}";
++    }
++    o << "]}";
++    return o.str();
 +  }
 +  RamLaneStats ram_lane_stats() const noexcept {
 +    const auto& c = ram_lane_counters_;
