@@ -54,19 +54,21 @@
     }
   };
   // The LZX routines inside the decoder mutate a workspace. Observe only
-  // the outer Windows WIM call for independent 32 KiB chunks. Its two
+  // the outer Windows WIM call for independent chunks up to 32 KiB. Its two
   // call sites have different stack frames. Never dispatch by address.
   using WimWord=std::uint64_t;
   using WimByte=std::uint8_t;
   static constexpr unsigned wim_chunk=32768;
   struct WimGate {
     WimWord root=0, target=0, caller=0, object=0, steps=0;
-    unsigned confirmations=0, since=0;
+    // Validate complete blocks and shorter final blocks independently.
+    bool partial=false;
+    unsigned confirmations=0, since=0, sample_bytes=0;
     bool blocked=false;
   };
   struct WimWatch {
     WimWord root=0, sp=0, ret=0, input=0, output=0, object=0, start=0;
-    unsigned slot=0, field=0;
+    unsigned slot=0, field=0, bytes=0;
     bool checking=false;
     std::array<WimByte,512> descriptor{};
     std::vector<WimByte> expected;
@@ -79,6 +81,7 @@
     wim_stop_=0;
     wim_watch_={};
     wim_gates_={};
+    dispatch_.governor.results.clear();
   }
   static WimWord wim_tag(const WimByte* bytes,unsigned n) noexcept {
     WimWord v=1469598103934665603ULL;
@@ -96,10 +99,20 @@
   }
   void wim_call(WimWord target,WimWord ret) {
     // Runs at CALL retirement, including on a lane. Only collect registers.
-    if(regs[R8]!=wim_chunk || target>=0x100000000ULL || target<=ret ||
+    if(regs[R8]>wim_chunk || regs[R8]<=16 || target>=0x100000000ULL || target<=ret ||
        (target-ret!=0x8cc && target-ret!=0xf2) || !is_long_mode() || !directing())return;
     auto& w=wim_watch_;
-    if(wim_stop_ && instructions-w.start<8000000)return;
+    if(wim_stop_) {
+      if(instructions-w.start<8000000)return;
+      // A lost return cannot count as a fresh positive check. Revoke
+      // the context before accepting more work, without touching RAM.
+      if(w.checking) {
+        wim_gates_[w.slot].blocked=true;
+        dispatch_.governor.results.clear();
+        ++codec_stats_.wim_invalidated;
+      }
+    }
+    w.bytes=unsigned(regs[R8]);
     w.checking=false;
     w.field=target-ret==0x8cc ? 0x90 : 0xc8;
     w.sp=regs[ESP];w.root=cr3;w.ret=ret;w.input=regs[R9];
@@ -118,17 +131,17 @@
     auto& w=wim_watch_;
     if(!wim_ready() || regs[ESP]!=w.sp+8 || regs[EAX]!=0 || instructions-w.start>8000000)return false;
     WimSpan dst,ctx,size;
-    if(!dst.bind(*this,w.output,wim_chunk,Access::Read) ||
+    if(!dst.bind(*this,w.output,w.bytes,Access::Read) ||
        !ctx.bind(*this,w.object,512,Access::Read) ||
        !size.bind(*this,w.sp+w.field,4,Access::Read))return false;
     std::array<WimByte,512> descriptor;
     ctx.read(*this,descriptor.data());
     std::array<WimByte,4> length;
     size.read(*this,length.data());
-    if(descriptor!=w.descriptor || little_endian_word(length.data(),4)!=wim_chunk)return false;
+    if(descriptor!=w.descriptor || little_endian_word(length.data(),4)!=w.bytes)return false;
     std::array<WimByte,wim_chunk> actual;
     dst.read(*this,actual.data());
-    return std::equal(actual.begin(),actual.end(),w.expected.begin());
+    return w.expected.size()==w.bytes && std::equal(w.expected.begin(),w.expected.end(),actual.begin());
   }
   bool wim_step() {
     // The lane restarts the same boundary on the board with the bus held.
@@ -143,19 +156,35 @@
       try { same=wim_same(); } catch(const Trap&) {}
       if(!same) {
         gate.blocked=true;
+        dispatch_.governor.results.clear();
         ++s.wim_invalidated;++s.mismatches;
       } else {
+        gate.steps+=instructions-w.start;
+        gate.sample_bytes+=w.bytes;
         if(gate.confirmations<4) {
-          gate.steps+=instructions-w.start;
-          if(++gate.confirmations==4) { gate.steps/=4;++s.wim_confirmed; }
-        } else { ++s.wim_verified;gate.since=0; }
+          if(++gate.confirmations==4)++s.wim_confirmed;
+        } else {
+          ++s.wim_verified;
+          gate.since=0;
+        }
+        // A bounded per-byte estimate for diagnostics only.
+        if(gate.sample_bytes>=(1U<<24)) {
+          gate.steps/=2;
+          gate.sample_bytes/=2;
+        }
       }
       return false;
     }
     auto decline=[&](){++s.wim_declined;return false;};
     if(!wim_ready() || regs[ESP]!=w.sp || regs[EDX]!=w.output || regs[ECX]!=w.object ||
-       regs[R9]!=w.input || regs[R8]!=wim_chunk || (w.sp&15)!=8 || w.ret<65568)return decline();
+       regs[R9]!=w.input || regs[R8]!=w.bytes || (w.sp&15)!=8 || w.ret<65568)return decline();
     WimSpan code,call,frame,ctx,src,dst,size;
+    const bool partial=w.bytes!=wim_chunk;
+    auto& memo=dispatch_.governor.results;
+    // Same bounded Laplace cache as user-mode codecs, separate WIM namespace.
+    const LaplaceResults::Key key{cr3,eip,0x102U,w.bytes};
+    LaplaceResults::Probe reuse{};
+    LaplaceResults::Bytes input;
     try {
       if(!code.bind(*this,eip,1024,Access::Execute) || !call.bind(*this,w.ret-32,64,Access::Execute) ||
          !frame.bind(*this,w.sp,w.field+8,Access::Read))return decline();
@@ -166,11 +195,11 @@
       std::array<WimByte,0xd0> stack;
       frame.read(*this,stack.data());
       const unsigned n=unsigned(little_endian_word(stack.data()+0x28,4));
-      if(n<16 || n>=wim_chunk || little_endian_word(stack.data(),8)!=w.ret ||
+      if(n<16 || n>=w.bytes || little_endian_word(stack.data(),8)!=w.ret ||
          little_endian_word(stack.data()+0x30,8)!=w.sp+w.field ||
-         little_endian_word(stack.data()+w.field,4)!=wim_chunk)return decline();
+         little_endian_word(stack.data()+w.field,4)!=w.bytes)return decline();
       if(!ctx.bind(*this,w.object,512,Access::Read) || !src.bind(*this,w.input,n,Access::Read) ||
-         !dst.bind(*this,w.output,wim_chunk,Access::Write) ||
+         !dst.bind(*this,w.output,w.bytes,Access::Write) ||
          !size.bind(*this,w.sp+w.field,4,Access::Write) ||
          dst.overlaps(src) || dst.overlaps(ctx) || dst.overlaps(frame) ||
          dst.overlaps(code) || dst.overlaps(call) || size.overlaps(ctx) ||
@@ -178,18 +207,25 @@
       unsigned slot=0;
       while(slot<wim_gates_.size()) {
         auto& g=wim_gates_[slot];
-        if(!g.target || (g.root==cr3 && g.target==eip && g.caller==w.ret && g.object==w.object))break;
+        if(!g.target || (g.root==cr3 && g.target==eip && g.caller==w.ret && g.object==w.object && g.partial==partial))break;
         ++slot;
       }
       if(slot==wim_gates_.size() || wim_gates_[slot].blocked)return decline();
-      std::array<WimByte,wim_chunk> input;
+      input.resize(n);
       src.read(*this,input.data());
-      if(!wim_source_(input.data(),n,wim_chunk)) { ++s.wim_misses;return decline(); }
-      w.expected.resize(wim_chunk);
-      if(!laplace_codecs::lzx_wim_decode(input.data(),n,w.expected.data(),wim_chunk))return decline();
+      // Check the original medium even for an exact memo hit.
+      if(!wim_source_(input.data(),n,w.bytes)) { ++s.wim_misses;return decline(); }
       auto& gate=wim_gates_[slot];
-      if(!gate.target)gate={cr3,eip,w.ret,w.object};
-      if(gate.confirmations<4 || gate.since>=63) {
+      const bool observe=gate.confirmations<4 || gate.since>=63;
+      // An observation ALWAYS compares a new decode with the guest result.
+      if(!observe)reuse=memo.lookup(key,input);
+      if(!reuse.bytes) {
+        w.expected.resize(w.bytes);
+        ++dispatch_.stats.control.codec_decodes;
+        if(!laplace_codecs::lzx_wim_decode(input.data(),n,w.expected.data(),w.bytes))return decline();
+      }
+      if(!gate.target)gate={cr3,eip,w.ret,w.object,0,partial};
+      if(observe) {
         ctx.read(*this,w.descriptor.data());
         w.slot=slot;w.checking=true;wim_stop_=w.ret;
         ++s.wim_observed;
@@ -202,14 +238,24 @@
          !size.touch(*this,Access::Write))return decline();
       w.slot=slot;
     } catch(const Trap&) { return decline(); }
-    dst.write(*this,w.expected.data());
-    const WimByte length[4]={0,0x80,0,0};
+      catch(const std::bad_alloc&) { return decline(); }
+    dst.write(*this,reuse.bytes?reuse.bytes->data():w.expected.data());
+    const WimByte length[4]={WimByte(w.bytes),WimByte(w.bytes>>8),0,0};
     size.write(*this,length);
     regs[EAX]=0;regs[ESP]+=8;eip=w.ret;ip_written_=true;
     ++instructions;
     auto& gate=wim_gates_[w.slot];
     ++gate.since;
-    ++s.wim_blocks;s.wim_bytes+=wim_chunk;s.wim_saved_steps+=gate.steps;
-    ++s.takeovers;s.takeover_bytes+=wim_chunk;s.saved_steps+=gate.steps;
+    auto& control=dispatch_.stats.control;
+    if(reuse.bytes) {
+      ++control.reuse_hits;control.reuse_bytes+=w.bytes;
+      ++s.wim_reused;s.wim_reused_bytes+=w.bytes;
+    } else if(reuse.admit && memo.remember(key,std::move(input),std::move(w.expected))) {
+      ++control.reuse_stores;++s.wim_stores;
+    }
+    const auto estimate=(gate.steps*w.bytes)/gate.sample_bytes;
+    if(partial) { ++s.wim_partial_blocks;s.wim_partial_bytes+=w.bytes; }
+    ++s.wim_blocks;s.wim_bytes+=w.bytes;s.wim_saved_steps+=estimate;
+    ++s.takeovers;s.takeover_bytes+=w.bytes;s.saved_steps+=estimate;
     return true;
   }

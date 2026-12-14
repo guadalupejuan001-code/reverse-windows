@@ -36,6 +36,36 @@ class LaplaceWimMedia {
     x^=x>>31;
     return unsigned((x*0x9e3779b97f4a7c15ULL)>>48);
   }
+  // At most one prefix is in flight. Never invent bytes across a hole.
+  // A missed or out-of-order piece costs only an acceleration opportunity.
+  struct Prefix {
+    U at=0;
+    unsigned index=0, filled=0;
+    std::array<Byte,16> bytes{};
+  } pending_;
+  void publish(unsigned index,U at,const Byte* prefix) noexcept {
+    auto& block=blocks_[index];
+    if(block.position)return;
+    const auto h=bucket(prefix,block.size);
+    block.position=at;
+    block.next=heads_[h];
+    heads_[h]=index+1;
+    ++indexed_;
+  }
+  void finish_prefix(U at,const Byte* data,unsigned size) noexcept {
+    if(!pending_.filled)return;
+    if(at!=pending_.at+pending_.filled) {
+      pending_.filled=0;
+      return;
+    }
+    const auto n=std::min(size,16U-pending_.filled);
+    std::memcpy(pending_.bytes.data()+pending_.filled,data,n);
+    pending_.filled+=n;
+    if(pending_.filled==16) {
+      publish(pending_.index,pending_.at,pending_.bytes.data());
+      pending_.filled=0;
+    }
+  }
   void observe(Resource& r,U at,const Byte* data,unsigned size) noexcept {
     const unsigned table=(r.count-1)*4;
     if(!r.mapped) {
@@ -50,16 +80,23 @@ class LaplaceWimMedia {
       }
       r.mapped=true;
     }
+    finish_prefix(at,data,size);
     auto limit=blocks_.begin()+r.first+r.count;
     auto it=std::lower_bound(blocks_.begin()+r.first,limit,at-r.offset,
         [](const Block& b,U off){return b.start<off;});
-    for(;it!=limit && r.offset+it->start+16<=at+size;++it) {
+    for(;it!=limit && r.offset+it->start<at+size;++it) {
       if(it->position || it->size<16 || it->size>=it->output)continue;
-      const auto h=bucket(data+(r.offset+it->start-at),it->size);
-      it->position=r.offset+it->start;
-      it->next=heads_[h];
-      heads_[h]=unsigned(it-blocks_.begin())+1;
-      ++indexed_;
+      const auto pos=r.offset+it->start;
+      const auto index=unsigned(it-blocks_.begin());
+      const auto prefix=data+(pos-at);
+      if(at+size-pos>=16) {
+        publish(index,pos,prefix);
+      } else {
+        pending_.at=pos;
+        pending_.index=index;
+        pending_.filled=unsigned(at+size-pos);
+        std::memcpy(pending_.bytes.data(),prefix,pending_.filled);
+      }
     }
   }
   unsigned indexed_=0;
@@ -103,7 +140,7 @@ public:
     read_=std::move(direct);
     return true;
   }
-  // Called only after a successful read. Missing or split headers/prefixes
+  // Called only after a successful read. Missing tables and noncontiguous prefixes
   // simply leave the affected block to the guest.
   void observe(U offset,const Byte* bytes,std::size_t n) {
     if(!bytes || !n || n>UINT64_MAX-offset || resources_.empty() ||

@@ -7,11 +7,11 @@ bash "$C/aplicar.sh" "$base/$C" pc
 bash "$W/aplicar-pc.sh" "$base/$W"
 prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
 cd "$prime"
-test "$(git -C deps/mundo-X rev-parse HEAD)" = ec42b4a9dbf3b7150b970a06e632c95161c52679
-test "$(git rev-parse 'HEAD^{tree}')" = 54927bf73c7a05793bed74eafed243863b79839a
+test "$(git -C deps/mundo-X rev-parse HEAD)" = d16be47d49162bdb553ec3dca5787e28137716c8
+test "$(git rev-parse 'HEAD^{tree}')" = 46eddb93cea036c954841a98bf782dd15b4fe821
 git rev-parse 'HEAD^{tree}' > "$RUNNER_TEMP/registro/prime.tree"
 git -C deps/mundo-X rev-parse HEAD > "$RUNNER_TEMP/registro/mundo.sha"
-sha256sum src/{android_boot_session,c06_motherboard}.hpp deps/mundo-X/pc-android/native/x86_cpu.hpp \
+sha256sum src/{android_boot_session,c06_motherboard,laplace_wim_media}.hpp deps/mundo-X/pc-android/native/{x86_cpu.hpp,x86_laplace_wim.inc,x86_ether_arm64.inc,laplace_codecs.hpp,x86_laplace_governor.hpp} \
   android/app/src/main/{cpp/native_machine.cpp,java/com/reversewindows/android/VmBusPolicy.java} > "$RUNNER_TEMP/registro/fuentes.sha256"
 PRIME_BUILD_JOBS=4 bash scripts/build_prime_tpm_dependencies.sh "$RUNNER_TEMP/tpm"
 # Nuevo ejecutable de banco en la copia de compilación, sin tocar fuentes del motor.

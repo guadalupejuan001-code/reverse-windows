@@ -69,5 +69,8 @@ grep -q 'LAPLACE_CODEC_LANE_PASS' tests/laplace_codec_guest_test.cpp
 git add -A
 git -c commit.gpgsign=false commit -qm "Windows Reverse 129: Laplace conecta los bloques LZX de Windows"
 test -z "$(git status --porcelain)"
+# These are also required in the real ISO workflow.
+test "$sha" = d16be47d49162bdb553ec3dca5787e28137716c8
+test "$(git rev-parse 'HEAD^{tree}')" = 46eddb93cea036c954841a98bf782dd15b4fe821
 python3 scripts/verify_deps.py
 echo "129 lista. Prime $(git rev-parse HEAD)  Mundo X $sha"

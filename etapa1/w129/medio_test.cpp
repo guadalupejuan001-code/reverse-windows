@@ -37,11 +37,25 @@ int main(){
   map.observe(4096,disk.data()+4096,1);
   check(map.indexed()==0);
   map.observe(4096,disk.data()+4096,512);
-  map.observe(4608,disk.data()+4608,512);
+  check(!map.contains(disk.data()+4600,400,4096));
+  map.observe(4608,disk.data()+4608,3);
+  check(!map.contains(disk.data()+4600,400,4096));
+  map.observe(4611,disk.data()+4611,509);
   check(map.contains(disk.data()+4100,500,32768));
   check(!map.contains(disk.data()+4100,500,32767));
-  // The second prefix straddled reads. Never infer it.
-  check(!map.contains(disk.data()+4600,400,4096));
+  // The full prefix arrived in three consecutive reads. Verify every split.
+  check(map.contains(disk.data()+4600,400,4096));
+  for(unsigned p=1;p<16;++p) {
+    LaplaceWimMedia split;
+    check(split.open(tree,direct));
+    split.observe(4096,disk.data()+4096,504+p);
+    split.observe(4601+p,disk.data()+4601+p,100);
+    check(!split.contains(disk.data()+4600,400,4096)); // one byte missing
+    split.observe(4600,disk.data()+4600,p);
+    split.observe(4600+p,disk.data()+4600+p,16-p);
+    check(split.contains(disk.data()+4600,400,4096));
+    check(split.indexed()==2);
+  }
   for(int i=0;i<2;++i)map.observe(0,disk.data(),disk.size());
   check(map.indexed()==3 && map.contains(disk.data()+4600,400,4096));
   check(map.contains(disk.data()+8192,472,1024));
@@ -62,5 +76,5 @@ int main(){
     check(!LaplaceWimMedia().open(tree,direct));
     disk[pos]^=128;
   }
-  std::cout<<"WIM_MEDIA_PASS blocks=3 split=1 stale=1 bad_table=1\n";
+  std::cout<<"WIM_MEDIA_PASS blocks=3 split=15 gaps=15 stale=1 bad_table=1\n";
 }
