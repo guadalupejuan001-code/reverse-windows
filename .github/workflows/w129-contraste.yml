@@ -1,0 +1,168 @@
+name: Windows 10 es-MX · contraste 128 y 129 en el mismo ARM64
+'on':
+  push:
+    branches:
+    - test/w129-contraste-esmx
+    paths:
+    - .github/workflows/w129-contraste.yml
+    - etapa1/contraste-w129/**
+permissions:
+  contents: read
+env:
+  SOURCE_ZIP_SHA256: 50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: 33b3c0c965f46ef9dc31724f7723924523e38786
+  MUNDO_X_108_SHA: dae1e9176a139d21f9725f48f712d7c536e4d8cd
+  PRIME_SHA: 3b8f4269dda2beefd94ca984e32cc3b55c9940c4
+  MUNDO_X_SHA: 65b56d9e9dd74f1ea256c88d4d960961098c70c5
+  APP_VERSION_CODE: '129'
+  APP_PACKAGE: com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa1.m129
+  PC10_SHA: 306fb3ad5cf60f4e59616747217a417a76cab22d
+  PC: etapa1/pc
+  C: carriles-src/etapa1/carriles
+  W: carriles-src/etapa1/w129
+  D: carriles-src/etapa1/ensayo-w128
+  EGL_PLATFORM: surfaceless
+  LIBGL_ALWAYS_SOFTWARE: '1'
+  OMP_THREAD_LIMIT: '1'
+  AB: carriles-src/etapa1/contraste-w129
+jobs:
+  win10:
+    name: Tres pares en un solo equipo y comparación completa con Windows
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 170
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.PC10_SHA }}
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+        ref: ${{ github.sha }}
+    - name: Preparar ARM64, placa y observación
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(uname -m)" = aarch64
+        mkdir "$RUNNER_TEMP/registro"
+        bash "$C/paquetes.sh" git python3 python3-pil aria2 curl build-essential autoconf automake libtool pkg-config perl unzip zip util-linux cmake ninja-build zlib1g-dev libssl-dev libegl-dev libgles-dev libegl-mesa0 libgl1-mesa-dri tesseract-ocr tesseract-ocr-spa
+        echo "$GITHUB_SHA" > "$RUNNER_TEMP/registro/ensayo.sha"
+        # Los ficheros grandes solo existen durante este trabajo. Verificación previa al arranque.
+        nohup bash -c 'bash "$1/medio.sh" "$1"; echo $? > "$RUNNER_TEMP/descarga.rc"' _ "$GITHUB_WORKSPACE/$D" </dev/null >"$RUNNER_TEMP/descarga.log" 2>&1 &
+    - name: Compilar las dos versiones y fijar las huellas de ambos motores
+      shell: bash
+      run: |
+        set -euo pipefail
+        top="$RUNNER_TEMP"
+        python3 "$AB/preparar.py" "$D" "$top/medidor"
+        sha256sum "$top/medidor/arranque.cpp" > "$top/registro/medidor.sha256"
+        lscpu > "$top/registro/cpu.txt"
+        for v in 129 128; do
+          dir="$top/v$v"
+          mkdir -p "$dir/registro"
+          RUNNER_TEMP="$dir" D="$(realpath --relative-to="$PWD" "$top/medidor")" W="carriles-src/etapa1/w$v" \
+              APP_VERSION_CODE="$v" APP_PACKAGE="${APP_PACKAGE%m129}m$v" bash "$top/medidor/v$v.sh"
+          cp -r "$dir/registro" "$top/registro/v$v"
+          cp "$dir/host/ensayo128" "$top/ensayo-$v"
+        done
+        diff -u <(grep -v REVERSE_MUNDO_X_SOURCE_SHA "$top/registro/v128/compilacion.json") <(grep -v REVERSE_MUNDO_X_SOURCE_SHA "$top/registro/v129/compilacion.json")
+        cd "$top"
+        sha256sum ensayo-128 ensayo-129 > registro/binarios.sha256
+        # Todas las versiones cronometradas quedan intactas. Solo se altera una copia temporal para la última prueba.
+        python3 "$GITHUB_WORKSPACE/$AB/cotejar.py" v129/laplace-v11/Fuentes/Prime/deps/mundo-X/pc-android/native
+        cmake --build v129/host -j4 --target ensayo128
+        cp v129/host/ensayo128 ensayo-cotejo
+        if cmp -s ensayo-cotejo ensayo-129; then exit 1; fi
+        sha256sum ensayo-cotejo >> registro/binarios.sha256
+        sha256sum -c registro/binarios.sha256
+    - name: Verificar la ISO es-MX de 5,827,438,592 bytes y su SHA-256
+      shell: bash
+      run: |
+        cd "$RUNNER_TEMP"
+        timeout 1200 bash -c 'until [[ -s descarga.rc ]]; do sleep 4; done'
+        tail -c 1000 descarga.log
+        test "$(cat descarga.rc)" = 0
+        cat registro/iso.sha256
+    - name: Arranque 1 de 6, versión 129
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        timeout 1200 ./ensayo-129 Win10_22H2_Spanish_Mexico_x64v1.iso disco-1-129 tmp-1-129 1150 7000000000 | tee registro/1-129.log
+        python3 "$GITHUB_WORKSPACE/$AB/verificar.py" 1-129
+    - name: Arranque 2 de 6, versión 128
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        timeout 1200 ./ensayo-128 Win10_22H2_Spanish_Mexico_x64v1.iso disco-2-128 tmp-2-128 1150 7000000000 | tee registro/2-128.log
+        python3 "$GITHUB_WORKSPACE/$AB/verificar.py" 2-128
+    - name: Guardar pares-1
+      if: success()
+      uses: actions/upload-artifact@v4
+      with:
+        name: pares-1
+        path: ${{ runner.temp }}/registro/
+        if-no-files-found: error
+        retention-days: 7
+    - name: Arranque 3 de 6, versión 128
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        timeout 1200 ./ensayo-128 Win10_22H2_Spanish_Mexico_x64v1.iso disco-3-128 tmp-3-128 1150 7000000000 | tee registro/3-128.log
+        python3 "$GITHUB_WORKSPACE/$AB/verificar.py" 3-128
+    - name: Arranque 4 de 6, versión 129
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        timeout 1200 ./ensayo-129 Win10_22H2_Spanish_Mexico_x64v1.iso disco-4-129 tmp-4-129 1150 7000000000 | tee registro/4-129.log
+        python3 "$GITHUB_WORKSPACE/$AB/verificar.py" 4-129
+    - name: Guardar pares-2
+      if: success()
+      uses: actions/upload-artifact@v4
+      with:
+        name: pares-2
+        path: ${{ runner.temp }}/registro/
+        if-no-files-found: error
+        retention-days: 7
+    - name: Arranque 5 de 6, versión 129
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        timeout 1200 ./ensayo-129 Win10_22H2_Spanish_Mexico_x64v1.iso disco-5-129 tmp-5-129 1150 7000000000 | tee registro/5-129.log
+        python3 "$GITHUB_WORKSPACE/$AB/verificar.py" 5-129
+    - name: Arranque 6 de 6, versión 128
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        timeout 1200 ./ensayo-128 Win10_22H2_Spanish_Mexico_x64v1.iso disco-6-128 tmp-6-128 1150 7000000000 | tee registro/6-128.log
+        python3 "$GITHUB_WORKSPACE/$AB/verificar.py" 6-128
+    - name: Guardar pares-3
+      if: success()
+      uses: actions/upload-artifact@v4
+      with:
+        name: pares-3
+        path: ${{ runner.temp }}/registro/
+        if-no-files-found: error
+        retention-days: 7
+    - name: Comparar cada salida con Windows
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        timeout 1200 ./ensayo-cotejo Win10_22H2_Spanish_Mexico_x64v1.iso disco-7-cotejo tmp-7-cotejo 1150 7000000000 | tee registro/7-cotejo.log
+        python3 "$GITHUB_WORKSPACE/$AB/verificar.py" 7-cotejo
+    - name: Guardar contraste-final
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: contraste-final
+        path: ${{ runner.temp }}/registro/
+        if-no-files-found: error
+        retention-days: 7
