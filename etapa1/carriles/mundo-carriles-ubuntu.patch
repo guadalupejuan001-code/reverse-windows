@@ -1,5 +1,5 @@
 diff --git a/pc-android/CMakeLists.txt b/pc-android/CMakeLists.txt
-index bb079f5..d7b2733 100644
+index bb079f5..49c08f6 100644
 --- a/pc-android/CMakeLists.txt
 +++ b/pc-android/CMakeLists.txt
 @@ -27,7 +27,7 @@ if (BUILD_TESTING)
@@ -7,7 +7,7 @@ index bb079f5..d7b2733 100644
              x86_sse2_packed_oracle x86_c09r1_stage5_cvt_fxsr x86_sse_fp32 x86_sse_legacy_forms x86_sse3_ssse3 x86_sse42
              x86_mmx x86_x87_state x86_x87_arithmetic_oracle x86_c09r1_fxstate x86_c09r1_stage3_x87_mf x86_cpl_c05
 -            x86_long_mode x86_long_null_ss x86_far_transfer64 x86_system64 x86_bus_c06 x86_alu64_oracle
-+            x86_long_mode x86_long_null_ss x86_far_transfer64 x86_system64 x86_bus_c06 x86_alu64_oracle x86_unimplemented_ud x86_x87_transcendental
++            x86_long_mode x86_long_null_ss x86_far_transfer64 x86_system64 x86_bus_c06 x86_alu64_oracle x86_unimplemented_ud x86_x87_transcendental x86_laplace_user_page
              x86_enter_oracle boot_media pc_machine pc_bios_keyboard pc_8042 pc_iso pc_memory pc_memory_fabric
              pc_video pc_quantum pc_autonomous)
          add_executable(${name}_test native/tests/${name}_test.cpp)
@@ -1771,6 +1771,90 @@ index 219bc3d..c5e8d75 100644
      countdown_carry_contract();
      projection_window_contract();
      register_shift_contract();
+diff --git a/pc-android/native/tests/x86_laplace_user_page_test.cpp b/pc-android/native/tests/x86_laplace_user_page_test.cpp
+new file mode 100644
+index 0000000..8f04e21
+--- /dev/null
++++ b/pc-android/native/tests/x86_laplace_user_page_test.cpp
+@@ -0,0 +1,78 @@
++// Laplace's acting requests (the gzip stream, a decoder it answers) write a
++// user output page under the control bus. A page-table watch is a hashed
++// bucket, so an ordinary output page often shares one while other processors
++// walk page tables. An acting request drops the cached translations and
++// writes, as a guest store there does; an observation still refuses (5).
++#include "../pc_machine.hpp"
++
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++
++namespace {
++using cosmic_pc::Cpu;
++using cosmic_pc::MemoryFabric;
++using cosmic_pc::PcMachine;
++
++unsigned checks = 0;
++void check(bool ok, const char* reason) {
++  ++checks;
++  if (!ok) throw std::runtime_error(reason);
++}
++
++constexpr std::uint64_t kTables = 0x40000, kOutput = 0x123000;
++
++std::size_t bucket(std::uint64_t page) {
++  return std::size_t((page ^ (page >> 6) ^ (page >> 12)) % 4096);
++}
++}  // namespace
++
++int main() {
++  try {
++    PcMachine machine;
++    machine.boot_long_mode_demo();
++    machine.run(4000);
++    auto& cpu = machine.cpu;
++    check(cpu.is_long_mode() && cpu.halted && !cpu.fault, "long-mode fixture failed");
++    cpu.enable_page_translation_cache();
++    // User-accessible 4 KiB identity map of the first 2 MiB, accessed and dirty.
++    cpu.write64(kTables, (kTables + 0x1000) | 0x67);
++    cpu.write64(kTables + 0x1000, (kTables + 0x2000) | 0x67);
++    cpu.write64(kTables + 0x2000, (kTables + 0x3000) | 0x67);
++    for (std::uint64_t i = 0; i < 512; ++i) cpu.write64(kTables + 0x3000 + i * 8, (i * 0x1000) | 0x67);
++    cpu.cr3 = kTables;
++    cpu.segments[Cpu::CS] |= 3;
++    check(cpu.cpl() == 3, "the fixture is not in ring 3");
++
++    unsigned why = 0;
++    auto page = cpu.laplace_user_page(kOutput, true, &why);
++    check(page && *page == kOutput, "an ordinary user output page was refused");
++
++    // Watch a page-table page that shares the output page's bucket.
++    std::uint64_t alias = kOutput / MemoryFabric::kPageSize + 1;
++    while (bucket(alias) != bucket(kOutput / MemoryFabric::kPageSize)) ++alias;
++    cpu.memory.watch_page_table(alias * MemoryFabric::kPageSize);
++    check(cpu.memory.may_touch_page_tables(kOutput, 4096), "the colliding watch was not set");
++
++    why = 0;
++    page = cpu.laplace_user_page(kOutput, true, &why, false);
++    check(!page && why == 5, "an observation wrote through a page-table watch");
++    check(cpu.memory.may_touch_page_tables(kOutput, 4096), "an observation dropped the translations");
++
++    why = 0;
++    page = cpu.laplace_user_page(kOutput, true, &why);
++    check(page && *page == kOutput && !why, "an acting request refused a page that only shares a watch");
++    check(!cpu.memory.may_touch_page_tables(kOutput, 4096),
++          "the acting request kept the stale translations it writes past");
++
++    // A read never needed the watch.
++    cpu.memory.watch_page_table(alias * MemoryFabric::kPageSize);
++    page = cpu.laplace_user_page(kOutput, false, &why);
++    check(page && *page == kOutput, "a read was refused for a page-table watch");
++    std::cout << "X86_LAPLACE_USER_PAGE_PASS checks=" << checks << "\n";
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "X86_LAPLACE_USER_PAGE_FAIL " << error.what() << "\n";
++    return 1;
++  }
++}
 diff --git a/pc-android/native/tests/x86_unimplemented_ud_test.cpp b/pc-android/native/tests/x86_unimplemented_ud_test.cpp
 new file mode 100644
 index 0000000..70fcb07
@@ -2073,7 +2157,7 @@ index 0000000..f40003a
 +
 +#endif
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index e53d7cd..cb729a7 100644
+index e53d7cd..20d30f2 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -37,10 +37,12 @@
@@ -2166,13 +2250,14 @@ index e53d7cd..cb729a7 100644
    std::uint64_t wbinvd_retired = 0;
    // Diagnostic counter: one increment per actual IA-32e page-table walk.
    // Used to prove that multi-byte accesses do not repeat the same walk.
-@@ -616,20 +663,38 @@ class Cpu {
+@@ -616,20 +663,47 @@ class Cpu {
    using LaplaceReply = std::array<std::uint32_t,4>;
    std::function<LaplaceReply(Cpu&,std::uint32_t)> laplace_request;
    std::uint64_t laplace_periodic_bytes = 0, laplace_periodic_blocks = 0;
 -  std::optional<std::uint64_t> laplace_user_page(std::uint64_t linear, bool write) {
 +  // why (optional): 1 state, 2 not present or protected, 3 not ordinary RAM,
-+  // 4 quantum cells, 5 the page shares a page-table watch.
++  // 4 quantum cells, 5 the page shares a page-table watch (observations only:
++  // an acting write drops the cached translations, as a guest store does).
 +  // set_bits=false: an observation only. A page whose accessed or dirty bit is
 +  // not already set is refused rather than walked, so watching a guest never
 +  // writes its page tables (each such write retires translated code).
@@ -2207,14 +2292,22 @@ index e53d7cd..cb729a7 100644
 +      if (physical==UINT64_MAX) return refuse(2);
 +      if (!ordinary || !bulk_ram_range(physical,4096)) return refuse(3);
 +      if (memory.intersects_quantum_bytes(physical,4096)) return refuse(4);
-+      if (write && memory.may_touch_page_tables(physical,4096)) return refuse(5);
++      if (write && memory.may_touch_page_tables(physical,4096)) {
++        // A page-table watch is a hashed bucket: with sixteen processors
++        // walking page tables, an ordinary output page often shares one. A
++        // guest store there drops the cached translations and goes ahead;
++        // an acting request (under the control bus) does the same. Only an
++        // observation, which must not change anything, still refuses.
++        if (!set_bits || tls_ram_lane) return refuse(5);
++        memory.invalidate_page_tables();
++      }
        return physical;
 -    } catch (const Trap&) { return std::nullopt; }
 +    } catch (const Trap&) { return refuse(2); }
    }
  
    // Narrow observer for one ring-3 address. It runs when an instruction
-@@ -853,6 +918,7 @@ class Cpu {
+@@ -853,6 +927,7 @@ class Cpu {
      streaming_zero_loop_steps_ = 0;
      streaming_pattern_fill_bytes_ = 0;
      overlapping_rep_copy_bytes_ = 0;
@@ -2222,7 +2315,7 @@ index e53d7cd..cb729a7 100644
      aligned_fill_loop_steps_ = 0;
      counted_call_loop_.reset();
      affine_ram_rotate_block_.reset();
-@@ -1039,6 +1105,42 @@ class Cpu {
+@@ -1039,6 +1114,42 @@ class Cpu {
    // together, within `budget` instructions. Returns the instructions retired,
    // or zero with nothing changed.
    unsigned try_memory_law_batch(unsigned budget);
@@ -2265,7 +2358,7 @@ index e53d7cd..cb729a7 100644
    // Retired instructions between two first examinations of loops (tests set zero to examine every loop at once).
    void set_memory_law_examine_pace(std::uint64_t pace) noexcept { memory_law_examine_pace_ = pace; }
    // Laplace 11. Off: only the laws of Laplace 10 answer loops.
-@@ -1074,6 +1176,21 @@ class Cpu {
+@@ -1074,6 +1185,21 @@ class Cpu {
      return totals;
    }
    unsigned last_rep_batch_bytes() const noexcept { return last_rep_batch_bytes_; }
@@ -2287,7 +2380,7 @@ index e53d7cd..cb729a7 100644
    unsigned last_rep_direct_page_copy_bytes() const noexcept { return last_rep_direct_page_copy_bytes_; }
    bool rep_batch_candidate() const noexcept {
      return repeat_ && start_ip_ == eip && start_cs_ == segments[CS] &&
-@@ -1383,6 +1500,32 @@ class Cpu {
+@@ -1383,6 +1509,32 @@ class Cpu {
      if (value) eflags |= bit; else eflags &= ~bit;
      eflags |= 2;
    }
@@ -2320,7 +2413,7 @@ index e53d7cd..cb729a7 100644
    [[noreturn]] void fail(const std::string& reason,
                           FaultCode code = FaultCode::HostError, std::uint32_t error = 0) const {
      Trap trap{code, reason};
-@@ -1504,6 +1647,29 @@ class Cpu {
+@@ -1504,6 +1656,29 @@ class Cpu {
    // Éter cannot read it: anything but what the scheduler must see at once.
    // Decodes only legacy prefixes, REX and the opcode; an unknown or truncated
    // form is refused.
@@ -2350,7 +2443,7 @@ index e53d7cd..cb729a7 100644
    static bool director_plain_form(const std::uint8_t* b, unsigned n, bool long_mode) noexcept {
      unsigned i = 0;
      bool rep = false;
-@@ -1655,6 +1821,7 @@ class Cpu {
+@@ -1655,6 +1830,7 @@ class Cpu {
    std::uint8_t read8(std::uint64_t address) const {
      const auto bus=bus_address(address);
      if (mmio_claim_hook && may_decode_device(bus) && mmio_claim_hook(bus)) {
@@ -2358,7 +2451,7 @@ index e53d7cd..cb729a7 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (mmio_read_hook) {
-@@ -1671,6 +1838,7 @@ class Cpu {
+@@ -1671,6 +1847,7 @@ class Cpu {
    void write8(std::uint64_t address, std::uint8_t value) {
      const auto bus=bus_address(address);
      if (mmio_claim_hook && may_decode_device(bus) && mmio_claim_hook(bus)) {
@@ -2366,7 +2459,7 @@ index e53d7cd..cb729a7 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (!mmio_write_hook || !mmio_write_hook(bus,value))
-@@ -1725,6 +1893,7 @@ class Cpu {
+@@ -1725,6 +1902,7 @@ class Cpu {
        ~FinishBulkWrites() noexcept { memory.finish_bulk_writes(); }
      } bulk_writes{memory};
      const auto memory_writes = memory.pin_writes();
@@ -2374,7 +2467,7 @@ index e53d7cd..cb729a7 100644
      auto before = snapshot(false);
      admit_user_execution_probe();
      // SYSCALL and software interrupts may leave ring 3 in this same
-@@ -1779,6 +1948,7 @@ class Cpu {
+@@ -1779,6 +1957,7 @@ class Cpu {
      pending_simd_flags_=0;
      pending_gpu_access_ = pending_ipi_command_ = false;
      pending_io_debug_=0;
@@ -2382,7 +2475,7 @@ index e53d7cd..cb729a7 100644
      try {
        if (!is_real_mode() && cpl() != 0 && cpl() != 3)
          fail("only CPL0/CPL3 are modeled", FaultCode::UnsupportedState);
-@@ -1810,7 +1980,10 @@ class Cpu {
+@@ -1810,7 +1989,10 @@ class Cpu {
        if (!preserves_floating_state(op)) before.floating.emplace(snapshot_floating());
        const auto op_index = decoded_.size()-1;
        const bool source_long_mode = is_long_mode();
@@ -2393,7 +2486,7 @@ index e53d7cd..cb729a7 100644
        if (fault) fail(fault->reason, fault->code);
        if ((before.eflags | eflags) & TF) {
          const bool software_interrupt = opcode_ == 0xcc || opcode_ == 0xcd ||
-@@ -1879,6 +2052,13 @@ class Cpu {
+@@ -1879,6 +2061,13 @@ class Cpu {
          }
        }
        if (opcode_ == 0x72) observe_pe_checksum_loop_iterations(1);
@@ -2407,7 +2500,7 @@ index e53d7cd..cb729a7 100644
        if (pending_io_debug_ || single_step_debug) {
          dr6_ |= pending_io_debug_ | (single_step_debug ? (1U << 14) : 0U);
          dr7_ &= ~0x2000U; // The debug handler can access DRn.
-@@ -1888,11 +2068,20 @@ class Cpu {
+@@ -1888,11 +2077,20 @@ class Cpu {
          throw debug;
        }
        return halted ? StepResult::Halted : StepResult::Executed;
@@ -2428,7 +2521,7 @@ index e53d7cd..cb729a7 100644
        // Debug traps preserve the retired instruction and any device effects
        // even if delivery of #DB faults.
        const auto retired = t.after_instruction ? std::optional<Snapshot>{snapshot()} : std::nullopt;
-@@ -1910,10 +2099,11 @@ class Cpu {
+@@ -1910,10 +2108,11 @@ class Cpu {
          recent_page_faults_[raised_page_faults_++ % kRecentPageFaults] =
              {start_ip_, t.address, cr3, instructions, t.error, start_cs_};
        }
@@ -2441,7 +2534,7 @@ index e53d7cd..cb729a7 100644
        if (is_real_mode() && real_exception) {
          // Deliver architectural exceptions regardless of IF or BIOS hooks.
          // An empty or inaccessible vector preserves the terminal diagnostic.
-@@ -1997,9 +2187,11 @@ class Cpu {
+@@ -1997,9 +2196,11 @@ class Cpu {
        }
      } catch (const MemoryFabric::BudgetExceeded& e) {
        rollback(before);
@@ -2453,7 +2546,7 @@ index e53d7cd..cb729a7 100644
        fault = Fault{FaultCode::HostError, start_cs_, start_ip_, opcode_, decoded_, e.what()};
      }
      attach_idt_attempts();
-@@ -2111,6 +2303,7 @@ class Cpu {
+@@ -2111,6 +2312,7 @@ class Cpu {
    bool nmi_blocked_ = false;
    unsigned last_rep_batch_bytes_ = 0;
    unsigned last_rep_direct_page_copy_bytes_ = 0;
@@ -2461,7 +2554,7 @@ index e53d7cd..cb729a7 100644
    std::array<IdtAttempt, Fault::kMaxIdtAttempts> failed_idt_attempts_{};
    unsigned failed_idt_count_ = 0;
    std::optional<IdtLoad> last_idt_load_;
-@@ -2153,6 +2346,8 @@ class Cpu {
+@@ -2153,6 +2355,8 @@ class Cpu {
    const std::atomic<bool>* user_probe_enabled_ = nullptr;
    UserExecution user_execution_{};
    bool probe_user_retirement_ = false, await_user_probe_gate_ = false;
@@ -2470,7 +2563,7 @@ index e53d7cd..cb729a7 100644
    std::uint64_t last_user_probe_cr3_ = UINT64_MAX, last_user_probe_step_ = 0;
  
    void reset_user_execution_probe() noexcept {
-@@ -2413,6 +2608,8 @@ class Cpu {
+@@ -2413,6 +2617,8 @@ class Cpu {
    }
    retirement::Escapes retired_escapes_{};
    unsigned pending_io_debug_ = 0;
@@ -2479,7 +2572,7 @@ index e53d7cd..cb729a7 100644
    unsigned io_breakpoint_mask(std::uint16_t port, unsigned bytes) const noexcept;
  
    void reserve_execution_state() {
-@@ -2501,7 +2698,11 @@ class Cpu {
+@@ -2501,7 +2707,11 @@ class Cpu {
    StateVectorInterpreterStats state_vector_interpreter_stats_{};
    std::uint64_t unknown_msr_reads_ = 0, unknown_msr_writes_ = 0;
    bool open_bus_ = false;
@@ -2492,7 +2585,7 @@ index e53d7cd..cb729a7 100644
    std::uint64_t open_bus_reads_ = 0, open_bus_writes_ = 0;
    // Every MMIO or port access the processor made (see the Laplace director).
    mutable std::uint64_t device_touches_ = 0;
-@@ -2945,12 +3146,12 @@ class Cpu {
+@@ -2945,12 +3155,12 @@ class Cpu {
                                               unsigned budget, Dispatch&& dispatch);
    const ether_arm64::Cache::Entry* cached_ether_arm64_work(EtherLoopAccess access, bool loop_only,
                                                           std::uint64_t rip) const noexcept;
@@ -2507,7 +2600,7 @@ index e53d7cd..cb729a7 100644
    unsigned commit_ether_arm64_result(const ether_arm64::Cache::Entry& entry, const ether_arm64::Frame& frame,
                                        unsigned rounds, unsigned outcome, bool direct_regs, bool private_frame);
    static const void* ether_arm64_chain_next(ether_arm64::Frame* frame, unsigned outcome) noexcept;
-@@ -2991,7 +3192,10 @@ class Cpu {
+@@ -2991,7 +3201,10 @@ class Cpu {
    std::uint64_t tsc_offset_ = 0;
    std::uint64_t idle_clock_steps_ = 0;
    std::uint64_t timestamp_counter() const {
@@ -2519,7 +2612,7 @@ index e53d7cd..cb729a7 100644
      return sampled_tsc();
    }
    bool tsc_deadline_available() const noexcept {
-@@ -3205,7 +3409,8 @@ class Cpu {
+@@ -3205,7 +3418,8 @@ class Cpu {
    std::optional<Word> read_mmio(std::uint64_t address,
        const std::function<std::optional<Word>(std::uint64_t)>& hook) const {
      if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return std::nullopt;
@@ -2529,7 +2622,7 @@ index e53d7cd..cb729a7 100644
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      return hook(bus_address(address));
    }
-@@ -3213,7 +3418,8 @@ class Cpu {
+@@ -3213,7 +3427,8 @@ class Cpu {
    bool write_mmio(std::uint64_t address, Word value,
                    const std::function<std::optional<bool>(std::uint64_t, Word)>& hook) {
      if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return false;
@@ -2539,7 +2632,7 @@ index e53d7cd..cb729a7 100644
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto written = hook(bus_address(address), value);
      if (!written) return false;
-@@ -3757,8 +3963,11 @@ class Cpu {
+@@ -3757,8 +3972,11 @@ class Cpu {
                                (overflow?0x0200U:0U));
      if(!(fpu_control&1U))fpu_status|=0x8080U; // ES+B
    }
@@ -2552,7 +2645,7 @@ index e53d7cd..cb729a7 100644
      fpu_status=std::uint16_t((fpu_status&~0x0200U) | (result.rounded_up?0x0200U:0U) |
                               result.exceptions);
      const auto unmasked=result.exceptions&~fpu_control&0x3fU;
-@@ -3770,19 +3979,19 @@ class Cpu {
+@@ -3770,19 +3988,19 @@ class Cpu {
      fpu_tag_set(slot,classify_ext(result.value));
      if(pop) fpu_retire_pop();
    }
@@ -2575,7 +2668,7 @@ index e53d7cd..cb729a7 100644
        if(!(fpu_control&1U))return; // unmasked: no TOP/data update
        value=x87_indefinite(); // masked: push Intel indefinite 80-bit
      } else fpu_status=std::uint16_t(fpu_status&~0x0200U);
-@@ -3914,9 +4123,12 @@ class Cpu {
+@@ -3914,9 +4132,12 @@ class Cpu {
        if(save_simd)
          for(unsigned i=0;i<xmm_count();++i)
            for(unsigned j=0;j<16;++j)buffer[160+16*i+j]=xmm[i][j];
@@ -2591,7 +2684,7 @@ index e53d7cd..cb729a7 100644
          write8(indices[i],buffer[i]);
        }
      }
-@@ -4908,6 +5120,7 @@ class Cpu {
+@@ -4908,6 +5129,7 @@ class Cpu {
      jump(target, bytes);
      push(return_ip, bytes);
      if (opcode_ == 0xe8) last_relative_call_return_ip_ = return_ip;
@@ -2599,7 +2692,7 @@ index e53d7cd..cb729a7 100644
      // Only kernel-half calls are needed for the boot fault evidence.
      if ((start_ip_ >> 63) && is_long_mode() && cpl() == 0) {
        record_near_call({start_ip_, eip, return_ip, regs[ESP], {regs[ECX], regs[EDX], regs[R8], regs[R9]}});
-@@ -4960,7 +5173,8 @@ class Cpu {
+@@ -4960,7 +5182,8 @@ class Cpu {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for IN (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
      if (!in_hook) fail("IN has no port backend", FaultCode::UnsupportedPort);
@@ -2609,7 +2702,7 @@ index e53d7cd..cb729a7 100644
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto value = in_hook(port, bytes);
      if (!value) {
-@@ -4976,7 +5190,8 @@ class Cpu {
+@@ -4976,7 +5199,8 @@ class Cpu {
    void port_out(std::uint16_t port, unsigned bytes, std::uint32_t value) {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for OUT (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
@@ -2619,7 +2712,7 @@ index e53d7cd..cb729a7 100644
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto payload = std::uint32_t(value & mask(bytes));
      const bool handled = firmware_out_hook && firmware_out_hook(*this, port, bytes, payload);
-@@ -5017,6 +5232,7 @@ class Cpu {
+@@ -5017,6 +5241,7 @@ class Cpu {
      }
      eip = cursor_ & code_mask(); ip_written_ = true;
      if (interrupt_hook) {
@@ -2627,7 +2720,7 @@ index e53d7cd..cb729a7 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (interrupt_hook(*this, vector)) return;
-@@ -5039,6 +5255,9 @@ class Cpu {
+@@ -5039,6 +5264,9 @@ class Cpu {
        case FaultCode::DivideError: return 0;      // #DE
        case FaultCode::DebugException: return 1;  // #DB
        case FaultCode::InvalidInstruction: return 6;
@@ -2637,7 +2730,7 @@ index e53d7cd..cb729a7 100644
        case FaultCode::DeviceNotAvailable: return 7; // #NM
        case FaultCode::SimdFloatingPoint: return 19; // #XM/#XF
        case FaultCode::X87FloatingPoint: return 16; // #MF deferred x87 error
-@@ -5580,6 +5799,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
+@@ -5580,6 +5808,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
  }
  
  inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
@@ -2645,7 +2738,7 @@ index e53d7cd..cb729a7 100644
    if (number == kTscMsr) return timestamp_counter();
    if (number == kTscDeadlineMsr) {
      if (!tsc_deadline_available()) fail("IA32_TSC_DEADLINE is unavailable", FaultCode::ProtectionFault);
-@@ -5610,6 +5830,7 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
+@@ -5610,6 +5839,7 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
  }
  
  inline void Cpu::write_msr(std::uint32_t number, std::uint64_t value) {
@@ -2653,7 +2746,7 @@ index e53d7cd..cb729a7 100644
    if (number == kTscMsr) {
      tsc_offset_ += value - timestamp_counter();
      if (after_timestamp_write_hook) after_timestamp_write_hook();
-@@ -5836,7 +6057,11 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -5836,7 +6066,11 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
          return UINT64_MAX;
        }
        if constexpr (!ParallelRead)
@@ -2666,7 +2759,7 @@ index e53d7cd..cb729a7 100644
      }
      if (leaf) {
        const auto physical = (entry & address_mask & ~std::uint64_t(offset_mask)) | (address & offset_mask);
-@@ -5847,11 +6072,17 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -5847,11 +6081,17 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
        if (!ParallelRead && set && reusable) {
          // Register every level after A/D-bit updates. All subsequent stores
          // through the MemoryFabric can then invalidate the cached result.
@@ -2689,7 +2782,7 @@ index e53d7cd..cb729a7 100644
        }
        if (mapping_bytes_left) *mapping_bytes_left = offset_mask + 1 - unsigned(address & offset_mask);
        return physical;
-@@ -5896,14 +6127,17 @@ inline void Cpu::capture_interrupt_origin() noexcept {
+@@ -5896,14 +6136,17 @@ inline void Cpu::capture_interrupt_origin() noexcept {
  inline unsigned Cpu::try_rep_batch(unsigned budget) {
    last_rep_batch_bytes_ = 0;
    last_rep_direct_page_copy_bytes_ = 0;
@@ -2710,7 +2803,7 @@ index e53d7cd..cb729a7 100644
  
    // Only use decoded state from a matching scalar iteration. The guest can
    // mutate its own instructions, even through an A20 alias.
-@@ -5911,15 +6145,15 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+@@ -5911,15 +6154,15 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
    const bool default32 = long_mode || cache_[CS].big;
    const bool current_addr32 = long_mode ? address_override_ : cache_[CS].big != address_override_;
    if (op32_ != (default32 != operand_override_) || addr32_ != current_addr32 || (rex_ && !long_mode))
@@ -2729,7 +2822,7 @@ index e53d7cd..cb729a7 100644
    const unsigned width_bytes = opcode_ & 1U ? (pio ? (op32_ ? 4 : 2) : width()) : 1;
    const auto src = index(ESI), dst = index(EDI);
    const auto index_limit = mask(address_width());
-@@ -5929,16 +6163,16 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+@@ -5929,16 +6172,16 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
    try {
      const auto length = unsigned(decoded_.size());
      const auto linear_code = segment_linear(CS, eip, length, Access::Execute);
@@ -2750,7 +2843,7 @@ index e53d7cd..cb729a7 100644
  
      const auto limit_from = [&](unsigned seg, std::uint64_t offset, Access access) {
        const auto linear = segment_linear(seg, offset, width_bytes, access);
-@@ -5957,10 +6191,11 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+@@ -5957,10 +6200,11 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
        elements = unsigned(std::min<std::uint64_t>(elements, limit_from(data_segment(), src, Access::Read)));
      const auto port=reg16(EDX);
      if (pio) {
@@ -2764,7 +2857,7 @@ index e53d7cd..cb729a7 100644
  
      const auto bytes = elements * width_bytes;
      const auto back = backward ? bytes - width_bytes : 0;
-@@ -5969,43 +6204,44 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+@@ -5969,43 +6213,44 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
      const auto target_offset=pio&&!input?src:dst;
      const auto dst_linear = segment_linear(target_segment, target_offset - back, bytes, target_access);
      const auto dst_physical = paged ? translate(dst_linear, target_access, nullptr, true) : dst_linear;
@@ -2818,7 +2911,7 @@ index e53d7cd..cb729a7 100644
          std::array<std::uint8_t,MemoryFabric::kPageSize> result;
          const unsigned start = backward ? bytes-gap : 0;
          memory.read_block(source+start,result.data()+start,gap);
-@@ -6025,7 +6261,7 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+@@ -6025,7 +6270,7 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
        if (overlapping) overlapping_rep_copy_bytes_ += bytes;
        put_index(ESI, src + (backward ? -std::uint64_t(bytes) : bytes));
      } else {
@@ -2827,7 +2920,7 @@ index e53d7cd..cb729a7 100644
        mundo_x::ether_next::repeat_ram_value(memory, target, get_reg(EAX, width_bytes), width_bytes, bytes);
      }
      // Keep sparse deltas for RAM maintenance. At the end of a hot REP
-@@ -6043,7 +6279,7 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+@@ -6043,7 +6288,7 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
      // Range checks, or the all-or-nothing preparation of one destination
      // page, can fail before altering any bytes. Let the scalar path commit
      // individually up to the precise failing element.
@@ -2836,7 +2929,7 @@ index e53d7cd..cb729a7 100644
    }
  }
  
-@@ -6055,6 +6291,7 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
+@@ -6055,6 +6300,7 @@ inline unsigned Cpu::try_rep_batch(unsigned budget) {
  #include "x86_movntdq_store_batch.inc"
  #include "x86_streaming_zero_loop.inc"
  #include "x86_memory_law.inc"
@@ -2844,7 +2937,7 @@ index e53d7cd..cb729a7 100644
  #include "x86_bitmap_zero_scan.inc"
  #include "x86_byte_range_scan.inc"
  #include "x86_wide_multiply_loop.inc"
-@@ -6954,7 +7191,7 @@ inline void Cpu::group3(const ModRM& m, unsigned bytes) {
+@@ -6954,7 +7200,7 @@ inline void Cpu::group3(const ModRM& m, unsigned bytes) {
      });
      return;
    }
@@ -2853,7 +2946,7 @@ index e53d7cd..cb729a7 100644
      const auto value = arithmetic_immediate(bytes); // RIP base follows the complete instruction.
      (void)alu(4, get(m.rm, bytes), value, bytes); return;
    }
-@@ -6963,7 +7200,6 @@ inline void Cpu::group3(const ModRM& m, unsigned bytes) {
+@@ -6963,7 +7209,6 @@ inline void Cpu::group3(const ModRM& m, unsigned bytes) {
    const auto bits = bytes * 8U;
    const auto maximum = mask(bytes);
    switch (m.group) {
@@ -2861,7 +2954,7 @@ index e53d7cd..cb729a7 100644
      case 4: case 5: {
        std::uint64_t product;
        bool overflow;
-@@ -7071,8 +7307,10 @@ inline void Cpu::extended() {
+@@ -7071,8 +7316,10 @@ inline void Cpu::extended() {
    }
    if (op >= 0x90 && op <= 0x9f) { const auto m = modrm(); put(m.rm, 1, condition(op & 15) ? 1 : 0); return; }
    if (op >= 0xc8 && op <= 0xcf) {
@@ -2873,7 +2966,7 @@ index e53d7cd..cb729a7 100644
      put_reg(r, bytes, reverse_bytes(get_reg(r, bytes), bytes));
      return;
    }
-@@ -7474,9 +7712,8 @@ inline void Cpu::extended() {
+@@ -7474,9 +7721,8 @@ inline void Cpu::extended() {
        }else write_linear(address,4,mxcsr);
        return;
      }
@@ -2885,7 +2978,7 @@ index e53d7cd..cb729a7 100644
        return; // Decode the full operand without accessing its address.
      }
      case 0x19: case 0x1a: case 0x1b: case 0x1c: case 0x1d: case 0x1e:
-@@ -7485,16 +7722,15 @@ inline void Cpu::extended() {
+@@ -7485,16 +7731,15 @@ inline void Cpu::extended() {
        // (F3 0F 1E FA) and ENDBR32 included, which every CET-built binary carries.
        (void)modrm();
        return;
@@ -2906,7 +2999,7 @@ index e53d7cd..cb729a7 100644
        // PREFETCHW is a non-faulting hint. Decode the effective address but
        // do NOT read or materialize any RAM, page tables, QSSD or MMIO.
        (void)operand_offset(m.rm);
-@@ -7615,6 +7851,41 @@ inline void Cpu::extended() {
+@@ -7615,6 +7860,41 @@ inline void Cpu::extended() {
        set_flag(ZF,equal);
        return;
      }
@@ -2948,7 +3041,7 @@ index e53d7cd..cb729a7 100644
      case 0x03: { // LSL: inspect a segment limit without loading the segment.
        if (is_real_mode() || flag(1U << 17))
          fail("LSL requires protected mode outside virtual-8086 mode", FaultCode::InvalidInstruction);
-@@ -7934,6 +8205,7 @@ inline void Cpu::extended() {
+@@ -7934,6 +8214,7 @@ inline void Cpu::extended() {
        };
        if (requested_leaf==0x4c505831U && laplace_request && laplace_mode_==LaplaceCycleMode::Act &&
            cpl()==3 && is_long_mode() && !supervisor_internal_ && (cr0 & 0x80000000U)) {
@@ -2956,7 +3049,7 @@ index e53d7cd..cb729a7 100644
          ++device_touches_;
          auto reply=laplace_request(*this,subleaf);
          eax=reply[0]; ebx=reply[1]; ecx=reply[2]; edx=reply[3];
-@@ -8055,6 +8327,8 @@ inline void Cpu::extended() {
+@@ -8055,6 +8336,8 @@ inline void Cpu::extended() {
        put_reg(m.reg, bytes, (op & 8U) ? std::uint64_t(signed_value(value, source_width)) : value); return;
      }
      case 0x0b: fail("UD2 invalid opcode", FaultCode::InvalidInstruction);
@@ -2965,7 +3058,7 @@ index e53d7cd..cb729a7 100644
      default: fail("two-byte opcode is not implemented", FaultCode::UnsupportedOpcode);
    }
  }
-@@ -8287,6 +8561,7 @@ inline void Cpu::execute(std::uint8_t op) {
+@@ -8287,6 +8570,7 @@ inline void Cpu::execute(std::uint8_t op) {
        far_return(bytes, adjustment); return;
      }
      case 0xcc: interrupt(3); return;
