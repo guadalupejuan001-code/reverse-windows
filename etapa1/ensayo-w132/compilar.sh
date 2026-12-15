@@ -17,8 +17,8 @@ if [[ "$W" == */w130 ]]; then
   test "$(git rev-parse 'HEAD^{tree}')" = 1ef2b3c9dd06cb30773e214ad806e27e2fd0a835
   test "$(git -C deps/mundo-X rev-parse HEAD)" = 3367a697c6004f575792aacc51282b30b1966b79
 else
-  test "$(git rev-parse 'HEAD^{tree}')" = 8b52194079404ceca299811b380d94bf9cf09af9
-  test "$(git -C deps/mundo-X rev-parse HEAD)" = 08fbbdedf7727606925b32f66524db8d32dd6b20
+  test "$(git rev-parse 'HEAD^{tree}')" = f59dcb93a90dcdc79ac753406fe139417d65391a
+  test "$(git -C deps/mundo-X rev-parse HEAD)" = e0569557dcf7497201ed57e2697fd909b2b268b6
 fi
 sha256sum -c "$base/$W/$manifest"
 cp "$base/$W/$manifest" "$RUNNER_TEMP/registro/fuentes.sha256"
@@ -36,7 +36,9 @@ target_compile_definitions(ensayo128 PRIVATE MUNDO_X_PC_ETHER_NEXT=1
     REVERSE_WINDOWS_QRAM_PACKED=1 REVERSE_WINDOWS_QRAM_ISO_REFERENCES=1)
 target_link_libraries(ensayo128 PRIVATE reverse_windows_component_headers)
 CMAKE
-cmake -S . -B "$RUNNER_TEMP/host" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -mcpu=native" -DBUILD_TESTING=OFF \
+flags="-O3 -DNDEBUG -mcpu=native"
+if [[ "$W" == */w132k ]];then flags="$(bash "$base/$W/perfil.sh" flags)";fi
+cmake -S . -B "$RUNNER_TEMP/host" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="$flags" -DBUILD_TESTING=OFF \
   -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DREVERSE_WINDOWS_GLES_GUEST=ON \
   -DPRIME_OPENSSL_ROOT="$RUNNER_TEMP/tpm/openssl-host-sdk" -DPRIME_LIBTPMS_ROOT="$RUNNER_TEMP/tpm/libtpms-host-sdk" \
   -DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=OFF \
@@ -47,7 +49,7 @@ cmake -S . -B "$RUNNER_TEMP/host" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CX
   -DREVERSE_WINDOWS_GPU_READ_VIEW=ON -DREVERSE_WINDOWS_GPU_WRITE_VIEW=ON \
   -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 \
   -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512
-cmake --build "$RUNNER_TEMP/host" -j4 --target ensayo128
+cmake --build "$RUNNER_TEMP/host" -j2 --target ensayo128
 cd "$RUNNER_TEMP"
 python3 - <<'PY'
 import json,shlex
