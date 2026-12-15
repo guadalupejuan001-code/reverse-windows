@@ -36,3 +36,12 @@ for item in json.loads(Path(__file__).with_name('fuentes.json').read_text()):
  p=Path(item['name']+'.zip')
  download(item,p)
  extract(p)
+
+ with zipfile.ZipFile(p) as z:
+  def get(n):return z.read(n).decode().strip() if n in z.namelist() else ''
+  if get('perfil.csv'):
+   print('PERFIL',get('perfil-inicio.utc'),get('perfil-fin.utc'),get('perfil-fin.txt'),get('perfil.csv').splitlines()[-1])
+   print('PERFIL_GCC',get('binario.sha256'),len(get('contadores.sha256').splitlines()),'-fprofile-use=' in get('compilador.txt'))
+  for n in ('cadenas.txt','equipo-arm64.txt'):
+   if get(n):print('CONTROLES',n,get(n))
+  print('MODELO',[s for s in get('host.txt').splitlines() if s.startswith(('Model name:', 'CPU(s):','g++ ('))])
