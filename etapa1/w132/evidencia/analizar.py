@@ -45,7 +45,11 @@ def medida(archivo):
             scan = s['cpu_topology']['laplace_dispatch']['governor']['operators']['scan']['steps']
             verificar(excl%8 == 0 and 16*e.get('ranges',0)<=excl<=scan and e.get('ranges',0)<=e.get('trials',0), k+' exclusión')
             verificar(excl+d['sin_recorrer_confirmados']<=l['law'], k+' cobertura agrupada')
-            directos = d['sin_recorrer_confirmados'] + q + excl
+            learned = r.get('terminal', {})
+            memo = learned.get('steps',0)
+            verificar(0<=learned.get('reads',0)<=memo and memo+q<=l['translated'], k+' terminal')
+            verificar(memo<=16*learned.get('trials',0) and learned.get('saved',0)<=learned.get('trials',0), k+' terminal attempts')
+            directos = d['sin_recorrer_confirmados'] + q + excl + memo
             verificar(0 <= directos <= n, k+' cobertura')
             ocr = k+'/ocr.txt'
             texto = z.read(ocr).decode().casefold() if ocr in z.namelist() else ''
@@ -61,6 +65,7 @@ def medida(archivo):
                 ceros=r['of_them']['zero_regions'], induccion=g, memoria_reutilizada=h, sustitucion=q,
                 convergencia=r.get('convergence',{}).get('steps',0),
                 sufijo=r.get('convergence',{}).get('suffix_steps',0),
+                terminal=memo, terminal_con_lectura=learned.get('reads',0), sin_recorrer=d['sin_recorrer_confirmados'],
                 exclusion=excl, rangos=e.get('ranges',0), barridos=scan,
                 columnas=r.get('column',{}).get('steps',0),
                 identidad=r.get('column',{}).get('identity_steps',0),

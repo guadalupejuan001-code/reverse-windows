@@ -556,7 +556,7 @@ index b955ab64a3de11f1ac8292d9031d0f513593b8c1..e80e84a5c6cf3e4ab19d935f11b05b04
      std::array<Slot, kSlots> slots_{};
      inline static std::atomic<std::uint64_t> next_{1};
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index d0f666ee1a7bc56578adb85c40b23afef946b194..0eb4c1f0a7b82f462bdc2b2389ccbf85a9e0db43 100644
+index d0f666ee1a7bc56578adb85c40b23afef946b194..3645914b12d0118a7bf0284b16cf7a9e98bfc039 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -50,4 +50,8 @@
@@ -568,13 +568,16 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..0eb4c1f0a7b82f462bdc2b2389ccbf85
 +#include "mundo_x/laplace/exclusion.hpp"
  #include "mundo_x/laplace/word_carry.hpp"
  #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
-@@ -1013,4 +1017,5 @@ class Cpu {
+@@ -1013,4 +1017,8 @@ class Cpu {
      directory_entry_scan_steps_ = 0;
      directory_code_ = {};
 +    exclusions_.reset();
++#if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++    terminals_.reset();
++#endif
      pe_checksum_stats_ = {};
      sha256_loop_stats_ = {};
-@@ -1184,4 +1189,11 @@ class Cpu {
+@@ -1184,4 +1192,12 @@ class Cpu {
      std::uint64_t ordered_memory_steps = 0, memory_rule_sum_steps = 0;
      std::uint64_t fixed_word_rmw_steps = 0;
 +    std::uint64_t induction_trials=0, induction_steps=0, induction_nonlinear=0;
@@ -582,11 +585,12 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..0eb4c1f0a7b82f462bdc2b2389ccbf85
 +    std::uint64_t convergence_trials=0,convergence_steps=0,convergence_suffix=0;
 +    std::uint64_t column_trials=0,column_steps=0,column_pairs=0,column_identity=0;
 +    std::uint64_t substitution_steps=0,substitution_outputs=0;
++    std::uint64_t terminal_trials=0,terminal_steps=0,terminal_read_steps=0,terminal_saved=0;
 +    std::uint64_t excluded_steps=0,excluded_ranges=0,exclusion_trials=0;
 +    std::uint64_t proof_steps=0,proof_recorded=0,proof_trials=0;
      // Independent semantic tags on actual loop-body retirement. Several can apply to one step.
      std::array<std::uint64_t, 3> memory_family_retired{}, memory_family_projected{}, memory_family_closed{};
-@@ -1224,4 +1236,7 @@ class Cpu {
+@@ -1224,4 +1240,7 @@ class Cpu {
    // together, within `budget` instructions. Returns the instructions retired,
    // or zero with nothing changed.
 +  unsigned try_convergence(const mundo_x::laplace::Plan&,unsigned,std::array<std::uint64_t,16>&);
@@ -594,21 +598,21 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..0eb4c1f0a7b82f462bdc2b2389ccbf85
 +                      std::array<std::uint64_t,16>&);
    unsigned try_memory_law_batch(unsigned budget, std::unique_lock<BusMutex>* bus=nullptr);
    // Laplace and the decoders of a real PC (x86_laplace_codec.inc). A ring-3
-@@ -2236,5 +2251,5 @@ class Cpu {
+@@ -2236,5 +2255,5 @@ class Cpu {
        ++scalar_families_[family];
        // Only successful scalar retirements supply hints. A hint never authorizes execution.
 -      if (source_long_mode && (op == 0xc4 || op == 0x0f || op == 0x8b || op == 0x89) &&
 +      if (source_long_mode && (op == 0xc4 || op == 0x0f || op == 0x8b || op == 0x89 || integer_series_start(op)) &&
            source != Fallback::CanonicalLawTail && directing())
          learn_series(before.eip, op, second, third, part(3), family);
-@@ -2487,4 +2502,6 @@ class Cpu {
+@@ -2487,4 +2506,6 @@ class Cpu {
    static constexpr unsigned kDirectoryEntryScanBytes = 49;
    unsigned try_directory_entry_scan(unsigned budget);
 +  using DirectoryExclusion = mundo_x::laplace::Exclusion<50,30>;
 +  std::unique_ptr<DirectoryExclusion> exclusions_;
    std::uint64_t directory_entry_scan_steps_ = 0;
    struct { std::uint64_t physical = 0, version = 0; } directory_code_;
-@@ -3027,5 +3044,7 @@ class Cpu {
+@@ -3027,5 +3048,7 @@ class Cpu {
    std::uint64_t private_law_steps_=0, private_law_conflicts_=0;
    // The interpreted path composes the law of a loop once and keeps it while its bytes stay.
 +#include "x86_laplace_read_proof.hpp"
@@ -616,25 +620,33 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..0eb4c1f0a7b82f462bdc2b2389ccbf85
 +    mutable std::unique_ptr<ReadProof> proof;
      std::uint64_t rip = 0;
      unsigned length = 0;
-@@ -3061,4 +3080,5 @@ class Cpu {
+@@ -3061,4 +3084,5 @@ class Cpu {
      slot.length = length;
      std::copy_n(code, length, slot.bytes.begin());
 +    slot.proof.reset();
      slot.plan = std::make_unique<const mundo_x::laplace::Plan>(std::move(plan));
      slot.guard = {};
-@@ -3090,4 +3110,5 @@ class Cpu {
+@@ -3090,4 +3114,5 @@ class Cpu {
      slot.length = length;
      std::copy_n(code, length, slot.bytes.begin());
 +    slot.proof.reset();
      slot.plan = std::make_unique<const mundo_x::laplace::Plan>(std::move(plan));
      slot.guard = guard;
-@@ -3334,4 +3355,5 @@ class Cpu {
+@@ -3334,4 +3359,5 @@ class Cpu {
      // Local to a single ordered transaction, never shared across grants.
      bool feedback=false;
 +    ReadProof::Region* reads=nullptr;
      unsigned feedback_bytes=0;
      std::uint64_t feedback_linear=0, feedback_bus=0;
-@@ -7202,5 +7224,7 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
+@@ -3447,4 +3473,7 @@ class Cpu {
+   std::unique_ptr<mundo_x::ether_virtual::Space> ether_arm64_space_;
+   std::shared_ptr<ether_arm64::Cache> ether_arm64_cache_;
++  std::unique_ptr<ether_arm64::Terminal::Table> terminals_;
++  static unsigned observe_terminal_read(ether_arm64::Frame*,std::uint64_t,unsigned) noexcept;
++  unsigned run_terminal(const ether_arm64::Cache::Entry&,ether_arm64::Frame&);
+   bool ether_arm64_enabled_ = false;
+   bool ether_arm64_resident_reads_ = true;
+@@ -7202,5 +7231,7 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
    std::array<std::uint8_t, page_bytes> records_copy;
    std::array<std::uint8_t, 20> key;
 -  const std::uint8_t* data;
@@ -643,7 +655,7 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..0eb4c1f0a7b82f462bdc2b2389ccbf85
 +  const std::uint8_t* data=nullptr;
    const std::uint8_t* basis = nullptr;
    std::uint64_t end;
-@@ -7224,12 +7248,29 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
+@@ -7224,12 +7255,29 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
      memory.read_block(*key_address, key.data(), key.size());
      end = read_ram_span(*end_address, 8);
 -    // Borrow after all other RAM reads. The scheduler owns the bus (or has
@@ -681,7 +693,7 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..0eb4c1f0a7b82f462bdc2b2389ccbf85
 +      }
      }
    } catch (const std::exception&) {
-@@ -7243,5 +7284,11 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
+@@ -7243,5 +7291,11 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
    std::uint64_t accumulator = regs[EAX];
    bool matched = false;
 -  for (unsigned index = 0; index < records; ++index) {
@@ -694,7 +706,7 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..0eb4c1f0a7b82f462bdc2b2389ccbf85
 +  for (unsigned index = 0; !skip && index < records; ++index) {
      const auto offset = index * record_bytes;
      const auto field = [&](unsigned at, unsigned bytes) {
-@@ -7251,5 +7298,7 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
+@@ -7251,5 +7305,7 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
      unsigned comparisons = 3;
      bool accepted = false;
 -    if (field(0x1e, 8) == key_low) {
@@ -703,7 +715,7 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..0eb4c1f0a7b82f462bdc2b2389ccbf85
 +    if (low == key_low) {
        comparisons = 6;
        if (field(0x26, 8) == key_high) {
-@@ -7296,4 +7345,8 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
+@@ -7296,4 +7352,8 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
    batch_families_.note(RetireFamily::Control, triples + tested_flags + suffixes);
    note_specialized_memory_family(ether_laws::DataExit, retired);
 +  if(skip) {
@@ -713,29 +725,34 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..0eb4c1f0a7b82f462bdc2b2389ccbf85
    directory_entry_scan_steps_ += retired;
    scan_loop_iterations_ += iterations;
 diff --git a/pc-android/native/x86_ether_arm64.hpp b/pc-android/native/x86_ether_arm64.hpp
-index 088f356760950d8bcad6fd38916105cb497f5502..a667902628de91c00d2e4117d8bd96359204d018 100644
+index 088f356760950d8bcad6fd38916105cb497f5502..41aa9a7c0e8c3450fee3aeeebfc709718873d401 100644
 --- a/pc-android/native/x86_ether_arm64.hpp
 +++ b/pc-android/native/x86_ether_arm64.hpp
-@@ -287,4 +287,6 @@ struct Block {
+@@ -287,4 +287,7 @@ struct Block {
  };
  
 +#include "x86_laplace_substitution.hpp"
++#include "x86_laplace_terminal.hpp"
 +
  inline bool fixed_loop_addresses(const Block& block) noexcept {
    unsigned fixed = 0xffffU;
-@@ -1460,4 +1462,5 @@ struct Frame {
+@@ -1460,4 +1463,7 @@ struct Frame {
    PendingRamWrites* chain_pending = nullptr;
    bool chain_failed = false;
 +  bool substituted = false;
++  bool terminal_hit = false;
++  Terminal::Word* capture_word = nullptr;
  };
  
-@@ -2214,4 +2217,5 @@ struct Cache {
+@@ -2214,4 +2220,7 @@ struct Cache {
    // The counter belongs to this non-movable Cache and outlives all its sets.
    struct DecodedBlock {
 +    std::unique_ptr<const Substitution> substitution;
++    Terminal terminal{};
++    bool can_reuse=false;
      Block block;
      // The law of the block, compiled once when the block is translated, if
-@@ -2543,4 +2547,9 @@ struct Cache {
+@@ -2543,4 +2552,12 @@ struct Cache {
        entry.state_vector = RegisterStateVector::build(block);
        entry.decoded->plan.reset();
 +      entry.decoded->substitution.reset();
@@ -743,33 +760,107 @@ index 088f356760950d8bcad6fd38916105cb497f5502..a667902628de91c00d2e4117d8bd9635
 +        Substitution law;
 +        if(law.compile(block))entry.decoded->substitution.reset(new (std::nothrow) Substitution(law));
 +      }
++      entry.decoded->terminal={};
++      entry.decoded->can_reuse=compose_laws_ && !entry.decoded->substitution &&
++          entry.decoded->terminal.infer(block);
        entry.decoded->law_wait.store(0, std::memory_order_relaxed);
        entry.decoded->law_backoff.store(0, std::memory_order_relaxed);
 diff --git a/pc-android/native/x86_ether_arm64.inc b/pc-android/native/x86_ether_arm64.inc
-index 9d655c269d27f7f8fb2b6a3ff35b1275d5d52c29..e0a751313b60499dbd828b37935450e1c05bbf03 100644
+index 9d655c269d27f7f8fb2b6a3ff35b1275d5d52c29..caaf2a8f9975bd2d3aeb360bfde9a41321f1dbd2 100644
 --- a/pc-android/native/x86_ether_arm64.inc
 +++ b/pc-android/native/x86_ether_arm64.inc
-@@ -995,5 +995,8 @@ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_bud
+@@ -770,4 +770,62 @@ inline unsigned Cpu::run_ether_ram_view(const ether_arm64::Cache::Entry& entry,
+ }
+ 
++// Only the owning processor enters here. A memory witness is captured
++// during the real guarded read. The entry cannot outlive a changed mapping,
++// lost permissions, version conflict, modified instruction or input.
++inline unsigned Cpu::observe_terminal_read(ether_arm64::Frame* f,std::uint64_t address,unsigned spec) noexcept {
++  auto& cpu=*static_cast<Cpu*>(f->cpu);
++  auto& w=*f->capture_word;
++  if(w.spec)w.version=0;
++  else try {
++    w.address=address;
++    w.spec=spec;
++    const unsigned width=spec&(ether_arm64::kStackAccess-1);
++    const auto bus=cpu.ether_arm64_ram_address(address,width,spec&ether_arm64::kStackAccess,Access::Read);
++    if(bus && cpu.memory.has_writable_ram_representation(*bus,width)){
++      w.physical=*bus;
++      w.version=cpu.memory.watch_code_page(*bus);
++    }
++  } catch(const std::exception&) {w.version=0;}
++  return Cpu::ether_arm64_read<false>(f,address,spec);
++}
++
++inline unsigned Cpu::run_terminal(const ether_arm64::Cache::Entry& entry,ether_arm64::Frame& f){
++  const auto& law=entry.decoded->terminal;
++  if(law.memory && (tls_ram_lane || on_ram_lane() || !a20_enabled))return entry.code.run(f);
++  if(!terminals_)terminals_.reset(new(std::nothrow) ether_arm64::Terminal::Table);
++  if(!terminals_)return entry.code.run(f);
++  auto& p=terminals_->at(entry.rip);
++  if(!p.identify(entry.rip,entry.bytes.data(),entry.block()))return entry.code.run(f);
++  ++evolution_stats_.terminal_trials;
++  bool ok=p.matches(law.reads,f.guest_regs);
++  if(ok && law.memory) {
++    const auto& w=p.word;
++    ok=w.version && memory.code_page_version(w.physical)==w.version;
++    if(ok)try {
++      const unsigned width=w.spec&(ether_arm64::kStackAccess-1);
++      const auto bus=ether_arm64_ram_address(w.address,width,w.spec&ether_arm64::kStackAccess,Access::Read);
++      ok=bus && *bus==w.physical && memory.has_writable_ram_representation(*bus,width) &&
++         memory.code_page_version(*bus)==w.version;
++    }catch(const std::exception&){ok=false;}
++  }
++  if(ok){
++    p.apply(law.writes,f.guest_regs,f.left,f.right);
++    f.terminal_hit=true;
++    return law.unconditional?2u:1u;
++  }
++  p.begin(law.reads,f.guest_regs);
++  if(law.memory){
++    f.reuse_resident_reads=false;
++    f.capture_word=&p.word;
++    f.read=&Cpu::observe_terminal_read;
++  }
++  const auto result=entry.code.run(f);
++  if(result && (!law.memory || (p.word.version && memory.code_page_version(p.word.physical)==p.word.version))){
++    p.commit(law.writes,f.guest_regs,f.left,f.right);
++    ++evolution_stats_.terminal_saved;
++  }
++  return result;
++}
++
+ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_budget,
+                                              std::unique_lock<BusMutex>* bus,
+@@ -995,5 +1053,11 @@ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_bud
      else if (projection_only) return 0;
      else if (private_ram) outcome = run_ether_ram_view(*active, frame, repetitions, *bus, off_bus_ram_steps);
 -    else outcome = active->code.run(frame);
 +    else if(!native_chain && laplace_circuit_ && law_composer_ && active->decoded->substitution) {
 +      outcome=active->decoded->substitution->apply(frame.guest_regs,frame.left,frame.right);
 +      frame.substituted=true;
++    } else if(!native_chain && laplace_circuit_ && law_composer_ && active->decoded->can_reuse &&
++              active->decoded->committed_rounds>=16 && !probe_user_retirement_) {
++      outcome=run_terminal(*active,frame);
 +    } else outcome = active->code.run(frame);
      if (private_frame) bus->lock();
      ether_arm64_stats_.resident_read_hits += frame.resident_read_hits;
-@@ -1304,5 +1307,6 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+@@ -1304,5 +1368,6 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
      regs[last.lhs.reg] = (regs[last.lhs.reg] & ~std::uint64_t{0xff}) | std::uint64_t(condition(last.opcode & 15));
    // Parity and conditions with inherited flags use the x86 condition.
 -  const bool taken = last.kind == ether_arm64::Instruction::Conditional && !block.uses_arm_condition()
 +  const bool taken = last.kind == ether_arm64::Instruction::Conditional &&
-+      (frame.substituted || !block.uses_arm_condition())
++      (frame.substituted || frame.terminal_hit || !block.uses_arm_condition())
        ? condition(last.opcode & 15) : outcome == 2;
    // Only the first block of a native chain owns the composer's attempt.
-@@ -1331,4 +1335,9 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+@@ -1331,4 +1396,14 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
    ether_arm64_stats_.steps += retired;
    entry.decoded->committed_rounds += rounds;
++  if(frame.terminal_hit) {
++    evolution_stats_.terminal_steps+=retired;
++    if(!block.register_only)evolution_stats_.terminal_read_steps+=retired;
++    ++entry.decoded->closed_rounds;
++  }
 +  if(frame.substituted) {
 +    evolution_stats_.substitution_steps+=retired;
 +    evolution_stats_.substitution_outputs+=entry.decoded->substitution->count;
@@ -1150,6 +1241,125 @@ index 0000000000000000000000000000000000000000..faff3bebcae70a5a37e95bfe3fcd46b3
 +    for(unsigned i=0;i<count;i++)registers[outputs[i].reg]=after[i];
 +    return branch?2u:1u;
 +  }
++};
+diff --git a/pc-android/native/x86_laplace_terminal.hpp b/pc-android/native/x86_laplace_terminal.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..aca9d086a3cd6e9874648f327305a27fac90b279
+--- /dev/null
++++ b/pc-android/native/x86_laplace_terminal.hpp
+@@ -0,0 +1,113 @@
++// Included inside cosmic_pc::ether_arm64. An exact partial function learned
++// from a previous block. The only carried state is the register input slice,
++// one optional ordinary RAM observation and the terminal assignments. There
++// are no host mappings, raw guest pointers or executable pointers to reuse.
++struct Terminal {
++  using U=std::uint64_t;
++  static constexpr unsigned capacity=6;
++  unsigned reads=0,writes=0;
++  bool memory=false,unconditional=false;
++  bool infer(const Block& b) noexcept {
++    using I=Instruction;
++    if(!b.long_mode || b.repeats || b.count<3 || b.writes || b.reads_segment ||
++       b.rotates || b.decrement_carry_index!=Block::kNoFlagSource ||
++       (b.auxiliary_index!=Block::kNoFlagSource && b.auxiliary_index!=b.flag_index))return false;
++    unsigned loads=0;
++    auto read=[&](unsigned r){if(r<16 && !(writes>>r&1))reads|=1u<<r;};
++    for(unsigned i=0;i<b.count;++i) {
++      const auto& q=b.instructions[i];
++      if(q.kind==I::Nop)continue;
++      if(q.kind==I::Conditional || q.kind==I::Jump){
++        if(i+1!=b.count)return false;
++        unconditional=q.kind==I::Jump;
++        continue;
++      }
++      if(q.stack_adjust || q.lhs.segment_prefix || q.rhs.segment_prefix ||
++         q.lhs.high_byte || q.rhs.high_byte || q.writes_ram())return false;
++      bool copy=false;
++      switch(q.kind) {
++        case I::Move:case I::MoveByte:case I::MoveSignExtend:
++        case I::MoveZeroExtend:case I::Lea:
++          copy=q.kind!=I::MoveByte && q.width>=4;
++          break;
++        case I::ShiftLeft:case I::ShiftRight:case I::ShiftArithmetic:
++          if(!q.rhs.immediate)read(1);
++          break;
++        case I::Compare:case I::Test:case I::Increment:case I::Decrement:
++        case I::Add:case I::Subtract:case I::And:case I::Xor:case I::Or:
++        case I::Not:case I::Negate:break;
++        default:return false;
++      }
++      auto operand=[&](const Operand& a,bool needed) {
++        if(a.memory) {
++          if(q.kind!=I::Lea)++loads;
++          read(a.reg);read(a.index);
++        } else if(needed && !a.immediate)read(a.reg);
++      };
++      operand(q.lhs,!copy);
++      operand(q.rhs,true);
++      if(q.writes_register()){
++        if(q.lhs.reg>=16 || q.lhs.memory || q.lhs.immediate)return false;
++        writes|=1u<<q.lhs.reg;
++      }
++    }
++    memory=loads!=0;
++    return loads<=1 && memory!=b.register_only &&
++           __builtin_popcount(reads)<=int(capacity) && __builtin_popcount(writes)<=int(capacity);
++  }
++  struct Word {
++    U address=0,physical=0,version=0;
++    unsigned spec=0;
++  };
++  struct Point {
++    U rip=0;
++    std::array<std::uint8_t,Block::kMaxBytes> bytes{};
++    unsigned length=0,count=0;
++    std::array<U,capacity> before{},after{};
++    Word word;
++    U left=0,right=0;
++    unsigned misses=0,wait=0;
++    bool stored=false;
++    // No hash is accepted as evidence, even for code in a reused slot.
++    bool identify(U origin,const std::uint8_t* code,const Block& b) noexcept {
++      if(length!=b.size || rip!=origin || count!=b.count ||
++         !std::equal(bytes.data(),bytes.data()+length,code)){
++        stored=false; misses=0; wait=0;
++        rip=origin;length=b.size;count=b.count;
++        std::copy_n(code,length,bytes.data());
++      }
++      if(wait){--wait;return false;}
++      return true;
++    }
++    bool matches(unsigned inputs,const U* regs) const noexcept {
++      if(!stored)return false;
++      unsigned k=0;
++      for(auto m=inputs;m;m&=m-1)
++        if(before[k++]!=regs[__builtin_ctz(m)])return false;
++      return true;
++    }
++    static void capture(unsigned mask,const U* src,U* dst) noexcept {
++      for(;mask;mask&=mask-1)*dst++=src[__builtin_ctz(mask)];
++    }
++    void begin(unsigned inputs,const U* regs) noexcept {
++      if(stored && ++misses>=4)wait=31;
++      stored=false;
++      capture(inputs,regs,before.data());
++      word={};
++    }
++    void commit(unsigned outputs,const U* regs,U l,U r) noexcept {
++      capture(outputs,regs,after.data());
++      left=l;right=r;
++      stored=true;
++    }
++    void apply(unsigned outputs,U* regs,U& l,U& r) noexcept {
++      unsigned k=0;
++      for(auto m=outputs;m;m&=m-1)regs[__builtin_ctz(m)]=after[k++];
++      l=left;r=right;misses=0;
++    }
++  };
++  struct Table {
++    std::array<Point,512> slots{};
++    Point& at(U rip) noexcept {return slots[(rip^(rip>>9)^(rip>>18))&511];}
++  };
 +};
 diff --git a/pc-android/native/x86_memory_law.inc b/pc-android/native/x86_memory_law.inc
 index c669ca07d35218cab4fa34adf583dbe70df8c5d4..d0dabe019dd745e84b366c3919ed852bcc54f3bf 100644
