@@ -1,0 +1,98 @@
+diff --git a/config/integration-manifest.json b/config/integration-manifest.json
+index 5057da520f1d1e9ecf0a942e96e8195daeee2de8..acc51377d0292dfed34238faaf37a2241748ab83 100644
+--- a/config/integration-manifest.json
++++ b/config/integration-manifest.json
+@@ -6,7 +6,7 @@
+   "version_code": 5,
+   "application_id": "com.reversewindows.android.eter",
+   "qram_release": {
+-    "version_name": "1.0.0-alpha.1-laplace.12-etapa.1.22-candidate.8",
++    "version_name": "1.0.0-alpha.1-laplace.12-etapa.1.22-candidate.9",
+     "version_code": 132,
+     "package_suffix": ".alpha1.laplace.prueba12.etapa1.m132",
+     "label": "Windows Reverse 132 Laplace",
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index c297ce1870dc943d1308d5b5fcd6d820a7e983d6..de0fd6fc10c7d5888ec9cf7e37fcb9837862884f 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -2382,8 +2382,12 @@ class AndroidBootSession final {
+         << ",\"zero_fill_burst_pages_limit\":" << board_->zero_fill_burst_pages()
+         << ",\"zero_fill_bursts\":" << board_->zero_fill_stats().bursts
+         << ",\"zero_fill_extended_bursts\":" << board_->zero_fill_stats().extended_bursts
++        << ",\"smp_over_budget_dispatches\":" << board_->threaded_smp_stats().over_budget_dispatches
++        << ",\"smp_over_budget_steps\":" << board_->threaded_smp_stats().over_budget_steps
+         << ",\"zero_fill_coordinator_bursts\":" << board_->zero_fill_stats().coordinator_bursts
+         << ",\"zero_fill_coordinator_extra_steps\":" << board_->zero_fill_stats().coordinator_extra_steps
++        << ",\"zero_fill_worker_bursts\":" << board_->zero_fill_stats().worker_bursts
++        << ",\"zero_fill_worker_extra_steps\":" << board_->zero_fill_stats().worker_extra_steps
+         << ",\"zero_fill_pages\":" << board_->zero_fill_stats().pages
+         << ",\"zero_fill_steps\":" << board_->zero_fill_stats().steps
+         << ",\"zero_fill_largest_burst_pages\":" << board_->zero_fill_stats().largest_burst_pages
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index fa1fa72c85314972602084c6c964f52fc5f6d058..0c887a87022b1af1a27c509ff0b0dac722c14a24 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -209,6 +209,7 @@ class PcMotherboardC06 {
+   struct ZeroFillStats {
+     std::uint64_t bursts = 0, pages = 0, steps = 0, extended_bursts = 0;
+     std::uint64_t coordinator_bursts = 0, coordinator_extra_steps = 0;
++    std::uint64_t worker_bursts = 0, worker_extra_steps = 0;
+     std::uint64_t sampled_bursts = 0, sampled_pages = 0, sampled_ns = 0;
+     unsigned largest_burst_pages = 0;
+     // Laplace 10: regions of more than one page published as one transformation, and their pages.
+@@ -261,6 +262,7 @@ class PcMotherboardC06 {
+     std::uint64_t dispatches = 0, guest_steps = 0, pause_yields = 0;
+     std::uint64_t coordinator_shared_bus_rounds = 0;
+     std::uint64_t multi_worker_dispatches = 0, multi_worker_guest_steps = 0;
++    std::uint64_t over_budget_dispatches = 0, over_budget_steps = 0;
+     std::uint64_t bus_backoffs = 0, bus_backoff_rounds = 0, worker_private_steps = 0;
+     unsigned last_workers = 0, peak_workers = 0;
+   };
+@@ -3589,6 +3591,10 @@ class PcMotherboardC06 {
+     const auto want=learn ? host_scale_.request(cap) : cap;
+     const auto was=learn ? private_law_total() : 0;
+     const auto scale_start=learn ? Clock::now() : Clock::time_point{};
++    // A grant belongs to one job (vCPU), even if a worker takes several
++    // jobs. Only unused dispatch credit is shared. All accesses to this
++    // variable after publication are inside the same exclusive bus lock.
++    unsigned fill_credit = budget - jobs * grant;
+     const auto lanes = workers_->try_run(want, [&](unsigned worker, unsigned workers) {
+       const auto rotation = workers < jobs ? next_job : 0U;
+       for (unsigned position = worker; position < jobs; position += workers) {
+@@ -3685,8 +3691,9 @@ class PcMotherboardC06 {
+           const auto remaining = grant - used;
+           auto& apic = apics_[id];
+           const bool short_grant = parked_needs_short_grant();
+-          // run() subtracts what this dispatch retired from its own budget.
+-          const auto zero_fill_ceiling = std::min(budget, zero_fill_burst_pages_ * kZeroFillPageSteps);
++          // Other vCPUs keep their grants. The page cap and interrupt
++          // limits still apply in zero_fill_grant and shared_loop_limit.
++          const auto zero_fill_ceiling = remaining + fill_credit;
+           unsigned bulk = id && short_grant
+               ? run_bounded_loop_with_sleeping_peers(apic, remaining, deadline, zero_fill_ceiling) : 0;
+           if (id && !short_grant && remaining > bus_steps &&
+@@ -3701,6 +3708,12 @@ class PcMotherboardC06 {
+             bulk = run_shared_loop(*apic.cpu, remaining, deadline, zero_fill_ceiling);
+           }
+           if (bulk) {
++            if (bulk > remaining) {
++              const auto extra = bulk - remaining;
++              fill_credit -= extra;
++              ++zero_fill_stats_.worker_bursts;
++              zero_fill_stats_.worker_extra_steps += extra;
++            }
+             ++worker_loop_blocks_;
+             worker_loop_steps_ += bulk;
+             progress[worker] += bulk;
+@@ -3757,6 +3770,11 @@ class PcMotherboardC06 {
+           host_scale_.record(cap,active,retired,std::chrono::duration_cast<std::chrono::nanoseconds>(now-scale_start).count());
+       } else if(now<deadline) host_scale_.clear();
+     }
++    // Observe actual retirement before the caller saturates subtraction.
++    if (retired > budget) {
++      ++threaded_smp_stats_.over_budget_dispatches;
++      threaded_smp_stats_.over_budget_steps += retired - budget;
++    }
+     record_threaded_dispatch(active, retired);
+     return static_cast<unsigned>(retired);
+   }
