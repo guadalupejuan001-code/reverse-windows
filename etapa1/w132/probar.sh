@@ -37,4 +37,15 @@ for t in induccion enteros bucles sustitucion convergencia columnas mascaras exc
   build "$mx" "$here/$t.cpp" "$t"
   "$tmp/$t"
 done
+if [ "$(uname -m)" = aarch64 ]; then
+  for t in x86_ether_arm64_test x86_ether_cache_abi_test x86_ether_fuzz_test; do
+    build "$mx" "$mx/pc-android/native/tests/$t.cpp" "$t"
+  done
+  "$tmp/x86_ether_cache_abi_test"
+  "$tmp/x86_ether_arm64_test" --generation-metadata
+  "$tmp/x86_ether_arm64_test" --segment-alu
+  "$tmp/x86_ether_arm64_test" --cache-only
+  "$tmp/x86_ether_fuzz_test" --programs 2000
+  "$tmp/x86_ether_fuzz_test" --programs 2000 --memory-chains on --seed 1325
+fi
 echo LAPLACE_132_PASS

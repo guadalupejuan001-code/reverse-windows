@@ -556,7 +556,7 @@ index b955ab64a3de11f1ac8292d9031d0f513593b8c1..e80e84a5c6cf3e4ab19d935f11b05b04
      std::array<Slot, kSlots> slots_{};
      inline static std::atomic<std::uint64_t> next_{1};
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index d0f666ee1a7bc56578adb85c40b23afef946b194..3645914b12d0118a7bf0284b16cf7a9e98bfc039 100644
+index d0f666ee1a7bc56578adb85c40b23afef946b194..2c2f69ca3918a15854dca9b9dac9127830974346 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -50,4 +50,8 @@
@@ -638,15 +638,21 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..3645914b12d0118a7bf0284b16cf7a9e
 +    ReadProof::Region* reads=nullptr;
      unsigned feedback_bytes=0;
      std::uint64_t feedback_linear=0, feedback_bus=0;
-@@ -3447,4 +3473,7 @@ class Cpu {
+@@ -3447,4 +3473,6 @@ class Cpu {
    std::unique_ptr<mundo_x::ether_virtual::Space> ether_arm64_space_;
    std::shared_ptr<ether_arm64::Cache> ether_arm64_cache_;
 +  std::unique_ptr<ether_arm64::Terminal::Table> terminals_;
-+  static unsigned observe_terminal_read(ether_arm64::Frame*,std::uint64_t,unsigned) noexcept;
 +  unsigned run_terminal(const ether_arm64::Cache::Entry&,ether_arm64::Frame&);
    bool ether_arm64_enabled_ = false;
    bool ether_arm64_resident_reads_ = true;
-@@ -7202,5 +7231,7 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
+@@ -3469,5 +3497,5 @@ class Cpu {
+   bool retire_ether_memory_link(const ether_arm64::Cache::Entry& entry, ether_arm64::Frame& frame,
+                                 unsigned outcome) noexcept;
+-  template <bool ParallelRead = false, bool ResidentOnly = false>
++  template <bool ParallelRead = false, bool ResidentOnly = false, bool Capture = false>
+   static unsigned ether_arm64_read(ether_arm64::Frame* frame, std::uint64_t address,
+                                   unsigned width) noexcept;
+@@ -7202,5 +7230,7 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
    std::array<std::uint8_t, page_bytes> records_copy;
    std::array<std::uint8_t, 20> key;
 -  const std::uint8_t* data;
@@ -655,7 +661,7 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..3645914b12d0118a7bf0284b16cf7a9e
 +  const std::uint8_t* data=nullptr;
    const std::uint8_t* basis = nullptr;
    std::uint64_t end;
-@@ -7224,12 +7255,29 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
+@@ -7224,12 +7254,29 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
      memory.read_block(*key_address, key.data(), key.size());
      end = read_ram_span(*end_address, 8);
 -    // Borrow after all other RAM reads. The scheduler owns the bus (or has
@@ -693,7 +699,7 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..3645914b12d0118a7bf0284b16cf7a9e
 +      }
      }
    } catch (const std::exception&) {
-@@ -7243,5 +7291,11 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
+@@ -7243,5 +7290,11 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
    std::uint64_t accumulator = regs[EAX];
    bool matched = false;
 -  for (unsigned index = 0; index < records; ++index) {
@@ -706,7 +712,7 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..3645914b12d0118a7bf0284b16cf7a9e
 +  for (unsigned index = 0; !skip && index < records; ++index) {
      const auto offset = index * record_bytes;
      const auto field = [&](unsigned at, unsigned bytes) {
-@@ -7251,5 +7305,7 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
+@@ -7251,5 +7304,7 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
      unsigned comparisons = 3;
      bool accepted = false;
 -    if (field(0x1e, 8) == key_low) {
@@ -715,7 +721,7 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..3645914b12d0118a7bf0284b16cf7a9e
 +    if (low == key_low) {
        comparisons = 6;
        if (field(0x26, 8) == key_high) {
-@@ -7296,4 +7352,8 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
+@@ -7296,4 +7351,8 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
    batch_families_.note(RetireFamily::Control, triples + tested_flags + suffixes);
    note_specialized_memory_family(ether_laws::DataExit, retired);
 +  if(skip) {
@@ -725,7 +731,7 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..3645914b12d0118a7bf0284b16cf7a9e
    directory_entry_scan_steps_ += retired;
    scan_loop_iterations_ += iterations;
 diff --git a/pc-android/native/x86_ether_arm64.hpp b/pc-android/native/x86_ether_arm64.hpp
-index 088f356760950d8bcad6fd38916105cb497f5502..41aa9a7c0e8c3450fee3aeeebfc709718873d401 100644
+index 088f356760950d8bcad6fd38916105cb497f5502..0395a988ac7bb33c58169d4b711b2c064f194f6a 100644
 --- a/pc-android/native/x86_ether_arm64.hpp
 +++ b/pc-android/native/x86_ether_arm64.hpp
 @@ -287,4 +287,7 @@ struct Block {
@@ -736,23 +742,40 @@ index 088f356760950d8bcad6fd38916105cb497f5502..41aa9a7c0e8c3450fee3aeeebfc70971
 +
  inline bool fixed_loop_addresses(const Block& block) noexcept {
    unsigned fixed = 0xffffU;
-@@ -1460,4 +1463,7 @@ struct Frame {
+@@ -1460,4 +1463,8 @@ struct Frame {
    PendingRamWrites* chain_pending = nullptr;
    bool chain_failed = false;
 +  bool substituted = false;
 +  bool terminal_hit = false;
++  bool recorded_decline = false;
 +  Terminal::Word* capture_word = nullptr;
  };
  
-@@ -2214,4 +2220,7 @@ struct Cache {
-   // The counter belongs to this non-movable Cache and outlives all its sets.
+@@ -2215,4 +2222,10 @@ struct Cache {
    struct DecodedBlock {
+     Block block;
++    // Keep frequently used decisions together at the prefetched end of
++    // the block. They depend on the decoding, never on the data in RAM.
 +    std::unique_ptr<const Substitution> substitution;
 +    Terminal terminal{};
-+    bool can_reuse=false;
-     Block block;
++    bool can_reuse=false, native_condition=false;
++    Block::BranchFusion fusion=Block::BranchFusion::None;
      // The law of the block, compiled once when the block is translated, if
-@@ -2543,4 +2552,12 @@ struct Cache {
+     // the composer found how its places evolve. Never changed afterwards:
+@@ -2257,4 +2270,6 @@ struct Cache {
+     }
+     void describe(const Block& value) noexcept {
++      fusion=value.branch_fusion();
++      native_condition=value.uses_arm_condition();
+       histogram.fill(0);
+       complete_law=false;
+@@ -2360,4 +2375,5 @@ struct Cache {
+           return;
+         }
++        frame.recorded_decline=true;
+         auto& declined = frame.composer_declined[std::size_t(cause)];
+         if (declined != 255) {
+@@ -2543,4 +2559,12 @@ struct Cache {
        entry.state_vector = RegisterStateVector::build(block);
        entry.decoded->plan.reset();
 +      entry.decoded->substitution.reset();
@@ -766,33 +789,22 @@ index 088f356760950d8bcad6fd38916105cb497f5502..41aa9a7c0e8c3450fee3aeeebfc70971
        entry.decoded->law_wait.store(0, std::memory_order_relaxed);
        entry.decoded->law_backoff.store(0, std::memory_order_relaxed);
 diff --git a/pc-android/native/x86_ether_arm64.inc b/pc-android/native/x86_ether_arm64.inc
-index 9d655c269d27f7f8fb2b6a3ff35b1275d5d52c29..caaf2a8f9975bd2d3aeb360bfde9a41321f1dbd2 100644
+index 9d655c269d27f7f8fb2b6a3ff35b1275d5d52c29..469d32a531019c7c36d2f08923ed758fdf0d9b7a 100644
 --- a/pc-android/native/x86_ether_arm64.inc
 +++ b/pc-android/native/x86_ether_arm64.inc
-@@ -770,4 +770,62 @@ inline unsigned Cpu::run_ether_ram_view(const ether_arm64::Cache::Entry& entry,
+@@ -279,4 +279,5 @@ inline bool Cpu::prepare_ether_arm64_work(unsigned budget, EtherLoopWork& work,
+     work.frame_.composer_first = composer_first_;
+     work.frame_.composed_rounds = work.frame_.binary_doubling_rounds = 0;
++    work.frame_.recorded_decline=false;
+     work.frame_.composer_declined = {};
+     work.frame_.short_guest_exits = {};
+@@ -770,4 +771,45 @@ inline unsigned Cpu::run_ether_ram_view(const ether_arm64::Cache::Entry& entry,
  }
  
 +// Only the owning processor enters here. A memory witness is captured
 +// during the real guarded read. The entry cannot outlive a changed mapping,
 +// lost permissions, version conflict, modified instruction or input.
-+inline unsigned Cpu::observe_terminal_read(ether_arm64::Frame* f,std::uint64_t address,unsigned spec) noexcept {
-+  auto& cpu=*static_cast<Cpu*>(f->cpu);
-+  auto& w=*f->capture_word;
-+  if(w.spec)w.version=0;
-+  else try {
-+    w.address=address;
-+    w.spec=spec;
-+    const unsigned width=spec&(ether_arm64::kStackAccess-1);
-+    const auto bus=cpu.ether_arm64_ram_address(address,width,spec&ether_arm64::kStackAccess,Access::Read);
-+    if(bus && cpu.memory.has_writable_ram_representation(*bus,width)){
-+      w.physical=*bus;
-+      w.version=cpu.memory.watch_code_page(*bus);
-+    }
-+  } catch(const std::exception&) {w.version=0;}
-+  return Cpu::ether_arm64_read<false>(f,address,spec);
-+}
-+
-+inline unsigned Cpu::run_terminal(const ether_arm64::Cache::Entry& entry,ether_arm64::Frame& f){
++[[gnu::noinline]] inline unsigned Cpu::run_terminal(const ether_arm64::Cache::Entry& entry,ether_arm64::Frame& f){
 +  const auto& law=entry.decoded->terminal;
 +  if(law.memory && (tls_ram_lane || on_ram_lane() || !a20_enabled))return entry.code.run(f);
 +  if(!terminals_)terminals_.reset(new(std::nothrow) ether_arm64::Terminal::Table);
@@ -820,7 +832,7 @@ index 9d655c269d27f7f8fb2b6a3ff35b1275d5d52c29..caaf2a8f9975bd2d3aeb360bfde9a413
 +  if(law.memory){
 +    f.reuse_resident_reads=false;
 +    f.capture_word=&p.word;
-+    f.read=&Cpu::observe_terminal_read;
++    f.read=&Cpu::ether_arm64_read<false,false,true>;
 +  }
 +  const auto result=entry.code.run(f);
 +  if(result && (!law.memory || (p.word.version && memory.code_page_version(p.word.physical)==p.word.version))){
@@ -832,7 +844,7 @@ index 9d655c269d27f7f8fb2b6a3ff35b1275d5d52c29..caaf2a8f9975bd2d3aeb360bfde9a413
 +
  inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_budget,
                                               std::unique_lock<BusMutex>* bus,
-@@ -995,5 +1053,11 @@ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_bud
+@@ -995,5 +1037,11 @@ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_bud
      else if (projection_only) return 0;
      else if (private_ram) outcome = run_ether_ram_view(*active, frame, repetitions, *bus, off_bus_ram_steps);
 -    else outcome = active->code.run(frame);
@@ -845,15 +857,19 @@ index 9d655c269d27f7f8fb2b6a3ff35b1275d5d52c29..caaf2a8f9975bd2d3aeb360bfde9a413
 +    } else outcome = active->code.run(frame);
      if (private_frame) bus->lock();
      ether_arm64_stats_.resident_read_hits += frame.resident_read_hits;
-@@ -1304,5 +1368,6 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+@@ -1304,8 +1352,9 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
      regs[last.lhs.reg] = (regs[last.lhs.reg] & ~std::uint64_t{0xff}) | std::uint64_t(condition(last.opcode & 15));
    // Parity and conditions with inherited flags use the x86 condition.
 -  const bool taken = last.kind == ether_arm64::Instruction::Conditional && !block.uses_arm_condition()
 +  const bool taken = last.kind == ether_arm64::Instruction::Conditional &&
-+      (frame.substituted || frame.terminal_hit || !block.uses_arm_condition())
++      (frame.substituted || frame.terminal_hit || !entry.decoded->native_condition)
        ? condition(last.opcode & 15) : outcome == 2;
    // Only the first block of a native chain owns the composer's attempt.
-@@ -1331,4 +1396,14 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+-  const bool first_in_frame = !frame.chain_blocks;
++  const bool first_in_frame = !frame.chain_blocks && frame.recorded_decline;
+   if (first_in_frame && frame.composer_declined[std::size_t(mundo_x::laplace::Plan::Decline::FewRounds)]) {
+     static_assert(ether_arm64::RegisterStateVector::kMinRounds == 32);
+@@ -1331,11 +1380,21 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
    ether_arm64_stats_.steps += retired;
    entry.decoded->committed_rounds += rounds;
 +  if(frame.terminal_hit) {
@@ -868,6 +884,51 @@ index 9d655c269d27f7f8fb2b6a3ff35b1275d5d52c29..caaf2a8f9975bd2d3aeb360bfde9a413
 +  }
    if (block.prefix) {
      ++ether_arm64_stats_.prefix_blocks;
+     ether_arm64_stats_.prefix_steps += retired;
+   }
+-  if (block.branch_fusion() == ether_arm64::Block::BranchFusion::TestZero)
++  if (entry.decoded->fusion == ether_arm64::Block::BranchFusion::TestZero)
+     ether_arm64_stats_.fused_test_branches += rounds;
+-  else if (block.branch_fusion() == ether_arm64::Block::BranchFusion::CompareImmediate)
++  else if (entry.decoded->fusion == ether_arm64::Block::BranchFusion::CompareImmediate)
+     ether_arm64_stats_.fused_compare_branches += rounds;
+   if (block.ram_adds) ether_arm64_stats_.ram_add_steps += std::uint64_t(rounds) * block.ram_adds;
+@@ -1351,6 +1410,8 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+     evolution_stats_.compare_exit_steps += std::uint64_t(frame.evolution_rounds) * block.count;
+   }
+-  evolution_stats_.few_rounds += frame.evolution_few_rounds;
+-  evolution_stats_.not_fixed_step += frame.evolution_not_fixed;
++  if(frame.evolution_few_rounds || frame.evolution_not_fixed) {
++    evolution_stats_.few_rounds += frame.evolution_few_rounds;
++    evolution_stats_.not_fixed_step += frame.evolution_not_fixed;
++  }
+   if (frame.composed_rounds) {
+     ++evolution_stats_.composed_batches;
+@@ -1443,5 +1504,5 @@ inline bool Cpu::retire_ether_memory_link(const ether_arm64::Cache::Entry& entry
+ }
+ 
+-template <bool ParallelRead, bool ResidentOnly>
++template <bool ParallelRead, bool ResidentOnly, bool Capture>
+ inline unsigned Cpu::ether_arm64_read(ether_arm64::Frame* frame, std::uint64_t address,
+                                       unsigned spec) noexcept {
+@@ -1457,4 +1518,17 @@ inline unsigned Cpu::ether_arm64_read(ether_arm64::Frame* frame, std::uint64_t a
+       return 0;
+     }
++    if constexpr (Capture) {
++      // Capture the exact mapping that served this read. Do not translate
++      // twice or ask the RAM provider for its mapping speculatively.
++      auto& w=*frame->capture_word;
++      if(w.spec)w.version=0;
++      else {
++        w.address=address;
++        w.spec=spec;
++        w.physical=*physical;
++        if(cpu.memory.has_writable_ram_representation(*physical,width))
++          w.version=cpu.memory.watch_code_page(*physical);
++      }
++    }
+     if (frame->pending && !cpu.is_long_mode()) {
+       // A failed protected32 chain must not resolve a cold backing read or
 diff --git a/pc-android/native/x86_laplace_read_proof.hpp b/pc-android/native/x86_laplace_read_proof.hpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..c979286e5a1c91fe337a78d53e154929f95ea65e
@@ -1244,10 +1305,10 @@ index 0000000000000000000000000000000000000000..faff3bebcae70a5a37e95bfe3fcd46b3
 +};
 diff --git a/pc-android/native/x86_laplace_terminal.hpp b/pc-android/native/x86_laplace_terminal.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..aca9d086a3cd6e9874648f327305a27fac90b279
+index 0000000000000000000000000000000000000000..3c820c6833c455c9ce17a8ddd292ebbd02e83b1a
 --- /dev/null
 +++ b/pc-android/native/x86_laplace_terminal.hpp
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,115 @@
 +// Included inside cosmic_pc::ether_arm64. An exact partial function learned
 +// from a previous block. The only carried state is the register input slice,
 +// one optional ordinary RAM observation and the terminal assignments. There
@@ -1340,7 +1401,9 @@ index 0000000000000000000000000000000000000000..aca9d086a3cd6e9874648f327305a27f
 +      for(;mask;mask&=mask-1)*dst++=src[__builtin_ctz(mask)];
 +    }
 +    void begin(unsigned inputs,const U* regs) noexcept {
-+      if(stored && ++misses>=4)wait=31;
++      // No useful match in a long stream of changing input: retry
++      // sparsely until a validated reuse clears the backoff.
++      if(stored && ++misses>=4)wait=misses>=12?511:misses>=8?127:31;
 +      stored=false;
 +      capture(inputs,regs,before.data());
 +      word={};

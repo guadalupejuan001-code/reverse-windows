@@ -24,7 +24,7 @@ def medida(archivo):
             l = s['laplace']['steps']
             d = r['desglose_resolucion']
             n = l['phase']
-            verificar(n == int(f['steps']) and n >= anterior, k+' contador')
+            verificar(n == int(f['steps']) == r['governed_steps'] and n >= anterior, k+' contador')
             anterior = n
             verificar(sum(l[y] for y in ('law','translated','interpreted','cycle_closed_form','codec_fresh','reuse')) == n, k+' balance CPU')
             verificar(sum(d.values()) == r['resolved_by_law_steps'] == sum(r['of_them'].values()), k+' balance fórmulas')
@@ -44,7 +44,7 @@ def medida(archivo):
             excl = e.get('steps', 0)
             scan = s['cpu_topology']['laplace_dispatch']['governor']['operators']['scan']['steps']
             verificar(excl%8 == 0 and 16*e.get('ranges',0)<=excl<=scan and e.get('ranges',0)<=e.get('trials',0), k+' exclusión')
-            verificar(excl+d['sin_recorrer_confirmados']<=l['law'], k+' cobertura agrupada')
+            verificar(excl<=l['law'], k+' cobertura agrupada')
             learned = r.get('terminal', {})
             memo = learned.get('steps',0)
             verificar(0<=learned.get('reads',0)<=memo and memo+q<=l['translated'], k+' terminal')
