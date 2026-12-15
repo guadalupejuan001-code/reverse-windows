@@ -1,0 +1,57 @@
+diff --git a/pc-android/native/x86_laplace_terminal.hpp b/pc-android/native/x86_laplace_terminal.hpp
+--- a/pc-android/native/x86_laplace_terminal.hpp
++++ b/pc-android/native/x86_laplace_terminal.hpp
+@@ -94,22 +94,37 @@
+     U address=0,physical=0,version=0;
+     unsigned spec=0;
+   };
+-  struct Point {
+-    U rip=0;
+-    std::array<std::uint8_t,Block::kMaxBytes> bytes{};
+-    unsigned length=0,count=0;
+-    std::array<U,capacity> before{},after{};
+-    Word word;
+-    U left=0,right=0;
+-    unsigned misses=0,wait=0;
+-    bool stored=false;
+-    // Result from the exact validated native block that supplied left/right.
+-    // Only native conditions can reuse this bit. Inherited flags stay live.
+-    bool taken=false;
+-    // No hash is accepted as evidence, even for code in a reused slot.
+-    bool identify(U origin,const std::uint8_t* code,const Block& b) noexcept {
+-      if(length!=b.size || rip!=origin || count!=b.count ||
+-         !std::equal(bytes.data(),bytes.data()+length,code)){
++  // Metadata for a deferred lookup and the first 16 instruction bytes
++  // share one line. Keep the larger register snapshots off that line.
++  struct alignas(64) Point {
++    U rip=0;
++    unsigned length=0,count=0;
++    unsigned misses=0,wait=0;
++    bool stored=false;
++    // Only a yes/no result supplied by the matching native condition.
++    bool taken=false;
++    std::array<std::uint8_t,Block::kMaxBytes> bytes{};
++    std::array<U,capacity> before{},after{};
++    Word word;
++    U left=0,right=0;
++    // Two overlapping copies cover every byte in [0,n) when
++    // sizeof(T) <= n <= 2*sizeof(T). Never load past the block.
++    template<class T> static bool same_ends(const std::uint8_t* a,const std::uint8_t* b,unsigned n) noexcept {
++      T first_a,first_b,last_a,last_b;
++      std::memcpy(&first_a,a,sizeof(T));
++      std::memcpy(&first_b,b,sizeof(T));
++      std::memcpy(&last_a,a+(n-sizeof(T)),sizeof(T));
++      std::memcpy(&last_b,b+(n-sizeof(T)),sizeof(T));
++      return ((first_a^first_b)|(last_a^last_b))==0;
++    }
++    static bool same_code(const std::uint8_t* a,const std::uint8_t* b,unsigned n) noexcept {
++      if(n>=4 && n<=8)return same_ends<std::uint32_t>(a,b,n);
++      if(n>=9 && n<=16)return same_ends<U>(a,b,n);
++      return std::equal(a,a+n,b);
++    }
++    bool identify(U origin,const std::uint8_t* code,const Block& b) noexcept {
++      if(length!=b.size || rip!=origin || count!=b.count ||
++         !same_code(bytes.data(),code,length)){
+         stored=false; misses=0; wait=0;
+         rip=origin;length=b.size;count=b.count;
+         std::copy_n(code,length,bytes.data());
