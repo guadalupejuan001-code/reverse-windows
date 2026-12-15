@@ -191,8 +191,79 @@ static void six() {
   }
 }
 #endif
+// Instruction shapes from the Windows scalar profile, replayed with new
+// register choices, displacements and data. No original bytes or addresses.
+static void windows_shapes(bool ring) {
+  auto a=std::make_unique<PcMachine>(32U<<20),b=std::make_unique<PcMachine>(32U<<20);
+  boot(*a); boot(*b); auto& c=a->cpu; auto& ref=b->cpu;
+  if(ring) { user(c); user(ref); }
+  std::mt19937_64 random(0x1234+ring);
+  load(c,{0x0f,0x57,0xc1}); scalar(c);
+  for(unsigned i=0;i<4096;++i) {
+    ++cases;
+    const unsigned dst=random()%8, src=random()%8;
+    const auto first=std::uint8_t(0xc0|(dst<<3)|src);
+    const auto second=std::uint8_t(0xc0|(random()%64));
+    const auto target=std::uint8_t(0x41|(dst<<3));
+    const auto off=std::uint8_t(random()%108);
+    Bytes p;
+    switch(i%8) {
+      case 0: p={0x66,0x48,0x0f,0x6e,first,0x0f,0x16,second};break;
+      case 1: p={0x0f,0x57,first,0x0f,0x11,target,off};break;
+      case 2: p={0x66,0x0f,0x6e,target,off,0x66,0x0f,0x70,second,std::uint8_t(random())};break;
+      case 3: p={0x0f,0x12,first,0x0f,0x16,second};break;
+      case 4: p={0x66,0x0f,0x16,target,off,0x0f,0x12,target,off};break;
+      case 5: p={0x0f,0x57,first,0x0f,0x57,first,0x0f,0x11,target,off};break;
+      case 6: p={0x0f,0x57,first,0x0f,0x29,target,16};break;
+      default: p={0x0f,0x57,first,0x0f,0x57,first,0x0f,0x11,target,off};break;
+    }
+    const unsigned count=i%8==5?3:2; // case 7 tests a cut before the store
+    for(auto& r:c.regs)r=random();
+    c.regs[Cpu::ECX]=data0;
+    for(auto& x:c.xmm)for(auto& v:x)v=random();
+    ref.xmm=c.xmm;ref.regs=c.regs;ref.eflags=c.eflags;
+    std::array<std::uint8_t,128> input,left,right;
+    for(auto& v:input)v=random();
+    for(auto* x:{&c,&ref}) {load(*x,p);x->memory.write_block(data0,input.data(),input.size());}
+    const auto before=c.instructions;
+    for(unsigned k=0;k<count;++k)scalar(ref);
+    ref.memory.read_block(data0,right.data(),right.size());
+#ifdef SCALAR_130
+    mix_state(ref);
+#else
+    const auto n=c.try_laplace_series(D::Secondary,count);
+    check(n==count && c.instructions-before==n,"profile count");
+    c.memory.read_block(data0,left.data(),left.size());
+    check(c.xmm==ref.xmm && c.regs==ref.regs && c.eflags==ref.eflags &&
+          c.mxcsr==ref.mxcsr && c.eip==ref.eip && !c.fault && left==right &&
+          c.last_decoded_bytes()==ref.last_decoded_bytes(),"profile state");
+    mix_state(c);
+#endif
+    for(auto v:right)mix(v);
+  }
+  std::cout<<"STATE profile cpl="<<c.cpl()<<" trials=4096 digest="<<std::hex<<digest<<std::dec<<std::endl;
+#ifndef SCALAR_130
+  const auto& t=c.laplace_dispatch_stats().control.series;
+  check(t.writes==3*512*16,"wrong store size");
+  load(c,{0x0f,0x57,0xc0,0x0f,0x11,0x01});
+  for(U addr:{data0+4090,code,U(0xfee00000),data0}) {
+    c.regs[Cpu::ECX]=addr;
+    const auto before=c.xmm;
+    const auto retired=c.instructions;
+    check(!c.try_laplace_series(addr==data0?D::Lane:D::Secondary,2) &&
+          c.xmm==before && c.eip==code && c.instructions==retired && t.writes==3*512*16,"unsafe store");
+  }
+  load(c,{0x0f,0x58,0xc0,0x0f,0x11,0x01});
+  check(!c.try_laplace_series(D::Secondary,2),"unproven store");
+  load(c,{0x66,0x0f,0x16,0xc0,0x0f,0x57,0xc0});
+  check(!c.try_laplace_series(D::Secondary,2),"invalid operand");
+  std::cout<<"SHAPES_PASS writes="<<t.writes<<" refused=6"<<std::endl;
+#endif
+}
+
 int main() {
   corpus(false);corpus(true);
+  windows_shapes(false);windows_shapes(true);
 #ifndef SCALAR_130
   six(); rejected();
   std::cout<<"SIMD_PASS checks="<<checks<<std::endl;
