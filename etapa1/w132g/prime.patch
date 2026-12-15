@@ -1,0 +1,100 @@
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index cc5ad6d4836b897c20fd047a8fe8c3fb35251ae1..b769375963d26e3348702f4104bbfeca5dc84d04 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -523,6 +523,15 @@ class AndroidBootSession final {
+     pc_.cpu.enable_ether_arm64_blocks();
+     if (!self_test) board_->configure_ether_branches(ether_branches);
+     if (!self_test) board_->set_laplace_cycle_mode(laplace_cycles);
++    // Android, disk boot and the ISO harness construct this same session.
++    // Opt-out / observation sessions and the self-test retain their policy.
++    if(!self_test && state_level_>=kStateLevelComposer &&
++       laplace_cycles==cosmic_pc::Cpu::LaplaceCycleMode::Act &&
++       (source_==BootSource::UefiUsbInstaller || source_==BootSource::UefiNvmeInstaller || source_==BootSource::UefiDisk)) {
++      board_->enable_laplace_circuit(true);
++      board_->enable_adaptive_bus(threaded_guest && worker_capacity_>1);
++      board_->enable_laplace_stream();
++    }
+     if(wim_media_)board_->set_boot_wim([media=wim_media_](const auto* data,unsigned bytes,unsigned output) {
+       return media->contains(data,bytes,output);
+     });
+@@ -1133,6 +1142,10 @@ class AndroidBootSession final {
+         << ",\"convergence\":{\"trials\":" << evolved.law.convergence_trials
+         << ",\"steps\":" << evolved.law.convergence_steps
+         << ",\"suffix_steps\":" << evolved.law.convergence_suffix << '}'
++        << ",\"shift_steps\":" << evolved.law.shift_steps
++        << ",\"chain\":{\"consults\":" << evolved.law.chain_consults
++        << ",\"steps\":" << evolved.law.chain_answers
++        << ",\"inside\":" << evolved.law.chain_inside << '}'
+         << ",\"induction\":{\"trials\":" << evolved.law.induction_trials
+         << ",\"steps\":" << evolved.law.induction_steps
+         << ",\"nonlinear_steps\":" << evolved.law.induction_nonlinear
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index 8c2d6176eee39b2a520ef8409c6a1bd5b79fef76..52652795fbb4917d32fa93f0e9d9fcfd131bb8b7 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -635,6 +635,7 @@ class PcMotherboardC06 {
+   cosmic_pc::Cpu::LaplaceCycleMode prior_laplace_mode_ = cosmic_pc::Cpu::LaplaceCycleMode::Off;
+   bool laplace_mode_attached_ = false;
+   std::unique_ptr<LaplaceStream> laplace_stream_;
++  mutable std::mutex laplace_stream_lock_;
+   unsigned worker_limit_ = kMaxProcessors;
+   unsigned next_serial_cpu_ = 0, next_native_job_ = 0, next_threaded_job_ = 0;
+   std::array<std::uint64_t, kMaxProcessors> paused_at_steps_{};
+@@ -4246,9 +4247,14 @@ class PcMotherboardC06 {
+     for(unsigned i=0;i<processor_count_;++i) apics_[i].cpu->enable_laplace_circuit(on);
+   }
+   void write_circuit(std::ostream& out) const {
++    unsigned attached=0, private_enabled=0, answered=0;
+     std::uint64_t batches=0, regs=0, ram=0, cpus=0, folded=0, feedback=0;
+     for(unsigned i=0;i<processor_count_;++i){
+       const auto& cpu=*apics_[i].cpu;
++      attached+=cpu.laplace_connected();
++      private_enabled+=cpu.laplace_private_enabled();
++      const auto& e=cpu.evolution_stats();
++      answered+=bool(e.terminal_steps || e.substitution_steps || e.shift_steps || e.excluded_steps);
+       regs+=cpu.circuit_steps(false);
+       ram+=cpu.circuit_steps(true);
+       batches+=cpu.circuit_batches();
+@@ -4264,7 +4270,9 @@ class PcMotherboardC06 {
+         << ",\"folded_stores\":" << folded << ",\"last_width\":" << host_scale_.last_winner
+         << ",\"decisions\":" << host_scale_.elections
+         << ",\"reduced\":" << host_scale_.reduced
+-        << ",\"cpus\":" << cpus << "}";
++        << ",\"attached\":" << attached << ",\"private_enabled\":" << private_enabled
++        << ",\"adaptive_bus\":" << (adaptive_bus_?"true":"false")
++        << ",\"cpus_with_answers\":" << answered << ",\"cpus\":" << cpus << "}";
+   }
+   void enable_adaptive_bus(bool on) {
+     adaptive_bus_=on;
+@@ -4426,6 +4434,10 @@ class PcMotherboardC06 {
+       totals.law.proof_recorded += one.proof_recorded;
+       totals.law.proof_trials += one.proof_trials;
+       totals.law.induction_steps += one.induction_steps;
++      totals.law.shift_steps += one.shift_steps;
++      totals.law.chain_consults += one.chain_consults;
++      totals.law.chain_answers += one.chain_answers;
++      totals.law.chain_inside += one.chain_inside;
+       totals.law.induction_trials += one.induction_trials;
+       totals.law.convergence_steps += one.convergence_steps;
+       totals.law.convergence_suffix += one.convergence_suffix;
+@@ -5355,6 +5367,7 @@ class PcMotherboardC06 {
+     laplace_stream_=std::make_unique<LaplaceStream>();
+     for(unsigned i=0;i<processor_count_;++i)
+       apics_[i].cpu->laplace_request=[this](cosmic_pc::Cpu& c,std::uint32_t op){
++        std::lock_guard<std::mutex> guard(laplace_stream_lock_);
+         return laplace_stream_->request(c,op);
+       };
+   }
+@@ -5365,7 +5378,10 @@ class PcMotherboardC06 {
+       blocks+=apics_[i].cpu->laplace_periodic_blocks;
+     }
+     out << ",\"laplace_periodic\":{\"blocks\":" << blocks << ",\"bytes\":" << bytes << '}';
+-    if (laplace_stream_) laplace_stream_->diagnostic(out);
++    if (laplace_stream_) {
++      std::lock_guard<std::mutex> guard(laplace_stream_lock_);
++      laplace_stream_->diagnostic(out);
++    }
+   }
+   void enable_network(std::unique_ptr<UserNet> net){
+     if(nic_) return;

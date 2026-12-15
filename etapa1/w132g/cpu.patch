@@ -1,0 +1,232 @@
+diff --git a/native/include/mundo_x/laplace/induction.hpp b/native/include/mundo_x/laplace/induction.hpp
+index eb33064cde9885f7e4c7fb86efba7c580bf912c4..44dcd1df0756c55de4a7261be69e8a11998ae4a1 100644
+--- a/native/include/mundo_x/laplace/induction.hpp
++++ b/native/include/mundo_x/laplace/induction.hpp
+@@ -169,4 +169,77 @@ struct Induction {
+     return skip+1;
+   }
+ };
++// Infer a stopping time from a graph with an invariant word, an advancing
++// shift count, and a nonzero test. No code bytes, addresses or fixed registers.
++// A grant always leaves a complete last round for architectural flags.
++struct ShiftHorizon {
++  using U=std::uint64_t;
++  template<class Registers>
++  static unsigned resolve(const Plan& plan,Registers& regs,unsigned grant) noexcept {
++    if(grant<8 || regs.size()<16 || !plan.has_circuit() || !plan.can_run_ordered())return 0;
++    const auto& l=plan.law();
++    if(!l.stores.empty() || !l.loads.empty() || l.taken==kNone)return 0;
++    const auto& g=l.graph;
++    const auto constant=[&](Ref i,U value){
++      return i!=kNone && g[i].op==Op::Const && g[i].imm==value;
++    };
++    const auto input=[&](Ref i){
++      if(i==kNone || g[i].op!=Op::Input)return 16u;
++      const auto p=Place::from_key(g[i].imm);
++      return p.space==Space::Register && p.bits==64 && p.index<16 ? unsigned(p.index):16u;
++    };
++    const auto extract=[&](Ref i,unsigned bits){
++      return i!=kNone && g[i].op==Op::Extract && !g[i].imm && g[i].bits==bits;
++    };
++    if(g[l.taken].op!=Op::Not)return 0;
++    const auto& test=g[g[l.taken].a];
++    if(test.op!=Op::Eq)return 0;
++    const auto result=constant(test.b,0)?test.a:constant(test.a,0)?test.b:kNone;
++    if(result==kNone || g[result].op!=Op::Shr)return 0;
++    const auto& word=g[result];
++    const unsigned width=word.bits;
++    if(width!=64 && width!=32)return 0;
++    const auto src=input(width==32 && extract(word.a,32)?g[word.a].a:word.a);
++    if(src==16 || g[word.a].bits!=width)return 0;
++    const auto& amount=g[word.b];
++    if(amount.op!=Op::And || amount.bits!=8)return 0;
++    const auto byte=constant(amount.b,width-1)?amount.a:constant(amount.a,width-1)?amount.b:kNone;
++    if(!extract(byte,8))return 0;
++    const auto increment=g[byte].a;
++    const auto& sum=g[increment];
++    if(sum.op!=Op::Add || (sum.bits!=32 && sum.bits!=64))return 0;
++    const auto before=constant(sum.b,1)?sum.a:constant(sum.a,1)?sum.b:kNone;
++    if(before==kNone || g[before].bits!=sum.bits)return 0;
++    const auto counter=input(sum.bits==32 && extract(before,32)?g[before].a:before);
++    if(counter==16 || counter==src)return 0;
++    const auto represents=[&](Ref full,Ref part){
++      return full==part || (g[full].op==Op::ZeroExtend && g[full].bits==64 && g[full].a==part);
++    };
++    bool update=false;
++    unsigned out=16;
++    for(const auto& a:l.assigns){
++      if(a.place.space==Space::Flags)continue;
++      const unsigned r=a.place.index;
++      if(a.place.space!=Space::Register || a.place.bits!=64 || r>=16 || r==src)return 0;
++      if(r==counter && represents(a.value,increment) && !update)update=true;
++      else if(r!=counter && out==16 && represents(a.value,result))out=r;
++      else return 0;
++    }
++    if(!update || out==16)return 0;
++    const U x=regs[src]&low_mask(width);
++    const unsigned first=unsigned((regs[counter]+1)&(width-1));
++    if(!x)return 0;
++    const unsigned length=64u-unsigned(__builtin_clzll(x));
++    // x >> q is nonzero iff q is less than the bit length of x.
++    // With the top bit set, all masked shifts succeed even at wrap.
++    if(first>=length)return 0;
++    unsigned skip=std::min(256u,grant)-1;
++    if(length<width)skip=std::min(skip,length-first);
++    if(skip<7)return 0;
++    const auto last=(regs[counter]+skip)&low_mask(sum.bits);
++    regs[out]=x>>(last&(width-1));
++    regs[counter]=last;
++    return skip+1;
++  }
++};
+ } // namespace mundo_x::laplace
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index 64569f60739d182761e2ccd455ed4775680c68b3..49a8deeb06e8895e8d6ba050a9d7996664192908 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -1193,6 +1193,8 @@ class Cpu {
+     std::uint64_t fixed_word_rmw_steps = 0;
+     std::uint64_t induction_trials=0, induction_steps=0, induction_nonlinear=0;
+     unsigned induction_degree=0;
++    std::uint64_t shift_steps=0;
++    std::uint64_t chain_answers=0, chain_inside=0, chain_consults=0;
+     std::uint64_t convergence_trials=0,convergence_steps=0,convergence_suffix=0;
+     std::uint64_t column_trials=0,column_steps=0,column_pairs=0,column_identity=0;
+     std::uint64_t substitution_steps=0,substitution_outputs=0;
+@@ -1335,6 +1337,10 @@ class Cpu {
+   bool laplace_rsa_only() const noexcept { return laplace_rsa_only_; }
+   bool laplace_arithmetic() const noexcept { return law_composer_ || laplace_rsa_only_; }
+   bool law_composer() const noexcept { return law_composer_; }
++  bool laplace_connected() const noexcept {
++    return laplace_circuit_ && law_composer_ && laplace_mode_==LaplaceCycleMode::Act;
++  }
++  bool laplace_private_enabled() const noexcept { return private_laws_; }
+   // Ask the composed law before the older, narrower ones. Both answer the
+   // same on what both cover; the tests use this to prove it.
+   void set_composer_first(bool enabled) noexcept { composer_first_ = enabled; }
+@@ -3475,6 +3481,7 @@ class Cpu {
+   std::shared_ptr<ether_arm64::Cache> ether_arm64_cache_;
+   std::unique_ptr<ether_arm64::Terminal::Table> terminals_;
+   unsigned run_terminal(const ether_arm64::Cache::Entry&,ether_arm64::Frame&);
++  bool resolve_laplace_link(const ether_arm64::Cache::Entry&,ether_arm64::Frame&,unsigned&);
+   bool ether_arm64_enabled_ = false;
+   bool ether_arm64_resident_reads_ = true;
+   EtherBranchMode ether_branch_mode_ = EtherBranchMode::Off;
+diff --git a/pc-android/native/x86_ether_arm64.inc b/pc-android/native/x86_ether_arm64.inc
+index 6e5e63b777da78ba2fe79e975ce0df8b831e4163..4cde0fa5348296a530dc52d082bef465fa45f347 100644
+--- a/pc-android/native/x86_ether_arm64.inc
++++ b/pc-android/native/x86_ether_arm64.inc
+@@ -811,6 +811,29 @@ inline unsigned Cpu::run_ether_ram_view(const ether_arm64::Cache::Entry& entry,
+   return result;
+ }
+ 
++// The dispatcher and each already-validated edge use the same law. Run at
++// most this one block on a miss. Otherwise its native callback could consume
++// a later block before the first block's outputs are captured.
++inline bool Cpu::resolve_laplace_link(const ether_arm64::Cache::Entry& e,
++                                       ether_arm64::Frame& f,unsigned& outcome) {
++  if(!laplace_circuit_ || !law_composer_ || probe_user_retirement_)return false;
++  const auto& d=*e.decoded;
++  if(d.substitution) {
++    outcome=d.substitution->apply(f.guest_regs,f.left,f.right);
++    f.substituted=true;
++    return true;
++  }
++  if(!d.can_reuse || d.committed_rounds<16)return false;
++  const auto next=f.chain_next;
++  const auto read=f.read;
++  f.chain_next=nullptr;
++  outcome=run_terminal(e,f);
++  f.chain_next=next;
++  f.capture_word=nullptr;
++  f.read=read;
++  return true;
++}
++
+ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_budget,
+                                              std::unique_lock<BusMutex>* bus,
+                                              ether_arm64::ResidentReadPages& resident, bool projection_only,
+@@ -1034,12 +1057,16 @@ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_bud
+     if (outcome) repetitions = round_limit;
+     else if (projection_only) return 0;
+     else if (private_ram) outcome = run_ether_ram_view(*active, frame, repetitions, *bus, off_bus_ram_steps);
+-    else if(!native_chain && laplace_circuit_ && law_composer_ && active->decoded->substitution) {
+-      outcome=active->decoded->substitution->apply(frame.guest_regs,frame.left,frame.right);
+-      frame.substituted=true;
+-    } else if(!native_chain && laplace_circuit_ && law_composer_ && active->decoded->can_reuse &&
+-              active->decoded->committed_rounds>=16 && !probe_user_retirement_) {
+-      outcome=run_terminal(*active,frame);
++    else if(resolve_laplace_link(*active,frame,outcome)) {
++      if(native_chain) {
++        ++evolution_stats_.chain_consults;
++        // Commit at the original branch boundary, including the RAM guard.
++        // Only the validated successor, if any, may resume native execution.
++        if(ether_arm64_chain_next(&frame,outcome)) {
++          const auto* next=static_cast<const ether_arm64::Cache::Entry*>(frame.chain_current);
++          outcome=next->code.run(frame);
++        }
++      }
+     } else outcome = active->code.run(frame);
+     if (private_frame) bus->lock();
+     ether_arm64_stats_.resident_read_hits += frame.resident_read_hits;
+@@ -1129,15 +1156,21 @@ inline const void* Cpu::ether_arm64_chain_next(ether_arm64::Frame* frame, unsign
+   auto* current = static_cast<ether_arm64::Cache::Entry*>(frame->chain_current);
+   // This callback runs only after a translated basic block: register-only,
+   // or (serialized processor) a memory block, whose RAM guard may have failed.
+-  // It never decodes, compiles, evicts, unlocks the bus, or dispatches a guest
+-  // instruction. An exception during target validation exits after this block.
++  // No decode, eviction or unlock between links. Validated Laplace answers
++  // continue here iteratively and consume the same grant as native links.
+   try {
++   for(;;) {
+     const bool memory_link = !current->block().register_only;
+     if (memory_link && !cpu.retire_ether_memory_link(*current, *frame, outcome)) {
+       frame->chain_failed = true;  // nothing of this block is retired
+       return nullptr;
+     }
+     const auto retired = cpu.commit_ether_arm64_result(*current, *frame, 1, outcome, !memory_link, false);
++    if(frame->substituted || frame->terminal_hit) {
++      cpu.evolution_stats_.chain_answers+=retired;
++      if(frame->chain_blocks)cpu.evolution_stats_.chain_inside+=retired;
++    }
++    frame->substituted=frame->terminal_hit=frame->extended_hit=false;
+     frame->chain_retired += retired;
+     frame->chain_remaining -= retired;
+     ++frame->chain_blocks;
+@@ -1234,7 +1267,11 @@ inline const void* Cpu::ether_arm64_chain_next(ether_arm64::Frame* frame, unsign
+     }
+     frame->chain_current = link;
+     frame->loop_remaining = 1;
+-    return link->code.entry_point();
++    if(!cpu.resolve_laplace_link(*link,*frame,outcome))
++      return link->code.entry_point();
++    ++cpu.evolution_stats_.chain_consults;
++    current=link;
++   }
+   } catch (const std::exception&) {
+     ++cpu.ether_arm64_stats_.chain_guard_exits;
+     return nullptr;
+diff --git a/pc-android/native/x86_memory_law.inc b/pc-android/native/x86_memory_law.inc
+index d0dabe019dd745e84b366c3919ed852bcc54f3bf..ccc738fd91a2832d93914a90397593c67ce873ca 100644
+--- a/pc-android/native/x86_memory_law.inc
++++ b/pc-android/native/x86_memory_law.inc
+@@ -669,6 +669,11 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+       replay=rounds!=0;
+     }
+   }
++  bool shifted=false;
++  if(!rounds && !with_memory && laplace_circuit_ && plan.has_circuit() && needs_order && round_limit>=8) {
++    rounds=mundo_x::laplace::ShiftHorizon::resolve(plan,tail,round_limit);
++    shifted=rounds!=0;
++  }
+   bool induced=false;
+   unsigned degree=0;
+   if(!rounds && !with_memory && laplace_circuit_ && plan.has_circuit() && needs_order && round_limit>=16) {
+@@ -787,6 +792,7 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+     // the next canonical step, even if this makes our observed tail partial.
+     observed_loop_.next_retirement = instructions;
+   }
++  if(shifted)evolution_stats_.shift_steps+=projected;
+   if(induced) {
+     evolution_stats_.induction_steps+=projected;
+     evolution_stats_.induction_degree=std::max(evolution_stats_.induction_degree,degree);
