@@ -48,6 +48,7 @@ def medida(archivo):
             learned = r.get('terminal', {})
             memo = learned.get('steps',0)
             verificar(0<=learned.get('reads',0)<=memo and memo+q<=l['translated'], k+' terminal')
+            verificar(0<=learned.get('extended',0)<=memo and 0<=learned.get('short',0)<=memo and learned.get('short',0)%2==0, k+' soporte')
             verificar(memo<=16*learned.get('trials',0) and learned.get('saved',0)<=learned.get('trials',0), k+' terminal attempts')
             directos = d['sin_recorrer_confirmados'] + q + excl + memo
             verificar(0 <= directos <= n, k+' cobertura')
@@ -65,7 +66,8 @@ def medida(archivo):
                 ceros=r['of_them']['zero_regions'], induccion=g, memoria_reutilizada=h, sustitucion=q,
                 convergencia=r.get('convergence',{}).get('steps',0),
                 sufijo=r.get('convergence',{}).get('suffix_steps',0),
-                terminal=memo, terminal_con_lectura=learned.get('reads',0), sin_recorrer=d['sin_recorrer_confirmados'],
+                bits_indiferentes=learned.get('extended',0),bloques_cortos=learned.get('short',0),
+                ensayos_induccion=r.get('induction',{}).get('trials',0),terminal=memo, terminal_con_lectura=learned.get('reads',0), sin_recorrer=d['sin_recorrer_confirmados'],
                 exclusion=excl, rangos=e.get('ranges',0), barridos=scan,
                 columnas=r.get('column',{}).get('steps',0),
                 identidad=r.get('column',{}).get('identity_steps',0),

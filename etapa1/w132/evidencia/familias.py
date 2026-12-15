@@ -24,9 +24,11 @@ def clasificar(s):
  return out,reasons
 if __name__=='__main__':
  for path in sys.argv[1:]:
-  z=zipfile.ZipFile(path)
-  dr=z.read('ultimo').decode().strip()
-  a=json.loads(z.read(dr+'/estado.json'))
+  import analizar
+  hitos,_=analizar.medida(path)
+  dr=(hitos['instalador'] or hitos['ultima'])['id']
+  with zipfile.ZipFile(path) as z:
+   a=json.loads(z.read(dr+'/estado.json'))
   res,reasons=clasificar(a)
   print(path,[(x['codigo'],x['traducido_sin_cierre']) for x in sorted(res,key=lambda x:x['traducido_sin_cierre'],reverse=True)[:3]])
   print(sorted(reasons,key=lambda x:x['pasos'],reverse=True)[:2])

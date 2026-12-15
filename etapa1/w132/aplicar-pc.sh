@@ -28,7 +28,7 @@ lock.write_text(lock.read_text().replace(old,sys.argv[1]))
 p=Path('config/integration-manifest.json')
 d=json.loads(p.read_text())
 assert d['qram_release']['version_code']==131
-d['qram_release'].update(version_name='1.0.0-alpha.1-laplace.12-etapa.1.22-candidate.5',
+d['qram_release'].update(version_name='1.0.0-alpha.1-laplace.12-etapa.1.22-candidate.6',
     version_code=132,package_suffix='.alpha1.laplace.prueba12.etapa1.m132',label='Windows Reverse 132 Laplace')
 p.write_text(json.dumps(d,indent=2,ensure_ascii=False)+'\n')
 PY
