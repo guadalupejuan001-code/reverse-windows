@@ -46,3 +46,12 @@ a=x.read_text()
 marker='  const auto projected = (rounds - 1) * count;'
 assert a.count(marker)==1
 x.write_text(a.replace(marker,marker+'\n  if(ordered) shape_sample(plan,count,projected,composed.memory_family_mask);'))
+import subprocess as sp
+mx='deps/mundo-X'
+git=lambda *args: sp.check_output(['git','-C',mx,*args],text=True).strip()
+old=git('rev-parse','HEAD')
+git('add','pc-android/native/x86_cpu.hpp','pc-android/native/x86_memory_law.inc')
+git('-c','user.name=Codex','-c','user.email=codex@users.noreply.github.com','commit','-qm','Record anonymized samples of ordered laws for test')
+lock=Path('config/dependencies.lock.json')
+assert lock.read_text().count(old)==1
+lock.write_text(lock.read_text().replace(old,git('rev-parse','HEAD')))
