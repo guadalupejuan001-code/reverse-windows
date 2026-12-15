@@ -1,0 +1,180 @@
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index 49a8deeb06e8895e8d6ba050a9d7996664192908..0559186ae344cd16139491df760a5b6910748e64 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -1200,6 +1200,7 @@ class Cpu {
+     std::uint64_t substitution_steps=0,substitution_outputs=0;
+     std::uint64_t terminal_trials=0,terminal_steps=0,terminal_read_steps=0,terminal_saved=0;
+     std::uint64_t terminal_extended=0,terminal_short=0;
++    std::uint64_t terminal_native_exits=0, terminal_chain_deferred=0;
+     std::uint64_t excluded_steps=0,excluded_ranges=0,exclusion_trials=0;
+     std::uint64_t proof_steps=0,proof_recorded=0,proof_trials=0;
+     // Independent semantic tags on actual loop-body retirement. Several can apply to one step.
+@@ -3480,7 +3481,7 @@ class Cpu {
+   std::unique_ptr<mundo_x::ether_virtual::Space> ether_arm64_space_;
+   std::shared_ptr<ether_arm64::Cache> ether_arm64_cache_;
+   std::unique_ptr<ether_arm64::Terminal::Table> terminals_;
+-  unsigned run_terminal(const ether_arm64::Cache::Entry&,ether_arm64::Frame&);
++  bool run_terminal(const ether_arm64::Cache::Entry&,ether_arm64::Frame&,unsigned&);
+   bool resolve_laplace_link(const ether_arm64::Cache::Entry&,ether_arm64::Frame&,unsigned&);
+   bool ether_arm64_enabled_ = false;
+   bool ether_arm64_resident_reads_ = true;
+diff --git a/pc-android/native/x86_ether_arm64.hpp b/pc-android/native/x86_ether_arm64.hpp
+index b9fa14621d1b08172b2159b2e05d436cde5e8b99..e17d0974524394e6b28e7a9231deb572447b5194 100644
+--- a/pc-android/native/x86_ether_arm64.hpp
++++ b/pc-android/native/x86_ether_arm64.hpp
+@@ -2225,7 +2225,6 @@ struct Cache {
+     // Keep frequently used decisions together at the prefetched end of
+     // the block. They depend on the decoding, never on the data in RAM.
+     std::unique_ptr<const Substitution> substitution;
+-    Terminal terminal{};
+     bool can_reuse=false, native_condition=false;
+     bool link_register=false,link_memory=false,stages=false;
+     bool branch=false,falls_through=false;
+@@ -2242,6 +2241,9 @@ struct Cache {
+     History* archived;
+     std::array<std::uint8_t,retirement::size> histogram{};
+     std::uint64_t committed_rounds = 0, closed_rounds = 0;
++    // Keep the cold description of register masks out of the hot
++    // substitution / chain decision cache line.
++    Terminal terminal{};
+     bool complete_law = false;
+     retirement::NativeLawScope law_scope = retirement::NativeLawScope::ComposerDisabled;
+     std::uint8_t memory_family_mask = 0;
+diff --git a/pc-android/native/x86_ether_arm64.inc b/pc-android/native/x86_ether_arm64.inc
+index 4cde0fa5348296a530dc52d082bef465fa45f347..28d73f9fc8c7f06165b128b189cef4f3fac09c47 100644
+--- a/pc-android/native/x86_ether_arm64.inc
++++ b/pc-android/native/x86_ether_arm64.inc
+@@ -773,13 +773,16 @@ inline unsigned Cpu::run_ether_ram_view(const ether_arm64::Cache::Entry& entry,
+ // Only the owning processor enters here. A memory witness is captured
+ // during the real guarded read. The entry cannot outlive a changed mapping,
+ // lost permissions, version conflict, modified instruction or input.
+-[[gnu::noinline]] inline unsigned Cpu::run_terminal(const ether_arm64::Cache::Entry& entry,ether_arm64::Frame& f){
++inline bool Cpu::run_terminal(const ether_arm64::Cache::Entry& entry,ether_arm64::Frame& f,unsigned& outcome){
+   const auto& law=entry.decoded->terminal;
+-  if(law.memory && (tls_ram_lane || on_ram_lane() || !a20_enabled))return entry.code.run(f);
++  if(law.memory && (tls_ram_lane || on_ram_lane() || !a20_enabled))return false;
+   if(!terminals_)terminals_.reset(new(std::nothrow) ether_arm64::Terminal::Table);
+-  if(!terminals_)return entry.code.run(f);
++  if(!terminals_)return false;
+   auto& p=terminals_->at(entry.rip);
+-  if(!p.identify(entry.rip,entry.bytes.data(),entry.block()))return entry.code.run(f);
++  if(!p.identify(entry.rip,entry.bytes.data(),entry.block())) {
++    if(f.chain_next)++evolution_stats_.terminal_chain_deferred;
++    return false;
++  }
+   ++evolution_stats_.terminal_trials;
+   bool ok=p.covers(law,f.guest_regs,f.extended_hit);
+   if(ok && law.memory) {
+@@ -795,8 +798,15 @@ inline unsigned Cpu::run_ether_ram_view(const ether_arm64::Cache::Entry& entry,
+   if(ok){
+     p.apply(law.writes,f.guest_regs,f.left,f.right);
+     f.terminal_hit=true;
+-    return law.unconditional?2u:1u;
++    outcome=(entry.decoded->native_condition?p.taken:law.unconditional)?2u:1u;
++    return true;
+   }
++  // Disable the edge only while capturing an actual miss. An ineligible
++  // or backed-off site returns false, so the ordinary native chain runs
++  // without a round trip through the single-block learning path.
++  const auto next=f.chain_next;
++  const auto read=f.read;
++  f.chain_next=nullptr;
+   p.begin(law.reads,f.guest_regs);
+   if(law.memory){
+     f.reuse_resident_reads=false;
+@@ -804,11 +814,15 @@ inline unsigned Cpu::run_ether_ram_view(const ether_arm64::Cache::Entry& entry,
+     f.read=&Cpu::ether_arm64_read<false,false,true>;
+   }
+   const auto result=entry.code.run(f);
++  f.chain_next=next;
++  f.capture_word=nullptr;
++  f.read=read;
+   if(result && (!law.memory || (p.word.version && memory.code_page_version(p.word.physical)==p.word.version))){
+-    p.commit(law.writes,f.guest_regs,f.left,f.right);
++    p.commit(law.writes,f.guest_regs,f.left,f.right,result==2);
+     ++evolution_stats_.terminal_saved;
+   }
+-  return result;
++  outcome=result;
++  return true;
+ }
+ 
+ // The dispatcher and each already-validated edge use the same law. Run at
+@@ -824,14 +838,7 @@ inline bool Cpu::resolve_laplace_link(const ether_arm64::Cache::Entry& e,
+     return true;
+   }
+   if(!d.can_reuse || d.committed_rounds<16)return false;
+-  const auto next=f.chain_next;
+-  const auto read=f.read;
+-  f.chain_next=nullptr;
+-  outcome=run_terminal(e,f);
+-  f.chain_next=next;
+-  f.capture_word=nullptr;
+-  f.read=read;
+-  return true;
++  return run_terminal(e,f,outcome);
+ }
+ 
+ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_budget,
+@@ -1200,8 +1207,8 @@ inline const void* Cpu::ether_arm64_chain_next(ether_arm64::Frame* frame, unsign
+     auto& link = current->links[cpu.ip_written_ ? 1 : 0];
+     if (!link || !link->occupied || link->rip != cpu.eip || !link->code)
+       link = cpu.ether_arm64_cache_->find_compiled(cpu.eip);
+-    if (!link || !(link->block().chainable() ||
+-                   (frame->chain_serial && ether_memory_chains() && link->block().memory_chainable())) ||
++    if (!link || !(link->decoded->link_register ||
++                   (frame->chain_serial && ether_memory_chains() && link->decoded->link_memory)) ||
+         link->block().count > frame->chain_remaining) return nullptr;
+     if (link->cr3 != cpu.cr3 || link->cpl != cpu.cpl() ||
+         link->block().long_mode != cpu.is_long_mode() || !link->code_version ||
+@@ -1247,7 +1254,7 @@ inline const void* Cpu::ether_arm64_chain_next(ether_arm64::Frame* frame, unsign
+     } else {
+       frame->regs = cpu.regs;
+       frame->guest_regs = frame->regs.data();
+-      const bool stages = next.stages_ram();
++      const bool stages = link->decoded->stages;
+       frame->pending = stages ? frame->chain_pending : nullptr;
+       if (stages) {
+         frame->chain_pending->code_first = link->physical;
+@@ -1387,7 +1394,7 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+     regs[last.lhs.reg] = (regs[last.lhs.reg] & ~std::uint64_t{0xff}) | std::uint64_t(condition(last.opcode & 15));
+   // Parity and conditions with inherited flags use the x86 condition.
+   const bool taken = last.kind == ether_arm64::Instruction::Conditional &&
+-      (frame.substituted || frame.terminal_hit || !entry.decoded->native_condition)
++      (frame.substituted || !entry.decoded->native_condition)
+       ? condition(last.opcode & 15) : outcome == 2;
+   // Only the first block of a native chain owns the composer's attempt.
+   const bool first_in_frame = !frame.chain_blocks && frame.recorded_decline;
+@@ -1416,6 +1423,7 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+   entry.decoded->committed_rounds += rounds;
+   if(frame.terminal_hit) {
+     evolution_stats_.terminal_steps+=retired;
++    evolution_stats_.terminal_native_exits+=entry.decoded->native_condition;
+     if(frame.extended_hit)evolution_stats_.terminal_extended+=retired;
+     if(block.count==2)evolution_stats_.terminal_short+=retired;
+     if(!block.register_only)evolution_stats_.terminal_read_steps+=retired;
+diff --git a/pc-android/native/x86_laplace_terminal.hpp b/pc-android/native/x86_laplace_terminal.hpp
+index 6cefbddb3bf2c253a1533ec2f8718741c1e13fd9..022d5bc794e0aa0314a37b740529ad0a9a06a1c0 100644
+--- a/pc-android/native/x86_laplace_terminal.hpp
++++ b/pc-android/native/x86_laplace_terminal.hpp
+@@ -103,6 +103,9 @@ struct Terminal {
+     U left=0,right=0;
+     unsigned misses=0,wait=0;
+     bool stored=false;
++    // Result from the exact validated native block that supplied left/right.
++    // Only native conditions can reuse this bit. Inherited flags stay live.
++    bool taken=false;
+     // No hash is accepted as evidence, even for code in a reused slot.
+     bool identify(U origin,const std::uint8_t* code,const Block& b) noexcept {
+       if(length!=b.size || rip!=origin || count!=b.count ||
+@@ -144,7 +147,8 @@ struct Terminal {
+       capture(inputs,regs,before.data());
+       word={};
+     }
+-    void commit(unsigned outputs,const U* regs,U l,U r) noexcept {
++    void commit(unsigned outputs,const U* regs,U l,U r,bool branch_taken=false) noexcept {
++      taken=branch_taken;
+       capture(outputs,regs,after.data());
+       left=l;right=r;
+       stored=true;
