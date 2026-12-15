@@ -38,9 +38,14 @@ for t in induccion enteros bucles sustitucion convergencia columnas mascaras exc
   "$tmp/$t"
 done
 if [ "$(uname -m)" = aarch64 ]; then
-  for t in x86_ether_arm64_test x86_ether_cache_abi_test x86_ether_fuzz_test; do
+  for t in x86_ether_arm64_test x86_ether_cache_abi_test; do
     build "$mx" "$mx/pc-android/native/tests/$t.cpp" "$t"
   done
+  # This upstream fixture predates BusMutex. Adapt both the lock and
+  # its owner in a temporary source, leaving the generator and oracle intact.
+  sed -e 's/std::mutex/cosmic_pc::BusMutex/g' -e '/cpu.set_laplace_cycle_mode(Cpu::LaplaceCycleMode::Act);/a\    cpu.set_law_composer(true);' \
+    "$mx/pc-android/native/tests/x86_ether_fuzz_test.cpp" > "$tmp/fuzz.cpp"
+  build "$mx" "$tmp/fuzz.cpp" x86_ether_fuzz_test
   "$tmp/x86_ether_cache_abi_test"
   "$tmp/x86_ether_arm64_test" --generation-metadata
   "$tmp/x86_ether_arm64_test" --segment-alu
