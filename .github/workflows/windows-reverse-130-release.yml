@@ -1,0 +1,124 @@
+name: Windows Reverse 130 · Entregar la APK verificada con la ISO
+'on':
+  push:
+    branches:
+    - ci/terminal-x-arm64
+    paths:
+    - .github/workflows/windows-reverse-130-release.yml
+    - etapa1/w130/entrega.json
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: windows-reverse-130-release
+  cancel-in-progress: false
+jobs:
+  verify:
+    name: Verificar las dos ejecuciones, el motor, la APK y la llegada a Setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Verificar los commits y el resultado completo de las dos pruebas
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        for k in apk iso; do
+          run=$(jq -r --arg k "$k" '.[$k+"_run"]' etapa1/w130/entrega.json)
+          rev=$(jq -r --arg k "$k" '.[$k+"_sha"]' etapa1/w130/entrega.json)
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" \
+            | jq -e --arg rev "$rev" '.head_sha == $rev and .conclusion == "success" and .status == "completed"'
+        done
+    - uses: actions/download-artifact@v4
+      with:
+        name: Windows-Reverse-130-arm64
+        run-id: '49413093626'
+        github-token: ${{ github.token }}
+        path: paquete
+    - uses: actions/download-artifact@v4
+      with:
+        name: pruebas-arm64-130
+        run-id: '49413093626'
+        github-token: ${{ github.token }}
+        path: arm
+    - uses: actions/download-artifact@v4
+      with:
+        name: android-result-130
+        run-id: '49413093626'
+        github-token: ${{ github.token }}
+        path: android
+    - uses: actions/download-artifact@v4
+      with:
+        name: series130-final
+        run-id: '49412785610'
+        github-token: ${{ github.token }}
+        path: iso
+    - name: Recalcular el tiempo y comprobar los resultados
+      run: python3 etapa1/w130/verificar-entrega.py
+  publish:
+    name: Publicar el mismo binario en GitHub Releases
+    if: github.ref == 'refs/heads/ci/terminal-x-arm64'
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/download-artifact@v4
+      with:
+        name: Windows-Reverse-130-arm64
+        run-id: '49413093626'
+        github-token: ${{ github.token }}
+        path: paquete
+    - name: Preparar la rama de la APK sin sustituir versiones anteriores
+      id: apk
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        file="Windows-Reverse-130-Laplace-arm64-v8a.apk"
+        sha=$(jq -r .sha256 etapa1/w130/entrega.json)
+        echo "$sha  paquete/$file" | sha256sum -c -
+        test -z "$(git ls-remote --heads origin refs/heads/apk/windows-reverse-130)"
+        mkdir salida
+        cp "paquete/$file" paquete/badging.txt salida/
+        cp etapa1/w130/NOTAS.md salida/LEEME.md
+        cd salida
+        sha256sum "$file" > SHA256SUMS.txt
+        git init -q -b apk/windows-reverse-130
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git add -A
+        git commit -q -m "Windows Reverse 130 Laplace (corrida $GITHUB_RUN_ID)"
+        bash "$GITHUB_WORKSPACE/etapa1/carriles/publicar-rama.sh" apk/windows-reverse-130
+    - name: Publicar y volver a descargar para comparar el SHA-256
+      if: steps.apk.outputs.vigente == 'true'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        file="Windows-Reverse-130-Laplace-arm64-v8a.apk"
+        tag="windows-reverse-130-$GITHUB_RUN_ID"
+        gh release create "$tag" "salida/$file" --target "$GITHUB_SHA" --prerelease \
+          --title "Windows Reverse 130 Laplace (corrida $GITHUB_RUN_ID)" --notes-file etapa1/w130/NOTAS.md
+        gh release download "$tag" -p "$file" -D verificada
+        cmp "verificada/$file" "salida/$file"
+        sha256sum "verificada/$file" | tee -a "$GITHUB_STEP_SUMMARY"
+        gh release view "$tag" --json tagName,url,assets,isPrerelease > publicacion.json
+        cat publicacion.json
+    - uses: actions/upload-artifact@v4
+      if: steps.apk.outputs.vigente == 'true'
+      with:
+        path: publicacion.json
+        name: publicacion-130
+        if-no-files-found: error
