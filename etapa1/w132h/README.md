@@ -1,6 +1,6 @@
 # Prime 132.8 · Regresión del coordinador
 
-El [punto de entrada](aplicar-pc.sh) reconstruye la 132.7 e incorpora la [corrección de la placa](prime.patch). El procesador usa la misma revisión de Mundo X, `c9d6669fe5dc9e3616902599d0a12a4d61f818a3`. La corrección de Prime tiene el árbol `327651c4558d4b5ecf3eafe1883a1bbce7ef843b`. La [lista de huellas](fuentes.sha256) incluye los archivos de Android, la sesión, la placa y el procesador.
+El [punto de entrada](aplicar-pc.sh) reconstruye la 132.7 e incorpora la [corrección de la placa](prime.patch). El procesador usa la misma revisión de Mundo X, `c9d6669fe5dc9e3616902599d0a12a4d61f818a3`. La corrección de Prime tiene el árbol `a549993a323ef08ca1cccfb344f1418129165507`. La [lista de huellas](fuentes.sha256) incluye los archivos de Android, la sesión, la placa y el procesador.
 
 ## Cómo apareció
 
@@ -14,11 +14,17 @@ Se reserva primero el turno de cada vCPU lista para ejecutar. Una vCPU secundari
 
 Los nuevos campos `ether_next.zero_fill_coordinator_bursts` y `ether_next.zero_fill_coordinator_extra_steps` permiten auditar cuántas ampliaciones ocurrieron y cuántos pasos sobre la cuota ordinaria consumieron. Ambos se incluyen en los contadores de origen. Se excluyen de la suma directa para evitar duplicación.
 
+### Una sola decisión de reparto
+
+Durante el arranque de la 132.7, entre las capturas `c0067` y `c0076` (24,564 a 25,672 millones de pasos), la placa aplazó el grupo de trabajadores en 383,219 rondas. Hubo 25,007,608 pasos repartidos entre varios trabajadores. En la 132.6, entre `c0049` y `c0053` (24,582 a 25,612 millones), hubo 717,745,220. Son tramos de extensión parecida y distintas máquinas. Los tiempos por sí solos no prueban la causa.
+
+El código sí muestra que, incluso cuando la aplicación seleccionaba el grupo de trabajadores, tras dos muestras con menos de un cuarto del trabajo privado la placa podía suplirlo durante 64 rondas. La sesión de Windows deja esa decisión a `VmBusPolicy` o al equivalente del banco. Mantiene la adaptación de anchura, la cesión por PAUSE, las restricciones térmicas del anfitrión y los límites por interrupciones. Se registran `laplace_circuit.session_selects_bus` y `cpu_topology.bus_backoff_rounds` para verificar la ruta.
+
 ## Reproducción del fallo
 
 El [control del coordinador](coordinador.sh) usa el programa y las comprobaciones de `tests/zero_fill_burst_test.cpp` de Prime. El [instrumento](coordinador.py) fija 16 vCPU, mantiene ocupado otro procesador y fuerza la ruta del coordinador. Varía el presupuesto con la semilla 1328001, desde 1 hasta 131,072 pasos. Verifica cada límite y contrasta la memoria de 4,096 páginas, las páginas adyacentes, las banderas, los registros y los retiros del procesador de llenado con una ejecución escalar.
 
-| Medida del llenado de 16 MiB | [132.7](evidencia/turnos-132-7.txt) | [132.8](evidencia/turnos-132-8.txt) |
+| Medida del llenado de 16 MiB | [132.7](evidencia/turnos-132-7.txt) | [132.8](evidencia/turnos-132-8-credito.txt) |
 |---|---:|---:|
 | Retiros de la vCPU de llenado | 1,441,952 | 1,441,952 |
 | Ampliaciones del coordinador | 0 | 92 |
@@ -26,7 +32,7 @@ El [control del coordinador](coordinador.sh) usa el programa y las comprobacione
 | Páginas cubiertas por regiones | 2,230 | 4,065 |
 | Tiempo en x86-64 | 71.62 ms | 9.45 ms |
 
-Una ejecución por versión. La duración del arranque debe medirse por separado. Para reproducir el control, desde esta carpeta, tras reconstruir cada versión, ejecuta `bash coordinador.sh "$RUTA_PRIME"`.
+La tabla aísla la primera corrección, antes de ajustar la decisión de reparto. El [registro de las dos correcciones juntas](evidencia/turnos-132-8.txt) conserva el control posterior. Una ejecución por versión. La duración del arranque debe medirse por separado. Para reproducir el control, desde esta carpeta, tras reconstruir cada versión, ejecuta `bash coordinador.sh "$RUTA_PRIME"`.
 
 ## Fuzzing diferencial en ARM64
 

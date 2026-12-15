@@ -1,8 +1,19 @@
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index b769375963d26e3348702f4104bbfeca5dc84d04..09b0947d76e72372220bdae59cb1b96b04a658bd 100644
+index b769375963d26e3348702f4104bbfeca5dc84d04..c297ce1870dc943d1308d5b5fcd6d820a7e983d6 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
-@@ -2380,6 +2380,8 @@ class AndroidBootSession final {
+@@ -529,7 +529,9 @@ class AndroidBootSession final {
+        laplace_cycles==cosmic_pc::Cpu::LaplaceCycleMode::Act &&
+        (source_==BootSource::UefiUsbInstaller || source_==BootSource::UefiNvmeInstaller || source_==BootSource::UefiDisk)) {
+       board_->enable_laplace_circuit(true);
+-      board_->enable_adaptive_bus(threaded_guest && worker_capacity_>1);
++      // VmBusPolicy (and the equivalent ISO runner) already choose the
++      // shared-bus coordinator on each step_engine_window call.
++      board_->enable_adaptive_bus(threaded_guest && worker_capacity_>1,true);
+       board_->enable_laplace_stream();
+     }
+     if(wim_media_)board_->set_boot_wim([media=wim_media_](const auto* data,unsigned bytes,unsigned output) {
+@@ -2380,6 +2382,8 @@ class AndroidBootSession final {
          << ",\"zero_fill_burst_pages_limit\":" << board_->zero_fill_burst_pages()
          << ",\"zero_fill_bursts\":" << board_->zero_fill_stats().bursts
          << ",\"zero_fill_extended_bursts\":" << board_->zero_fill_stats().extended_bursts
@@ -12,7 +23,7 @@ index b769375963d26e3348702f4104bbfeca5dc84d04..09b0947d76e72372220bdae59cb1b96b
          << ",\"zero_fill_steps\":" << board_->zero_fill_stats().steps
          << ",\"zero_fill_largest_burst_pages\":" << board_->zero_fill_stats().largest_burst_pages
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 52652795fbb4917d32fa93f0e9d9fcfd131bb8b7..8d0fb7000a8ef5b745483cae535c2a67eebc5c07 100644
+index 52652795fbb4917d32fa93f0e9d9fcfd131bb8b7..fa1fa72c85314972602084c6c964f52fc5f6d058 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -208,6 +208,7 @@ class PcMotherboardC06 {
@@ -23,7 +34,18 @@ index 52652795fbb4917d32fa93f0e9d9fcfd131bb8b7..8d0fb7000a8ef5b745483cae535c2a67
      std::uint64_t sampled_bursts = 0, sampled_pages = 0, sampled_ns = 0;
      unsigned largest_burst_pages = 0;
      // Laplace 10: regions of more than one page published as one transformation, and their pages.
-@@ -2974,7 +2975,8 @@ class PcMotherboardC06 {
+@@ -656,6 +657,10 @@ class PcMotherboardC06 {
+   bool ram_lanes_ = true;
+   unsigned bus_only_streak_=0, bus_retry_rounds_=0;
+   bool adaptive_bus_=false;
++  // Android measures worker versus coordinator windows outside the board.
++  // During a worker window keep the group available, even if few register
++  // steps are private. IRQ, thermal and PAUSE handoffs still take precedence.
++  bool session_selects_bus_=false;
+   // Price only comparable CPU work. Every worker returns before this
+   // state is read. There is no sampling of register contents or addresses.
+   bool learn_width_=true;
+@@ -2974,7 +2979,8 @@ class PcMotherboardC06 {
    // run_bounded_loop_with_sleeping_peers can retire it whole.
    void run_secondary(unsigned id, unsigned budget, Clock::time_point deadline,
                       std::unique_lock<cosmic_pc::BusMutex>* bus = nullptr, bool* pause_yielded = nullptr,
@@ -33,7 +55,7 @@ index 52652795fbb4917d32fa93f0e9d9fcfd131bb8b7..8d0fb7000a8ef5b745483cae535c2a67
      end_causal_wait(id, WaitEnd::Run);
      // Count actual guest work on the coordinator too, not just worker-pool
      // dispatches. The cumulative counter survives a target-local INIT.
-@@ -3044,7 +3046,30 @@ class PcMotherboardC06 {
+@@ -3044,7 +3050,30 @@ class PcMotherboardC06 {
        if (accelerate && !(off & grouped_off) && grouped_loop_candidate(cpu)) {
          constexpr auto budget_reject = unsigned(cosmic_pc::Cpu::CiMulSub32Stats::Reject::Budget);
          const auto short_rows = cpu.ci_mulsub32_stats().rejects[budget_reject];
@@ -65,7 +87,47 @@ index 52652795fbb4917d32fa93f0e9d9fcfd131bb8b7..8d0fb7000a8ef5b745483cae535c2a67
            used += steps;
            continue;
          }
-@@ -5236,6 +5261,10 @@ class PcMotherboardC06 {
+@@ -3540,7 +3569,7 @@ class PcMotherboardC06 {
+     // A full cold dispatch can put all runnable processors behind one
+     // lock for thousands of steps. Sample one timed grant per CPU until
+     // there is evidence of private work. Never extend a device deadline.
+-    const bool probe=adaptive_bus_ && price_bus_ && probe_bus_;
++    const bool probe=adaptive_bus_ && !session_selects_bus_ && price_bus_ && probe_bus_;
+     const auto grant = std::min(budget / jobs, probe ? std::min(quantum,timed_grant) : quantum);
+     if (jobs < 2 || grant < kSmpQuantum) return 0;
+ 
+@@ -4272,9 +4301,11 @@ class PcMotherboardC06 {
+         << ",\"reduced\":" << host_scale_.reduced
+         << ",\"attached\":" << attached << ",\"private_enabled\":" << private_enabled
+         << ",\"adaptive_bus\":" << (adaptive_bus_?"true":"false")
++        << ",\"session_selects_bus\":" << (session_selects_bus_?"true":"false")
+         << ",\"cpus_with_answers\":" << answered << ",\"cpus\":" << cpus << "}";
+   }
+-  void enable_adaptive_bus(bool on) {
++  void enable_adaptive_bus(bool on, bool session_selects_bus=false) {
++    session_selects_bus_=on && session_selects_bus;
+     adaptive_bus_=on;
+     probe_bus_=true;
+     if (on) pc_.cpu.memory.enable_code_page_versions(true);
+@@ -5194,7 +5225,7 @@ class PcMotherboardC06 {
+       // If generic workers keep holding one shared lock for their whole job,
+       // do the next bus turns here. Probe again after bounded, fair rounds.
+       // Sample counters only before dispatch and after the pool has joined.
+-      const bool defer_bus_workers = adaptive_bus_ && bus_retry_rounds_ && threaded_smp_enabled_;
++      const bool defer_bus_workers = adaptive_bus_ && !session_selects_bus_ && bus_retry_rounds_ && threaded_smp_enabled_;
+       if (defer_bus_workers) {
+         --bus_retry_rounds_;
+         ++threaded_smp_stats_.bus_backoff_rounds;
+@@ -5215,7 +5246,7 @@ class PcMotherboardC06 {
+             if (after>before) threaded_smp_stats_.worker_private_steps+=after-before;
+             // Occasional private instructions alone cannot pay for a whole
+             // worker wave. Keep probing if less than one quarter ran privately.
+-            probe_bus_=after<before || (after-before)*4 < scheduled;
++            probe_bus_=!session_selects_bus_ && (after<before || (after-before)*4 < scheduled);
+             if (after<before || !probe_bus_) {
+               bus_only_streak_=0;
+             } else if (++bus_only_streak_>=2) {
+@@ -5236,6 +5267,10 @@ class PcMotherboardC06 {
        const auto quantum = parked_needs_short_grant() ? turn_steps(kSmpQuantum) :
            pause_coordinator ? kTimedSmpGrant : turn_steps(smp_quantum(runnable, count));
        const auto chunk = std::min(dispatch_budget, count * quantum);
@@ -76,7 +138,7 @@ index 52652795fbb4917d32fa93f0e9d9fcfd131bb8b7..8d0fb7000a8ef5b745483cae535c2a67
        const auto first_ready = std::lower_bound(runnable.begin(), runnable.begin() + count, next_serial_cpu_);
        const auto start = static_cast<unsigned>(first_ready - runnable.begin()) % count;
        const auto extra = chunk % count;
-@@ -5258,7 +5287,8 @@ class PcMotherboardC06 {
+@@ -5258,7 +5293,8 @@ class PcMotherboardC06 {
          const auto private_before=defer_bus_workers ? apics_[id].cpu->circuit_steps(false) : 0;
          next_serial_cpu_ = runnable[(slot + 1) % count];
          bool paused = false;
@@ -86,7 +148,7 @@ index 52652795fbb4917d32fa93f0e9d9fcfd131bb8b7..8d0fb7000a8ef5b745483cae535c2a67
          else run_bsp(work, deadline, pause_aware_coordinator ? &paused : nullptr);
          if(defer_bus_workers && work>=kSmpQuantum &&
             apics_[id].cpu->circuit_steps(false)-private_before>=work/2) ++independent;
-@@ -5283,7 +5313,7 @@ class PcMotherboardC06 {
+@@ -5283,7 +5319,7 @@ class PcMotherboardC06 {
        }
        if (i == grants) next_serial_cpu_ = runnable[(start + extra) % count];
        budget -= aligned || wake_pending_.any() || parked_during_round || paused_during_round

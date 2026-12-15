@@ -11,7 +11,11 @@ replace("    board.enable_active_clock();",'''    board.enable_active_clock();
     board.set_laplace_cycle_mode(Cpu::LaplaceCycleMode::Act);
     board.set_law_composer(true,true);
     board.enable_laplace_circuit(true);
+#ifdef WITH_CREDIT
+    board.enable_adaptive_bus(true,true);
+#else
     board.enable_adaptive_bus(true);
+#endif
     board.set_work_clock_turn_steps(512);''')
 replace('    while (!cpu.fault && !board.faulted_cpu() && !finished()) {','''    std::uint32_t seed=1328001;
     unsigned turns=0;
