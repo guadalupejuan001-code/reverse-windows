@@ -1,0 +1,717 @@
+diff --git a/native/include/mundo_x/laplace/induction.hpp b/native/include/mundo_x/laplace/induction.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..98ac23488829655e650b995a8a7c9219bb5d5c49
+--- /dev/null
++++ b/native/include/mundo_x/laplace/induction.hpp
+@@ -0,0 +1,151 @@
++#pragma once
++#include "plan.hpp"
++
++namespace mundo_x::laplace {
++
++// Infer a polynomial for each register in the binomial basis. Four rounds
++// suggest coefficients. They never authorize a jump. The proof below checks
++// the full transition identity in Z/(2^64), including overflow, for all n.
++struct Induction {
++  using U=std::uint64_t;
++  static constexpr unsigned degree=4, bound=8, unknown=255;
++  struct Formula {
++    std::array<U,degree+1> c{};
++    unsigned d=0;
++    void fit(std::array<U,degree+1> a) noexcept {
++      for(unsigned i=0;i<=degree;++i) {
++        c[i]=a[0];
++        if(c[i]) d=i;
++        for(unsigned j=0;j<degree-i;++j) a[j]=a[j+1]-a[j];
++      }
++    }
++    U at(unsigned n) const noexcept {
++      // n <= 256. Binomial coefficients and their numerators fit in U.
++      U sum=c[0], choose=1;
++      for(unsigned i=1;i<=d && i<=n;++i) {
++        choose=choose*(n-i+1)/i;
++        sum+=c[i]*choose;
++      }
++      return sum;
++    }
++  };
++  template<class Registers>
++  static unsigned resolve(const Plan& plan, Registers& state, unsigned grant,
++                          unsigned& fitted) noexcept {
++    if(grant<16 || !plan.can_run_ordered() || !plan.has_circuit() || state.size()<16) return 0;
++    const auto& law=plan.law();
++    if(!law.loads.empty() || !law.stores.empty()) return 0;
++    const auto& g=law.graph;
++    const bool inverted=g[law.taken].op==Op::Not;
++    const auto& test=g[inverted?g[law.taken].a:law.taken];
++    if(test.op!=Op::Eq && test.op!=Op::Ult && test.op!=Op::Slt) return 0;
++    if(g[test.a].bits!=64 || g[test.b].bits!=64) return 0;
++    const auto rounds=std::min(grant,256u);
++    std::array<U,Plan::kMaxNodes> v;
++    std::array<bool,Plan::kMaxNodes> ok;
++    auto work=state;
++    auto evaluate=[&](){
++      g.evaluate([&](Place p,U& x){
++        if(p.space!=Space::Register || p.index>=16 || p.bits!=64) return false;
++        x=work[p.index]; return true;
++      },[](U,unsigned,unsigned,U&){return false;},v.data(),ok.data());
++    };
++    std::array<Formula,16> guess{};
++    std::array<std::array<U,degree+1>,16> samples{};
++    unsigned changed=0,inputs=0,highest=0;
++    for(Ref i=0;i<g.size();++i) if(g[i].op==Op::Input) {
++      auto r=Place::from_key(g[i].imm);
++      if(r.space==Space::Register && r.index<16) inputs|=1u<<r.index;
++    }
++    for(const auto& a:law.assigns) if(a.place.space==Space::Register) changed|=1u<<a.place.index;
++    const auto carried=changed&inputs;
++    for(unsigned n=0;n<=degree;n++) {
++      for(auto mask=carried;mask;mask&=mask-1) {
++        unsigned i=__builtin_ctz(mask);
++        samples[i][n]=work[i];
++      }
++      if(n==degree) break;
++      evaluate();
++      if(!ok[law.taken] || !v[law.taken]) return 0;
++      for(const auto& a:law.assigns) if(a.place.space==Space::Register) {
++        if(!ok[a.value]) return 0;
++        work[a.place.index]=v[a.value];
++      }
++    }
++    for(auto mask=carried;mask;mask&=mask-1) {
++      unsigned i=__builtin_ctz(mask);
++      guess[i].fit(samples[i]);
++      highest=std::max(highest,guess[i].d);
++    }
++    // A sample fit alone is unsound. Derive a rigorous upper bound on
++    // degree after substituting the guesses into each expression. Refuse
++    // data-dependent predicates, narrowing or operations outside this ring.
++    std::array<unsigned,Plan::kMaxNodes> deg;
++    const auto get=[&](Ref i){return i==kNone?0u:deg[i];};
++    for(Ref i=0;i<g.size();++i) {
++      const auto& k=g[i];
++      const auto a=get(k.a), b=get(k.b), c=get(k.c);
++      unsigned d=unknown;
++      if(k.op==Op::Input) {
++        auto r=Place::from_key(k.imm);
++        if(r.space==Space::Register && r.index<16 && r.bits==64) d=guess[r.index].d;
++      } else if(k.op!=Op::Opaque && k.op!=Op::Load) {
++        if(!a && !b && !c) d=0;
++        else if(k.bits==64 && a<=bound && b<=bound && c<=bound) {
++          if(k.op==Op::Add || k.op==Op::Sub) d=std::max(a,b);
++          else if(k.op==Op::Not || (k.op==Op::Shl && b==0)) d=a;
++          else if(k.op==Op::Mul && a+b<=bound) d=a+b;
++          else if(k.op==Op::Select && a==0) d=std::max(b,c);
++        }
++      }
++      deg[i]=d;
++    }
++    if(deg[test.a]>1 || deg[test.b]>1) return 0;
++    unsigned proof=std::max(1u,highest);
++    for(const auto& a:law.assigns) if(a.place.space==Space::Register && (carried>>a.place.index&1))
++      proof=std::max(proof,deg[a.value]);
++    if(proof>bound) return 0;
++    auto assign=[&](unsigned n){
++      for(auto mask=carried;mask;mask&=mask-1) {
++        unsigned i=__builtin_ctz(mask);
++        work[i]=guess[i].at(n);
++      }
++    };
++    U l=0,r=0,dl=0,dr=0;
++    // A polynomial sequence of degree D has zero (D+1)st difference.
++    // Equality at 0..D suffices even in a ring with zero divisors.
++    work=state;
++    for(unsigned i=0;i<=proof;++i) {
++      assign(i);
++      evaluate();
++      if(!ok[test.a] || !ok[test.b]) return 0;
++      if(!i) {l=v[test.a];r=v[test.b];}
++      if(i==1) {dl=v[test.a]-l;dr=v[test.b]-r;}
++      for(const auto& a:law.assigns) if(a.place.space==Space::Register && (carried>>a.place.index&1))
++        if(!ok[a.value] || v[a.value]!=guess[a.place.index].at(i+1)) return 0;
++    }
++    U taken=~U(0);
++    if(test.op==Op::Eq) {
++      if(inverted) taken=first_multiple(dl-dr,r-l,64).value_or(~U(0));
++      else taken=l!=r?0:dl!=dr?1:~U(0);
++    } else if(!dr)
++      taken=rounds_in_order(inverted?Order::AboveOrEqual:Order::Below,test.op==Op::Slt,l,dl,r,64);
++    else if(!dl)
++      taken=rounds_in_order(inverted?Order::BelowOrEqual:Order::Above,test.op==Op::Slt,r,dr,l,64);
++    else return 0;
++    const unsigned skip=unsigned(std::min<U>(rounds-1,taken));
++    if(skip<15) return 0;
++    // Reconstruct even transient outputs using the last skipped transition.
++    // The next full iteration still executes architecturally, producing FLAGS.
++    assign(skip-1);
++    evaluate();
++    for(const auto& a:law.assigns) if(a.place.space==Space::Register) {
++      if(!ok[a.value]) return 0;
++      work[a.place.index]=v[a.value];
++    }
++    fitted=highest;
++    state=work;
++    return skip+1;
++  }
++};
++} // namespace mundo_x::laplace
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index d0f666ee1a7bc56578adb85c40b23afef946b194..2ffbb7d68d5603e3b1f587318a5c60cf30784d39 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -50,4 +50,5 @@
+ #include "mundo_x/infinite_crypto_register.hpp"
+ #include "mundo_x/laplace/product.hpp"
++#include "mundo_x/laplace/induction.hpp"
+ #include "mundo_x/laplace/word_carry.hpp"
+ #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
+@@ -1184,4 +1185,8 @@ class Cpu {
+     std::uint64_t ordered_memory_steps = 0, memory_rule_sum_steps = 0;
+     std::uint64_t fixed_word_rmw_steps = 0;
++    std::uint64_t induction_trials=0, induction_steps=0, induction_nonlinear=0;
++    unsigned induction_degree=0;
++    std::uint64_t substitution_steps=0,substitution_outputs=0;
++    std::uint64_t proof_steps=0,proof_recorded=0,proof_trials=0;
+     // Independent semantic tags on actual loop-body retirement. Several can apply to one step.
+     std::array<std::uint64_t, 3> memory_family_retired{}, memory_family_projected{}, memory_family_closed{};
+@@ -2236,5 +2241,5 @@ class Cpu {
+       ++scalar_families_[family];
+       // Only successful scalar retirements supply hints. A hint never authorizes execution.
+-      if (source_long_mode && (op == 0xc4 || op == 0x0f || op == 0x8b || op == 0x89) &&
++      if (source_long_mode && (op == 0xc4 || op == 0x0f || op == 0x8b || op == 0x89 || integer_series_start(op)) &&
+           source != Fallback::CanonicalLawTail && directing())
+         learn_series(before.eip, op, second, third, part(3), family);
+@@ -3027,5 +3032,7 @@ class Cpu {
+   std::uint64_t private_law_steps_=0, private_law_conflicts_=0;
+   // The interpreted path composes the law of a loop once and keeps it while its bytes stay.
++#include "x86_laplace_read_proof.hpp"
+   struct ComposedLaw {
++    mutable std::unique_ptr<ReadProof> proof;
+     std::uint64_t rip = 0;
+     unsigned length = 0;
+@@ -3061,4 +3068,5 @@ class Cpu {
+     slot.length = length;
+     std::copy_n(code, length, slot.bytes.begin());
++    slot.proof.reset();
+     slot.plan = std::make_unique<const mundo_x::laplace::Plan>(std::move(plan));
+     slot.guard = {};
+@@ -3090,4 +3098,5 @@ class Cpu {
+     slot.length = length;
+     std::copy_n(code, length, slot.bytes.begin());
++    slot.proof.reset();
+     slot.plan = std::make_unique<const mundo_x::laplace::Plan>(std::move(plan));
+     slot.guard = guard;
+@@ -3334,4 +3343,5 @@ class Cpu {
+     // Local to a single ordered transaction, never shared across grants.
+     bool feedback=false;
++    ReadProof::Region* reads=nullptr;
+     unsigned feedback_bytes=0;
+     std::uint64_t feedback_linear=0, feedback_bus=0;
+diff --git a/pc-android/native/x86_ether_arm64.hpp b/pc-android/native/x86_ether_arm64.hpp
+index 088f356760950d8bcad6fd38916105cb497f5502..a667902628de91c00d2e4117d8bd96359204d018 100644
+--- a/pc-android/native/x86_ether_arm64.hpp
++++ b/pc-android/native/x86_ether_arm64.hpp
+@@ -287,4 +287,6 @@ struct Block {
+ };
+ 
++#include "x86_laplace_substitution.hpp"
++
+ inline bool fixed_loop_addresses(const Block& block) noexcept {
+   unsigned fixed = 0xffffU;
+@@ -1460,4 +1462,5 @@ struct Frame {
+   PendingRamWrites* chain_pending = nullptr;
+   bool chain_failed = false;
++  bool substituted = false;
+ };
+ 
+@@ -2214,4 +2217,5 @@ struct Cache {
+   // The counter belongs to this non-movable Cache and outlives all its sets.
+   struct DecodedBlock {
++    std::unique_ptr<const Substitution> substitution;
+     Block block;
+     // The law of the block, compiled once when the block is translated, if
+@@ -2543,4 +2547,9 @@ struct Cache {
+       entry.state_vector = RegisterStateVector::build(block);
+       entry.decoded->plan.reset();
++      entry.decoded->substitution.reset();
++      if(compose_laws_ && block.register_only && !block.repeats && block.count>=3) {
++        Substitution law;
++        if(law.compile(block))entry.decoded->substitution.reset(new (std::nothrow) Substitution(law));
++      }
+       entry.decoded->law_wait.store(0, std::memory_order_relaxed);
+       entry.decoded->law_backoff.store(0, std::memory_order_relaxed);
+diff --git a/pc-android/native/x86_ether_arm64.inc b/pc-android/native/x86_ether_arm64.inc
+index 9d655c269d27f7f8fb2b6a3ff35b1275d5d52c29..e0a751313b60499dbd828b37935450e1c05bbf03 100644
+--- a/pc-android/native/x86_ether_arm64.inc
++++ b/pc-android/native/x86_ether_arm64.inc
+@@ -995,5 +995,8 @@ inline unsigned Cpu::retire_ether_arm64_block(unsigned budget, unsigned loop_bud
+     else if (projection_only) return 0;
+     else if (private_ram) outcome = run_ether_ram_view(*active, frame, repetitions, *bus, off_bus_ram_steps);
+-    else outcome = active->code.run(frame);
++    else if(!native_chain && laplace_circuit_ && law_composer_ && active->decoded->substitution) {
++      outcome=active->decoded->substitution->apply(frame.guest_regs,frame.left,frame.right);
++      frame.substituted=true;
++    } else outcome = active->code.run(frame);
+     if (private_frame) bus->lock();
+     ether_arm64_stats_.resident_read_hits += frame.resident_read_hits;
+@@ -1304,5 +1307,6 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+     regs[last.lhs.reg] = (regs[last.lhs.reg] & ~std::uint64_t{0xff}) | std::uint64_t(condition(last.opcode & 15));
+   // Parity and conditions with inherited flags use the x86 condition.
+-  const bool taken = last.kind == ether_arm64::Instruction::Conditional && !block.uses_arm_condition()
++  const bool taken = last.kind == ether_arm64::Instruction::Conditional &&
++      (frame.substituted || !block.uses_arm_condition())
+       ? condition(last.opcode & 15) : outcome == 2;
+   // Only the first block of a native chain owns the composer's attempt.
+@@ -1331,4 +1335,9 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+   ether_arm64_stats_.steps += retired;
+   entry.decoded->committed_rounds += rounds;
++  if(frame.substituted) {
++    evolution_stats_.substitution_steps+=retired;
++    evolution_stats_.substitution_outputs+=entry.decoded->substitution->count;
++    ++entry.decoded->closed_rounds;
++  }
+   if (block.prefix) {
+     ++ether_arm64_stats_.prefix_blocks;
+diff --git a/pc-android/native/x86_laplace_read_proof.hpp b/pc-android/native/x86_laplace_read_proof.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..c979286e5a1c91fe337a78d53e154929f95ea65e
+--- /dev/null
++++ b/pc-android/native/x86_laplace_read_proof.hpp
+@@ -0,0 +1,76 @@
++// Included in Cpu. A proof lives in the same per-vCPU slot as the exact
++// program bytes. Never retain translated pointers, RAM bytes or addresses
++// across changes to the recipe. Only ordinary, read-only RAM is eligible.
++struct ReadProof {
++  using U=std::uint64_t;
++  struct Page { U linear,bus,version; unsigned first,end; };
++  struct Region {
++    std::array<Page,6> pages;
++    unsigned count=0;
++    void note(U address,U bus,unsigned width) noexcept {
++      if(count>pages.size())return;
++      const unsigned offset=unsigned(address&4095);
++      const auto page=address-offset;
++      for(unsigned i=0;i<count;++i) {
++        auto& p=pages[i];
++        if(p.linear!=page)continue;
++        if(p.bus+offset!=bus) {count=pages.size()+1;return;}
++        p.first=std::min(p.first,offset);
++        p.end=std::max(p.end,offset+width);
++        return;
++      }
++      if(count==pages.size() || (bus&4095)!=offset) {count=pages.size()+1;return;}
++      pages[count++]={page,bus-offset,0,offset,offset+width};
++    }
++    bool test(Cpu& cpu,bool record) noexcept {
++      if(!count || count>pages.size() || !cpu.a20_enabled || tls_ram_lane || cpu.on_ram_lane())return false;
++      for(unsigned i=0;i<count;++i) {
++        auto& p=pages[i];
++        auto physical=cpu.law_memory_piece(p.linear+p.first,p.end-p.first,false,0,0,nullptr);
++        if(!physical || *physical!=p.bus+p.first)return false;
++        if(record)p.version=cpu.memory.watch_code_page(p.bus);
++        if(!p.version || p.version!=cpu.memory.code_page_version(p.bus))return false;
++      }
++      return true;
++    }
++  };
++  struct Result {
++    Region reads{};
++    std::array<U,16> before{},after{};
++    unsigned rounds=0;
++  };
++  std::array<Result,8> table{};
++  unsigned in=0,out=0;
++  explicit ReadProof(const mundo_x::laplace::Law& law) {
++    using namespace mundo_x::laplace;
++    for(Ref i=0;i<law.graph.size();++i)if(law.graph[i].op==Op::Input) {
++      const auto r=Place::from_key(law.graph[i].imm);
++      if(r.space==Space::Register && r.index<16) in|=1u<<r.index;
++    }
++    for(auto a:law.assigns)if(a.place.space==Space::Register && a.place.index<16) out|=1u<<a.place.index;
++  }
++  Result& select(const std::array<U,16>& r) noexcept {
++    U hash=0;
++    for(auto m=in;m;m&=m-1) hash=(hash^r[__builtin_ctz(m)])*0x9e3779b185ebca87ULL;
++    return table[hash>>61];
++  }
++  unsigned replay(Cpu& cpu,std::array<U,16>& r,unsigned grant) noexcept {
++    auto& t=select(r);
++    if(!t.rounds || t.rounds>grant)return 0;
++    for(auto m=in;m;m&=m-1) {
++      const auto i=__builtin_ctz(m);
++      if(t.before[i]!=r[i])return 0;
++    }
++    if(!t.reads.test(cpu,false)){t.rounds=0;return 0;}
++    for(auto m=out;m;m&=m-1) {
++      const auto i=__builtin_ctz(m);
++      r[i]=t.after[i];
++    }
++    return t.rounds;
++  }
++  bool save(Cpu& cpu,Region& area,unsigned rounds,const std::array<U,16>& tail) noexcept {
++    if(rounds<12 || !area.test(cpu,true))return false;
++    select(cpu.regs)={area,cpu.regs,tail,rounds};
++    return true;
++  }
++};
+diff --git a/pc-android/native/x86_laplace_series.hpp b/pc-android/native/x86_laplace_series.hpp
+index 6ba9d1371f26a35fa6d78c561822b5ef491cc0e0..72cc43ca3e872116be579eb6c962f12e0f8e2617 100644
+--- a/pc-android/native/x86_laplace_series.hpp
++++ b/pc-android/native/x86_laplace_series.hpp
+@@ -7,5 +7,5 @@
+     enum Kind : std::uint8_t { Mulx, Adcx, Adox, Alu, Mov, Cmov, Vec, Bits, Shuffle,
+                                Align, Swap, Sha, Store, StoreX,
+-                               LogicX, FloatX, CompareX, FromWord, ScalarMove, HalfMove } kind;
++                               Extend, Address, AluI, Compare, Test, Shift, Branch, Literal, LogicX, FloatX, CompareX, FromWord, ScalarMove, HalfMove } kind;
+     std::int32_t disp;
+     std::uint16_t opcode;
+@@ -16,4 +16,5 @@
+     bool floating() const noexcept { return kind==FloatX || kind==CompareX; }
+     unsigned input_bytes() const noexcept {
++      if(kind==Extend) return aux;
+       if(kind==HalfMove) return 8;
+       if(kind==FromWord) return (rex&8)?8:4;
+@@ -51,7 +52,12 @@
+   }
+   void forget_series() noexcept { series_hints_={}; series_cache_.reset(); advisor_=SeriesAdvisor{}; }
++  static bool integer_series_start(unsigned op) noexcept {
++    return op==0x63 || op==0x8d || op==0x81 || op==0x83 || op==0x85 ||
++           op==0xc1 || op==0xd1 || op==0xd3 || (op>=0xb8 && op<=0xbf) ||
++           (op<0x40 && ((op&7)==1 || (op&7)==3));
++  }
+   void learn_series(std::uint64_t ip,unsigned op,unsigned b,unsigned c,unsigned d,unsigned family) noexcept {
+     if (op==0xc4 && ((b&31)!=2 || d!=0xf6)) return;
+-    const bool explore=op==0x0f && !(b==0x38 || b==0x3a || b==0x10 || b==0x11 || b==0x28 || b==0x29 ||
++    const bool explore=op==0x0f && !(b==0xb6 || b==0xb7 || b==0xbe || b==0xbf || b==0x38 || b==0x3a || b==0x10 || b==0x11 || b==0x28 || b==0x29 ||
+         b==0x6f || b==0x7f || b==0x70 || b==0xe7 || b==0xfe || b==0xef || (b>=0x40 && b<=0x4f));
+     // Any successful SIMD retirement may become a new start, even if this
+diff --git a/pc-android/native/x86_laplace_series.inc b/pc-android/native/x86_laplace_series.inc
+index 3a682657105786f384a2d089df63bdca8b6fa9c9..d49b2690107e04fc58108f95aea0315792363ec8 100644
+--- a/pc-android/native/x86_laplace_series.inc
++++ b/pc-android/native/x86_laplace_series.inc
+@@ -57,4 +57,30 @@ inline void Cpu::decode_series(SeriesPlan& p, unsigned room) noexcept {
+     q.width=(q.rex&8)?8:4;
+     bool reverse=false, immediate=false, store=false;
++    // A forward conditional transfer ends a program. A backedge always
++    // returns to the loop composer. Admission also checks the target page.
++    const bool near_cc=a==0x0f && i<room && (b[i]&0xf0)==0x80;
++    if(!q.prefix && !q.rex && ((a&0xf0)==0x70 || near_cc)) {
++      const unsigned len=near_cc?4:1;
++      if(!p.count || writes || room-i<len+unsigned(near_cc)) break;
++      if(near_cc) q.opcode=0xf00|b[i++];
++      q.disp=std::int32_t(signed_value(little_endian_word(b+i,len),len));
++      if(q.disp<0) break;
++      q.kind=O::Branch;
++      q.family=retirement::Family::Control;
++      q.end=p.size=i+len;
++      p.ops[p.count++]=q;
++      break;
++    }
++    if(!q.prefix && a>=0xb8 && a<=0xbf && q.width==4) {
++      if(writes || room-i<4) break;
++      q.kind=O::Literal;
++      q.dst=(a&7)|((q.rex&1)<<3);
++      q.disp=std::int32_t(little_endian_word(b+i,4));
++      q.family=retirement::classify(a);
++      q.end=p.size=i+4;
++      changed|=1U<<q.dst;
++      p.ops[p.count++]=q;
++      continue;
++    }
+     if (a==0xc4) {
+       if (q.rex || q.prefix || room-i<4 || (b[i]&31)!=2 ||
+@@ -72,5 +98,10 @@ inline void Cpu::decode_series(SeriesPlan& p, unsigned room) noexcept {
+       q.aligned=true;
+       const bool scalar=q.prefix==0xf2 || q.prefix==0xf3;
+-      if(s==0x51 || s==0x58 || s==0x59 || (s>=0x5c && s<=0x5f)) {
++      if(!q.prefix && (s==0xb6 || s==0xb7 || s==0xbe || s==0xbf)) {
++        q.kind=O::Extend;
++        q.width=(q.rex&8)?8:4;
++        q.aux=(s&1)?2:1;
++        q.aligned=false;
++      } else if(s==0x51 || s==0x58 || s==0x59 || (s>=0x5c && s<=0x5f)) {
+         q.kind=O::FloatX;
+         q.aligned=!scalar;
+@@ -122,4 +153,16 @@ inline void Cpu::decode_series(SeriesPlan& p, unsigned room) noexcept {
+       q.kind=O::Mov;
+       reverse=a==0x89;
++    } else if(!q.prefix && a==0x63) {
++      q.kind=O::Extend; q.aux=4;
++    } else if(!q.prefix && a==0x8d) {
++      q.kind=O::Address;
++    } else if(!q.prefix && (a==0x81 || a==0x83)) {
++      q.kind=O::AluI;
++    } else if(!q.prefix && (a==0xc1 || a==0xd1 || a==0xd3)) {
++      q.kind=O::Shift;
++    } else if(!q.prefix && a==0x85) {
++      q.kind=O::Test;
++    } else if(!q.prefix && (a==0x39 || a==0x3b)) {
++      q.kind=O::Compare;
+     } else if(a<0x38 && ((a&7)==1 || (a&7)==3) && !q.prefix) {
+       q.kind=O::Alu;
+@@ -131,4 +174,19 @@ inline void Cpu::decode_series(SeriesPlan& p, unsigned room) noexcept {
+     q.src=rm|((q.rex&1)<<3);
+     q.mem=mod!=3;
++    if(q.kind==O::AluI || q.kind==O::Shift) {
++      if(q.mem) break;
++      q.aux=(m>>3)&7;
++      q.dst=q.src;
++      if(q.kind==O::Shift) {
++        if(q.aux<4) break;
++        immediate=a==0xc1;
++      } else {
++        const unsigned len=a==0x83?1:4;
++        if(room-i<len) break;
++        q.disp=std::int32_t(signed_value(little_endian_word(b+i,len),len));
++        i+=len;
++      }
++    }
++    if(q.kind==O::Address && !q.mem) break;
+     if(q.mem) {
+       if(reverse) {
+@@ -148,9 +206,11 @@ inline void Cpu::decode_series(SeriesPlan& p, unsigned room) noexcept {
+         q.base=(sib&7)|((q.rex&1)<<3);
+       }
+-      if((!mod && (q.base&7)==5) || ((changed>>q.base)&1) || ((changed>>q.index)&1)) break;
++      if((!mod && (q.base&7)==5) || (q.kind!=O::Address && ((changed>>q.base | changed>>q.index)&1))) break;
+       const unsigned d=mod==1?1:mod==2?4:0;
+       if(room-i<d) break;
+       if(d) q.disp=std::int32_t(signed_value(little_endian_word(b+i,d),d));
+       i+=d;
++      if(q.kind==O::Address) q.mem=false;
++
+     } else if(reverse) std::swap(q.dst,q.src);
+     if(immediate) {
+@@ -171,5 +231,5 @@ inline void Cpu::decode_series(SeriesPlan& p, unsigned room) noexcept {
+     }
+     writes=store;
+-    if(!writes && q.width!=16) {
++    if(!writes && q.width!=16 && q.kind!=O::Compare && q.kind!=O::Test && !(q.kind==O::AluI && q.aux==7)) {
+       changed|=1U<<q.dst;
+       if(q.kind==O::Mulx) changed|=1U<<q.aux;
+@@ -225,4 +285,6 @@ inline unsigned Cpu::apply_series(LaplaceDispatch::Path path,unsigned budget) {
+     const unsigned limit=std::min(p.count,budget);
+     while(n<limit && !laplace_codec_stop(eip+p.ops[n].begin)) ++n;
++    if(n && p.ops[n-1].kind==O::Branch &&
++       (eip&4095ULL)+p.ops[n-1].end+unsigned(p.ops[n-1].disp)>=4096) --n;
+     if(n<2) return reject();
+     fold=p.folded && n==p.count;
+@@ -321,5 +383,7 @@ inline unsigned Cpu::apply_series(LaplaceDispatch::Path path,unsigned budget) {
+     }
+     else if(w!=16) {
+-      const auto v=q.mem?little_endian_word(data.data()+offset[i],w):get_reg(s,w);
++      const auto input=q.input_bytes();
++      const auto v=q.mem?little_endian_word(data.data()+offset[i],input):
++          input==1 ? (!q.rex && s>=4 ? (regs[s-4]>>8)&255 : regs[s]&255) : get_reg(s,input);
+       if(q.kind==O::Mulx) {
+         const auto prod=resolve_wide_product(v,get_reg(EDX,w));
+@@ -335,5 +399,23 @@ inline unsigned Cpu::apply_series(LaplaceDispatch::Path path,unsigned budget) {
+         ++t.adx;
+       } else {
+-        if(q.kind==O::Mov) put_reg(d,w,v);
++        if(q.kind==O::Extend) {
++          const bool sign=q.opcode==0x63 || (q.opcode&8);
++          put_reg(d,w,sign?std::uint64_t(signed_value(v,input)):v);
++        } else if(q.kind==O::Address)
++          put_reg(d,w,regs[q.base]+std::uint64_t(q.disp)+(q.index==16?0:(regs[q.index]<<q.scale)));
++        else if(q.kind==O::AluI) {
++          const auto result=alu(q.aux,get_reg(d,w),std::uint64_t(q.disp),w);
++          if(q.aux!=7) put_reg(d,w,result);
++        } else if(q.kind==O::Compare) {
++          const auto left=get_reg(d,w);
++          if(q.opcode==0x39) (void)alu(7,v,left,w);
++          else (void)alu(7,left,v,w);
++        } else if(q.kind==O::Test) (void)alu(4,v,get_reg(d,w),w);
++        else if(q.kind==O::Shift) {
++          const auto count=q.opcode==0xc1?q.imm:q.opcode==0xd1?1U:unsigned(regs[ECX]);
++          put_reg(d,w,shift_register_result(q.aux,w,count&(w==8?63U:31U),v));
++        } else if(q.kind==O::Literal) put_reg(d,w,std::uint32_t(q.disp));
++        else if(q.kind==O::Branch) { /* applied once after finalizing the cursor */ }
++        else if(q.kind==O::Mov) put_reg(d,w,v);
+         else if(q.kind==O::Alu) put_reg(d,w,alu(q.opcode>>3,get_reg(d,w),v,w));
+         else if(condition(q.opcode&15)) put_reg(d,w,v);
+@@ -397,4 +479,8 @@ inline unsigned Cpu::apply_series(LaplaceDispatch::Path path,unsigned budget) {
+   rex_=tail.rex;
+   override_=-1;
++  if(tail.kind==O::Branch && condition(tail.opcode&15)) {
++    eip=cursor_+unsigned(tail.disp);
++    ip_written_=true;
++  }
+   decoded_.assign(p.wire.begin()+tail.begin,p.wire.begin()+tail.end);
+   eflags|=2;
+diff --git a/pc-android/native/x86_laplace_substitution.hpp b/pc-android/native/x86_laplace_substitution.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..faff3bebcae70a5a37e95bfe3fcd46b3dcf4edfe
+--- /dev/null
++++ b/pc-android/native/x86_laplace_substitution.hpp
+@@ -0,0 +1,101 @@
++// Included after the portable x86 decoder, inside cosmic_pc::ether_arm64.
++// Compile the net register assignment, not a list of operations to replay.
++// Independent of the ARM emitter. Same-width arithmetic in Z/(2^w).
++struct Substitution {
++  using U=std::uint64_t;
++  struct Term {
++    U k=0, a=0, b=0;
++    unsigned x=0,y=0;
++    bool add(unsigned r,U v) noexcept {
++      if(!v)return true;
++      if(a && x==r){a+=v;return true;}
++      if(b && y==r){b+=v;return true;}
++      if(!a){x=r;a=v;return true;}
++      if(!b){y=r;b=v;return true;}
++      return false;
++    }
++    bool compose(Term q,U scale) noexcept {
++      k+=q.k*scale;
++      return add(q.x,q.a*scale) && add(q.y,q.b*scale);
++    }
++    U at(const U* r) const noexcept {return k+a*r[x]+b*r[y];}
++  };
++  struct Output { Term v;unsigned reg; };
++  U mask=0;
++  Term left{},right{};
++  std::array<Output,6> outputs{};
++  unsigned count=0;
++  bool branch=false;
++  bool compile(const Block& block) noexcept {
++    using I=Instruction;
++    if(!block.register_only || !block.long_mode || block.repeats || block.count<3 ||
++       block.writes || block.rotates || block.reads_segment ||
++       block.decrement_carry_index!=Block::kNoFlagSource ||
++       (block.auxiliary_index!=Block::kNoFlagSource && block.auxiliary_index!=block.flag_index))return false;
++    const unsigned width=block.instructions[0].width;
++    if(width!=4 && width!=8)return false;
++    mask=width==4?0xffffffffu:~U(0);
++    std::array<Term,16> v{};
++    for(unsigned i=0;i<16;i++) v[i].add(i,1);
++    unsigned writes=0,operations=0;
++    for(unsigned i=0;i<block.count;++i) {
++      const auto& op=block.instructions[i];
++      if(op.kind==I::Conditional || op.kind==I::Jump) {
++        if(i+1!=block.count)return false;
++        branch=op.kind==I::Jump;
++        break;
++      }
++      if(op.kind==I::Nop)continue;
++      if(op.width!=width || op.stack_adjust || op.lhs.memory || op.lhs.immediate || op.lhs.reg>=16 ||
++         op.lhs.high_byte || op.rhs.high_byte || op.rhs.segment_prefix)return false;
++      const unsigned d=op.lhs.reg;
++      Term h=v[d],q{};
++      if(op.kind==I::Lea) {
++        const auto &z=op.rhs;
++        if(z.reg==Operand::kRipBase)q.k=z.immediate_value;
++        else {
++          q.k=U(std::int64_t(std::int32_t(z.displacement)));
++          if(z.reg<16 && !q.compose(v[z.reg],1))return false;
++          if(z.index!=Operand::kNoIndex && (z.index>=16 || z.scale_shift>3 ||
++             !q.compose(v[z.index],U(1)<<z.scale_shift)))return false;
++        }
++      } else if(op.rhs.memory)return false;
++      else if(op.rhs.immediate) q.k=op.rhs.immediate_value;
++      else if(op.rhs.reg<16)q=v[op.rhs.reg];
++      else return false;
++      if(i==block.flag_index) {left=h;right=q;}
++      switch(op.kind) {
++        case I::Compare:case I::Test: continue;
++        case I::Move:case I::Lea: h=q;break;
++        case I::Add:case I::Subtract:
++          if(!h.compose(q,op.kind==I::Add?1:~U(0)))return false;
++          break;
++        case I::Increment:++h.k;break;
++        case I::Decrement:--h.k;break;
++        case I::Xor:
++          if(op.rhs.immediate || op.rhs.reg!=d)return false;
++          h=Term{};break;
++        default:return false;
++      }
++      v[d]=h;
++      writes|=1u<<d;
++      ++operations;
++    }
++    // A one-for-one set of moves is still ordinary translation.
++    if(!operations || unsigned(__builtin_popcount(writes))>=operations)return false;
++    for(;writes;writes&=writes-1) {
++      const auto r=unsigned(__builtin_ctz(writes));
++      if(count==outputs.size())return false;
++      outputs[count++]={v[r],r};
++    }
++    return true;
++  }
++  unsigned apply(U* registers,U& lhs,U& rhs) const noexcept {
++    U after[6];
++    lhs=left.at(registers)&mask;
++    rhs=right.at(registers)&mask;
++    for(unsigned i=0;i<count;i++)after[i]=outputs[i].v.at(registers)&mask;
++    for(unsigned i=0;i<count;i++)registers[outputs[i].reg]=after[i];
++    return branch?2u:1u;
++  }
++};
+diff --git a/pc-android/native/x86_memory_law.inc b/pc-android/native/x86_memory_law.inc
+index c669ca07d35218cab4fa34adf583dbe70df8c5d4..4590b1f24b282203d0302ce899e467a0ae1b8f91 100644
+--- a/pc-android/native/x86_memory_law.inc
++++ b/pc-android/native/x86_memory_law.inc
+@@ -395,4 +395,5 @@ inline bool Cpu::OrderedLawMemory::load(std::uint64_t address, unsigned bytes, s
+   const auto bus = cpu.law_memory_piece(address, bytes, false, code, code_bytes, nullptr);
+   if (!bus) return false;
++  if(reads) reads->note(address,*bus,bytes);
+   if(feedback) {
+     feedback_linear=address;
+@@ -565,4 +566,23 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+       (plan.searches_memory() && cause != Plan::Decline::FewRounds) ||
+       cause == Plan::Decline::NotFixedStep || cause == Plan::Decline::MovingBound;
++  bool replay=false;
++  ReadProof* proof=nullptr;
++  if(!rounds && needs_order && round_limit>=12 && laplace_circuit_ && plan.has_circuit() &&
++     with_memory && plan.law().stores.empty() && !tls_ram_lane && !on_ram_lane() && a20_enabled) {
++    if(!composed.proof) composed.proof.reset(new (std::nothrow) ReadProof(plan.law()));
++    proof=composed.proof.get();
++    if(proof) {
++      ++evolution_stats_.proof_trials;
++      rounds=proof->replay(*this,tail,round_limit);
++      replay=rounds!=0;
++    }
++  }
++  bool induced=false;
++  unsigned degree=0;
++  if(!rounds && !with_memory && laplace_circuit_ && plan.has_circuit() && needs_order && round_limit>=16) {
++    ++evolution_stats_.induction_trials;
++    rounds=mundo_x::laplace::Induction::resolve(plan,tail,round_limit,degree);
++    induced=rounds!=0;
++  }
+   if (!rounds && plan.can_run_ordered() && needs_order) {
+     const auto run_ordered=[&](auto& memory) {
+@@ -613,5 +633,8 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+         memory.direct_copy = memory.single_store && law.loads.size() == 1 &&
+             law.stores.front().value == law.loads.front() && law.stores.front().bits == law.graph[law.loads.front()].bits;
++        ReadProof::Region reads{};
++        if(proof)memory.reads=&reads;
+         rounds = run_ordered(memory);
++        if(proof && proof->save(*this,reads,rounds,tail)) ++evolution_stats_.proof_recorded;
+         ordered = rounds != 0;
+         if (ordered) memory.count_committed_layout(rounds, count);
+@@ -657,5 +680,5 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+     add_memory_family_steps(evolution_stats_.memory_family_retired, composed.memory_family_mask, projected);
+     add_memory_family_steps(evolution_stats_.memory_family_projected, composed.memory_family_mask, projected);
+-    if (!ordered && (plan.folds_fixed_word() || (plan.scans_memory() && law_memory.sum_closed) || (plan.searches_memory() && law_memory.search_closed)))
++    if (!ordered && (replay || plan.folds_fixed_word() || (plan.scans_memory() && law_memory.sum_closed) || (plan.searches_memory() && law_memory.search_closed)))
+       add_memory_family_steps(evolution_stats_.memory_family_closed, composed.memory_family_mask, projected);
+     // This projection has already been credited. The canonical tail still
+@@ -672,5 +695,10 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+     observed_loop_.next_retirement = instructions;
+   }
+-  if (plan_group) (evolution_stats_.*plan_group).ordered += projected;
++  if(induced) {
++    evolution_stats_.induction_steps+=projected;
++    evolution_stats_.induction_degree=std::max(evolution_stats_.induction_degree,degree);
++    if(degree>1) evolution_stats_.induction_nonlinear+=projected;
++  }
++  if (plan_group && ordered) (evolution_stats_.*plan_group).ordered += projected;
+   // The last round runs as written: it sets the flags, the temporaries and the branch.
+   for (unsigned i = 0; i < count; ++i)
+@@ -681,4 +709,6 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+   if (ordered) {
+     (with_memory ? evolution_stats_.ordered_memory_steps : evolution_stats_.ordered_register_steps) += projected;
++  } else if(replay) {
++    evolution_stats_.proof_steps+=projected;
+   } else if (plan.searches_memory()) {
+     (law_memory.search_closed ? evolution_stats_.data_search_rule_steps : evolution_stats_.data_search_steps) += projected;
