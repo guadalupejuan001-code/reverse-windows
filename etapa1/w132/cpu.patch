@@ -281,6 +281,78 @@ index 0000000000000000000000000000000000000000..cfc9c4cf76fb03be98348b2936485fa3
 +  }
 +};
 +}
+diff --git a/native/include/mundo_x/laplace/exclusion.hpp b/native/include/mundo_x/laplace/exclusion.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..048bca1cc275cb567676a06aa4b1c9980a051aae
+--- /dev/null
++++ b/native/include/mundo_x/laplace/exclusion.hpp
+@@ -0,0 +1,66 @@
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cstdint>
++
++namespace mundo_x::laplace {
++// A quantified negative fact about fields of a strided sequence. The
++// observed interval contains no gaps. A set bit never proves membership.
++// No bytes or pointers into RAM survive a grant. The caller revalidates
++// access rights, bus address and the fabric's write token every time.
++template<unsigned Stride, unsigned Field, unsigned Slots=512>
++class Exclusion {
++  using U=std::uint64_t;
++  static_assert(Stride >= Field+8 && Stride<=4096 && Slots && !(Slots&(Slots-1)));
++ public:
++  // A 512-bit over-approximation of all eight-byte fields in [first,end).
++  struct Summary {
++    U page=0, token=0;
++    unsigned first=0,end=0;
++    std::array<U,8> filter{};
++    static U permute(U x) noexcept {
++      x^=x>>30; x*=0xbf58476d1ce4e5b9ULL;
++      x^=x>>27; x*=0x94d049bb133111ebULL;
++      return x^(x>>31);
++    }
++    bool excludes(U key,unsigned from,unsigned count) const noexcept {
++      if (!token || !count || from<first || from>=end ||
++          (from-first)%Stride || count>(end-from)/Stride) return false;
++      auto h=permute(key);
++      return !(filter[(h>>6)&7]&(U(1)<<(h&63))) ||
++             !(filter[(h>>15)&7]&(U(1)<<((h>>9)&63)));
++    }
++    void observe(unsigned offset,U field) noexcept {
++      if (!token || offset>4096-Stride) return;
++      if (!end || offset>end || (offset<first && first-offset>Stride) ||
++          offset%Stride!=first%Stride) {
++        first=offset;end=offset;filter.fill(0);
++      }
++      // The new interval overlaps or abuts the previous one.
++      first=std::min(first,offset);
++      end=std::max(end,offset+Stride);
++      auto h=permute(field);
++      filter[(h>>6)&7]|=U(1)<<(h&63);
++      filter[(h>>15)&7]|=U(1)<<((h>>9)&63);
++    }
++  };
++  Summary* select(U physical,U token) noexcept {
++    if(!token)return nullptr;
++    const U p=physical>>12;
++    auto& slot=table[(p^(p>>9)^(p>>18))&(Slots-1)];
++    if(slot.page!=p || slot.token!=token) {
++      slot={};
++      slot.page=p;slot.token=token;
++    }
++    return &slot;
++  }
++  // The original loop compares the next pointer AFTER testing one entry.
++  static unsigned reachable(U cursor,U end,unsigned grant) noexcept {
++    if(!grant)return 0;
++    if(end<=cursor)return 1;
++    return unsigned(std::min<U>(grant,1+(end-1-cursor)/Stride));
++  }
++ private:
++  std::array<Summary,Slots> table{};
++};
++}
 diff --git a/native/include/mundo_x/laplace/induction.hpp b/native/include/mundo_x/laplace/induction.hpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..eb33064cde9885f7e4c7fb86efba7c580bf912c4
@@ -460,7 +532,7 @@ index 0000000000000000000000000000000000000000..eb33064cde9885f7e4c7fb86efba7c58
 +};
 +} // namespace mundo_x::laplace
 diff --git a/pc-android/native/memory_fabric.hpp b/pc-android/native/memory_fabric.hpp
-index b955ab64a3de11f1ac8292d9031d0f513593b8c1..011bafb192b88125609e0a09c20e5b867f597ed2 100644
+index b955ab64a3de11f1ac8292d9031d0f513593b8c1..e80e84a5c6cf3e4ab19d935f11b05b04276c4dcb 100644
 --- a/pc-android/native/memory_fabric.hpp
 +++ b/pc-android/native/memory_fabric.hpp
 @@ -539,4 +539,10 @@ class MemoryFabric {
@@ -474,19 +546,35 @@ index b955ab64a3de11f1ac8292d9031d0f513593b8c1..011bafb192b88125609e0a09c20e5b86
 +
    void enable_code_page_versions(bool enabled) noexcept {
      if (!enabled) code_page_versions_.reset();
+@@ -1074,5 +1080,7 @@ class MemoryFabric {
+    private:
+     struct Slot { std::uint64_t page = 0, version = 0; };
+-    static constexpr std::size_t kSlots = 256;
++    // One table for executable pages and read witnesses. Bound it to
++    // 32 KiB per machine, shared by the processors. Eviction means miss.
++    static constexpr std::size_t kSlots = 2048;
+     std::array<Slot, kSlots> slots_{};
+     inline static std::atomic<std::uint64_t> next_{1};
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index d0f666ee1a7bc56578adb85c40b23afef946b194..d44356e643eee2c0123f84921d299cc9bfc916af 100644
+index d0f666ee1a7bc56578adb85c40b23afef946b194..0eb4c1f0a7b82f462bdc2b2389ccbf85a9e0db43 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
-@@ -50,4 +50,7 @@
+@@ -50,4 +50,8 @@
  #include "mundo_x/infinite_crypto_register.hpp"
  #include "mundo_x/laplace/product.hpp"
 +#include "mundo_x/laplace/induction.hpp"
 +#include "mundo_x/laplace/column.hpp"
 +#include "mundo_x/laplace/convergence.hpp"
++#include "mundo_x/laplace/exclusion.hpp"
  #include "mundo_x/laplace/word_carry.hpp"
  #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
-@@ -1184,4 +1187,10 @@ class Cpu {
+@@ -1013,4 +1017,5 @@ class Cpu {
+     directory_entry_scan_steps_ = 0;
+     directory_code_ = {};
++    exclusions_.reset();
+     pe_checksum_stats_ = {};
+     sha256_loop_stats_ = {};
+@@ -1184,4 +1189,11 @@ class Cpu {
      std::uint64_t ordered_memory_steps = 0, memory_rule_sum_steps = 0;
      std::uint64_t fixed_word_rmw_steps = 0;
 +    std::uint64_t induction_trials=0, induction_steps=0, induction_nonlinear=0;
@@ -494,10 +582,11 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..d44356e643eee2c0123f84921d299cc9
 +    std::uint64_t convergence_trials=0,convergence_steps=0,convergence_suffix=0;
 +    std::uint64_t column_trials=0,column_steps=0,column_pairs=0,column_identity=0;
 +    std::uint64_t substitution_steps=0,substitution_outputs=0;
++    std::uint64_t excluded_steps=0,excluded_ranges=0,exclusion_trials=0;
 +    std::uint64_t proof_steps=0,proof_recorded=0,proof_trials=0;
      // Independent semantic tags on actual loop-body retirement. Several can apply to one step.
      std::array<std::uint64_t, 3> memory_family_retired{}, memory_family_projected{}, memory_family_closed{};
-@@ -1224,4 +1233,7 @@ class Cpu {
+@@ -1224,4 +1236,7 @@ class Cpu {
    // together, within `budget` instructions. Returns the instructions retired,
    // or zero with nothing changed.
 +  unsigned try_convergence(const mundo_x::laplace::Plan&,unsigned,std::array<std::uint64_t,16>&);
@@ -505,14 +594,21 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..d44356e643eee2c0123f84921d299cc9
 +                      std::array<std::uint64_t,16>&);
    unsigned try_memory_law_batch(unsigned budget, std::unique_lock<BusMutex>* bus=nullptr);
    // Laplace and the decoders of a real PC (x86_laplace_codec.inc). A ring-3
-@@ -2236,5 +2248,5 @@ class Cpu {
+@@ -2236,5 +2251,5 @@ class Cpu {
        ++scalar_families_[family];
        // Only successful scalar retirements supply hints. A hint never authorizes execution.
 -      if (source_long_mode && (op == 0xc4 || op == 0x0f || op == 0x8b || op == 0x89) &&
 +      if (source_long_mode && (op == 0xc4 || op == 0x0f || op == 0x8b || op == 0x89 || integer_series_start(op)) &&
            source != Fallback::CanonicalLawTail && directing())
          learn_series(before.eip, op, second, third, part(3), family);
-@@ -3027,5 +3039,7 @@ class Cpu {
+@@ -2487,4 +2502,6 @@ class Cpu {
+   static constexpr unsigned kDirectoryEntryScanBytes = 49;
+   unsigned try_directory_entry_scan(unsigned budget);
++  using DirectoryExclusion = mundo_x::laplace::Exclusion<50,30>;
++  std::unique_ptr<DirectoryExclusion> exclusions_;
+   std::uint64_t directory_entry_scan_steps_ = 0;
+   struct { std::uint64_t physical = 0, version = 0; } directory_code_;
+@@ -3027,5 +3044,7 @@ class Cpu {
    std::uint64_t private_law_steps_=0, private_law_conflicts_=0;
    // The interpreted path composes the law of a loop once and keeps it while its bytes stay.
 +#include "x86_laplace_read_proof.hpp"
@@ -520,24 +616,102 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..d44356e643eee2c0123f84921d299cc9
 +    mutable std::unique_ptr<ReadProof> proof;
      std::uint64_t rip = 0;
      unsigned length = 0;
-@@ -3061,4 +3075,5 @@ class Cpu {
+@@ -3061,4 +3080,5 @@ class Cpu {
      slot.length = length;
      std::copy_n(code, length, slot.bytes.begin());
 +    slot.proof.reset();
      slot.plan = std::make_unique<const mundo_x::laplace::Plan>(std::move(plan));
      slot.guard = {};
-@@ -3090,4 +3105,5 @@ class Cpu {
+@@ -3090,4 +3110,5 @@ class Cpu {
      slot.length = length;
      std::copy_n(code, length, slot.bytes.begin());
 +    slot.proof.reset();
      slot.plan = std::make_unique<const mundo_x::laplace::Plan>(std::move(plan));
      slot.guard = guard;
-@@ -3334,4 +3350,5 @@ class Cpu {
+@@ -3334,4 +3355,5 @@ class Cpu {
      // Local to a single ordered transaction, never shared across grants.
      bool feedback=false;
 +    ReadProof::Region* reads=nullptr;
      unsigned feedback_bytes=0;
      std::uint64_t feedback_linear=0, feedback_bus=0;
+@@ -7202,5 +7224,7 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
+   std::array<std::uint8_t, page_bytes> records_copy;
+   std::array<std::uint8_t, 20> key;
+-  const std::uint8_t* data;
++  DirectoryExclusion::Summary* summary=nullptr;
++  unsigned first=0,skip=0;
++  const std::uint8_t* data=nullptr;
+   const std::uint8_t* basis = nullptr;
+   std::uint64_t end;
+@@ -7224,12 +7248,29 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
+     memory.read_block(*key_address, key.data(), key.size());
+     end = read_ram_span(*end_address, 8);
+-    // Borrow after all other RAM reads. The scheduler owns the bus (or has
+-    // joined its workers) through these comparisons, including on APs.
+-    const auto view = memory.resident_read_view(*source, records * record_bytes);
+-    data = view.bytes;
+-    basis = view.xor_base;
+-    if (!data) {
+-      memory.read_block(*source, records_copy.data(), records * record_bytes);
+-      data = records_copy.data();
++    // If the first key word is absent, every comparison takes the
++    // shortest branch. Compute both the count and the terminal state
++    // without touching the individual records, even for a new key.
++    if(law_composer_ && laplace_circuit_ && !tls_ram_lane && !on_ram_lane() &&
++       records>=2 && memory.has_writable_ram_representation(*source,records*record_bytes)) {
++      ++evolution_stats_.exclusion_trials;
++      if(!exclusions_) exclusions_.reset(new(std::nothrow) DirectoryExclusion);
++      if(exclusions_) {
++        summary=exclusions_->select(*source,memory.watch_code_page(*source));
++        first=unsigned(*source % page_bytes);
++        const auto limit=DirectoryExclusion::reachable(cursor,end,records);
++        if(summary && limit>=2 && summary->excludes(little_endian_word(key.data(),8),first,limit))
++          skip=limit;
++      }
++    }
++    if(!skip) {
++      // Borrow after all other RAM reads. The scheduler owns the bus (or has
++      // joined its workers) through these comparisons, including on APs.
++      const auto view = memory.resident_read_view(*source, records * record_bytes);
++      data = view.bytes;
++      basis = view.xor_base;
++      if (!data) {
++        memory.read_block(*source, records_copy.data(), records * record_bytes);
++        data = records_copy.data();
++      }
+     }
+   } catch (const std::exception&) {
+@@ -7243,5 +7284,11 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
+   std::uint64_t accumulator = regs[EAX];
+   bool matched = false;
+-  for (unsigned index = 0; index < records; ++index) {
++  if(skip) {
++    iterations=skip;
++    retired=skip*min_steps;
++    accumulator=cursor+skip*record_bytes;
++    cursor=accumulator<end?accumulator:0;
++  }
++  for (unsigned index = 0; !skip && index < records; ++index) {
+     const auto offset = index * record_bytes;
+     const auto field = [&](unsigned at, unsigned bytes) {
+@@ -7251,5 +7298,7 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
+     unsigned comparisons = 3;
+     bool accepted = false;
+-    if (field(0x1e, 8) == key_low) {
++    const auto low=field(0x1e,8);
++    if(summary)summary->observe(first+offset,low);
++    if (low == key_low) {
+       comparisons = 6;
+       if (field(0x26, 8) == key_high) {
+@@ -7296,4 +7345,8 @@ inline unsigned Cpu::try_directory_entry_scan(unsigned budget) {
+   batch_families_.note(RetireFamily::Control, triples + tested_flags + suffixes);
+   note_specialized_memory_family(ether_laws::DataExit, retired);
++  if(skip) {
++    evolution_stats_.excluded_steps+=retired;
++    ++evolution_stats_.excluded_ranges;
++  }
+   directory_entry_scan_steps_ += retired;
+   scan_loop_iterations_ += iterations;
 diff --git a/pc-android/native/x86_ether_arm64.hpp b/pc-android/native/x86_ether_arm64.hpp
 index 088f356760950d8bcad6fd38916105cb497f5502..a667902628de91c00d2e4117d8bd96359204d018 100644
 --- a/pc-android/native/x86_ether_arm64.hpp

@@ -37,7 +37,15 @@ def medida(archivo):
             if 'convergence' in r:
                 verificar(r['convergence']['steps']+h+r['column']['identity_steps']<=d['sin_recorrer_confirmados'], k+' nuevos cierres')
                 verificar(r['convergence']['suffix_steps']+r['column']['steps']<=d['recorridos_confirmados'], k+' recorrido interno')
-            directos = d['sin_recorrer_confirmados'] + q
+            # Only previously indexed ranges bypassed on a subsequent grant.
+            # The directory scan predates the composer and belongs to batched
+            # work, outside resolution.of_them. It never runs on a JIT turn.
+            e = r.get('exclusion', {})
+            excl = e.get('steps', 0)
+            scan = s['cpu_topology']['laplace_dispatch']['governor']['operators']['scan']['steps']
+            verificar(excl%8 == 0 and 16*e.get('ranges',0)<=excl<=scan and e.get('ranges',0)<=e.get('trials',0), k+' exclusión')
+            verificar(excl+d['sin_recorrer_confirmados']<=l['law'], k+' cobertura agrupada')
+            directos = d['sin_recorrer_confirmados'] + q + excl
             verificar(0 <= directos <= n, k+' cobertura')
             ocr = k+'/ocr.txt'
             texto = z.read(ocr).decode().casefold() if ocr in z.namelist() else ''
@@ -53,6 +61,7 @@ def medida(archivo):
                 ceros=r['of_them']['zero_regions'], induccion=g, memoria_reutilizada=h, sustitucion=q,
                 convergencia=r.get('convergence',{}).get('steps',0),
                 sufijo=r.get('convergence',{}).get('suffix_steps',0),
+                exclusion=excl, rangos=e.get('ranges',0), barridos=scan,
                 columnas=r.get('column',{}).get('steps',0),
                 identidad=r.get('column',{}).get('identity_steps',0),
                 traducidos=l['translated'], agrupados=l['law'], interpretados=l['interpreted'],

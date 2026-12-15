@@ -33,7 +33,7 @@ for t in x86_sse_fp32_test x86_c09r1_stage4_mxcsr_test x86_c09r1_stage4_sse2_mis
   build "$mx" "$mx/pc-android/native/tests/$t.cpp" "$t"
   "$tmp/$t"
 done
-for t in induccion enteros bucles sustitucion convergencia columnas mascaras; do
+for t in induccion enteros bucles sustitucion convergencia columnas mascaras exclusion; do
   build "$mx" "$here/$t.cpp" "$t"
   "$tmp/$t"
 done
