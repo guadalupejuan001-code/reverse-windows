@@ -3,7 +3,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$1"
-test "$(git rev-parse HEAD)" = 545dc09e5aee14f8b165200ddae68d18d1b30bd9
+test "$(git rev-parse 'HEAD^{tree}')" = 083c6794274f519e1a3db3bea265892294fde22a
 test "$(git -C deps/mundo-X rev-parse HEAD)" = 3b18629125dc58473708abc081f7450ba85947e0
 export GIT_AUTHOR_NAME=Codex GIT_AUTHOR_EMAIL=codex@users.noreply.github.com
 export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
