@@ -1,0 +1,91 @@
+name: Laplace 132 · regla de desplazamiento en Windows 10 es-MX
+'on':
+  push:
+    branches:
+    - test/horizonte-laplace-132
+    paths:
+    - .github/workflows/w132-iso.yml
+    - etapa1/ensayo-w132/**
+    - etapa1/w132/**
+permissions:
+  contents: read
+env:
+  SOURCE_ZIP_SHA256: 50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: 33b3c0c965f46ef9dc31724f7723924523e38786
+  MUNDO_X_108_SHA: dae1e9176a139d21f9725f48f712d7c536e4d8cd
+  PRIME_SHA: 3b8f4269dda2beefd94ca984e32cc3b55c9940c4
+  MUNDO_X_SHA: 65b56d9e9dd74f1ea256c88d4d960961098c70c5
+  APP_VERSION_CODE: '132'
+  APP_PACKAGE: com.reversewindows.android.eter.alpha1.laplace.prueba12.etapa1.m132
+  PC10_SHA: 306fb3ad5cf60f4e59616747217a417a76cab22d
+  PC: etapa1/pc
+  C: carriles-src/etapa1/carriles
+  W: carriles-src/etapa1/w132
+  D: carriles-src/etapa1/ensayo-w132
+  EGL_PLATFORM: surfaceless
+  LIBGL_ALWAYS_SOFTWARE: '1'
+  OMP_THREAD_LIMIT: '1'
+jobs:
+  win10:
+    name: Desplazamientos al arrancar la ISO hasta tres mil millones de pasos
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 38
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.PC10_SHA }}
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+        ref: ${{ github.sha }}
+    - name: Preparar ARM64, placa y observación
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(uname -m)" = aarch64
+        mkdir "$RUNNER_TEMP/registro"
+        bash "$C/paquetes.sh" git python3 python3-pil aria2 curl build-essential autoconf automake libtool pkg-config perl unzip zip util-linux cmake ninja-build zlib1g-dev libssl-dev libegl-dev libgles-dev libegl-mesa0 libgl1-mesa-dri tesseract-ocr tesseract-ocr-spa
+        echo "$GITHUB_SHA" > "$RUNNER_TEMP/registro/ensayo.sha"
+        # Los ficheros grandes solo existen durante este trabajo. Verificación previa al arranque.
+        nohup bash -c 'bash "$1/medio.sh" "$1"; echo $? > "$RUNNER_TEMP/descarga.rc"' _ "$GITHUB_WORKSPACE/$D" </dev/null >"$RUNNER_TEMP/descarga.log" 2>&1 &
+    - name: Restaurar y compilar Prime y Mundo X de la candidata 132
+      shell: bash
+      run: bash "$D/compilar.sh"
+    - name: Verificar la ISO es-MX de 5,827,438,592 bytes y su SHA-256
+      shell: bash
+      run: |
+        cd "$RUNNER_TEMP"
+        timeout 1200 bash -c 'until [[ -s descarga.rc ]]; do sleep 4; done'
+        tail -c 1000 descarga.log
+        test "$(cat descarga.rc)" = 0
+        cat registro/iso.sha256
+    - name: Arrancar la ISO sin pulsaciones ni modificación del medio
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        nohup bash -c 'timeout 660 host/ensayo128 Win10_22H2_Spanish_Mexico_x64v1.iso disco capturas 600 3000000000; echo $? > retorno' </dev/null >registro/motor.log 2>&1 &
+    - name: Verificar el tramo inicial de Windows y el contador de la ley
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 "$D/observar.py" 0
+        cd "$RUNNER_TEMP/registro"
+        python3 - <<'PYTHON'
+        import json,pathlib
+        d=pathlib.Path(pathlib.Path("ultimo").read_text().strip())
+        s=json.loads((d/'estado.json').read_text())
+        r=s['mundo_x_state']['resolution']
+        print(s['windows_boot']['stage'],r['governed_steps'],r['shift_steps'])
+        assert r['governed_steps']>=3000000000 and s['laplace']['mode']=='act'
+        assert 0 < r['shift_steps'] <= r['of_them']['composed_laws']
+        PYTHON
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: horizonte-132
+        path: ${{ runner.temp }}/registro
+        retention-days: 14
