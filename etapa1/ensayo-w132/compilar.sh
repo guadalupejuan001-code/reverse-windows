@@ -9,11 +9,23 @@ prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
 cd "$prime"
 git rev-parse 'HEAD^{tree}' > "$RUNNER_TEMP/registro/prime.tree"
 git -C deps/mundo-X rev-parse HEAD > "$RUNNER_TEMP/registro/mundo.sha"
-sha256sum -c "$base/$W/fuentes.sha256"
-cp "$base/$W/fuentes.sha256" "$RUNNER_TEMP/registro/fuentes.sha256"
+manifest=fuentes.sha256
+source_file="$base/$W/arranque.cpp"
+if [[ "$W" == */w130 ]]; then
+  manifest=fuentes-iso.sha256
+  source_file="$prueba/arranque.cpp"
+  test "$(git rev-parse 'HEAD^{tree}')" = 1ef2b3c9dd06cb30773e214ad806e27e2fd0a835
+  test "$(git -C deps/mundo-X rev-parse HEAD)" = 3367a697c6004f575792aacc51282b30b1966b79
+else
+  test "$(git rev-parse 'HEAD^{tree}')" = 8b52194079404ceca299811b380d94bf9cf09af9
+  test "$(git -C deps/mundo-X rev-parse HEAD)" = 08fbbdedf7727606925b32f66524db8d32dd6b20
+fi
+sha256sum -c "$base/$W/$manifest"
+cp "$base/$W/$manifest" "$RUNNER_TEMP/registro/fuentes.sha256"
+sha256sum "$source_file" | cut -c 1-64 > "$RUNNER_TEMP/registro/arranque.sha256"
 PRIME_BUILD_JOBS=4 bash scripts/build_prime_tpm_dependencies.sh "$RUNNER_TEMP/tpm"
 # Nuevo ejecutable de banco en la copia de compilación, sin tocar fuentes del motor.
-cp "$prueba/arranque.cpp" tests/arranque128.cpp
+cp "$source_file" tests/arranque128.cpp
 cat >> CMakeLists.txt <<'CMAKE'
 
 add_executable(ensayo128 tests/arranque128.cpp
@@ -24,7 +36,7 @@ target_compile_definitions(ensayo128 PRIVATE MUNDO_X_PC_ETHER_NEXT=1
     REVERSE_WINDOWS_QRAM_PACKED=1 REVERSE_WINDOWS_QRAM_ISO_REFERENCES=1)
 target_link_libraries(ensayo128 PRIVATE reverse_windows_component_headers)
 CMAKE
-cmake -S . -B "$RUNNER_TEMP/host" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+cmake -S . -B "$RUNNER_TEMP/host" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -mcpu=native" -DBUILD_TESTING=OFF \
   -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DREVERSE_WINDOWS_GLES_GUEST=ON \
   -DPRIME_OPENSSL_ROOT="$RUNNER_TEMP/tpm/openssl-host-sdk" -DPRIME_LIBTPMS_ROOT="$RUNNER_TEMP/tpm/libtpms-host-sdk" \
   -DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=OFF \
@@ -40,6 +52,8 @@ cd "$RUNNER_TEMP"
 python3 - <<'PY'
 import json,shlex
 cmd=next(v['command'] for v in json.load(open('host/compile_commands.json')) if v['file'].endswith('/arranque128.cpp'))
+assert "-mcpu=native" in cmd
+open("registro/compilador.txt","w").write(cmd+"\n")
 defs=dict(x[2:].split('=',1) for x in shlex.split(cmd) if x.startswith('-D') and '=' in x)
 json.dump(defs,open('registro/compilacion.json','w'),indent=2)
 for key in ['PRIME_HAVE_LIBTPMS','PRIME_HAVE_OPENSSL','REVERSE_WINDOWS_GLES_GUEST','REVERSE_WINDOWS_VRAM_BUS512_BULK','MUNDO_X_RAM_BUS512_BULK','REVERSE_WINDOWS_QRAM_PACKED','REVERSE_WINDOWS_QRAM_ISO_REFERENCES']:
