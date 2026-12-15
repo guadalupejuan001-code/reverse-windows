@@ -23,3 +23,41 @@ La [receta completa](https://github.com/guadalupejuan001-code/reverse-windows/bl
 En ARM64 se repitieron las [4 096 secuencias](evidencia/cadenas.txt) y las [384 comparaciones de reparto](evidencia/equipo-arm64.txt). La prueba independiente del comparador y la validación de las cadenas se compilaron sin los perfiles del banco. El ejecutable medido en la ISO se compiló con el perfil.
 
 El arranque que reunió los contadores duró 1 134 s de reloj entre el inicio y el fin del proceso. El último registro del motor fue de 1 132 662 ms y 2 700 046 974 pasos. El proceso de medición se inició a las 20:45:23 UTC del 15 de diciembre de 2026 con un ejecutable de SHA-256 `52a90b1034a5a77c8907c55f2ea876708ef0aacd67a426157451789398229f16`. La referencia usa el mismo GCC 13.3.0 y el mismo anfitrión Neoverse N2 de cuatro núcleos, sin la fase de perfil.
+
+## Resultado con Windows 10
+
+El [arranque con la ISO de Windows 10 x64 22H2 es-MX](https://github.com/guadalupejuan001-code/reverse-windows/actions/runs/49637480211) llegó a los controles de idioma a los **63 min 30 s**. La 130 en ese mismo equipo tardó **82:30**. La diferencia entre las primeras detecciones fue de **19:00** (23,03 % menos). Son 17 minutos menos que la 130 histórica y 23 menos que la 132.9.
+
+Los tiempos se expresan en minutos y segundos. La columna «Sin ceros» elimina el llenado de ceros de los pasos directos y del total.
+
+| Versión | Salida UEFI | Modo usuario | Instalador | Resolución directa | Sin ceros |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 130 histórica | 2:41 | 20:30 | 80:30 | 13,95 % | menos de 0,01 % |
+| 132.9 | 2:50 | 22:25 | 86:30 | 18,98 % | 6,34 % |
+| 132.10 | 2:53 | 20:09 | 82:30 | 21,38 % | 7,80 % |
+| 130 · control de 132.10 | 2:45 | 21:30 | 79:30 | 13,36 % | menos de 0,01 % |
+| 132.11 | 2:16 | 15:30 | 63:30 | 20,79 % | 6,65 % |
+| 130 · control de 132.11 | 2:50 | 21:30 | 82:30 | 13,15 % | menos de 0,01 % |
+
+Las primeras dos filas son históricas. Las otras cuatro corresponden a dos comparaciones independientes, una con [132.10](https://github.com/guadalupejuan001-code/reverse-windows/actions/runs/49616536885) y otra con 132.11. Cada candidata arrancó antes que su control, en el mismo equipo y con discos nuevos. La 132.10 siguió tres minutos por detrás de su control. Se midió una vez cada compilación, sin estimar la variabilidad ni el beneficio aislado de cada cambio.
+
+La 132.11 ahorró seis minutos hasta el modo usuario y otros trece entre ese hito y el instalador. El último fotograma sin los controles y el primero con ellos acotan la llegada a la pantalla de instalación entre 62:30 y 63:30 para la 132.11, y entre 81:30 y 82:30 para su control. La diferencia queda entre 18:00 y 20:00 con esa cadencia. El PNG de la 132.11 coincide byte por byte con el de su control y el de la 130 histórica. Se detuvo la máquina sin hacer clic. No se ha medido una instalación completa ni una APK en el teléfono.
+
+El perfil se obtuvo por separado en 18 min 54 s. Si se carga su generación a un solo arranque, el total es de 82 min 24 s antes de incluir la compilación. La mejora cronometrada corresponde al ejecutable ya compilado. El perfil de GCC solo se usó en la candidata 132.11 del banco de Windows.
+
+## Qué cambió en el trabajo del anfitrión
+
+La 132.9 necesitó 198 397 573 pasos menos que la 130 histórica. El [tiempo medio por paso](evidencia/tiempo_por_paso.csv), incluidas las esperas, aumentó de 124,12 a 134,05 ns. Al ritmo de la 130, la diferencia en pasos habría ahorrado 24,6 s. El cambio de ritmo añadió 384,6 s. La media de la 132.11 fue 101,52 ns. La métrica incluye todas las rutas de la máquina. En las muestras específicas de Éter, el tiempo pasó de 639,34 ns por paso en la 132.9 a 459,87 ns en la 132.11.
+
+La 132.11 reutilizó 426 246 164 decisiones nativas y aplazó 454 903 788 consultas en cadenas. Las materializaciones de banderas bajaron de 1 162 154 342 a 910 158 859. La 132.11 resolvió directamente 7 803 846 140 de 37 530 409 497 pasos, todavía por debajo del objetivo del 90 %.
+
+[La actividad por mecanismo](evidencia/actividad.csv) conserva las reducciones además de los aumentos. Los pasos resueltos en cadenas bajaron de 486 507 513 a 407 620 791. Fuera del llenado de ceros hubo 3 842 123 pasos directos menos, en un arranque con 1 185 606 594 pasos totales menos. [Alrededor de 37 530 millones](evidencia/trabajo_comparable.csv) la 132.11 ya llevaba más pasos directos sin ceros que ambas capturas vecinas de la 132.9. La inducción sigue en cero. Los recuentos de cada arranque dependen de la secuencia de trabajo.
+
+## Comprobaciones y límites
+
+- En los 4 096 programas idénticos de cadenas hubo 2 824 260 pasos resueltos en ambas revisiones. Las consultas bajaron de 1 453 825 a 1 156 932.
+- En la [comparación con el intérprete](https://github.com/guadalupejuan001-code/reverse-windows/actions/runs/49656606723), 20 000 programas dieron 60 000 comparaciones sin diferencias. Hay resultados [con cadenas de memoria](evidencia/maquina-on.txt) y [sin ellas](evidencia/maquina-off.txt). Se usaron otras semillas para generar un perfil de CPU independiente.
+- En la 132.11 las 16 vCPU dieron respuestas y hubo cero pasos por encima del límite de reparto. Se procesaron 3 048 bloques WIM con 46 verificaciones, sin discrepancias observadas ni parada de Windows.
+- Se conservan los [cuatro rechazos de dispositivo](evidencia/dispositivos.csv) que ya aparecían en la 130. El registro [por solicitud](evidencia/rechazos.csv) contiene tres rechazos NVMe y dos entradas para la misma solicitud de descriptor USB 0x03EE. El efecto sobre el tiempo no se aisló.
+
+[Los datos de arranque](evidencia/arranques.csv), [las dos parejas](evidencia/resultados.json) y [las huellas de procedencia](informe/origen.json) identifican las ejecuciones. En el paquete consolidado, [el verificador](informe/verificar.py) lee los quince archivos originales, valida sus SHA-256 y reconstruye las tablas y el visor. [La guía](informe/LEEME.txt) describe el procedimiento sin conexión.
