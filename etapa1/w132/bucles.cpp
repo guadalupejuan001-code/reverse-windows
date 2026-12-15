@@ -45,6 +45,10 @@ int main(){
   check(e.proof_steps==saved,"different code");
   for(unsigned i=0;i<500;i++)test(sum,6,18+rnd()%210,16+rnd()%239,rnd());
   check(e.induction_steps && e.induction_nonlinear && e.induction_degree==3,"no cubic induction");
+  auto before=e.induction_steps;
+  const Bytes dword={0x89,0xc2,0x0f,0xaf,0xd0,0x01,0xd3,0xff,0xc0,0xff,0xc9,0x75,0xf3};
+  for(unsigned i=0;i<400;i++)test(dword,6,18+rnd()%210,16+rnd()%239,i%2?0xfffffffcU:rnd());
+  check(e.induction_steps>before,"dword induction failed");
   std::cout<<"LOOPS_132_PASS checks="<<checks<<" induction="<<e.induction_steps<<" degree="<<e.induction_degree
            <<" replay="<<e.proof_steps<<" records="<<e.proof_recorded<<std::endl;
 }

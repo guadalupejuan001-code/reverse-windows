@@ -1,9 +1,292 @@
+diff --git a/native/include/mundo_x/laplace/column.hpp b/native/include/mundo_x/laplace/column.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7e437f39501383328867d8b313f3e37e61f3ab9
+--- /dev/null
++++ b/native/include/mundo_x/laplace/column.hpp
+@@ -0,0 +1,144 @@
++#pragma once
++#include "mundo_x/laplace/plan.hpp"
++namespace mundo_x::laplace {
++// Lift the low and high halves of a shared expression to a wide integer.
++// For B=2^32, B*c[n+1]+y[n] = a*x[n]+b*z[n]+c[n]+d implies
++// Y + B^N*c[N] = a*X + b*Z + c[0] + d*(B^N-1)/(B-1).
++// The graph, not guest code addresses or register choices, supplies the
++// coefficients. Unsigned overflow in a 64-bit intermediate is allowed only
++// when the resulting expression still fits at the split.
++struct Column {
++  using U=std::uint64_t;
++  using Wide=__uint128_t;
++  static constexpr U mask=0xffffffff;
++  unsigned ptr=16,counter=16,carry=16,inputs=0;
++  U to=0,from[2]{},coef[2]{},bias=0,keep[2]={~U(0),~U(0)};
++  unsigned uses[2]{};
++  bool identity(U incoming) const noexcept {
++    if(incoming || bias)return false;
++    U scale=0;
++    for(unsigned j=0;j<inputs;++j) {
++      if(!coef[j] || !keep[j])continue;
++      if(from[j]!=to || keep[j]!=~U(0))return false;
++      scale+=coef[j];
++    }
++    return scale==1;
++  }
++  struct Form {
++    U x=0,z=0,c=0,k=0;
++    bool scalar() const {return !x && !z && !c;}
++    void add(const Form& q,U f){x+=q.x*f;z+=q.z*f;c+=q.c*f;k+=q.k*f;}
++  };
++  template<class State>
++  bool infer(const Plan& p,const State& r) noexcept {
++    const auto& l=p.law();
++    if(!p.has_circuit() || !p.can_run_ordered() || l.stores.size()!=1 || l.loads.empty() || l.loads.size()>2) return false;
++    const auto& g=l.graph;
++    const auto& store=l.stores[0];
++    const auto& low=g[store.value];
++    if(store.bits!=32 || low.op!=Op::Extract || low.imm || g[low.a].bits!=64) return false;
++    const auto input=[&](Ref i){
++      if(i==kNone || g[i].op!=Op::Input)return 16u;
++      auto q=Place::from_key(g[i].imm);
++      return q.space==Space::Register && q.bits==64 && q.index<16?unsigned(q.index):16u;
++    };
++    auto constant=[&](Ref i,U k){return i!=kNone && g[i].op==Op::Const && g[i].imm==k;};
++    ptr=input(store.address);
++    if(ptr>=16)return false;
++    unsigned changed=0,used=0;
++    std::array<bool,Plan::kMaxNodes> live{};
++    live[l.taken]=live[store.value]=live[store.address]=true;
++    for(auto i:l.loads)live[i]=true;
++    for(auto a:l.assigns)if(a.place.space==Space::Register)live[a.value]=true;
++    for(Ref i=Ref(g.size());i-- > 0;)if(live[i]) {
++      if(input(i)<16)used|=1u<<input(i);
++      for(auto j:{g[i].a,g[i].b,g[i].c})if(j!=kNone)live[j]=true;
++    }
++    for(const auto& a:l.assigns)if(a.place.space==Space::Register) {
++      const auto i=a.place.index;
++      changed|=1u<<i;
++      const auto& v=g[a.value];
++      if(v.op==Op::Shr && v.a==low.a && constant(v.b,32))carry=i;
++      else if(v.op==Op::Add && input(v.a)==i && constant(v.b,~U(0)))counter=i;
++      else if(i==ptr && v.op==Op::Add && input(v.a)==i && constant(v.b,4)){}
++      else if(used>>i&1)return false;
++    }
++    if(carry>=16 || counter>=16 || ptr==carry || counter==ptr || counter==carry || !(changed>>ptr&1) ||
++       (changed&used&~((1u<<ptr)|(1u<<counter)|(1u<<carry))))return false;
++    if(g[l.taken].op!=Op::Not)return false;
++    const auto& test=g[g[l.taken].a];
++    if(test.op!=Op::Eq)return false;
++    const auto ends=[&](Ref i,Ref j){
++      if(input(i)==counter && constant(j,1))return true;
++      return g[i].op==Op::Add && input(g[i].a)==counter && constant(g[i].b,~U(0)) && constant(j,0);
++    };
++    if(!ends(test.a,test.b) && !ends(test.b,test.a))return false;
++    // Fold invariant subgraphs used for base addresses and masks.
++    std::array<U,Plan::kMaxNodes> value;
++    std::array<bool,Plan::kMaxNodes> known;
++    g.evaluate([&](Place p,U& v){
++      if(p.space!=Space::Register || p.index>=16 || (changed>>p.index&1))return false;
++      v=r[p.index];return true;
++    },[](U,unsigned,unsigned,U&){return false;},value.data(),known.data());
++    to=r[ptr];inputs=unsigned(l.loads.size());
++    for(unsigned i=0;i<inputs;++i) {
++      const auto& load=g[l.loads[i]];
++      if(load.bits!=32 || load.imm)return false;
++      const auto& addr=g[load.a];
++      if(load.a==store.address)from[i]=to;
++      else if(addr.op==Op::Add && (addr.a==store.address || addr.b==store.address)) {
++        const auto j=addr.a==store.address?addr.b:addr.a;
++        if(known[j])from[i]=to+value[j];
++        else return false;
++      } else return false;
++    }
++    // Symbolic linearization in the independent words and the incoming carry.
++    unsigned visits=0;
++    const auto prove=[&](auto&& self,Ref i,Form& out)->bool {
++      if(++visits>128 || i==kNone)return false;
++      const auto& n=g[i];
++      if(known[i]){out.k=value[i];return true;}
++      if(input(i)==carry && r[carry]<=mask){out.c=1;return true;}
++      auto source=i;
++      U filter=mask;
++      if(n.op==Op::And && (known[n.a] || known[n.b])) {
++        source=known[n.a]?n.b:n.a;
++        filter&=known[n.a]?value[n.a]:value[n.b];
++        if(g[source].op==Op::ZeroExtend)source=g[source].a;
++      }
++      for(unsigned j=0;j<inputs;j++)if(source==l.loads[j]) {
++        const auto bits=filter*0x100000001ULL;
++        if(uses[j]++ && keep[j]!=bits)return false;
++        keep[j]=bits;
++        (j?out.z:out.x)=1;
++        return true;
++      }
++      if(n.op==Op::Extract && n.imm==0 && n.bits==32 && input(n.a)==carry){out.c=1;return true;}
++      if(n.bits!=64)return false;
++      if(n.op==Op::ZeroExtend)return self(self,n.a,out);
++      if(n.op!=Op::Add && n.op!=Op::Mul && n.op!=Op::Sub)return false;
++      Form a,b;
++      if(!self(self,n.a,a) || !self(self,n.b,b))return false;
++      if(n.op!=Op::Mul){out=a;out.add(b,n.op==Op::Add?1:~U(0));return true;}
++      if(a.scalar())out.add(b,a.k);
++      else if(b.scalar())out.add(a,b.k);
++      else return false;
++      return true;
++    };
++    Form f;
++    if(!prove(prove,low.a,f) || f.c!=1 || (Wide(f.x)+f.z+1)*mask+f.k>~U(0) || f.k>mask)return false;
++    coef[0]=f.x;coef[1]=f.z;bias=f.k;
++    return true;
++  }
++  // No arithmetic is performed per guest instruction. Combine two digits
++  // per host product. Dense inputs still count as traversed in the ledger.
++  U combine(const U* x,const U* z,U* y,unsigned pairs,U c) const noexcept {
++    for(unsigned j=0;j<pairs;j++) {
++      auto a=Wide(x[j]&keep[0])*coef[0]+c+Wide(bias)*0x100000001ULL;
++      if(inputs==2)a+=Wide(z[j]&keep[1])*coef[1];
++      y[j]=U(a);c=U(a>>64);
++    }
++    return c;
++  }
++};
++}
+diff --git a/native/include/mundo_x/laplace/convergence.hpp b/native/include/mundo_x/laplace/convergence.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..cfc9c4cf76fb03be98348b2936485fa37484d05e
+--- /dev/null
++++ b/native/include/mundo_x/laplace/convergence.hpp
+@@ -0,0 +1,127 @@
++#pragma once
++#include "plan.hpp"
++
++namespace mundo_x::laplace {
++// Abstract interpretation of the last few transitions of a stream. The
++// entering value of every feedback register may be ANY 64-bit word. When
++// all possible histories coalesce, earlier words no longer influence the
++// answer. Permissions for the entire prefix remain the memory owner's job.
++struct Convergence {
++  using U=std::uint64_t;
++  struct Range {
++    U lo,hi;
++    bool single() const noexcept {return lo==hi;}
++  };
++  enum : unsigned { suffix=4 };
++  unsigned ptr=16,counter=16,bytes=0,changed=0;
++  std::array<bool,Plan::kMaxNodes> live{};
++  bool infer(const Plan& plan) noexcept {
++    const auto& l=plan.law();
++    if(!plan.has_circuit() || !plan.can_run_ordered() || l.loads.size()!=1 || !l.stores.empty())return false;
++    const auto& g=l.graph;
++    const auto& word=g[l.loads[0]];
++    auto reg=[&](Ref i){
++      if(i==kNone || g[i].op!=Op::Input)return 16u;
++      auto p=Place::from_key(g[i].imm);
++      return p.space==Space::Register && p.bits==64?unsigned(p.index):16u;
++    };
++    auto cons=[&](Ref i,U v){return i!=kNone && g[i].op==Op::Const && g[i].imm==v;};
++    ptr=reg(word.a);bytes=word.bits/8;
++    if(ptr>=16 || !bytes || word.imm || g[l.taken].op!=Op::Not)return false;
++    const auto& exit=g[g[l.taken].a];
++    if(exit.op!=Op::Eq)return false;
++    bool stream=false,contract=false;
++    for(auto item:l.assigns)if(item.place.space==Space::Register){
++      unsigned r=item.place.index;
++      changed|=1u<<r;
++      const auto& x=g[item.value];
++      if(x.op!=Op::Add || x.bits!=64 || reg(x.a)!=r)continue;
++      if(r==ptr && cons(x.b,bytes))stream=true;
++      if(r!=ptr && cons(x.b,~U(0))){
++        auto ends=[&](Ref a,Ref b){
++          return (reg(a)==r && cons(b,1)) || (a==item.value && cons(b,0));
++        };
++        if(ends(exit.a,exit.b) || ends(exit.b,exit.a))counter=r;
++      }
++    }
++    if(!stream || counter>=16)return false;
++    live[l.taken]=live[l.loads[0]]=true;
++    for(auto a:l.assigns)if(a.place.space==Space::Register)live[a.value]=true;
++    for(Ref i=Ref(g.size());i-- > 0;)if(live[i]) {
++      for(auto j:{g[i].a,g[i].b,g[i].c})if(j!=kNone)live[j]=true;
++      contract|=g[i].op==Op::Shr || g[i].op==Op::And || g[i].op==Op::Select || g[i].op==Op::Mul;
++    }
++    return contract;
++  }
++  static Range advance(const Graph& g,const Node& n,const Range* v) noexcept {
++    const auto mask=low_mask(n.bits);
++    const auto arg=[&](Ref i)->Range{return i==kNone?Range{0,0}:v[i];};
++    const auto a=arg(n.a),b=arg(n.b),c=arg(n.c);
++    if(n.op==Op::Opaque || n.bits>64)return {0,mask};
++    if(a.single() && b.single() && c.single()) {
++      auto width=[&](Ref r){return r==kNone?0:g[r].bits;};
++      const auto x=compute(n.op,n.bits,width(n.a),width(n.b),a.lo,b.lo,c.lo,n.imm)&mask;
++      return {x,x};
++    }
++    switch(n.op) {
++      case Op::Add: {
++        const auto bottom=(a.lo+b.lo)&mask;
++        const auto da=a.hi-a.lo,db=b.hi-b.lo;
++        if(da<=mask-bottom && db<=mask-bottom-da)return {bottom,bottom+da+db};
++        break;
++      }
++      case Op::Sub: {
++        const auto bottom=(a.lo-b.hi)&mask;
++        const auto da=a.hi-a.lo,db=b.hi-b.lo;
++        if(da<=mask-bottom && db<=mask-bottom-da)return {bottom,bottom+da+db};
++        break;
++      }
++      case Op::Not:return {mask-a.hi,mask-a.lo};
++      case Op::ZeroExtend:return a;
++      case Op::And:return {0,std::min(a.hi,b.hi)};
++      case Op::Or:return {std::max(a.lo,b.lo),mask};
++      case Op::Mul:if(!b.hi || a.hi<=mask/b.hi)return {a.lo*b.lo,a.hi*b.hi};break;
++      case Op::Shr:if(b.single())return b.lo>=n.bits?Range{0,0}:Range{a.lo>>b.lo,a.hi>>b.lo};break;
++      case Op::Extract:
++        if(n.imm<64 && ((a.hi>>n.imm)<=mask))return {a.lo>>n.imm,a.hi>>n.imm};
++        break;
++      case Op::Select:
++        if(a.single())return a.lo?b:c;
++        return {std::min(b.lo,c.lo),std::max(b.hi,c.hi)};
++      default:break;
++    }
++    // An overflow, unsupported operation or ambiguous branch loses
++    // precision. Keep the entire interval, never a guessed endpoint.
++    return {0,mask};
++  }
++  template<class State>
++  bool project(const Plan& plan,State& state,unsigned steps,const U* words) const noexcept {
++    if(steps<=suffix)return false;
++    const auto& l=plan.law();
++    const auto& g=l.graph;
++    std::array<Range,16> regs;
++    for(unsigned i=0;i<16;i++)regs[i]=(changed>>i&1)?Range{0,~U(0)}:Range{state[i],state[i]};
++    const auto address=state[ptr]+U(steps-suffix)*bytes,count=state[counter]-(steps-suffix);
++    regs[ptr]={address,address};regs[counter]={count,count};
++    std::array<Range,Plan::kMaxNodes> v;
++    for(unsigned k=0;k<suffix;k++) {
++      for(Ref i=0;i<g.size();++i) if(live[i]) {
++        const auto& n=g[i];
++        if(n.op==Op::Input) {
++          const auto p=Place::from_key(n.imm);
++          v[i]=p.space==Space::Register && p.bits==64 && p.index<16?regs[p.index]:Range{0,low_mask(n.bits)};
++        } else if(n.op==Op::Const)v[i]={n.imm,n.imm};
++        else if(n.op==Op::Load){
++          if(i!=l.loads[0])return false;
++          v[i]={words[k],words[k]};
++        } else v[i]=advance(g,n,v.data());
++      }
++      if(v[l.taken].lo!=1)return false;
++      for(auto a:l.assigns)if(a.place.space==Space::Register)regs[a.place.index]=v[a.value];
++    }
++    for(auto v:regs)if(!v.single())return false;
++    for(unsigned i=0;i<16;i++)state[i]=regs[i].lo;
++    return true;
++  }
++};
++}
 diff --git a/native/include/mundo_x/laplace/induction.hpp b/native/include/mundo_x/laplace/induction.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..98ac23488829655e650b995a8a7c9219bb5d5c49
+index 0000000000000000000000000000000000000000..eb33064cde9885f7e4c7fb86efba7c580bf912c4
 --- /dev/null
 +++ b/native/include/mundo_x/laplace/induction.hpp
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,172 @@
 +#pragma once
 +#include "plan.hpp"
 +
@@ -11,7 +294,7 @@ index 0000000000000000000000000000000000000000..98ac23488829655e650b995a8a7c9219
 +
 +// Infer a polynomial for each register in the binomial basis. Four rounds
 +// suggest coefficients. They never authorize a jump. The proof below checks
-+// the full transition identity in Z/(2^64), including overflow, for all n.
++// the full transition identity in Z/(2^w), including overflow, for all n.
 +struct Induction {
 +  using U=std::uint64_t;
 +  static constexpr unsigned degree=4, bound=8, unknown=255;
@@ -45,7 +328,9 @@ index 0000000000000000000000000000000000000000..98ac23488829655e650b995a8a7c9219
 +    const bool inverted=g[law.taken].op==Op::Not;
 +    const auto& test=g[inverted?g[law.taken].a:law.taken];
 +    if(test.op!=Op::Eq && test.op!=Op::Ult && test.op!=Op::Slt) return 0;
-+    if(g[test.a].bits!=64 || g[test.b].bits!=64) return 0;
++    const auto bits=g[test.a].bits;
++    if((bits!=32 && bits!=64) || g[test.b].bits!=bits)return 0;
++    const U modulus_mask=low_mask(bits);
 +    const auto rounds=std::min(grant,256u);
 +    std::array<U,Plan::kMaxNodes> v;
 +    std::array<bool,Plan::kMaxNodes> ok;
@@ -59,12 +344,24 @@ index 0000000000000000000000000000000000000000..98ac23488829655e650b995a8a7c9219
 +    std::array<Formula,16> guess{};
 +    std::array<std::array<U,degree+1>,16> samples{};
 +    unsigned changed=0,inputs=0,highest=0;
-+    for(Ref i=0;i<g.size();++i) if(g[i].op==Op::Input) {
++    std::array<bool,Plan::kMaxNodes> live{};
++    live[law.taken]=true;
++    for(const auto& a:law.assigns)if(a.place.space==Space::Register)live[a.value]=true;
++    for(Ref i=Ref(g.size());i-->0;)if(live[i])
++      for(auto j:{g[i].a,g[i].b,g[i].c})if(j!=kNone)live[j]=true;
++    for(Ref i=0;i<g.size();++i) if(live[i] && g[i].op==Op::Input) {
 +      auto r=Place::from_key(g[i].imm);
 +      if(r.space==Space::Register && r.index<16) inputs|=1u<<r.index;
 +    }
 +    for(const auto& a:law.assigns) if(a.place.space==Space::Register) changed|=1u<<a.place.index;
 +    const auto carried=changed&inputs;
++    // A dword proof has no information about high bits. Admit only
++    // zero-extended dword feedback and explicit low dword reads.
++    if(bits==32)for(const auto& a:law.assigns)
++      if(a.place.space==Space::Register && (carried>>a.place.index&1)) {
++        const auto& v=g[a.value];
++        if(v.op!=Op::ZeroExtend || g[v.a].bits!=32 || state[a.place.index]>modulus_mask)return 0;
++      }
 +    for(unsigned n=0;n<=degree;n++) {
 +      for(auto mask=carried;mask;mask&=mask-1) {
 +        unsigned i=__builtin_ctz(mask);
@@ -81,6 +378,11 @@ index 0000000000000000000000000000000000000000..98ac23488829655e650b995a8a7c9219
 +    for(auto mask=carried;mask;mask&=mask-1) {
 +      unsigned i=__builtin_ctz(mask);
 +      guess[i].fit(samples[i]);
++      if(bits==32){
++        guess[i].d=0;
++        for(unsigned k=0;k<=degree;k++)
++          if((guess[i].c[k]&=modulus_mask))guess[i].d=k;
++      }
 +      highest=std::max(highest,guess[i].d);
 +    }
 +    // A sample fit alone is unsound. Derive a rigorous upper bound on
@@ -97,7 +399,9 @@ index 0000000000000000000000000000000000000000..98ac23488829655e650b995a8a7c9219
 +        if(r.space==Space::Register && r.index<16 && r.bits==64) d=guess[r.index].d;
 +      } else if(k.op!=Op::Opaque && k.op!=Op::Load) {
 +        if(!a && !b && !c) d=0;
-+        else if(k.bits==64 && a<=bound && b<=bound && c<=bound) {
++        else if(bits==32 && k.op==Op::Extract && !k.imm && k.bits==32 && g[k.a].op==Op::Input)d=a;
++        else if(bits==32 && k.op==Op::ZeroExtend && g[k.a].bits==32 && k.bits==64)d=a;
++        else if(k.bits==bits && a<=bound && b<=bound && c<=bound) {
 +          if(k.op==Op::Add || k.op==Op::Sub) d=std::max(a,b);
 +          else if(k.op==Op::Not || (k.op==Op::Shl && b==0)) d=a;
 +          else if(k.op==Op::Mul && a+b<=bound) d=a+b;
@@ -114,7 +418,7 @@ index 0000000000000000000000000000000000000000..98ac23488829655e650b995a8a7c9219
 +    auto assign=[&](unsigned n){
 +      for(auto mask=carried;mask;mask&=mask-1) {
 +        unsigned i=__builtin_ctz(mask);
-+        work[i]=guess[i].at(n);
++        work[i]=guess[i].at(n)&modulus_mask;
 +      }
 +    };
 +    U l=0,r=0,dl=0,dr=0;
@@ -126,18 +430,18 @@ index 0000000000000000000000000000000000000000..98ac23488829655e650b995a8a7c9219
 +      evaluate();
 +      if(!ok[test.a] || !ok[test.b]) return 0;
 +      if(!i) {l=v[test.a];r=v[test.b];}
-+      if(i==1) {dl=v[test.a]-l;dr=v[test.b]-r;}
++      if(i==1) {dl=(v[test.a]-l)&modulus_mask;dr=(v[test.b]-r)&modulus_mask;}
 +      for(const auto& a:law.assigns) if(a.place.space==Space::Register && (carried>>a.place.index&1))
-+        if(!ok[a.value] || v[a.value]!=guess[a.place.index].at(i+1)) return 0;
++        if(!ok[a.value] || v[a.value]!=(guess[a.place.index].at(i+1)&modulus_mask)) return 0;
 +    }
 +    U taken=~U(0);
 +    if(test.op==Op::Eq) {
-+      if(inverted) taken=first_multiple(dl-dr,r-l,64).value_or(~U(0));
++      if(inverted) taken=first_multiple(dl-dr,r-l,bits).value_or(~U(0));
 +      else taken=l!=r?0:dl!=dr?1:~U(0);
 +    } else if(!dr)
-+      taken=rounds_in_order(inverted?Order::AboveOrEqual:Order::Below,test.op==Op::Slt,l,dl,r,64);
++      taken=rounds_in_order(inverted?Order::AboveOrEqual:Order::Below,test.op==Op::Slt,l,dl,r,bits);
 +    else if(!dl)
-+      taken=rounds_in_order(inverted?Order::BelowOrEqual:Order::Above,test.op==Op::Slt,r,dr,l,64);
++      taken=rounds_in_order(inverted?Order::BelowOrEqual:Order::Above,test.op==Op::Slt,r,dr,l,bits);
 +    else return 0;
 +    const unsigned skip=unsigned(std::min<U>(rounds-1,taken));
 +    if(skip<15) return 0;
@@ -155,33 +459,60 @@ index 0000000000000000000000000000000000000000..98ac23488829655e650b995a8a7c9219
 +  }
 +};
 +} // namespace mundo_x::laplace
+diff --git a/pc-android/native/memory_fabric.hpp b/pc-android/native/memory_fabric.hpp
+index b955ab64a3de11f1ac8292d9031d0f513593b8c1..011bafb192b88125609e0a09c20e5b867f597ed2 100644
+--- a/pc-android/native/memory_fabric.hpp
++++ b/pc-android/native/memory_fabric.hpp
+@@ -539,4 +539,10 @@ class MemoryFabric {
+   }
+ 
++  // A proved identity still counts as a write to machine observers. Only
++  // the CPU's guarded ordinary-RAM path may announce an unchanged region.
++  void observe_identity_store(std::uint64_t offset,std::size_t count) noexcept {
++    note_write(offset,count);
++  }
++
+   void enable_code_page_versions(bool enabled) noexcept {
+     if (!enabled) code_page_versions_.reset();
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index d0f666ee1a7bc56578adb85c40b23afef946b194..2ffbb7d68d5603e3b1f587318a5c60cf30784d39 100644
+index d0f666ee1a7bc56578adb85c40b23afef946b194..d44356e643eee2c0123f84921d299cc9bfc916af 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
-@@ -50,4 +50,5 @@
+@@ -50,4 +50,7 @@
  #include "mundo_x/infinite_crypto_register.hpp"
  #include "mundo_x/laplace/product.hpp"
 +#include "mundo_x/laplace/induction.hpp"
++#include "mundo_x/laplace/column.hpp"
++#include "mundo_x/laplace/convergence.hpp"
  #include "mundo_x/laplace/word_carry.hpp"
  #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
-@@ -1184,4 +1185,8 @@ class Cpu {
+@@ -1184,4 +1187,10 @@ class Cpu {
      std::uint64_t ordered_memory_steps = 0, memory_rule_sum_steps = 0;
      std::uint64_t fixed_word_rmw_steps = 0;
 +    std::uint64_t induction_trials=0, induction_steps=0, induction_nonlinear=0;
 +    unsigned induction_degree=0;
++    std::uint64_t convergence_trials=0,convergence_steps=0,convergence_suffix=0;
++    std::uint64_t column_trials=0,column_steps=0,column_pairs=0,column_identity=0;
 +    std::uint64_t substitution_steps=0,substitution_outputs=0;
 +    std::uint64_t proof_steps=0,proof_recorded=0,proof_trials=0;
      // Independent semantic tags on actual loop-body retirement. Several can apply to one step.
      std::array<std::uint64_t, 3> memory_family_retired{}, memory_family_projected{}, memory_family_closed{};
-@@ -2236,5 +2241,5 @@ class Cpu {
+@@ -1224,4 +1233,7 @@ class Cpu {
+   // together, within `budget` instructions. Returns the instructions retired,
+   // or zero with nothing changed.
++  unsigned try_convergence(const mundo_x::laplace::Plan&,unsigned,std::array<std::uint64_t,16>&);
++  unsigned try_column(const mundo_x::laplace::Plan&,unsigned,std::uint64_t,unsigned,bool&,
++                      std::array<std::uint64_t,16>&);
+   unsigned try_memory_law_batch(unsigned budget, std::unique_lock<BusMutex>* bus=nullptr);
+   // Laplace and the decoders of a real PC (x86_laplace_codec.inc). A ring-3
+@@ -2236,5 +2248,5 @@ class Cpu {
        ++scalar_families_[family];
        // Only successful scalar retirements supply hints. A hint never authorizes execution.
 -      if (source_long_mode && (op == 0xc4 || op == 0x0f || op == 0x8b || op == 0x89) &&
 +      if (source_long_mode && (op == 0xc4 || op == 0x0f || op == 0x8b || op == 0x89 || integer_series_start(op)) &&
            source != Fallback::CanonicalLawTail && directing())
          learn_series(before.eip, op, second, third, part(3), family);
-@@ -3027,5 +3032,7 @@ class Cpu {
+@@ -3027,5 +3039,7 @@ class Cpu {
    std::uint64_t private_law_steps_=0, private_law_conflicts_=0;
    // The interpreted path composes the law of a loop once and keeps it while its bytes stay.
 +#include "x86_laplace_read_proof.hpp"
@@ -189,19 +520,19 @@ index d0f666ee1a7bc56578adb85c40b23afef946b194..2ffbb7d68d5603e3b1f587318a5c60cf
 +    mutable std::unique_ptr<ReadProof> proof;
      std::uint64_t rip = 0;
      unsigned length = 0;
-@@ -3061,4 +3068,5 @@ class Cpu {
+@@ -3061,4 +3075,5 @@ class Cpu {
      slot.length = length;
      std::copy_n(code, length, slot.bytes.begin());
 +    slot.proof.reset();
      slot.plan = std::make_unique<const mundo_x::laplace::Plan>(std::move(plan));
      slot.guard = {};
-@@ -3090,4 +3098,5 @@ class Cpu {
+@@ -3090,4 +3105,5 @@ class Cpu {
      slot.length = length;
      std::copy_n(code, length, slot.bytes.begin());
 +    slot.proof.reset();
      slot.plan = std::make_unique<const mundo_x::laplace::Plan>(std::move(plan));
      slot.guard = guard;
-@@ -3334,4 +3343,5 @@ class Cpu {
+@@ -3334,4 +3350,5 @@ class Cpu {
      // Local to a single ordered transaction, never shared across grants.
      bool feedback=false;
 +    ReadProof::Region* reads=nullptr;
@@ -647,7 +978,7 @@ index 0000000000000000000000000000000000000000..faff3bebcae70a5a37e95bfe3fcd46b3
 +  }
 +};
 diff --git a/pc-android/native/x86_memory_law.inc b/pc-android/native/x86_memory_law.inc
-index c669ca07d35218cab4fa34adf583dbe70df8c5d4..4590b1f24b282203d0302ce899e467a0ae1b8f91 100644
+index c669ca07d35218cab4fa34adf583dbe70df8c5d4..d0dabe019dd745e84b366c3919ed852bcc54f3bf 100644
 --- a/pc-android/native/x86_memory_law.inc
 +++ b/pc-android/native/x86_memory_law.inc
 @@ -395,4 +395,5 @@ inline bool Cpu::OrderedLawMemory::load(std::uint64_t address, unsigned bytes, s
@@ -656,9 +987,106 @@ index c669ca07d35218cab4fa34adf583dbe70df8c5d4..4590b1f24b282203d0302ce899e467a0
 +  if(reads) reads->note(address,*bus,bytes);
    if(feedback) {
      feedback_linear=address;
-@@ -565,4 +566,23 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+@@ -499,4 +500,86 @@ inline bool Cpu::OrderedLawMemory::commit(std::size_t count) {
+ }
+ 
++inline unsigned Cpu::try_convergence(const mundo_x::laplace::Plan& plan,unsigned limit,
++                                    std::array<std::uint64_t,16>& tail) {
++  using Proof=mundo_x::laplace::Convergence;
++  if(!a20_enabled || tls_ram_lane || on_ram_lane() || limit<16 || !plan.law().stores.empty() ||
++     plan.law().loads.size()!=1)return 0;
++  Proof q;
++  if(!q.infer(plan))return 0;
++  ++evolution_stats_.convergence_trials;
++  const auto address=regs[q.ptr];
++  if(address%q.bytes)return 0;
++  unsigned rounds=std::min({limit,256u,unsigned((4096-(address&4095))/q.bytes)});
++  if(regs[q.counter] && regs[q.counter]<rounds)rounds=unsigned(regs[q.counter]);
++  if(rounds<16)return 0;
++  const auto base=law_memory_piece(address,rounds*q.bytes,false,0,0,nullptr);
++  if(!base)return 0;
++  std::array<std::uint8_t,8*Proof::suffix> data;
++  std::array<std::uint64_t,Proof::suffix> words;
++  const auto n=rounds-1;
++  try {
++    memory.read_block(*base+(n-Proof::suffix)*q.bytes,data.data(),Proof::suffix*q.bytes);
++    for(unsigned i=0;i<Proof::suffix;i++)words[i]=little_endian_word(data.data()+i*q.bytes,q.bytes);
++    if(q.project(plan,tail,n,words.data()))return rounds;
++  } catch(const std::exception&) {return 0;}
++  return 0;
++}
++
++inline unsigned Cpu::try_column(const mundo_x::laplace::Plan& plan,unsigned limit,
++                               std::uint64_t code,unsigned length,bool& identity,std::array<std::uint64_t,16>& tail) {
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++  if(!a20_enabled || tls_ram_lane || on_ram_lane() || limit<8 || plan.law().stores.size()!=1 ||
++     plan.law().stores[0].bits!=32 || plan.law().loads.empty())return 0;
++  ++evolution_stats_.column_trials;
++  mundo_x::laplace::Column q;
++  if(!q.infer(plan,regs))return 0;
++  const auto room=[](std::uint64_t p){return (p&3)?0u:unsigned((4096-(p&4095))/4);};
++  auto rounds=std::min({limit,256u,room(q.to),room(q.from[0]),q.inputs==2?room(q.from[1]):256u});
++  if(regs[q.counter] && regs[q.counter]<rounds)rounds=unsigned(regs[q.counter]);
++  if(rounds<8)return 0;
++  const auto incoming=regs[q.carry]&0xffffffff;
++  const bool exact=q.identity(incoming);
++  const auto pairs=(rounds-1)/2, bytes=exact?(rounds-1)*4:pairs*8;
++  const auto dst=law_memory_piece(q.to,bytes+4,true,code,length,nullptr);
++  if(!dst)return 0;
++  std::array<std::uint64_t,128> a,b,y;
++  try {
++    for(unsigned i=0;i<q.inputs;i++) {
++      auto src=law_memory_piece(q.from[i],bytes+4,false,code,length,nullptr);
++      if(!src || (!exact && *src<*dst && *dst-*src<bytes+4))return 0;
++      if(!exact)memory.read_block(*src,reinterpret_cast<std::uint8_t*>(i?b.data():a.data()),bytes);
++    }
++    if(memory.may_touch_page_tables(*dst,bytes))return 0;
++    if(exact) {
++      memory.observe_identity_store(*dst,bytes);
++      tail[q.ptr]+=bytes;
++      tail[q.counter]-=rounds-1;
++      tail[q.carry]=0;
++      identity=true;
++      return rounds;
++    }
++    const auto carry=q.combine(a.data(),b.data(),y.data(),pairs,incoming);
++    const auto before=snapshot(false);
++    clear_write_journal();
++    transaction_=true;
++    try {
++      if(!try_write_ram_block(*dst,reinterpret_cast<const std::uint8_t*>(y.data()),bytes)) {
++        rollback(before);
++        return 0;
++      }
++      transaction_=false;
++      clear_write_journal();
++    } catch(const std::exception&) {rollback(before);return 0;}
++    tail[q.ptr]+=bytes;
++    tail[q.counter]-=2*pairs;
++    tail[q.carry]=carry;
++    evolution_stats_.column_pairs+=pairs;
++    return 2*pairs+1;
++  } catch(const std::exception&) {return 0;}
++#else
++  return 0;
++#endif
++}
++
+ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusMutex>* bus) {
+   if (laplace_codec_stop(eip)) return 0;
+@@ -565,4 +648,33 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
        (plan.searches_memory() && cause != Plan::Decline::FewRounds) ||
        cause == Plan::Decline::NotFixedStep || cause == Plan::Decline::MovingBound;
++  unsigned suffix=0;
++  if(!rounds && needs_order && with_memory && laplace_circuit_ && plan.has_circuit()) {
++    rounds=try_convergence(plan,round_limit,tail);
++    if(rounds)suffix=mundo_x::laplace::Convergence::suffix*count;
++  }
++  bool column=false,identity=false;
++  if(!rounds && needs_order && with_memory && laplace_circuit_ && plan.has_circuit()) {
++    rounds=try_column(plan,round_limit,code_bus,length,identity,tail);
++    column=rounds!=0;
++  }
 +  bool replay=false;
 +  ReadProof* proof=nullptr;
 +  if(!rounds && needs_order && round_limit>=12 && laplace_circuit_ && plan.has_circuit() &&
@@ -680,7 +1108,7 @@ index c669ca07d35218cab4fa34adf583dbe70df8c5d4..4590b1f24b282203d0302ce899e467a0
 +  }
    if (!rounds && plan.can_run_ordered() && needs_order) {
      const auto run_ordered=[&](auto& memory) {
-@@ -613,5 +633,8 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+@@ -613,5 +725,8 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
          memory.direct_copy = memory.single_store && law.loads.size() == 1 &&
              law.stores.front().value == law.loads.front() && law.stores.front().bits == law.graph[law.loads.front()].bits;
 +        ReadProof::Region reads{};
@@ -689,14 +1117,15 @@ index c669ca07d35218cab4fa34adf583dbe70df8c5d4..4590b1f24b282203d0302ce899e467a0
 +        if(proof && proof->save(*this,reads,rounds,tail)) ++evolution_stats_.proof_recorded;
          ordered = rounds != 0;
          if (ordered) memory.count_committed_layout(rounds, count);
-@@ -657,5 +680,5 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+@@ -657,5 +772,6 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
      add_memory_family_steps(evolution_stats_.memory_family_retired, composed.memory_family_mask, projected);
      add_memory_family_steps(evolution_stats_.memory_family_projected, composed.memory_family_mask, projected);
 -    if (!ordered && (plan.folds_fixed_word() || (plan.scans_memory() && law_memory.sum_closed) || (plan.searches_memory() && law_memory.search_closed)))
-+    if (!ordered && (replay || plan.folds_fixed_word() || (plan.scans_memory() && law_memory.sum_closed) || (plan.searches_memory() && law_memory.search_closed)))
++    if(suffix)add_memory_family_steps(evolution_stats_.memory_family_closed,composed.memory_family_mask,projected-suffix);
++    else if (identity || (!ordered && !column && (replay || plan.folds_fixed_word() || (plan.scans_memory() && law_memory.sum_closed) || (plan.searches_memory() && law_memory.search_closed))))
        add_memory_family_steps(evolution_stats_.memory_family_closed, composed.memory_family_mask, projected);
      // This projection has already been credited. The canonical tail still
-@@ -672,5 +695,10 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+@@ -672,5 +788,10 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
      observed_loop_.next_retirement = instructions;
    }
 -  if (plan_group) (evolution_stats_.*plan_group).ordered += projected;
@@ -708,9 +1137,16 @@ index c669ca07d35218cab4fa34adf583dbe70df8c5d4..4590b1f24b282203d0302ce899e467a0
 +  if (plan_group && ordered) (evolution_stats_.*plan_group).ordered += projected;
    // The last round runs as written: it sets the flags, the temporaries and the branch.
    for (unsigned i = 0; i < count; ++i)
-@@ -681,4 +709,6 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
+@@ -681,4 +802,13 @@ inline unsigned Cpu::try_memory_law_batch(unsigned budget, std::unique_lock<BusM
    if (ordered) {
      (with_memory ? evolution_stats_.ordered_memory_steps : evolution_stats_.ordered_register_steps) += projected;
++  } else if(suffix) {
++    evolution_stats_.convergence_steps+=projected-suffix;
++    evolution_stats_.convergence_suffix+=suffix;
++  } else if(identity) {
++    evolution_stats_.column_identity+=projected;
++  } else if(column) {
++    evolution_stats_.column_steps+=projected;
 +  } else if(replay) {
 +    evolution_stats_.proof_steps+=projected;
    } else if (plan.searches_memory()) {
