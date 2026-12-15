@@ -28,3 +28,20 @@ Cada semilla configura un mismo huésped de prueba en cuatro máquinas independi
 El [primer control corregido](evidencia/despues.txt) comprobó 64 semillas con el presupuesto visto por el llamador. El banco actual comprueba además los despachos internos de la 132.9, con los bloques ARM64 desactivados en la referencia. La prueba verifica el reparto de pasos y la memoria afectada. El arranque de Windows mide por separado rendimiento y cobertura.
 
 La [campaña en Linux x86-64](evidencia/smp-x64.txt) completó 512 semillas, 2 048 ejecuciones y 1 536 comparaciones sin diferencias. Se verificaron 2 419 571 712 bytes de llenado y 4 726 784 bytes de guarda sumando los cuatro modos, incluidas las referencias. Se alcanzaron 64 páginas en una sola región.
+
+En el [banco ARM64](evidencia/smp-arm64.txt) se repitieron las primeras 128 semillas en el equipo que luego arrancó la ISO. Se verificaron 581 829 632 bytes de llenado y 1 183 744 de guarda, sin diferencias en 384 comparaciones.
+
+## Caso reducido
+
+La [reducción](reducir.py) conserva las 16 vCPU y solo dos escritoras de una página alineada de 4 KiB cada una. En el anfitrión x86-64 se fijaron 512 pasos por llamada a la placa. En las 20 repeticiones de la 132.8 la segunda llamada consumió 767, un exceso de 255. La 132.9 pasó las 20 repeticiones sin superar el límite y sin diferencias en el estado final. El [resumen local](evidencia/reduccion.json) está separado de las campañas aleatorias.
+
+Para repetirlo desde esta carpeta con los dos árboles de Prime ya reconstruidos, el primer comando debe detectar el exceso y devolver error.
+
+```bash
+bash una-pagina.sh "$PRIME_132_8" 20
+bash una-pagina.sh "$PRIME_132_9" 20
+```
+
+## Windows 10
+
+La [prueba ARM64](https://github.com/guadalupejuan001-code/reverse-windows/actions/runs/49509410666) llegó al instalador en 86 min 30 s. La [comparación de once arranques](../w132/README.md) incluye las huellas, el procedimiento de cálculo y los límites de los resultados.
