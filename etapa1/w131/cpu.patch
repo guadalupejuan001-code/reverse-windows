@@ -1,0 +1,508 @@
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index 2cfa97f6afeda4823c16b059b1838ddffd0d5fb4..d0f666ee1a7bc56578adb85c40b23afef946b194 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -2237,7 +2237,7 @@ class Cpu {
+       // Only successful scalar retirements supply hints. A hint never authorizes execution.
+       if (source_long_mode && (op == 0xc4 || op == 0x0f || op == 0x8b || op == 0x89) &&
+           source != Fallback::CanonicalLawTail && directing())
+-        learn_series(before.eip, op, second, third, part(3));
++        learn_series(before.eip, op, second, third, part(3), family);
+       if (sampled_at) dispatch_.scalar(family, LaplaceDispatch::now() - sampled_at,
+                                        before.eip, before.cr3, before.segments[CS], instructions);
+       record_scalar_fallback(retirement::Family(family), fallback);
+@@ -4819,6 +4819,18 @@ class Cpu {
+     status|=result_status;
+     return bits;
+   }
++  void xmm_from_word(unsigned dst,unsigned n,std::uint64_t value) {
++    xmm[dst].fill(0);
++    packed_set(xmm[dst],0,n,value);
++  }
++  void sse_logic_value(unsigned op,unsigned dst,const std::array<std::uint8_t,16>& source) {
++    for(unsigned i=0;i<16;++i){
++      const auto lhs=xmm[dst][i],rhs=source[i];
++      xmm[dst][i]=op==0x54?(lhs&rhs):
++                     op==0x55?(std::uint8_t(~lhs)&rhs):
++                     op==0x56?(lhs|rhs):std::uint8_t(lhs^rhs);
++    }
++  }
+   void sse_float(unsigned opcode) {
+     if(operand_override_&&repeat_)
+       fail("conflicting SSE floating-point prefixes",FaultCode::InvalidInstruction);
+@@ -4828,13 +4840,18 @@ class Cpu {
+     require_sse_state();
+     const auto m=modrm();
+     require_xmm(m.reg);
+-    const auto before=xmm[m.reg];
+-    auto result=before;
+-    std::uint32_t aggregated_status=0;
+     std::array<std::uint8_t,16> source{};
+     if(!scalar)source=read_xmm_operand(m.rm,true);
+     else if(m.rm.is_register){require_xmm(m.rm.index);source=xmm[m.rm.index];}
+     else packed_set(source,0,n,get(m.rm,n));
++    sse_float_value(opcode,scalar,single,m.reg,source);
++  }
++  void sse_float_value(unsigned opcode,bool scalar,bool single,unsigned dst,
++                       const std::array<std::uint8_t,16>& source) {
++    const unsigned n=single?4:8;
++    const auto before=xmm[dst];
++    auto result=before;
++    std::uint32_t aggregated_status=0;
+     for(unsigned at=0;at<(scalar?n:16U);at+=n) {
+       const auto left=packed_lane(before,at,n),right=packed_lane(source,at,n);
+       const auto value=single?std::uint64_t(simd_float_op<float>(opcode,std::uint32_t(left),std::uint32_t(right),aggregated_status)):
+@@ -4842,7 +4859,7 @@ class Cpu {
+       packed_set(result,at,n,value);
+     }
+     simd_status(aggregated_status);
+-    xmm[m.reg]=result;
++    xmm[dst]=result;
+   }
+   std::uint64_t sse2_fp64_to_integer(std::uint64_t raw,unsigned bytes,
+                                     bool truncate,std::uint32_t& status) {
+@@ -4866,6 +4883,32 @@ class Cpu {
+     status|=1U;
+     return std::uint64_t{1}<<(8*bytes-1); // Integer indefinite.
+   }
++  void sse_compare_bits(unsigned opcode,bool wide,unsigned dst,std::uint64_t rhs) {
++    std::uint32_t status=0;
++    bool unordered,equal,less,signaling,denormal;
++    if(wide) {
++      const auto left=fp64_apply_daz(packed_lane(xmm[dst],0,8));
++      const auto right=fp64_apply_daz(rhs);
++      unordered=fp64_nan(left)||fp64_nan(right);
++      signaling=fp64_snan(left)||fp64_snan(right);
++      denormal=fp64_subnormal(left)||fp64_subnormal(right);
++      equal=fp64_order_key(left)==fp64_order_key(right);
++      less=fp64_order_key(left)<fp64_order_key(right);
++    }else {
++      const auto left=fp32_apply_daz(std::uint32_t(packed_lane(xmm[dst],0,4)));
++      const auto right=fp32_apply_daz(std::uint32_t(rhs));
++      unordered=fp32_nan(left)||fp32_nan(right);
++      signaling=fp32_snan(left)||fp32_snan(right);
++      denormal=fp32_denormal(left)||fp32_denormal(right);
++      equal=fp32_order_key(left)==fp32_order_key(right);
++      less=fp32_order_key(left)<fp32_order_key(right);
++    }
++    if(!unordered&&denormal)status|=2U;
++    if(unordered&&(opcode==0x2f||signaling))status|=1U;
++    simd_status(status);
++    eflags&=~std::uint32_t(CF|PF|AF|ZF|SF|OF);
++    set_flag(ZF,unordered||equal);set_flag(PF,unordered);set_flag(CF,unordered||less);
++  }
+   void sse2_scalar_misc(unsigned opcode) {
+     require_sse_state();
+     const auto m=modrm();
+@@ -4873,30 +4916,7 @@ class Cpu {
+     if(compare) {
+       if(repeat_)fail("invalid UCOMIS/COMIS prefix",FaultCode::InvalidInstruction);
+       require_xmm(m.reg);
+-      std::uint32_t status=0;
+-      bool unordered,equal,less,signaling,denormal;
+-      if(operand_override_) {
+-        const auto left=fp64_apply_daz(packed_lane(xmm[m.reg],0,8));
+-        const auto right=fp64_apply_daz(sse64_source(m.rm));
+-        unordered=fp64_nan(left)||fp64_nan(right);
+-        signaling=fp64_snan(left)||fp64_snan(right);
+-        denormal=fp64_subnormal(left)||fp64_subnormal(right);
+-        equal=fp64_order_key(left)==fp64_order_key(right);
+-        less=fp64_order_key(left)<fp64_order_key(right);
+-      }else {
+-        const auto left=fp32_apply_daz(std::uint32_t(packed_lane(xmm[m.reg],0,4)));
+-        const auto right=fp32_apply_daz(sse32_source(m.rm));
+-        unordered=fp32_nan(left)||fp32_nan(right);
+-        signaling=fp32_snan(left)||fp32_snan(right);
+-        denormal=fp32_denormal(left)||fp32_denormal(right);
+-        equal=fp32_order_key(left)==fp32_order_key(right);
+-        less=fp32_order_key(left)<fp32_order_key(right);
+-      }
+-      if(!unordered&&denormal)status|=2U;
+-      if(unordered&&(opcode==0x2f||signaling))status|=1U;
+-      simd_status(status);
+-      eflags&=~std::uint32_t(CF|PF|AF|ZF|SF|OF);
+-      set_flag(ZF,unordered||equal);set_flag(PF,unordered);set_flag(CF,unordered||less);
++      sse_compare_bits(opcode,operand_override_,m.reg,operand_override_?sse64_source(m.rm):sse32_source(m.rm));
+       return;
+     }
+     if(!repeat_||operand_override_)
+@@ -7806,12 +7826,7 @@ inline void Cpu::extended() {
+       require_sse_state();
+       const auto m=modrm();require_xmm(m.reg);
+       const auto source=read_xmm_operand(m.rm,true);
+-      for(unsigned i=0;i<16;++i){
+-        const auto lhs=xmm[m.reg][i],rhs=source[i];
+-        xmm[m.reg][i]=op==0x54?(lhs&rhs):
+-                       op==0x55?(std::uint8_t(~lhs)&rhs):
+-                       op==0x56?(lhs|rhs):std::uint8_t(lhs^rhs);
+-      }
++      sse_logic_value(op,m.reg,source);
+       return;
+     }
+     case 0x50: { // MOVMSKPS/MOVMSKPD r32, xmm
+@@ -7959,8 +7974,7 @@ inline void Cpu::extended() {
+         const auto value=(op==0x7e&&repeat_==0xf3&&m.rm.is_register)
+           ?(require_xmm(m.rm.index),packed_lane(xmm[m.rm.index],0,8))
+           :get(m.rm,n);
+-        xmm[m.reg].fill(0);
+-        packed_set(xmm[m.reg],0,n,value);
++        xmm_from_word(m.reg,n,value);
+       }else{
+         put(m.rm,n,packed_lane(xmm[m.reg],0,n));
+       }
+diff --git a/pc-android/native/x86_laplace_governor.hpp b/pc-android/native/x86_laplace_governor.hpp
+index 9939b787639a94af9411c22bc6b2bddb1820761e..c2005ad18805ee424f1116e4399296f75bef564e 100644
+--- a/pc-android/native/x86_laplace_governor.hpp
++++ b/pc-android/native/x86_laplace_governor.hpp
+@@ -91,7 +91,17 @@ class LaplaceGovernor {
+       std::uint64_t products=0, adx=0, sha=0, vectors=0, other=0, reads=0, writes=0;
+       std::array<std::uint64_t,3> paths{};
+       std::array<std::uint64_t,2> rings{};
++      std::uint64_t eligible_sites=0,predictions=0,deferred_once=0;
++      std::uint64_t feedbacks=0,trained=0,recovered_delays=0,extended_steps=0;
++      std::uint64_t fp_declines=0,folds=0,fold_steps=0;
++      std::uint64_t fold_outputs=0,fold_xors=0;
+       void add(const SeriesStats& s) noexcept {
++        eligible_sites+=s.eligible_sites; predictions+=s.predictions;
++        deferred_once+=s.deferred_once; feedbacks+=s.feedbacks; trained+=s.trained;
++        recovered_delays+=s.recovered_delays; extended_steps+=s.extended_steps;
++        fp_declines+=s.fp_declines; folds+=s.folds;
++        fold_steps+=s.fold_steps; fold_outputs+=s.fold_outputs;
++        fold_xors+=s.fold_xors;
+         learned+=s.learned; compiled+=s.compiled; reused+=s.reused; rechecked+=s.rechecked;
+         guards+=s.guards; products+=s.products; adx+=s.adx; sha+=s.sha; vectors+=s.vectors;
+         other+=s.other; reads+=s.reads; writes+=s.writes;
+diff --git a/pc-android/native/x86_laplace_series.hpp b/pc-android/native/x86_laplace_series.hpp
+index 020a4e172ef879b20a8070390e0c5db6b4fc585a..dc1081e5a95ea966b1ac32045c7d6d1bc9d786e8 100644
+--- a/pc-android/native/x86_laplace_series.hpp
++++ b/pc-android/native/x86_laplace_series.hpp
+@@ -2,14 +2,25 @@
+ // operators and the translator have had their turn. No guest values cached.
+  private:
+   using SeriesClock = std::chrono::steady_clock;
++#include "series_advisor.hpp"
+   struct SeriesOp {
+     enum Kind : std::uint8_t { Mulx, Adcx, Adox, Alu, Mov, Cmov, Vec, Bits, Shuffle,
+-                               Align, Swap, Sha, Store, StoreX } kind;
++                               Align, Swap, Sha, Store, StoreX,
++                               LogicX, FloatX, CompareX, FromWord, ScalarMove } kind;
+     std::int32_t disp;
+     std::uint16_t opcode;
+     std::uint8_t begin, end, dst, src, aux, width, prefix, rex, ext, imm;
+     std::uint8_t base, index, scale;
+     bool mem, aligned;
++    bool extended() const noexcept { return kind>=LogicX; }
++    bool floating() const noexcept { return kind==FloatX || kind==CompareX; }
++    unsigned input_bytes() const noexcept {
++      if(kind==FromWord) return (rex&8)?8:4;
++      if(kind==CompareX) return prefix==0x66?8:4;
++      if(kind==ScalarMove || (kind==FloatX && (prefix==0xf3 || prefix==0xf2)))
++        return prefix==0xf3?4:8;
++      return width;
++    }
+     retirement::Family family;
+   };
+   struct SeriesPlan {
+@@ -18,31 +29,70 @@
+     unsigned count=0, size=0, inspected=0;
+     std::array<std::uint8_t,bytes> wire;
+     std::array<SeriesOp,capacity> ops;
++    // Over GF(2), each output bit is an XOR of the same subset of input registers.
++    std::array<std::uint16_t,16> expressions{};
++    unsigned outputs=0, xor_count=0, extensions=0;
++    bool folded=false;
+   };
+-  struct SeriesHint { std::uint64_t address=0; unsigned wait=0, misses=0; };
++  struct SeriesHint {
++    std::uint64_t address=0;
++    std::uint16_t features=0;
++    std::uint8_t wait=0, misses=0;
++    bool delayed=false;
++  };
++  SeriesAdvisor advisor_{};
++  bool advisor_enabled_=true;
+   struct SeriesCache { std::array<SeriesPlan,128> plans; };
+   std::array<SeriesHint,1024> series_hints_{};
+   std::unique_ptr<SeriesCache> series_cache_;
+   static unsigned series_index(std::uint64_t ip) noexcept {
+     return unsigned(((ip^(ip>>12))*0x9e3779b185ebca87ULL)>>54);
+   }
+-  void forget_series() noexcept { series_hints_={}; series_cache_.reset(); }
+-  void learn_series(std::uint64_t ip,unsigned op,unsigned b,unsigned c,unsigned d) noexcept {
++  void forget_series() noexcept { series_hints_={}; series_cache_.reset(); advisor_=SeriesAdvisor{}; }
++  void learn_series(std::uint64_t ip,unsigned op,unsigned b,unsigned c,unsigned d,unsigned family) noexcept {
+     if (op==0xc4 && ((b&31)!=2 || d!=0xf6)) return;
+-    if (op==0x0f && !(b==0x38 || b==0x3a || b==0x10 || b==0x11 || b==0x28 || b==0x29 ||
+-        b==0x6f || b==0x7f || b==0x70 || b==0xe7 || b==0xfe || b==0xef || (b>=0x40 && b<=0x4f))) return;
++    const bool explore=op==0x0f && !(b==0x38 || b==0x3a || b==0x10 || b==0x11 || b==0x28 || b==0x29 ||
++        b==0x6f || b==0x7f || b==0x70 || b==0xe7 || b==0xfe || b==0xef || (b>=0x40 && b<=0x4f));
++    // Any successful SIMD retirement may become a new start, even if this
++    // version cannot yet represent its semantics. Decoding is authoritative.
++    if(explore && family!=unsigned(retirement::Family::Simd)) return;
+     auto& h=series_hints_[series_index(ip)];
+-    if(h.address!=ip) { h={ip,0,0}; ++dispatch_.stats.control.series.learned; }
+-    (void)c;
++    if(h.address!=ip) {
++      h={ip};
++      auto& s=dispatch_.stats.control.series;
++      ++s.learned;
++      if(explore) {
++        ++s.eligible_sites;
++        if(advisor_enabled_) h.features=std::uint16_t(SeriesAdvisor::features(b,c));
++      }
++    }
+   }
++  static void compose_series(SeriesPlan& p) noexcept;
+   static void decode_series(SeriesPlan& plan,unsigned room) noexcept;
+   unsigned apply_series(LaplaceDispatch::Path path,unsigned budget);
+  public:
++  // Test control: turn off only the selector, keeping all exact operators.
++  void enable_series_advisor(bool enabled) noexcept {
++    if(advisor_enabled_!=enabled) { forget_series(); advisor_enabled_=enabled; }
++  }
+   bool series_candidate() noexcept {
+     auto& h=series_hints_[series_index(eip)];
+     if (h.address!=eip || !eip) return false;
+     if (h.wait) { --h.wait; return false; }
+-    return directing();
++    if(!directing()) return false;
++    if(h.features && !h.delayed) {
++      auto& s=dispatch_.stats.control.series;
++      ++s.predictions;
++      if(advisor_.defer(h.features)) {
++        // Defer three visits at most. Force the next eligible probe even
++        // for a negative estimate. Warm plans never consult the network.
++        ++s.deferred_once;
++        h.delayed=true;
++        h.wait=2;
++        return false;
++      }
++    }
++    return true;
+   }
+   unsigned try_laplace_series(LaplaceDispatch::Path path,unsigned grant,
+         SeriesClock::time_point deadline=SeriesClock::time_point::max()) {
+@@ -52,9 +102,16 @@
+     return govern<LaplaceGovernor::Series>(grant,[&]() -> unsigned {
+       auto& h=series_hints_[series_index(eip)];
+       auto n=apply_series(path,grant);
++      if(h.features) {
++        auto& s=dispatch_.stats.control.series;
++        ++s.feedbacks;
++        if(advisor_.feedback(h.features,n!=0)) ++s.trained;
++        if(h.delayed && n) ++s.recovered_delays;
++        h.features=0;
++      }
+       if(n) h.misses=h.wait=0;
+       else {
+-        h.misses=std::min(9U,h.misses+1);
++        h.misses=std::uint8_t(std::min(9U,h.misses+1U));
+         if(h.misses>=2)h.wait=(1U<<(h.misses-1))-1;
+       }
+       return n;
+diff --git a/pc-android/native/x86_laplace_series.inc b/pc-android/native/x86_laplace_series.inc
+index ad066c9b3a766becfcb79284fa4619438ff0c849..99d6d9676dfeb3ec8923256cb9f74d021093445e 100644
+--- a/pc-android/native/x86_laplace_series.inc
++++ b/pc-android/native/x86_laplace_series.inc
+@@ -1,3 +1,33 @@
++// Symbolic composition of register copies and XOR, over GF(2). Every
++// bit position obeys the same equations. Never assume a value from a trace.
++inline void Cpu::compose_series(SeriesPlan& p) noexcept {
++  using O=SeriesOp;
++  p.folded=false;
++  if(p.count<2 || p.ops[0].width!=16) return;
++  auto& e=p.expressions;
++  for(unsigned r=0;r<16;++r) e[r]=std::uint16_t(1U<<r);
++  p.extensions=0;
++  for(unsigned i=0;i<p.count;++i) {
++    const auto& q=p.ops[i];
++    if(q.mem || q.family!=retirement::Family::Simd) return;
++    if(q.kind==O::Vec) {
++      if(q.opcode==0x0f28 && q.end-q.begin==3 && p.wire[q.begin+2]==0xc4) return;
++      e[q.dst]=e[q.src];
++    } else if((q.kind==O::LogicX && q.opcode==0x0f57) ||
++              (q.kind==O::Bits && q.opcode==0x0fef)) {
++      e[q.dst]^=e[q.src];
++    } else return;
++    p.extensions+=q.extended();
++  }
++  p.outputs=p.xor_count=0;
++  for(unsigned r=0;r<16;++r) if(e[r]!=(1U<<r)) {
++    p.outputs|=1U<<r;
++    if(e[r]) p.xor_count+=unsigned(__builtin_popcount(e[r]))-1;
++  }
++  // Bound the cost even for a dense expression. Identities need no write.
++  p.folded=unsigned(__builtin_popcount(p.outputs))+p.xor_count<p.count;
++}
++
+ // One bounded straight-line program for ordinary x64 retirements. No
+ // embedded guest addresses, expected answers, bypasses or symbols.
+ inline void Cpu::decode_series(SeriesPlan& p, unsigned room) noexcept {
+@@ -13,7 +43,7 @@ inline void Cpu::decode_series(SeriesPlan& p, unsigned room) noexcept {
+     O q{};
+     unsigned i=q.begin=p.size;
+     unsigned a=b[i++];
+-    if (a==0x66 || a==0xf3) { q.prefix=a; a=b[i++]; }
++    if (a==0x66 || a==0xf3 || a==0xf2) { q.prefix=a; a=b[i++]; }
+     if ((a&0xf0)==0x40) {
+       if (i>=room) break;
+       q.rex=a;
+@@ -37,7 +67,22 @@ inline void Cpu::decode_series(SeriesPlan& p, unsigned room) noexcept {
+       q.opcode=0xf00|s;
+       q.width=16;
+       q.aligned=true;
+-      if(s==0x38 || s==0x3a) {
++      const bool scalar=q.prefix==0xf2 || q.prefix==0xf3;
++      if(s==0x51 || s==0x58 || s==0x59 || (s>=0x5c && s<=0x5f)) {
++        q.kind=O::FloatX;
++        q.aligned=!scalar;
++      } else if(s==0x10 && scalar) {
++        q.kind=O::ScalarMove;
++        q.aligned=false;
++      } else if(q.prefix==0xf2) break;
++      else if(s>=0x54 && s<=0x57 && !scalar) q.kind=O::LogicX;
++      else if((s==0x2e || s==0x2f) && !scalar) {
++        q.kind=O::CompareX;
++        q.aligned=false;
++      } else if(s==0x6e && q.prefix==0x66) {
++        q.kind=O::FromWord;
++        q.aligned=false;
++      } else if(s==0x38 || s==0x3a) {
+         if(room-i<2) break;
+         q.ext=b[i++];
+         if(s==0x38 && q.ext==0xf6 && q.prefix) {
+@@ -117,7 +162,7 @@ inline void Cpu::decode_series(SeriesPlan& p, unsigned room) noexcept {
+       if(q.kind==O::Mulx) changed|=1U<<q.aux;
+     }
+     const auto part=[&](unsigned n)->unsigned{return op+n<i?b[op+n]:256U;};
+-    q.family=retirement::classify(a,part(1),part(2),part(3),false,q.prefix==0xf3?0xf3:0,true);
++    q.family=retirement::classify(a,part(1),part(2),part(3),false,(q.prefix==0xf3 || q.prefix==0xf2)?q.prefix:0,true);
+     q.end=p.size=i;
+     p.ops[p.count++]=q;
+   }
+@@ -137,7 +182,7 @@ inline unsigned Cpu::apply_series(LaplaceDispatch::Path path,unsigned budget) {
+   if(!series_cache_) return reject();
+   auto& p=series_cache_->plans[series_index(eip)%series_cache_->plans.size()];
+   unsigned n=0,bytes=0;
+-  bool writing=false;
++  bool writing=false,fold=false;
+   std::array<std::uint8_t,SeriesPlan::capacity*16> data;
+   unsigned offset[SeriesPlan::capacity];
+   try {
+@@ -154,11 +199,14 @@ inline unsigned Cpu::apply_series(LaplaceDispatch::Path path,unsigned budget) {
+       std::memcpy(p.wire.data(),live.data(),room);
+       p.physical=*code;
+       decode_series(p,room);
++      compose_series(p);
+       ++t.compiled;
+     }
+     const unsigned limit=std::min(p.count,budget);
+     while(n<limit && !laplace_codec_stop(eip+p.ops[n].begin)) ++n;
+     if(n<2) return reject();
++    fold=p.folded && n==p.count;
++    if(fold && (!(cr4&0x200U) || (cr0&0xcU))) return reject();
+     writing=p.ops[0].kind==O::Store || p.ops[0].kind==O::StoreX;
+     if(writing && (on_ram_lane() || path==LaplaceDispatch::Lane || tls_ram_lane)) return reject();
+     decoded_.reserve(15);
+@@ -180,12 +228,18 @@ inline unsigned Cpu::apply_series(LaplaceDispatch::Path path,unsigned budget) {
+       }
+       return memory.try_read_present_ram_block(*target,data.data()+bytes-used,used);
+     };
+-    for(unsigned i=0;i<n;++i) {
++    for(unsigned i=0;!fold && i<n;++i) {
+       const auto& q=p.ops[i];
+       if(q.width==16 && (!(cr4&0x200U) || (cr0&0xcU))) return reject();
++      // A possibly unmasked #XM/#UD must retire at its own boundary.
++      if(q.floating() && (mxcsr&0x1f80U)!=0x1f80U) {
++        ++t.fp_declines;
++        return reject();
++      }
+       if(!q.mem) continue;
++      const auto input=q.input_bytes();
+       const auto address=regs[q.base]+std::uint64_t(q.disp)+(q.index==16?0:(regs[q.index]<<q.scale));
+-      if((q.aligned && (address&15)) || address>UINT64_MAX-q.width) return reject();
++      if((q.aligned && (address&15)) || address>UINT64_MAX-input) return reject();
+       if(used && (start+used!=address || ((address^start)&~std::uint64_t(4095)))) {
+         if(writing || !flush()) return reject();
+         used=0;
+@@ -195,8 +249,8 @@ inline unsigned Cpu::apply_series(LaplaceDispatch::Path path,unsigned budget) {
+       if(q.kind==O::StoreX) std::memcpy(data.data()+bytes,xmm[q.src].data(),16);
+       if(q.kind==O::Store) for(unsigned j=0;j<q.width;++j)
+         data[bytes+j]=std::uint8_t(regs[q.src]>>(8*j));
+-      used+=q.width;
+-      bytes+=q.width;
++      used+=input;
++      bytes+=input;
+     }
+     if((on_ram_lane() && tls_lane_violation) || !flush() || (on_ram_lane() && tls_lane_violation))
+       return reject();
+@@ -207,7 +261,32 @@ inline unsigned Cpu::apply_series(LaplaceDispatch::Path path,unsigned budget) {
+   // one-page write. Arithmetic programs have no remaining faultable operands.
+   if(writing) t.writes+=bytes; else t.reads+=bytes;
+   materialize_ether_flags();
+-  for(unsigned i=0;i<n;++i) {
++  if(fold) {
++    // Evaluate from the original register file, then commit all destinations.
++    decltype(xmm) values;
++    for(unsigned set=p.outputs;set;set&=set-1) {
++      const unsigned r=unsigned(__builtin_ctz(set));
++      unsigned mask=p.expressions[r];
++      auto& v=values[r];
++      if(!mask) { v.fill(0); continue; }
++      v=xmm[unsigned(__builtin_ctz(mask))];
++      while((mask&=mask-1)!=0) {
++        const auto& in=xmm[unsigned(__builtin_ctz(mask))];
++        for(unsigned j=0;j<16;++j) v[j]^=in[j];
++      }
++    }
++    for(unsigned set=p.outputs;set;set&=set-1) {
++      const auto r=unsigned(__builtin_ctz(set));
++      xmm[r]=values[r];
++    }
++    ++t.folds;
++    t.fold_steps+=n;
++    t.fold_outputs+=unsigned(__builtin_popcount(p.outputs));
++    t.fold_xors+=p.xor_count;
++    t.extended_steps+=p.extensions;
++    t.vectors+=n;
++    batch_families_.note(retirement::Family::Simd,n);
++  } else for(unsigned i=0;i<n;++i) {
+     const auto& q=p.ops[i];
+     const unsigned w=q.width,d=q.dst,s=q.src;
+     if(q.kind==O::Store) ++t.other;
+@@ -237,10 +316,23 @@ inline unsigned Cpu::apply_series(LaplaceDispatch::Path path,unsigned budget) {
+         ++t.other;
+       }
+     } else {
+-      std::array<std::uint8_t,16> src;
+-      if(q.mem) std::memcpy(src.data(),data.data()+offset[i],16); else src=xmm[s];
++      std::array<std::uint8_t,16> src{};
++      if(q.mem) std::memcpy(src.data(),data.data()+offset[i],q.input_bytes());
++      else if(q.kind!=O::FromWord) src=xmm[s];
+       auto& dst=xmm[d];
+-      if(q.kind==O::Sha) {
++      if(q.extended()) {
++        ++t.extended_steps;
++        ++t.vectors;
++        const unsigned op=q.opcode&255, size=q.input_bytes();
++        if(q.kind==O::FloatX) sse_float_value(op,q.prefix==0xf3 || q.prefix==0xf2,
++                                             q.prefix==0xf3 || !q.prefix,d,src);
++        else if(q.kind==O::CompareX) sse_compare_bits(op,size==8,d,packed_lane(src,0,size));
++        else if(q.kind==O::FromWord) xmm_from_word(d,size,q.mem?packed_lane(src,0,size):get_reg(s,size));
++        else if(q.kind==O::ScalarMove) {
++          if(q.mem) dst.fill(0);
++          packed_set(dst,0,size,packed_lane(src,0,size));
++        } else sse_logic_value(op,d,src);
++      } else if(q.kind==O::Sha) {
+         sha_words(q.ext,0,false,dst,src);
+         ++t.sha;
+       } else {
+@@ -271,7 +363,7 @@ inline unsigned Cpu::apply_series(LaplaceDispatch::Path path,unsigned budget) {
+   cursor_=eip+=tail.end;
+   opcode_=tail.opcode;
+   ip_written_=address_override_=lock_prefix_=addr32_=false;
+-  repeat_=tail.prefix==0xf3?0xf3:0;
++  repeat_=(tail.prefix==0xf3 || tail.prefix==0xf2)?tail.prefix:0;
+   operand_override_=tail.prefix==0x66;
+   op32_=!operand_override_;
+   rex_=tail.rex;

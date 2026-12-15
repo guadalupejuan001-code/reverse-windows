@@ -1,0 +1,74 @@
+name: Laplace 131 · aprendizaje y equivalencia ARM64
+'on':
+  push:
+    branches:
+    - work/laplace-131
+    paths:
+    - etapa1/w131/**
+    - .github/workflows/laplace-131.yml
+    - '!etapa1/w131/*.md'
+    - '!etapa1/w131/evidencia/**'
+permissions:
+  contents: read
+env:
+  SOURCE_ZIP_SHA256: 50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: 33b3c0c965f46ef9dc31724f7723924523e38786
+  MUNDO_X_108_SHA: dae1e9176a139d21f9725f48f712d7c536e4d8cd
+  PRIME_SHA: 3b8f4269dda2beefd94ca984e32cc3b55c9940c4
+  MUNDO_X_SHA: 65b56d9e9dd74f1ea256c88d4d960961098c70c5
+  PC10_SHA: 306fb3ad5cf60f4e59616747217a417a76cab22d
+  PC: etapa1/pc
+  C: carriles-src/etapa1/carriles
+  W: carriles-src/etapa1/w131
+jobs:
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.PC10_SHA }}
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - name: Tools
+      run: |
+        bash "$C/paquetes.sh" git python3 curl build-essential autoconf automake libtool pkg-config perl unzip zip cmake ninja-build zlib1g-dev
+    - name: Sources
+      shell: bash
+      run: |
+        set -euo pipefail
+        bash "$PC/restaurar.sh"
+        bash "$C/aplicar.sh" "$GITHUB_WORKSPACE/$C" pc
+        bash "$W/aplicar-pc.sh" "$GITHUB_WORKSPACE/$W"
+    - name: Comparar con la CPU 130 y medir series con y sin red
+      shell: bash
+      run: |
+        set -euo pipefail
+        prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+        bash "$W/probar.sh" "$prime" | tee resultados.txt
+        grep -q '^LAPLACE_131_PASS' resultados.txt
+        cat resultados.txt >> "$GITHUB_STEP_SUMMARY"
+    - name: Comprobar la sesión Prime, el orden de memoria y el códec
+      shell: bash
+      run: |
+        set -euo pipefail
+        prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+        host="$RUNNER_TEMP/host"
+        cmake -S "$prime" -B "$host" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DREVERSE_WINDOWS_GLES_GUEST=OFF -DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=OFF
+        cmake --build "$host" --parallel 3 --target reverse_windows_android_boot_session_test reverse_windows_laplace_codec_guest_test reverse_windows_smp_memory_order_test
+        ctest --test-dir "$host" --output-on-failure -R 'reverse_windows_android_(synthetic_iso|ram_pressure_diagnostic)' --no-tests=error | tee -a resultados.txt
+        "$host/reverse_windows_laplace_codec_guest_test" "$prime/tests/data/laplace_codec/guest.bin" "$prime/tests/data/laplace_codec/casos.bin" | tee -a resultados.txt
+        "$host/reverse_windows_smp_memory_order_test" | tee -a resultados.txt
+        grep -q 'LAPLACE_CODEC_GUEST_PASS native=1' resultados.txt
+        grep -q 'SMP_MEMORY_ORDER_PASS' resultados.txt
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: laplace-131-arm64
+        path: resultados.txt
+        retention-days: 14
