@@ -156,7 +156,20 @@ static void rejected() {
   check(c.memory.promote_lane_page(code),"lane page");
   load(c,test);
   { Cpu::RamLane lane(c); check(c.try_laplace_series(D::Lane,2)==2,"lane"); }
-  std::cout<<"SAFE_PASS fp_declines="<<t.fp_declines<<" identity=32 prefix=31 changed=1 lane=1"<<std::endl;
+  // Force a real unmasked division exception. Only the instruction before
+  // DIVSS may retire. The flag survives and the destination stays unchanged.
+  c.cr4|=0x400; c.mxcsr=0x1d80;
+  c.xmm[0].fill(0); c.xmm[0][2]=0x80; c.xmm[0][3]=0x3f;
+  c.xmm[1].fill(0); c.xmm[2].fill(0xa5);
+  const auto saved=c.xmm[0];
+  const auto old_count=c.instructions;
+  decline({0x0f,0x57,0xd2,0xf3,0x0f,0x5e,0xc1});
+  scalar(c);
+  check(c.step()==StepResult::Faulted && c.fault &&
+        c.fault->code==cosmic_pc::FaultCode::SimdFloatingPoint &&
+        c.xmm[0]==saved && c.xmm[2][0]==0 && (c.mxcsr&4) &&
+        c.eip==code+3 && c.instructions==old_count+1,"precise SIMD exception");
+  std::cout<<"SAFE_PASS fp_declines="<<t.fp_declines<<" identity=32 prefix=31 changed=1 lane=1 exception=1"<<std::endl;
 }
 
 static void six() {
