@@ -1,0 +1,97 @@
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index b769375963d26e3348702f4104bbfeca5dc84d04..09b0947d76e72372220bdae59cb1b96b04a658bd 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -2380,6 +2380,8 @@ class AndroidBootSession final {
+         << ",\"zero_fill_burst_pages_limit\":" << board_->zero_fill_burst_pages()
+         << ",\"zero_fill_bursts\":" << board_->zero_fill_stats().bursts
+         << ",\"zero_fill_extended_bursts\":" << board_->zero_fill_stats().extended_bursts
++        << ",\"zero_fill_coordinator_bursts\":" << board_->zero_fill_stats().coordinator_bursts
++        << ",\"zero_fill_coordinator_extra_steps\":" << board_->zero_fill_stats().coordinator_extra_steps
+         << ",\"zero_fill_pages\":" << board_->zero_fill_stats().pages
+         << ",\"zero_fill_steps\":" << board_->zero_fill_stats().steps
+         << ",\"zero_fill_largest_burst_pages\":" << board_->zero_fill_stats().largest_burst_pages
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index 52652795fbb4917d32fa93f0e9d9fcfd131bb8b7..8d0fb7000a8ef5b745483cae535c2a67eebc5c07 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -208,6 +208,7 @@ class PcMotherboardC06 {
+   // page. One burst in sixty-four is timed on the host clock.
+   struct ZeroFillStats {
+     std::uint64_t bursts = 0, pages = 0, steps = 0, extended_bursts = 0;
++    std::uint64_t coordinator_bursts = 0, coordinator_extra_steps = 0;
+     std::uint64_t sampled_bursts = 0, sampled_pages = 0, sampled_ns = 0;
+     unsigned largest_burst_pages = 0;
+     // Laplace 10: regions of more than one page published as one transformation, and their pages.
+@@ -2974,7 +2975,8 @@ class PcMotherboardC06 {
+   // run_bounded_loop_with_sleeping_peers can retire it whole.
+   void run_secondary(unsigned id, unsigned budget, Clock::time_point deadline,
+                      std::unique_lock<cosmic_pc::BusMutex>* bus = nullptr, bool* pause_yielded = nullptr,
+-                     unsigned worker_lane = 0, bool sleeping_peers = false) {
++                     unsigned worker_lane = 0, bool sleeping_peers = false,
++                     unsigned* fill_credit = nullptr) {
+     end_causal_wait(id, WaitEnd::Run);
+     // Count actual guest work on the coordinator too, not just worker-pool
+     // dispatches. The cumulative counter survives a target-local INIT.
+@@ -3044,7 +3046,30 @@ class PcMotherboardC06 {
+       if (accelerate && !(off & grouped_off) && grouped_loop_candidate(cpu)) {
+         constexpr auto budget_reject = unsigned(cosmic_pc::Cpu::CiMulSub32Stats::Reject::Budget);
+         const auto short_rows = cpu.ci_mulsub32_stats().rejects[budget_reject];
+-        if (const auto steps = retire_secondary_loop(cpu, secondary_batch_limit(apic, remaining), deadline)) {
++        // Only the coordinator owns this credit. Other runnable CPUs have
++        // already been allocated their full slices. A validated page fill
++        // may use the unassigned part of the current dispatch, just as on a
++        // worker. Neither its scalar tail nor a different operator may borrow.
++        unsigned limit=secondary_batch_limit(apic, remaining);
++        if(fill_credit && *fill_credit && zero_fill_candidate(cpu) &&
++           !wake_pending_.any() && (!timed || Clock::now()<deadline)) {
++          const auto ceiling=zero_fill_grant(cpu,remaining,remaining+*fill_credit);
++          if(ceiling>remaining) {
++            const auto guarded=shared_loop_limit(secondary_batch_limit(apic,ceiling));
++            if(guarded>remaining)limit=guarded;
++          }
++        }
++        if (const auto steps = retire_secondary_loop(cpu, limit, deadline)) {
++          if(fill_credit && steps>remaining) {
++            // A prefix already retired in this slice is covered by budget.
++            // The region operator is bounded by limit <= remaining + credit.
++            const auto excess=steps-remaining;
++            *fill_credit-=excess;
++            ++zero_fill_stats_.extended_bursts;
++            ++zero_fill_stats_.coordinator_bursts;
++            zero_fill_stats_.coordinator_extra_steps+=excess;
++            return;
++          }
+           used += steps;
+           continue;
+         }
+@@ -5236,6 +5261,10 @@ class PcMotherboardC06 {
+       const auto quantum = parked_needs_short_grant() ? turn_steps(kSmpQuantum) :
+           pause_coordinator ? kTimedSmpGrant : turn_steps(smp_quantum(runnable, count));
+       const auto chunk = std::min(dispatch_budget, count * quantum);
++      // Each worker's share stays reserved, even when a peer zeroes RAM.
++      const auto spare=adaptive_bus_ && active_clock_running_ && pause_aware_coordinator &&
++                       zero_fill_region_ ? dispatch_budget-chunk : 0U;
++      unsigned fill_credit=spare;
+       const auto first_ready = std::lower_bound(runnable.begin(), runnable.begin() + count, next_serial_cpu_);
+       const auto start = static_cast<unsigned>(first_ready - runnable.begin()) % count;
+       const auto extra = chunk % count;
+@@ -5258,7 +5287,8 @@ class PcMotherboardC06 {
+         const auto private_before=defer_bus_workers ? apics_[id].cpu->circuit_steps(false) : 0;
+         next_serial_cpu_ = runnable[(slot + 1) % count];
+         bool paused = false;
+-        if (id) run_secondary(id, work, deadline, nullptr, pause_aware_coordinator ? &paused : nullptr);
++        if (id) run_secondary(id, work, deadline, nullptr, pause_aware_coordinator ? &paused : nullptr,
++                              0,false,fill_credit ? &fill_credit : nullptr);
+         else run_bsp(work, deadline, pause_aware_coordinator ? &paused : nullptr);
+         if(defer_bus_workers && work>=kSmpQuantum &&
+            apics_[id].cpu->circuit_steps(false)-private_before>=work/2) ++independent;
+@@ -5283,7 +5313,7 @@ class PcMotherboardC06 {
+       }
+       if (i == grants) next_serial_cpu_ = runnable[(start + extra) % count];
+       budget -= aligned || wake_pending_.any() || parked_during_round || paused_during_round
+-          ? static_cast<unsigned>(total_processor_steps() - before) : chunk;
++          ? static_cast<unsigned>(total_processor_steps() - before) : chunk+(spare-fill_credit);
+     }
+   }
+   // Deterministic single guest-cycle advance; no host sleeper or background
