@@ -1,0 +1,27 @@
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index 90772d0..dfc7094 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -2343,8 +2343,10 @@ class Cpu {
+       if (!preserves_floating_state(op)) before.floating.emplace(snapshot_floating());
+       const auto op_index = decoded_.size()-1;
+       const bool source_long_mode = is_long_mode();
+-      // RAM lane: LOCK, XCHG with memory and HLT go to the control bus.
+-      if (ram_lane_ && (lock_prefix_ || op == 0xf4 || op == 0x86 || op == 0x87)) throw LaneEscalation{};
++      // RAM lane: LOCK and HLT go to the control bus. XCHG does too when
++      // its operand is memory (an implicit LOCK); its handler decides that
++      // once ModRM is read, so the register form stays on the lane.
++      if (ram_lane_ && (lock_prefix_ || op == 0xf4)) throw LaneEscalation{};
+       execute(op);
+       if (ram_lane_ && tls_lane_violation) throw LaneEscalation{};
+       if (fault) fail(fault->reason, fault->code);
+@@ -9145,6 +9147,9 @@ inline void Cpu::execute(std::uint8_t op) {
+     case 0x86: case 0x87: {
+       const auto m = modrm(); const unsigned w = op == 0x86 ? 1 : bytes;
+       require_lock_destination(m.rm);
++      // Nothing is written yet: step() undoes the decode and the board
++      // repeats the instruction under the control bus.
++      if (ram_lane_ && !m.rm.is_register) throw LaneEscalation{};
+       const auto source = get_reg(m.reg, w);
+       std::uint64_t old = 0;
+       modify_operand(m.rm, w, [&](std::uint64_t value) { old = value; return source; }, true);

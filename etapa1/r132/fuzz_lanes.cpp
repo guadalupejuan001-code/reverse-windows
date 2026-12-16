@@ -13,6 +13,9 @@
 #define LAPLACE_BOARD_FIXTURE_ONLY
 #include "laplace_lanes/board.cpp"
 
+#include <sstream>
+#include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <map>
 
@@ -533,10 +536,31 @@ void board_trial(Fixture& f, Gen& g, U seed, unsigned trial) {
   Gen h2(state_seed);
   start(h2);
   const auto prev = f.board->threaded_smp_stats();
-  try { f.finish(); } catch (const std::exception& e) { fail(std::string("board run: ") + e.what(), code, seed, trial); return; }
+  const auto native = [&] { U n = 0; for (unsigned j = 0; j < N; ++j) n += f.cpu[j]->ether_arm64_stats().steps; return n; };
+  const auto native_before = native();
+  const auto began = std::chrono::steady_clock::now();
+  // The fixture allows 12 s; FUZZ_BOARD_SECONDS extends it to tell a slow run from one that never ends.
+  static const long allowed = std::getenv("FUZZ_BOARD_SECONDS") ? std::atol(std::getenv("FUZZ_BOARD_SECONDS")) : 0;
+  const auto finish = [&] {
+    if (!allowed) { f.finish(); return; }
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(allowed);
+    do {
+      if (std::chrono::steady_clock::now() >= end) throw std::runtime_error("time limit");
+      f.board->run(16384, std::min(end, std::chrono::steady_clock::now() + std::chrono::milliseconds(4)));
+      if (f.pc.cpu.fault || f.board->faulted_cpu()) throw std::runtime_error("processor fault");
+    } while (!f.pc.cpu.halted || f.board->secondary_can_run());
+  };
+  const auto took = [&] { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count(); };
+  try { finish(); } catch (const std::exception& e) { fail(std::string("board run: ") + e.what(), code, seed, trial); return; }
   const auto& st = f.board->threaded_smp_stats();
   tally["board_joint_steps"] += st.joint_steps - prev.joint_steps;
   tally["board_joint_waves"] += st.joint_waves - prev.joint_waves;
+  tally["board_native_steps"] += native() - native_before;
+  if (took() > 3000) {
+    ++tally["board_slow_trials"];
+    U total = 0; for (unsigned j = 0; j < N; ++j) total += truth[j].steps;
+    std::cerr << "SLOW trial=" << trial << " ms=" << took() << " steps=" << total << " native=" << native() - native_before << "\n";
+  }
   ++tally["board_trials"];
   for (unsigned j = 0; j < N; ++j) {
     auto now = snap(f, j); now.steps = f.cpu[j]->instructions - f.start[j];
@@ -561,8 +585,97 @@ int main(int argc, char** argv) try {
   const U seed = argc > 2 ? std::stoull(argv[2]) : 1;
   const unsigned trials = argc > 3 ? std::stoul(argv[3]) : 200;
   Fixture f(4);
+  // boardjit: every processor, the first included, runs translated blocks
+  // on an ARM64 host, as the app does. Elsewhere it equals board.
+  const bool jit = mode.rfind("boardjit", 0) == 0;
+  if (jit) f.board->set_ether_blocks(true);
   Gen g(seed);
   g.simple = mode.back() == '2';
+  // One loop on the 16 lanes: the board against each lane alone, with time and counters.
+  struct Replay { double ms = 0; U steps = 0, escalations = 0, lane_steps = 0; unsigned wrong = 0; std::string text; };
+  const auto replay = [&](U count, const std::vector<B>& code) {
+    f.pc.cpu.memory.write_block(head, code.data(), code.size());
+    const auto start = [&] {
+      for (unsigned j = 0; j < N; ++j) {
+        auto& c = *f.cpu[j];
+        c.halted = false; c.eip = head; c.eflags = 2;
+        for (unsigned r = 0; r < 16; ++r) c.regs[r] = 0x1111111111111111ULL * (r + 1) + j;
+        c.regs[Cpu::ECX] = count; c.regs[Cpu::EDI] = kData + 256 * j; c.regs[Cpu::ESP] = 0x7f000 - 0x1000 * j;
+        for (unsigned k = 0; k < 32; ++k) c.write64(kData + 256 * j + 8 * k, 0x0101010101010101ULL * k);
+        f.start[j] = c.instructions;
+      }
+    };
+    start();
+    std::array<Full, N> truth;
+    std::array<std::array<B, 256>, N> data;
+    for (unsigned j = 0; j < N; ++j) {
+      auto& c = *f.cpu[j];
+      while (!c.halted) if (c.step() != cosmic_pc::StepResult::Executed || c.fault) break;
+      truth[j] = snap(f, j); truth[j].steps = c.instructions - f.start[j];
+      c.memory.read_block(kData + 256 * j, data[j].data(), 256);
+    }
+    start();
+    const auto native = [&] {
+      cosmic_pc::Cpu::EtherArm64Stats t{};
+      for (unsigned j = 0; j < N; ++j) { const auto& a = f.cpu[j]->ether_arm64_stats(); t.steps += a.steps; t.blocks += a.blocks; }
+      return t;
+    };
+    const auto smp0 = f.board->threaded_smp_stats();
+    const auto lane0 = f.board->ram_lane_stats();
+    const auto a0 = native();
+    const auto began = std::chrono::steady_clock::now();
+    const auto end = began + std::chrono::seconds(300);
+    do {
+      if (std::chrono::steady_clock::now() >= end) throw std::runtime_error("time limit");
+      f.board->run(16384, std::min(end, std::chrono::steady_clock::now() + std::chrono::milliseconds(4)));
+    } while (!f.pc.cpu.halted || f.board->secondary_can_run());
+    Replay r;
+    r.ms = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count() / 1000.0;
+    for (unsigned j = 0; j < N; ++j) {
+      auto now = snap(f, j); now.steps = f.cpu[j]->instructions - f.start[j];
+      std::array<B, 256> bytes;
+      f.cpu[j]->memory.read_block(kData + 256 * j, bytes.data(), 256);
+      r.steps += now.steps; r.wrong += !(now == truth[j]) || bytes != data[j];
+    }
+    const auto smp = f.board->threaded_smp_stats();
+    const auto lane = f.board->ram_lane_stats();
+    const auto a1 = native();
+    r.escalations = lane.escalations - lane0.escalations; r.lane_steps = lane.steps - lane0.steps;
+    std::ostringstream out;
+    out << "ms=" << r.ms << " steps=" << r.steps << " wrong_lanes=" << r.wrong
+        << " dispatches=" << smp.dispatches - smp0.dispatches << " joint=" << smp.joint_steps - smp0.joint_steps
+        << " lane_runs=" << lane.runs - lane0.runs << " lane_steps=" << r.lane_steps
+        << " escalations=" << r.escalations << " bus_requests=" << lane.bus_requests - lane0.bus_requests
+        << " state_stops=" << lane.state_stops - lane0.state_stops << " entry_waits=" << lane.entry_waits - lane0.entry_waits
+        << " native_steps=" << a1.steps - a0.steps << " native_blocks=" << a1.blocks - a0.blocks;
+    r.text = out.str();
+    return r;
+  };
+  if (mode == "replay" || mode == "replayjit") {
+    // replay COUNT HEX...
+    const U count = argc > 2 ? std::stoull(argv[2]) : 1000;
+    std::vector<B> code;
+    for (int i = 3; i < argc; ++i) code.push_back(B(std::stoul(argv[i], nullptr, 16)));
+    const auto r = replay(count, code);
+    std::cout << "REPLAY " << r.text << "\n";
+    return r.wrong ? 1 : 0;
+  }
+  if (mode == "xchg" || mode == "xchgjit") {
+    // XCHG between registers touches nothing shared and stays on the RAM lane.
+    // XCHG with memory is an implicit LOCK and goes to the control bus each time.
+    const U count = 2000;
+    const auto reg = replay(count, {0x48,0x89,0x4f,0x78, 0x41,0xb9,0xc9,0xed,0x85,0x1e, 0xb8,2,0,0,0, 0x87,0xdb,
+                                    0x49,0xff,0xca, 0x48,0xff,0xc9, 0x75,0xe7, 0xf4});
+    const auto wide = replay(count, {0x4d,0x87,0xd9, 0x66,0x44,0x87,0xd5, 0x86,0xe0, 0x48,0xff,0xc9, 0x75,0xf2, 0xf4});
+    const auto mem = replay(count, {0x48,0x87,0x47,0x40, 0x49,0xff,0xca, 0x48,0xff,0xc9, 0x75,0xf4, 0xf4});
+    std::cout << "XCHG reg " << reg.text << "\nXCHG reg8/16/64 " << wide.text << "\nXCHG mem " << mem.text << "\n";
+    const bool lanes = reg.lane_steps != 0;   // a board that runs no lanes has nothing to keep there
+    const bool ok = !reg.wrong && !wide.wrong && !mem.wrong &&
+        (!lanes || (reg.escalations < count / 4 && wide.escalations < count / 4 && mem.escalations >= count));
+    std::cout << (ok ? "XCHG_LANE_PASS" : "XCHG_LANE_FAIL") << " register_escalations=" << reg.escalations + wide.escalations
+              << " memory_escalations=" << mem.escalations << " loops=" << count << "x16\n";
+    return ok ? 0 : 1;
+  }
   if (mode == "probe") {
     // Which instruction kinds can each joint path take, alone in a loop?
     for (int kind = 0; kind < 24; ++kind) {
@@ -580,7 +693,7 @@ int main(int argc, char** argv) try {
     if (mode == "law" || mode == "law2") register_trial(f, g, seed, t, false);
     else if (mode == "frontier" || mode == "frontier2") register_trial(f, g, seed, t, true);
     else if (mode == "fill") fill_trial(f, g, seed, t);
-    else if (mode == "board" || mode == "board2") board_trial(f, g, seed, t);
+    else if (mode == "board" || mode == "board2" || jit) board_trial(f, g, seed, t);
     else throw std::runtime_error("mode");
   }
   std::cout << "FUZZ_LANES mode=" << mode << " seed=" << seed << " trials=" << trials << " failures=" << failures;
