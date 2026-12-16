@@ -16,8 +16,10 @@ work=$(mktemp -d)
 mkdir -p "$out/ventanas"
 {
   echo "perf=$PERF"
-  lscpu | grep -E "^(Architecture|Model name|CPU\(s\)|Thread|Core|BogoMIPS)" | tr -s ' '
+  lscpu | grep -E "^ *(Architecture|Model name|CPU\(s\)|Thread|Core|BogoMIPS)" | sed 's/^ *//' | tr -s ' '
   echo "nproc=$(nproc)"
+  # One fixed single-thread job, to compare the speed of the machines the variants land on.
+  echo "calibracion_s=$(python3 -c 'import time; t = time.perf_counter(); s = sum(i * i % 7 for i in range(30000000)); print(round(time.perf_counter() - t, 2))')"
   env | grep -E '^PROBE_' | sort
 } > "$out/anfitrion.txt"
 
