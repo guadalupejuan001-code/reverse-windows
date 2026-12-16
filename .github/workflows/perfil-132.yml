@@ -19,37 +19,29 @@ env:
   MUNDO_X_SHA: e04afd0fa3f16723a3da96ed2d4cc75e0c3eef41
 jobs:
   perfil:
-    name: Ubuntu arranca y se valida - ${{ matrix.variante }} (${{ matrix.replica }})
+    name: Motor 132.15 - ${{ matrix.variante }} (${{ matrix.replica }})
     strategy:
       fail-fast: false
       matrix:
-        # Each variant runs twice: runners differ (Neoverse-N2 and, now and then, a faster V3), and the
-        # guest does not always need the same number of steps. calibracion_s in anfitrion.txt tells them apart.
-        replica: [a, b]
-        variante:
-        - un-hilo
-        - dos-procesadores-un-hilo
-        - cuatro-procesadores
-        - cuatro-procesadores-un-hilo
-        - ocho-procesadores
-        - ocho-procesadores-un-hilo
+        # entorno: one change to the engine as the app starts it (16 logical processors, worker
+        # lanes, Laplace acting, Éter blocks). trabajo: what the guest does after its prompt:
+        # "validacion" is Terminal-X's whole validation; "portable" is trabajo-portable.txt, the
+        # job the reference emulator also runs. Runners differ (calibracion_s in anfitrion.txt).
         include:
-        # One host thread runs every processor (the app's bus policy calls it "vm_thread").
-        - variante: un-hilo
-          entorno: PROBE_THREADS=off
-        - variante: dos-procesadores-un-hilo
-          entorno: PROBE_CORES=1 PROBE_THREADS=off
-        # The app's own choices: "2 núcleos · 4 hilos" and "4 núcleos · 8 hilos" (its default is 8 · 16).
-        - variante: cuatro-procesadores
-          entorno: PROBE_CORES=2
-        - variante: cuatro-procesadores-un-hilo
-          entorno: PROBE_CORES=2 PROBE_THREADS=off
-        - variante: ocho-procesadores
-          entorno: PROBE_CORES=4
-        - variante: ocho-procesadores-un-hilo
-          entorno: PROBE_CORES=4 PROBE_THREADS=off
+        # The same job as the reference emulator below.
+        - {variante: app, replica: portable, entorno: '', trabajo: portable}
+        - {variante: un-hilo, replica: portable, entorno: 'PROBE_THREADS=off', trabajo: portable}
+        - {variante: cuatro-procesadores, replica: portable, entorno: 'PROBE_CORES=2', trabajo: portable}
+        - {variante: cuatro-procesadores-un-hilo, replica: portable, entorno: 'PROBE_CORES=2 PROBE_THREADS=off', trabajo: portable}
+        # The app's core choices ("2 núcleos · 4 hilos", "4 núcleos · 8 hilos"), with worker lanes and with one host thread.
+        - {variante: cuatro-procesadores, replica: a, entorno: 'PROBE_CORES=2', trabajo: validacion}
+        - {variante: cuatro-procesadores-un-hilo, replica: a, entorno: 'PROBE_CORES=2 PROBE_THREADS=off', trabajo: validacion}
+        - {variante: ocho-procesadores, replica: a, entorno: 'PROBE_CORES=4', trabajo: validacion}
+        - {variante: ocho-procesadores, replica: b, entorno: 'PROBE_CORES=4', trabajo: validacion}
+        - {variante: ocho-procesadores-un-hilo, replica: a, entorno: 'PROBE_CORES=4 PROBE_THREADS=off', trabajo: validacion}
+        - {variante: ocho-procesadores-un-hilo, replica: b, entorno: 'PROBE_CORES=4 PROBE_THREADS=off', trabajo: validacion}
         # Measured in runs 49880296544 and 49892907797 (etapa1/perfil132/LEEME.md); add them back to repeat:
-        #   app (no change) · sin-traductor PROBE_ETHER=off · sin-laplace PROBE_LAPLACE=off · dos-procesadores PROBE_CORES=1
+        #   app · un-hilo PROBE_THREADS=off · sin-traductor PROBE_ETHER=off · sin-laplace PROBE_LAPLACE=off · dos-procesadores PROBE_CORES=1
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 110
     steps:
@@ -107,9 +99,12 @@ jobs:
         export PROBE_CORES=8 PROBE_THREADS=on PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether
         export PROBE_CMDLINE='initrd=\initrd quiet console=ttyS0,115200 video=efifb:1280x720 txfresh'
         for assignment in $VARIANTE_ENTORNO; do export "$assignment"; done
+        if [ "${{ matrix.trabajo }}" = portable ]; then
+          export PERFIL_ENTRADA="$(cat carriles-src/etapa1/perfil132/trabajo-portable.txt)|"
+        fi
         bash carriles-src/etapa1/perfil132/perfil.sh "$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_ubuntu" \
-          iso/ubuntu.iso "$RUNNER_TEMP/ev" 2700 60
-        echo "variante=${{ matrix.variante }} replica=${{ matrix.replica }} entorno=${VARIANTE_ENTORNO:-ninguno}" >> "$RUNNER_TEMP/ev/anfitrion.txt"
+          iso/ubuntu.iso "$RUNNER_TEMP/ev" 3000 60
+        echo "variante=${{ matrix.variante }} replica=${{ matrix.replica }} trabajo=${{ matrix.trabajo }} entorno=${VARIANTE_ENTORNO:-ninguno}" >> "$RUNNER_TEMP/ev/anfitrion.txt"
         cat "$RUNNER_TEMP/ev/anfitrion.txt" | tee -a "$GITHUB_STEP_SUMMARY"
         grep -a "pasos" "$RUNNER_TEMP/ev/motor.log" | tail -3
         test -s "$RUNNER_TEMP/ev/diagnostic.json"
@@ -120,11 +115,60 @@ jobs:
         path: ${{ runner.temp }}/ev/
         retention-days: 30
 
+  referencia:
+    name: El mismo Ubuntu en QEMU sin virtualizar - ${{ matrix.procesadores }} procesadores, hilos ${{ matrix.hilos }}
+    strategy:
+      fail-fast: false
+      matrix:
+        procesadores: [16, 4]
+        hilos: [multi, single]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+    - name: Herramientas
+      run: bash carriles-src/etapa1/carriles/paquetes.sh python3 unzip xorriso qemu-system-x86
+    - name: La misma ISO de Ubuntu
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        mkdir -p iso
+        gh release download carriles-49236924827 --repo "$GITHUB_REPOSITORY" --pattern Terminal-X-Ubuntu-arm64-v8a.apk --dir iso
+        echo 'cf30eba8f3db18737146b9fb47224420c6238f1884952c8e6ac1d4287fa7a6a2  iso/Terminal-X-Ubuntu-arm64-v8a.apk' | sha256sum -c -
+        unzip -p iso/Terminal-X-Ubuntu-arm64-v8a.apk assets/linux/terminal-x.iso > iso/ubuntu.iso
+        echo '2a048779b608c48fa322ecd7c46bd82437487c0816ded0ad2551f9f100f47a8c  iso/ubuntu.iso' | sha256sum -c -
+        rm iso/Terminal-X-Ubuntu-arm64-v8a.apk
+    - name: Arrancar y hacer el mismo trabajo
+      shell: bash
+      run: |
+        set +e
+        out="$RUNNER_TEMP/ev"
+        mkdir -p "$out"
+        {
+          lscpu | grep -E "^ *(Architecture|Model name|CPU\(s\))" | sed 's/^ *//' | tr -s ' '
+          echo "calibracion_s=$(python3 -c 'import time; t = time.perf_counter(); s = sum(i * i % 7 for i in range(30000000)); print(round(time.perf_counter() - t, 2))')"
+        } > "$out/anfitrion.txt"
+        python3 carriles-src/etapa1/perfil132/referencia.py iso/ubuntu.iso "$out" ${{ matrix.procesadores }} ${{ matrix.hilos }} | tee -a "$out/anfitrion.txt"
+        rc=${PIPESTATUS[0]}
+        rm -rf "$out/trabajo" "$out/serie.log"
+        cat "$out/anfitrion.txt" >> "$GITHUB_STEP_SUMMARY"
+        tail -8 "$out/serie-final.txt"
+        exit "$rc"
+    - uses: actions/upload-artifact@v4
+      if: ${{ !cancelled() }}
+      with:
+        name: referencia-${{ matrix.procesadores }}-${{ matrix.hilos }}
+        path: ${{ runner.temp }}/ev/
+        retention-days: 30
+
   publicar:
     name: Publicar la evidencia
     if: ${{ !cancelled() && github.ref == 'refs/heads/ci/terminal-x-arm64' }}
     runs-on: ubuntu-24.04
-    needs: [perfil]
+    needs: [perfil, referencia]
     steps:
     - uses: actions/checkout@v4
       with:
