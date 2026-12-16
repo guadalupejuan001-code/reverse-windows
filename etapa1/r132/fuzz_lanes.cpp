@@ -195,10 +195,11 @@ struct Gen {
         if (!load_allowed || (loaded && chance(80))) { o.push_back(0x90); break; }
         loaded = true;
         static constexpr B ops[] = {0x8b, 0x03, 0x2b, 0x23, 0x0b, 0x33, 0x3b, 0x39, 0x85, 0x13, 0x1b};
-        const B op = ops[below(sizeof ops)];
-        const unsigned lw = w == 1 ? 8 : w;
+        const unsigned lw = w;
+        const B op = B(ops[below(sizeof ops)] - (lw == 1 ? 1 : 0));  // byte forms: 8a 02 2a ...
         if (lw == 2) o.push_back(0x66);
         B rex = (lw == 8 ? 8 : 0) | (a >= 8 ? 4 : 0);
+        if (lw == 1 && (a & 7) >= 4) rex |= 0x40;
         if (rex) o.push_back(0x40 | rex);
         o.push_back(op);
         o.push_back(B(0x47 | ((a & 7) << 3)));  // [rdi+disp8]

@@ -95,7 +95,9 @@ print(content, flush=True)
 shot('3-diagnostico.png')
 passed, total = int(found[1]), int(found[2])
 assert total > 0 and passed == total, f'diagnostic {passed} of {total}'
-assert re.search(r'[1-9]\d* filas de Laplace', content), 'no Laplace rows'
+laplace = [line.strip() for line in content.splitlines() if 'Laplace ·' in line or 'por ley' in line]
+assert len(laplace) >= 3 and all(line.startswith('✓') for line in laplace), 'Laplace rows: ' + repr(laplace)
+assert re.search(r'[1-9]\d* pasos por ley', content), 'no steps retired by law'
 assert 'válidas aceptadas' in content, 'no signature verdict'
 for _ in range(3):
     adb('shell', 'input', 'keyevent', 'KEYCODE_BACK')
@@ -111,5 +113,6 @@ for button in ('atajos', 'ratón'):
     view = nodes()
 bad = crashes()
 assert not bad, 'crash: ' + '\n'.join(bad[:20])
-print(f'APK_132_PASS diagnostic={passed}/{total} crashes=0', flush=True)
-(out / 'resumen.txt').write_text(f'APK_132_PASS diagnostic={passed}/{total} crashes=0\n')
+summary = f'APK_132_PASS diagnostic={passed}/{total} laplace_rows={len(laplace)} crashes=0'
+print(summary, flush=True)
+(out / 'resumen.txt').write_text(summary + '\n')

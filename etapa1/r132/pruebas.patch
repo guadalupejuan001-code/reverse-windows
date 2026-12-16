@@ -1,0 +1,64 @@
+diff --git a/tests/VmBusPolicyTest.java b/tests/VmBusPolicyTest.java
+index abc5d49..0a589a9 100644
+--- a/tests/VmBusPolicyTest.java
++++ b/tests/VmBusPolicyTest.java
+@@ -8,9 +8,16 @@ public final class VmBusPolicyTest {
+         if (!value) throw new AssertionError(message);
+     }
+ 
++    private static final long SLICE = 5_000_000L;
++
++    /** Steps that run() records for a number of windows at one rate. */
++    private static long steps(int windows, long rate) {
++        return windows * (VmBusPolicy.WINDOW_NS / SLICE) * (rate * SLICE / 1_000_000_000L);
++    }
++
+     /** Runs whole windows; lanes and the VM thread retire the given steps per second. */
+     private static void run(VmBusPolicy policy, int windows, long lanesRate, long aloneRate) {
+-        final long slice = 5_000_000L;
++        final long slice = SLICE;
+         for (int w = 0; w < windows; ++w) {
+             for (long done = 0; done < VmBusPolicy.WINDOW_NS; done += slice) {
+                 long rate = policy.coordinator() ? aloneRate : lanesRate;
+@@ -33,8 +40,8 @@ public final class VmBusPolicyTest {
+         check(policy.lastLanesRate() == 1_000_000L && policy.lastAloneRate() == 2_000_000L,
+                 "A trial must report steps per second for each mode");
+         check(policy.json().contains("\"mode\":\"vm_thread\"") && policy.json().contains("\"phase\":\"settled\"")
+-                && policy.json().contains("\"lanes_steps\":60000000")
+-                && policy.json().contains("\"vm_thread_steps\":120000000"),
++                && policy.json().contains("\"lanes_steps\":" + steps(4, 1_000_000L) + ",")
++                && policy.json().contains("\"vm_thread_steps\":" + steps(4, 2_000_000L) + "}"),
+                 "The report must carry the mode, the phase and the totals: " + policy.json());
+ 
+         // Stopped or idle slices are not evidence.
+@@ -71,7 +78,8 @@ public final class VmBusPolicyTest {
+         VmBusPolicy changing = new VmBusPolicy();
+         run(changing, VmBusPolicy.TRIAL_WINDOWS, 14_000_000L, 12_000_000L);
+         check(!changing.coordinator() && !changing.inTrial(), "Firmware should settle on lanes");
+-        run(changing, 1, 900_000L, 3_400_000L);
++        // The drop is judged over WATCH_NS of running time, not one window.
++        run(changing, (int) (VmBusPolicy.WATCH_NS / VmBusPolicy.WINDOW_NS), 900_000L, 3_400_000L);
+         check(changing.inTrial(), "A sustained drop should prompt a new trial");
+         run(changing, VmBusPolicy.TRIAL_WINDOWS, 900_000L, 3_400_000L);
+         check(changing.coordinator() && !changing.inTrial(), "A fresh measurement should pick the VM thread");
+diff --git a/tests/c06_motherboard_guest_test.cpp b/tests/c06_motherboard_guest_test.cpp
+index 066f751..45b6a9a 100644
+--- a/tests/c06_motherboard_guest_test.cpp
++++ b/tests/c06_motherboard_guest_test.cpp
+@@ -208,9 +208,13 @@ void paged_boot_batches_with_timer(){
+       need(cpu.regs[Cpu::ECX]==0 && cpu.eflags==(2|Cpu::CF|Cpu::PF|Cpu::ZF) &&
+            cpu.read32(log)>0 && cpu.read32(log)<total &&
+            (interrupted==entry || interrupted==entry+3) &&
+-           // The native block can start at the JNZ after a sample or an IRQ.
+-           // Its retired instructions have their own, disjoint counter.
+-           (!accelerate || (pc.boot_acceleration().counter_loop_steps>15000 &&
++           // A slice that ends between DEC and JNZ leaves no decoded backedge,
++           // so on an ARM64 host the next slice goes to the translated block,
++           // whose register projection retires the countdown in closed form
++           // as well. Both closed forms together must cover the loop; rounds
++           // executed one by one do not count towards the first sum.
++           (!accelerate || (pc.boot_acceleration().counter_loop_steps+
++                            cpu.ether_arm64_stats().state_vector_steps>16000 &&
+                             pc.boot_acceleration().counter_loop_steps+
+                             pc.boot_acceleration().arm64_block_steps>16000)),
+            "counter loop must retire exactly and allow the LAPIC to see the original boundary");

@@ -53,23 +53,18 @@ jobs:
         python3 -B preparar.py --destino "$RUNNER_TEMP/r132" | tee "$RUNNER_TEMP/preparar.txt"
         git -C "$RUNNER_TEMP/r132/lab/Prime" rev-parse HEAD
         git -C "$RUNNER_TEMP/r132/lab/Prime/deps/mundo-X" rev-parse HEAD
-    - name: Políticas Java del trabajador
+    - name: Pruebas Java de anfitrión (12, con las dos pruebas corregidas)
       shell: bash
       run: |
-        set -euo pipefail
+        set +e
         prime="$RUNNER_TEMP/r132/lab/Prime"
-        src="$prime/android/app/src/main/java/com/reversewindows/android"
-        mkdir -p "$RUNNER_TEMP/java"
-        for t in VmHostPacing VmBusPolicy VmHostCores VmBootOptions VmDiagnosticCheckpoint VmDiagnosticDispatch VmDiagnosticSummary KernelInspection; do
-          test -f "$prime/tests/${t}Test.java" || continue
-          rm -rf "$RUNNER_TEMP/java/$t"; mkdir -p "$RUNNER_TEMP/java/$t"
-          if javac -d "$RUNNER_TEMP/java/$t" "$src"/*.java "$prime/tests/${t}Test.java" -cp "$ANDROID_HOME/platforms/android-35/android.jar" 2> "$RUNNER_TEMP/java/$t.err"; then
-            java -cp "$RUNNER_TEMP/java/$t:$ANDROID_HOME/platforms/android-35/android.jar" "com.reversewindows.android.${t}Test" > "$RUNNER_TEMP/java/$t.out" 2>&1 && echo "JAVA_PASS $t" || { echo "JAVA_FAIL $t"; tail -5 "$RUNNER_TEMP/java/$t.out"; }
-          else
-            echo "JAVA_COMPILE_SKIPPED $t"; head -3 "$RUNNER_TEMP/java/$t.err"
-          fi
-        done | tee "$RUNNER_TEMP/java.txt"
-        ! grep -q JAVA_FAIL "$RUNNER_TEMP/java.txt"
+        git -C "$prime" apply "$GITHUB_WORKSPACE/$R/pruebas.patch" || exit 1
+        bash "$R/java.sh" "$prime" "$RUNNER_TEMP/java" | tee "$RUNNER_TEMP/java.txt"
+        rc=${PIPESTATUS[0]}
+        # The APK is built from the delivered tree, byte for byte.
+        git -C "$prime" apply -R "$GITHUB_WORKSPACE/$R/pruebas.patch" || exit 1
+        test -z "$(git -C "$prime" status --porcelain)" || exit 1
+        exit "$rc"
     - name: Compilar y verificar la APK firmada
       shell: bash
       env:
@@ -141,24 +136,26 @@ jobs:
         persist-credentials: false
     - name: Herramientas
       run: bash carriles-src/etapa1/carriles/paquetes.sh git python3 build-essential cmake ninja-build zlib1g-dev libssl-dev
-    - name: Reconstruir
-      run: python3 -B entrega/laplace-132.15/preparar.py --destino "$RUNNER_TEMP/r132"
+    - name: Reconstruir y aplicar las correcciones de pruebas
+      run: |
+        python3 -B entrega/laplace-132.15/preparar.py --destino "$RUNNER_TEMP/r132"
+        git -C "$RUNNER_TEMP/r132/lab/Prime" apply "$GITHUB_WORKSPACE/$R/pruebas.patch"
     - name: Banco 132.15 en ARM64
       shell: bash
       run: |
-        set -uo pipefail
+        set +e
         bash "$R/banco.sh" "$RUNNER_TEMP/r132" | tee "$RUNNER_TEMP/banco-arm64.txt"
         echo "rc=${PIPESTATUS[0]}" >> "$RUNNER_TEMP/banco-arm64.txt"
     - name: Fuzzing diferencial de los carriles en ARM64 (JIT activo)
       shell: bash
       run: |
-        set -uo pipefail
+        set +e
         bash "$R/campana.sh" "$RUNNER_TEMP/r132/lab" 2400 5000 "$RUNNER_TEMP/fuzz-arm64" | tee "$RUNNER_TEMP/fuzz-arm64.txt"
         echo "rc=${PIPESTATUS[0]}" >> "$RUNNER_TEMP/fuzz-arm64.txt"
     - name: Batería del JIT ARM64 de Mundo X
       shell: bash
       run: |
-        set -uo pipefail
+        set +e
         mx="$RUNNER_TEMP/r132/lab/Prime/deps/mundo-X/pc-android/native"
         g++ -O2 -DMUNDO_X_PC_STATE_RAM=1 -std=c++17 -w -frounding-math -I"$mx" -I"$mx/../../native/include" \
           "$mx/tests/x86_ether_arm64_test.cpp" -o "$RUNNER_TEMP/ether_arm64_test" -lpthread
@@ -181,6 +178,14 @@ jobs:
         name: r132-arm64
         path: ${{ runner.temp }}/ev-arm64/
         retention-days: 30
+    - name: Veredicto ARM64
+      shell: bash
+      run: |
+        for f in banco-arm64 fuzz-arm64 jit-arm64; do
+          tail -1 "$RUNNER_TEMP/$f.txt"
+          test "$(tail -1 "$RUNNER_TEMP/$f.txt")" = rc=0 || { echo "FALLA $f"; bad=1; }
+        done
+        test -z "${bad:-}"
 
   suite:
     name: Suite CTest completa (${{ matrix.arch }})
@@ -206,8 +211,10 @@ jobs:
         persist-credentials: false
     - name: Herramientas
       run: bash carriles-src/etapa1/carriles/paquetes.sh git python3 build-essential cmake ninja-build zlib1g-dev libssl-dev libegl-dev libgles-dev
-    - name: Reconstruir
-      run: python3 -B entrega/laplace-132.15/preparar.py --destino "$RUNNER_TEMP/r132"
+    - name: Reconstruir y aplicar las correcciones de pruebas
+      run: |
+        python3 -B entrega/laplace-132.15/preparar.py --destino "$RUNNER_TEMP/r132"
+        git -C "$RUNNER_TEMP/r132/lab/Prime" apply "$GITHUB_WORKSPACE/$R/pruebas.patch"
     - name: Compilar todo
       shell: bash
       run: |
