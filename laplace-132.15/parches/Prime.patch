@@ -1,0 +1,166 @@
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -263,6 +263,14 @@
+     std::uint64_t joint_mixed = 0;
+     std::uint64_t joint_squares = 0, joint_reference_squares = 0, joint_levels = 0;
+     unsigned joint_mask = 0, joint_peak = 0;
++    using Stops=std::array<std::uint64_t,static_cast<unsigned>(cosmic_pc::Cpu::JointStop::Count)>;
++    Stops joint_common{}, joint_frontier{};
++    std::array<std::uint64_t,257> joint_common_bytes{};
++    std::uint64_t joint_common_attempts=0, joint_frontier_attempts=0, joint_detached=0;
++    std::uint64_t joint_fill_steps=0, joint_fill_bytes=0, joint_decoded_steps=0, joint_full=0;
++    std::uint64_t joint_frontier_full=0;
++    unsigned joint_last_mask=0;
++    std::uint64_t joint_stream_steps=0, joint_split_lanes=0, joint_single_lanes=0;
+     std::uint64_t dispatches = 0, guest_steps = 0, pause_yields = 0;
+     std::uint64_t coordinator_shared_bus_rounds = 0;
+     std::uint64_t multi_worker_dispatches = 0, multi_worker_guest_steps = 0;
+@@ -3202,7 +3210,7 @@
+     }
+   }
+ 
+-  // Resolve shared register laws before reserving host workers. A single
++  // Resolve shared laws and independent memory effects before reserving workers. A single
+   // coordinator advances several verified links. Never charge these steps
+   // to the multi-worker metric, which measures a different phenomenon.
+   unsigned run_joint_law(std::array<unsigned, kMaxProcessors>& ready, unsigned& count,
+@@ -3242,38 +3250,80 @@
+     if (limit <= kMinParallelLoopSteps) return 0;
+     auto& stats = threaded_smp_stats_;
+     unsigned done = 0, retired = 0, bsp_steps = 0;
+-    while (candidates & (candidates - 1)) {
+-      const auto ip = apics_[unsigned(__builtin_ctz(candidates))].cpu->eip;
++    const auto original = candidates;
++    const auto stopped = [&] {
++      return faulted_processor_ || !pc_.guest_execution_available() ||
++          (deadline != Clock::time_point::max() && Clock::now() >= deadline);
++    };
++    const auto attempt = [&](unsigned mask, bool common) {
+       std::array<Cpu*, kMaxProcessors> lanes;
+-      unsigned width = 0;
+-      for (auto m = candidates; m; m &= m - 1) {
+-        const auto id = unsigned(__builtin_ctz(m));
+-        if (apics_[id].cpu->eip != ip) continue;
+-        candidates &= ~(1u << id);
+-        lanes[width++] = apics_[id].cpu;
+-      }
+-      if (width < 2) continue;
+-      if (deadline != Clock::time_point::max() && Clock::now() >= deadline) break;
++      unsigned width=0;
++      for (auto m=mask; m; m&=m-1) lanes[width++]=apics_[unsigned(__builtin_ctz(m))].cpu;
++      if (width<2 || width>mundo_x::laplace::AffineLanes::width || stopped()) return;
+       ++stats.joint_attempts;
+-      const auto answer = Cpu::try_joint_law(lanes.data(), width, limit - 1, deadline);
+-      if (!answer.steps) continue;
++      const auto answer=common ?
++          Cpu::try_joint_law(lanes.data(),width,limit-1,deadline,true) :
++          Cpu::try_joint_frontier(lanes.data(),width,limit-1,deadline);
++      if (common) {
++        ++stats.joint_common_attempts;
++        ++stats.joint_common[unsigned(answer.stop)];
++        if (!answer.steps) ++stats.joint_common_bytes[answer.first_byte];
++      } else {
++        ++stats.joint_frontier_attempts;
++        ++stats.joint_frontier[unsigned(answer.stop)];
++      }
++      if (!answer.steps) return;
+       ++stats.joint_waves;
+-      stats.joint_mixed += width != count;
++      stats.joint_mixed += answer.lanes != count;
++      stats.joint_detached += answer.detached;
+       stats.joint_steps += answer.steps;
+       stats.joint_projected += answer.projected;
++      stats.joint_decoded_steps += answer.read_steps;
++      stats.joint_fill_steps += answer.fill_steps;
++      stats.joint_fill_bytes += answer.fill_bytes;
++      stats.joint_stream_steps += answer.stream_steps;
++      stats.joint_split_lanes += answer.split_lanes;
++      stats.joint_single_lanes += answer.single_lanes;
+       stats.joint_squares += answer.squares;
+       stats.joint_reference_squares += answer.reference;
+       stats.joint_levels += answer.levels;
+       stats.joint_peak = std::max(stats.joint_peak, answer.lanes);
+-      for (unsigned j = 0; j < answer.lanes; ++j) {
+-        const auto id = lanes[j]->apic_id();
+-        done |= 1u << id;
++      stats.joint_full += answer.lanes==16;
++      stats.joint_frontier_full += !common && answer.lanes==16;
++      stats.joint_last_mask = answer.mask;
++      done |= answer.mask;
++      for (auto m=answer.mask; m; m&=m-1) {
++        const auto id=unsigned(__builtin_ctz(m));
+         record_infinite_core_worker(id, 0);
+-        if (id && lanes[j]->fault) faulted_processor_ = id;
++        if (id && apics_[id].cpu->fault) faulted_processor_ = id;
+       }
+       retired += answer.steps;
+       bsp_steps += answer.bsp;
+-      if (faulted_processor_ || !pc_.guest_execution_available()) break;
++    };
++    // Keep the established common-law probe and its original denominator.
++    // A failed cohort is still eligible for the second, bounded, phase.
++    while ((candidates & (candidates - 1)) && !stopped()) {
++      const auto ip = apics_[unsigned(__builtin_ctz(candidates))].cpu->eip;
++      unsigned group=0;
++      for (auto m=candidates; m; m&=m-1) {
++        const auto id=unsigned(__builtin_ctz(m));
++        if (apics_[id].cpu->eip==ip) group|=1u<<id;
++      }
++      candidates &= ~group;
++      attempt(group,true);
++    }
++    const auto remaining=original & ~done;
++    if ((remaining & (remaining-1)) && !stopped()) {
++      unsigned fills=0;
++      for (auto m=remaining; m; m&=m-1) {
++        const auto id=unsigned(__builtin_ctz(m));
++        if (apics_[id].cpu->joint_fill_hint()) fills|=1u<<id;
++      }
++      // No speculative read may span a store epoch. Re-read the code
++      // and operands on the shared bus after the earlier epoch retires.
++      const auto off=Machine::disabled_batches();
++      if (!(off & (Machine::kOffZero|Machine::kOffMovntdq))) attempt(fills,false);
++      if (!(off & Machine::kOffMemoryLaw)) attempt(remaining & ~fills,false);
+     }
+     if (!retired) return 0;
+     // Only retire confirmed lanes. Unmatched CPUs keep their original turn,
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -2026,6 +2026,37 @@
+         << ",\"laplace_joint_levels\":" << threaded.joint_levels
+         << ",\"laplace_joint_mask\":" << threaded.joint_mask
+         << ",\"laplace_joint_peak\":" << threaded.joint_peak
++        << ",\"laplace_joint_full16\":" << threaded.joint_full
++        << ",\"laplace_joint_last_mask\":" << threaded.joint_last_mask
++        << ",\"laplace_joint_detached\":" << threaded.joint_detached
++        << ",\"laplace_joint_common_attempts\":" << threaded.joint_common_attempts
++        << ",\"laplace_joint_frontier_attempts\":" << threaded.joint_frontier_attempts
++        << ",\"laplace_joint_frontier_full16\":" << threaded.joint_frontier_full
++        << ",\"laplace_joint_decoded_steps\":" << threaded.joint_decoded_steps
++        << ",\"laplace_joint_fill_steps\":" << threaded.joint_fill_steps
++        << ",\"laplace_joint_stream_steps\":" << threaded.joint_stream_steps
++        << ",\"laplace_joint_split_lanes\":" << threaded.joint_split_lanes
++        << ",\"laplace_joint_single_lanes\":" << threaded.joint_single_lanes
++        << ",\"laplace_joint_fill_bytes\":" << threaded.joint_fill_bytes;
++    const auto stops = [&](const auto& bins) {
++      constexpr const char* names[]={"accepted","state","layout","code","different_bytes","decode",
++          "memory","branch","observer","deduction","plan","rounds_or_cost","deadline","alias","width"};
++      static_assert(std::size(names)==unsigned(cosmic_pc::Cpu::JointStop::Count));
++      out << '{';
++      for(unsigned i=0;i<std::size(names);++i)
++        out << (i?",\"":"\"") << names[i] << "\":" << bins[i];
++      out << '}';
++    };
++    out << ",\"laplace_joint_common\":"; stops(threaded.joint_common);
++    out << ",\"laplace_joint_frontier\":"; stops(threaded.joint_frontier);
++    out << ",\"laplace_joint_common_rejected_first_byte\":{";
++    bool any_joint_byte=false;
++    for(unsigned i=0;i<threaded.joint_common_bytes.size();++i) {
++      if (!threaded.joint_common_bytes[i]) continue;
++      out << (any_joint_byte?",\"":"\"") << i << "\":" << threaded.joint_common_bytes[i];
++      any_joint_byte=true;
++    }
++    out << '}'
+         << ",\"worker_private_steps\":" << threaded.worker_private_steps
+         << ",\"ram_lanes\":{\"enabled\":" << (board_->ram_lanes() ? "true" : "false")
+         << ",\"runs\":" << board_->ram_lane_stats().runs

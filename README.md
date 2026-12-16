@@ -1,3 +1,11 @@
+# REVERSE Windows · Laplace 132.15
+
+**[Entrega para Claude](CLAUDE.md)** · [Fuentes de los 16 carriles](laplace-132.15/) · [Arranque con Windows 10 y comparación de tiempos](laplace-132.15/LEEME.md)
+
+En esta rama, la integración probada está en `laplace-132.15/`. El resto de la raíz y el texto que sigue corresponden a la base histórica de la revisión 132-K.
+
+---
+
 # REVERSE Windows
 
 Emulador de PC x86/x64 para arrancar Windows 10 como sistema invitado real.

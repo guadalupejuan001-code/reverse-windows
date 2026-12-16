@@ -1,0 +1,250 @@
+import groovy.json.JsonSlurper
+import groovy.json.JsonOutput
+
+plugins {
+    id 'com.android.application'
+}
+
+def testSignRelease = providers.gradleProperty('testSignRelease').map { it == 'true' }.getOrElse(false)
+def qramLab = providers.gradleProperty('qramLab').map { it == 'true' }.getOrElse(false)
+def qramSideBySide = qramLab && providers.gradleProperty('qramSideBySide').map { it == 'true' }.getOrElse(false)
+def qramIsoReferences = providers.gradleProperty('qramIsoReferences').map { it == 'true' }.getOrElse(true)
+def ramBusBits = providers.gradleProperty('ramBusBits').getOrElse('256')
+if (!(ramBusBits in ['64', '128', '256', '512'])) {
+    throw new GradleException('ramBusBits must be 64, 128, 256 or 512')
+}
+def experimentalRamReadSpansText = providers.gradleProperty('experimentalRamReadSpans')
+        .getOrElse('false')
+if (!(experimentalRamReadSpansText in ['true', 'false'])) {
+    throw new GradleException('experimentalRamReadSpans must be true or false')
+}
+def experimentalRamReadSpans = experimentalRamReadSpansText == 'true'
+// Laboratory switches. Both default to the values in cmake/WorkClock.cmake and cmake/CiCrypto.cmake.
+def workClockStepsPerSecond = providers.gradleProperty('workClockStepsPerSecond').getOrElse('32000000')
+if (!(workClockStepsPerSecond ==~ /[0-9]+/)) {
+    throw new GradleException('workClockStepsPerSecond must be 0 or 3579545..1000000000')
+}
+def jitCacheBudgetMib = providers.gradleProperty('jitCacheBudgetMib').getOrElse('512')
+if (!(jitCacheBudgetMib ==~ /[0-9]+/)) {
+    throw new GradleException('jitCacheBudgetMib must be a non-negative integer')
+}
+def workClockTurnSteps = providers.gradleProperty('workClockTurnSteps').getOrElse('512')
+if (!(workClockTurnSteps ==~ /[0-9]+/)) {
+    throw new GradleException('workClockTurnSteps must be an integer within 32..4096')
+}
+def zeroFillBurstPages = providers.gradleProperty('zeroFillBurstPages').getOrElse('64')
+if (!(zeroFillBurstPages ==~ /[0-9]+/)) {
+    throw new GradleException('zeroFillBurstPages must be an integer within 1..512')
+}
+def ciMulsub32Hook = providers.gradleProperty('ciMulsub32Hook').getOrElse('true')
+if (!(ciMulsub32Hook in ['true', 'false'])) {
+    throw new GradleException('ciMulsub32Hook must be true or false')
+}
+// One source for the CMake arguments and the packaged configuration metadata.
+def nativeRamCmakeFlags = [
+    REVERSE_WINDOWS_RAM_BUS_BITS: ramBusBits,
+    REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS: experimentalRamReadSpans ? 'ON' : 'OFF',
+    REVERSE_WINDOWS_QRAM_PACKED: qramLab ? 'ON' : 'OFF',
+    REVERSE_WINDOWS_QRAM_ISO_REFERENCES: qramLab && qramIsoReferences ? 'ON' : 'OFF',
+]
+// Use the same switches for every native translation unit and record the
+// values inside the APK. Each may be disabled for a controlled device run.
+def throughputSwitches = [
+    etherBulkRuleRead: ['REVERSE_WINDOWS_ETHER_BULK_RULE_READ', 'MUNDO_X_ETHER_BULK_RULE_READ'],
+    etherDenseWriteReuse: ['REVERSE_WINDOWS_ETHER_DENSE_WRITE_REUSE', 'MUNDO_X_ETHER_DENSE_WRITE_REUSE'],
+    qssdReadExtents: ['REVERSE_WINDOWS_QSSD_READ_EXTENTS', 'REVERSE_WINDOWS_QSSD_READ_EXTENTS'],
+    qssdRepeatHash: ['REVERSE_WINDOWS_QSSD_REPEAT_HASH', 'REVERSE_WINDOWS_QSSD_REPEAT_HASH'],
+    qssdDigest8: ['REVERSE_WINDOWS_QSSD_DIGEST8', 'REVERSE_WINDOWS_QSSD_DIGEST8'],
+    nvmePrpScratch: ['REVERSE_WINDOWS_NVME_PRP_SCRATCH', 'REVERSE_WINDOWS_NVME_PRP_SCRATCH'],
+    gpuContiguousCopy: ['REVERSE_WINDOWS_GPU_CONTIGUOUS_COPY', 'REVERSE_WINDOWS_GPU_CONTIGUOUS_COPY'],
+    gpuResidentPresent: ['REVERSE_WINDOWS_GPU_RESIDENT_PRESENT', 'REVERSE_WINDOWS_GPU_RESIDENT_PRESENT'],
+    gpuReadView: ['REVERSE_WINDOWS_GPU_READ_VIEW', 'REVERSE_WINDOWS_GPU_READ_VIEW'],
+    gpuWriteView: ['REVERSE_WINDOWS_GPU_WRITE_VIEW', 'REVERSE_WINDOWS_GPU_WRITE_VIEW'],
+    ramBus512Bulk: ['REVERSE_WINDOWS_RAM_BUS512_BULK', 'MUNDO_X_RAM_BUS512_BULK'],
+    vramBus512Bulk: ['REVERSE_WINDOWS_VRAM_BUS512_BULK', 'REVERSE_WINDOWS_VRAM_BUS512_BULK'],
+]
+def nativeThroughputDefinitions = [:]
+def nativeThroughputCmakeFlags = [:]
+throughputSwitches.each { property, names ->
+    def enabledByDefault = !(property in ['qssdRepeatHash', 'gpuContiguousCopy', 'ramBus512Bulk', 'vramBus512Bulk'])
+    def value = providers.gradleProperty(property).getOrElse(enabledByDefault ? 'true' : 'false')
+    if (!(value in ['true', 'false'])) {
+        throw new GradleException(property + ' must be true or false')
+    }
+    nativeThroughputCmakeFlags[names[0]] = value == 'true' ? 'ON' : 'OFF'
+    nativeThroughputDefinitions[names[1]] = value == 'true' ? 1 : 0
+}
+nativeRamCmakeFlags.putAll(nativeThroughputCmakeFlags)
+def primeOpenSslRoot = providers.gradleProperty('primeOpenSslRoot').getOrElse('')
+def primeLibTpmsRoot = providers.gradleProperty('primeLibTpmsRoot').getOrElse('')
+def dependencyLock = rootProject.layout.projectDirectory.file('../config/dependencies.lock.json')
+def integrationManifest = rootProject.layout.projectDirectory.file('../config/integration-manifest.json')
+def dependencies = new JsonSlurper().parseText(providers.fileContents(dependencyLock).asText.get())
+def integration = new JsonSlurper().parseText(providers.fileContents(integrationManifest).asText.get())
+def appVersion = integration.version_name
+def qramRelease = integration.qram_release
+def mundoXSha = dependencies.components.find { it.key == 'mundo_x' }?.commit
+if (!(mundoXSha ==~ /[0-9a-f]{40}/)) {
+    throw new GradleException('A full Mundo X commit is required in config/dependencies.lock.json')
+}
+
+def sourceSha = providers.exec {
+    workingDir(rootProject.projectDir.parentFile)
+    commandLine('git', 'rev-parse', '--verify', 'HEAD')
+}.standardOutput.asText.map { it.trim() }
+
+def componentAssets = layout.buildDirectory.dir('generated/pinnedComponentAssets')
+def copyPinnedComponents = tasks.register('copyPinnedComponents', Sync) {
+    from(dependencyLock)
+    from(integrationManifest)
+    into(componentAssets)
+    inputs.property('sourceSha', sourceSha)
+    inputs.property('nativeRamCmakeFlags', nativeRamCmakeFlags)
+    inputs.property('applicationId', providers.provider { android.defaultConfig.applicationId })
+    inputs.property('versionName', providers.provider { android.defaultConfig.versionName })
+    inputs.property('versionCode', providers.provider { android.defaultConfig.versionCode })
+    doLast {
+        new File(destinationDir, 'build-source.txt').setText(sourceSha.get() + '\n', 'UTF-8')
+        def bits = nativeRamCmakeFlags.REVERSE_WINDOWS_RAM_BUS_BITS.toInteger()
+        def spans = nativeRamCmakeFlags.REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS == 'ON'
+        def buildManifest = new LinkedHashMap(integration)
+        buildManifest.native_build = [
+            configuration_source: 'gradle-cmake-arguments',
+            cmake: nativeRamCmakeFlags,
+            compile_definitions: [MUNDO_X_RAM_BUS_BITS: bits, MUNDO_X_EXPERIMENTAL_RAM_READ_SPANS: spans ? 1 : 0] + nativeThroughputDefinitions,
+        ]
+        if (qramLab) {
+            buildManifest.putAll([
+                revision: android.defaultConfig.versionName,
+                base_revision: qramRelease.base_revision,
+                integrated_revision: '0.8.0-esp.12.8-qram256-fixes.1',
+                version_name: android.defaultConfig.versionName,
+                version_code: android.defaultConfig.versionCode,
+                application_id: android.defaultConfig.applicationId,
+                memory_backend: 'runtime-selected',
+                memory_backends: ['qram-packed', 'qram-seeded'],
+                ram_rule_modes: ['packed', 'seeded'],
+                default_ram_rule_mode: 'seeded',
+                default_ram_seed_hex: '0x0000000000000000',
+                seeded_firmware_zero_prefix_bytes: 1048576,
+                ether_jit_profile: 'safe-lazy-flags-and-chaining-v1',
+                ether_jit_lazy_flags_scope: 'native-register-chains',
+                ether_jit_cache_capacity_per_cpu: 32768,
+                ether_jit_fallback: 'unsupported-block-to-interpreter',
+                qram_pattern_delta_metrics: 'incremental-atomic-counters',
+                diagnostic_capture: 'typed-owner-snapshot',
+                diagnostic_publication: 'scheduled-background-single-thread',
+                console_progress_interval_ms: 700,
+                console_clock: 'host-monotonic-independent',
+                console_publication: 'typed-main-handler',
+                diagnostic_share_preparation: 'background-export-thread',
+                diagnostic_summary_schema: 'reverse-windows-diagnostic-summary-v1',
+                diagnostic_summary_max_chars: 6000,
+                diagnostic_summary_max_utf8_bytes: 8192,
+                ram_bus_bits: bits,
+                ram_bus_bytes: bits.intdiv(8),
+                read32_optimized: true,
+                experimental_read_spans_enabled: spans,
+                experimental_read_spans_scope: 'generated-rules',
+                experimental_read_spans_max_bytes: 256,
+                qram_packed_session_eligible: false,
+                seeded_session_eligible: spans,
+                source_commits: [prime: sourceSha.get(), mundo_x: mundoXSha],
+                capabilities: [
+                    'uefi-secure-boot', 'tcg-mor', 'acpi-phat', 'qssd-system-2tb',
+                    'efi-loader-path-resolution', 'vm-host-deadline-5ms', 'ether-arm64-loop-backedges',
+                    "ram-bus-${bits}", 'qram-read32-optimized', 'qram-compact-store-512',
+                    'qram-runtime-seeded-session', 'qram-seed-64bit-selection',
+                    'x86-integer-checkpoint', 'thermal-shared-bus-dispatch', 'nvme-windows-polling-config',
+                    'noninvasive-guest-memory-peek', 'pe-rsds-bound-bugcheck-capture',
+                    'bounded-boot-flight-recorder', 'atomic-diagnostic-checkpoints',
+                    'ether-lazy-flags', 'ether-exact-branch-fusion', 'ether-guarded-block-chaining',
+                    'ether-cache-32768-per-cpu', 'ether-unsupported-block-fallback',
+                    'qram-incremental-delta-metrics', 'detached-diagnostic-publication',
+                    'independent-console-progress', 'bounded-diagnostic-summary',
+                ] + qramRelease.capabilities,
+                validation: [windows_full_installation: 'requires-real-guest-validation'],
+            ])
+            if (spans) {
+                buildManifest.capabilities.add('qram-generated-rule-read-spans-experimental')
+            }
+            new File(destinationDir, 'integration-manifest.json').setText(
+                    JsonOutput.prettyPrint(JsonOutput.toJson(buildManifest)) + '\n', 'UTF-8')
+        }
+    }
+}
+
+android {
+    sourceSets.main.assets.srcDir(componentAssets)
+    androidResources {
+        noCompress.add('rwntfs')
+        noCompress.add('rwfat')
+    }
+    namespace 'com.reversewindows.android'
+    compileSdk 35
+    ndkVersion '27.2.12479018'
+
+    defaultConfig {
+        applicationId (qramLab ? integration.application_id + (qramSideBySide ? '.qramlab.candidate' : qramRelease.package_suffix) : integration.application_id)
+        minSdk 26
+        targetSdk 35
+        versionCode (qramLab ? qramRelease.version_code : integration.version_code)
+        versionName (qramLab ? qramRelease.version_name : appVersion)
+        testInstrumentationRunner 'com.reversewindows.android.VbeRenderTest'
+        manifestPlaceholders = [appLabel: qramSideBySide ? 'REVERSE Windows QRAM Prueba' :
+                qramLab ? qramRelease.label : 'REVERSE Windows Prime G2Ram']
+        buildConfigField 'boolean', 'QRAM_LAB', qramLab.toString()
+        buildConfigField 'String', 'MUNDO_X_SHA', "\"${mundoXSha}\""
+
+        externalNativeBuild {
+            cmake {
+                arguments(*nativeThroughputCmakeFlags.collect { key, value -> '-D' + key + '=' + value })
+                arguments '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON',
+                          '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',
+                          ('-DREVERSE_WINDOWS_RAM_BUS_BITS=' + nativeRamCmakeFlags.REVERSE_WINDOWS_RAM_BUS_BITS),
+                          ('-DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=' + nativeRamCmakeFlags.REVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS),
+                          ('-DREVERSE_WINDOWS_QRAM_PACKED=' + nativeRamCmakeFlags.REVERSE_WINDOWS_QRAM_PACKED),
+                          ('-DREVERSE_WINDOWS_QRAM_ISO_REFERENCES=' + nativeRamCmakeFlags.REVERSE_WINDOWS_QRAM_ISO_REFERENCES),
+                          ('-DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=' + workClockStepsPerSecond),
+                          ('-DREVERSE_WINDOWS_CI_MULSUB32_HOOK=' + (ciMulsub32Hook == 'true' ? 'ON' : 'OFF')),
+                          ('-DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=' + jitCacheBudgetMib),
+                          ('-DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=' + workClockTurnSteps),
+                          ('-DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=' + zeroFillBurstPages),
+                          ('-DPRIME_OPENSSL_ROOT:PATH=' + primeOpenSslRoot),
+                          ('-DPRIME_LIBTPMS_ROOT:PATH=' + primeLibTpmsRoot)
+            }
+        }
+
+        ndk {
+            abiFilters providers.gradleProperty('androidAbi').getOrElse('arm64-v8a')
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+
+    buildTypes {
+        release {
+            if (testSignRelease) {
+                signingConfig signingConfigs.debug
+            }
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+tasks.named('preBuild').configure {
+    dependsOn(copyPinnedComponents)
+}

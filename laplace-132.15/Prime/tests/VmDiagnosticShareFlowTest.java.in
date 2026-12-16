@@ -1,0 +1,361 @@
+package com.reversewindows.android;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+
+/**
+ * The runner inserts the actual methods from VmWorker/MainActivity below.
+ * Stand-ins model Android surfaces and queues only, not JSON or request policy.
+ * This is a host contract test, not an Android/Binder/UI execution claim.
+ */
+public final class VmDiagnosticShareFlowTest {
+    static int checks;
+    static void require(boolean ok, String why) {
+        ++checks;
+        if (!ok) throw new AssertionError(why);
+    }
+    static final String RAW = "{\"schema\":\"reverse-windows-diagnostic-v1\",\"app_version\":\"test\","
+            + "\"journal_session_started_ms\":1000,\"machine\":{\"instructions\":42},"
+            + "\"ram_profile\":{\"access_pressure\":{\"backing_timing_enabled\":false}}}";
+
+    static final class Queue implements Executor {
+        final ArrayDeque<Runnable> tasks = new ArrayDeque<>();
+        boolean reject, returnFalse;
+        public void execute(Runnable task) {
+            if (reject) throw new java.util.concurrent.RejectedExecutionException("test queue rejected");
+            tasks.add(task);
+        }
+        boolean post(Runnable task) {
+            if (returnFalse) return false;
+            execute(task);
+            return true;
+        }
+        void next(String threadName) {
+            require(!tasks.isEmpty(), "expected a queued task");
+            Runnable action = tasks.remove();
+            String previous = Thread.currentThread().getName();
+            try { Thread.currentThread().setName(threadName); action.run(); }
+            finally { Thread.currentThread().setName(previous); }
+        }
+    }
+    static final class BuildConfig {
+        static final String VERSION_NAME = "test", APPLICATION_ID = "test.app";
+        static final int VERSION_CODE = 54;
+    }
+    static final class Log {
+        static boolean reject;
+        static int failures;
+        static void w(String tag, String message, Throwable error) {
+            ++failures;
+            if (reject) throw new OutOfMemoryError("test logging unavailable");
+        }
+    }
+    static final class VmProgressJournal {
+        static final class Run { final long startedWall; Run(long wall) { startedWall = wall; } }
+        int calls;
+        String input, thread;
+        Throwable fail;
+        String currentReport(Run run, String json) {
+            ++calls;
+            input = json;
+            thread = Thread.currentThread().getName();
+            if (fail instanceof RuntimeException error) throw error;
+            if (fail instanceof Error error) throw error;
+            return json;
+        }
+    }
+    static final class VmWorker {
+        static final String TAG = "test";
+        static Queue DIAGNOSTIC_EXPORT;
+        final Queue main = new Queue();
+        final AtomicBoolean diagnosticSharePending = new AtomicBoolean();
+        final VmProgressJournal progressJournal = new VmProgressJournal();
+        boolean released;
+        VmProgressJournal.Run journalRun = new VmProgressJournal.Run(1000);
+        long handle = 9;
+        String persistedDiagnostic = RAW;
+        record DiagnosticResult(VmProgressJournal.Run run, String json) {}
+        DiagnosticResult lastDiagnosticResult;
+        VmWorker() { DIAGNOSTIC_EXPORT = new Queue(); }
+
+// @WORKER_METHODS@
+    }
+
+    static final class Button {
+        String text = "Diagnóstico";
+        boolean enabled = true;
+        void setText(String value) { text = value; }
+        void setEnabled(boolean value) { enabled = value; }
+    }
+    static final class LinearLayout { void setPadding(int a, int b, int c, int d) {} }
+    static final class Toast {
+        static final int LENGTH_LONG = 1;
+        final MainFixture target;
+        final String message;
+        Toast(MainFixture owner, String value) { target = owner; message = value; }
+        static Toast makeText(MainFixture owner, String value, int length) { return new Toast(owner, value); }
+        void show() { target.toasts.add(message); }
+    }
+    static final class AlertDialog {
+        String[] choices;
+        BiConsumer<AlertDialog, Integer> selection;
+        Consumer<AlertDialog> dismissListener;
+        boolean visible, dismissed;
+        void setOnDismissListener(Consumer<AlertDialog> callback) { dismissListener = callback; }
+        void show() { visible = true; }
+        void dismiss() {
+            dismissed = true; visible = false;
+            if (dismissListener != null) dismissListener.accept(this);
+        }
+        void choose(int index) { selection.accept(this, index); }
+        static final class Builder {
+            final AlertDialog dialog = new AlertDialog();
+            Builder setCustomTitle(LinearLayout title) { return this; }
+            Builder setItems(String[] choices, BiConsumer<AlertDialog, Integer> callback) {
+                dialog.choices = choices; dialog.selection = callback; return this;
+            }
+            Builder setNegativeButton(String text, Object callback) { return this; }
+            AlertDialog create() { return dialog; }
+        }
+    }
+    static final class MainFixture {
+        static final int TEXT = 1, MUTED = 2;
+        boolean bound = true, finishing, destroyed, session = true, pending, requestingDiagnostic;
+        long diagnosticRequestId;
+        VmWorker worker = new VmWorker();
+        VmLiveProgress liveProgress = progress(1, 1000);
+        Button evidence = new Button();
+        AlertDialog diagnosticDialog;
+        List<String> toasts = new ArrayList<>();
+        List<String> actions = new ArrayList<>();
+        String lastCopy, lastSave;
+        boolean savedTxt;
+        boolean isFinishing() { return finishing; }
+        boolean isDestroyed() { return destroyed; }
+        void updateControls() { evidence.setEnabled(!requestingDiagnostic); }
+        LinearLayout column() { return new LinearLayout(); }
+        int dp(int value) { return value; }
+        Object label(String text, int size, int color) { return text; }
+        void add(LinearLayout target, Object child, int gap) {}
+        AlertDialog.Builder panelDialog() { return new AlertDialog.Builder(); }
+        void copyEvidence(String value, boolean summary) { lastCopy = value; actions.add(summary ? "copy-short" : "copy-full"); }
+        void saveEvidence(String value, boolean txt) { lastSave = value; savedTxt = txt; actions.add(txt ? "save-txt" : "save-json"); }
+        void changeRamTiming(boolean enabled) { actions.add("timing-" + enabled); }
+
+// @MAIN_METHODS@
+    }
+
+    static VmLiveProgress progress(long id, long wall) {
+        return new VmLiveProgress(id, wall, 0, 0, -1, 42, -1, 0, 0,
+                true, true, false, true, false, "RUNNING", "running");
+    }
+    static VmDiagnosticSummary.Prepared report(String full, boolean known, boolean enabled, long wall, boolean current) {
+        return new VmDiagnosticSummary.Prepared(full, "{\"short\":true}", "test report", known, enabled, wall, current);
+    }
+    static void complete(VmWorker worker) {
+        VmWorker.DIAGNOSTIC_EXPORT.next("diagnostic-export-test");
+        worker.main.next("ui-main-test");
+    }
+
+    static void workerQueueAndIdentity() {
+        VmWorker worker = new VmWorker();
+        List<VmDiagnosticSummary.Prepared> results = new ArrayList<>();
+        worker.lastDiagnosticResult = new VmWorker.DiagnosticResult(worker.journalRun, RAW);
+        worker.prepareDiagnosticShare("fallback", true, results::add);
+        require(worker.diagnosticSharePending.get() && VmWorker.DIAGNOSTIC_EXPORT.tasks.size() == 1,
+                "share was not queued exactly once");
+        require(worker.progressJournal.calls == 0 && worker.main.tasks.isEmpty(), "JSON preparation happened before export queue");
+        worker.prepareDiagnosticShare("second", true, results::add);
+        require(results.size() == 1 && results.get(0) == null && VmWorker.DIAGNOSTIC_EXPORT.tasks.size() == 1,
+                "duplicate request bypassed single-flight");
+        VmWorker.DIAGNOSTIC_EXPORT.next("diagnostic-export-test");
+        require(worker.progressJournal.calls == 1 && worker.progressJournal.thread.equals("diagnostic-export-test"),
+                "journal parsing did not run on export queue");
+        require(worker.progressJournal.input == RAW && results.size() == 1 && worker.diagnosticSharePending.get(),
+                "prepared result escaped before main queue");
+        worker.main.next("ui-main-test");
+        require(results.size() == 2 && results.get(1) != null && results.get(1).fullJson() == RAW,
+                "prepared JSON changed or result missing");
+        require(!worker.diagnosticSharePending.get(), "single-flight slot leaked after success");
+
+        for (int change = 0; change < 6; ++change) {
+            worker = new VmWorker(); results = new ArrayList<>();
+            worker.prepareDiagnosticShare(RAW, false, results::add);
+            if (change >= 3) VmWorker.DIAGNOSTIC_EXPORT.next("diagnostic-export-test");
+            switch (change % 3) {
+                case 0 -> worker.journalRun = new VmProgressJournal.Run(1000); // Same wall, different owner identity.
+                case 1 -> worker.handle = 10;
+                case 2 -> worker.released = true;
+            }
+            if (change < 3) VmWorker.DIAGNOSTIC_EXPORT.next("diagnostic-export-test");
+            worker.main.next("ui-main-test");
+            require(results.size() == 1 && results.get(0) == null && !worker.diagnosticSharePending.get(),
+                    "stale Run/handle/released request delivered a report or leaked slot: " + change);
+        }
+        worker = new VmWorker(); results = new ArrayList<>();
+        worker.released = true;
+        worker.prepareDiagnosticShare(RAW, false, results::add);
+        require(results.size() == 1 && results.get(0) == null && VmWorker.DIAGNOSTIC_EXPORT.tasks.isEmpty(),
+                "released worker queued a share");
+    }
+
+    static void workerFailuresAndFallbacks() {
+        for (int failure = 0; failure < 6; ++failure) {
+            VmWorker worker = new VmWorker();
+            List<VmDiagnosticSummary.Prepared> results = new ArrayList<>();
+            if (failure == 0) VmWorker.DIAGNOSTIC_EXPORT.reject = true;
+            if (failure == 1) worker.main.returnFalse = true;
+            if (failure == 2) worker.main.reject = true;
+            if (failure == 3) worker.progressJournal.fail = new IllegalArgumentException("parse/currentReport failure");
+            if (failure == 4) worker.progressJournal.fail = new OutOfMemoryError("test export allocation");
+            if (failure == 5) {
+                worker.progressJournal.fail = new OutOfMemoryError("test export allocation");
+                Log.reject = true;
+            }
+            worker.prepareDiagnosticShare(RAW, true, results::add);
+            if (failure != 0) VmWorker.DIAGNOSTIC_EXPORT.next("diagnostic-export-test");
+            if (!worker.main.tasks.isEmpty()) worker.main.next("ui-main-test");
+            require(!worker.diagnosticSharePending.get(), "failure leaked pending slot: " + failure);
+            require(results.isEmpty() || results.size() == 1 && results.get(0) == null,
+                    "failed preparation delivered an invented report");
+            Log.reject = false;
+        }
+        for (int failure = 0; failure < 3; ++failure) {
+            VmWorker callbackWorker = new VmWorker();
+            int kind = failure;
+            callbackWorker.prepareDiagnosticShare(RAW, false, ignored -> {
+                if (kind == 0) throw new IllegalStateException("test receiver failure");
+                if (kind == 1) throw new LinkageError("test receiver linkage");
+                throw new OutOfMemoryError("test receiver allocation");
+            });
+            Log.reject = failure == 2;
+            complete(callbackWorker);
+            Log.reject = false;
+            require(!callbackWorker.diagnosticSharePending.get(), "callback exception retained pending slot");
+        }
+
+        VmWorker worker = new VmWorker();
+        List<VmDiagnosticSummary.Prepared> results = new ArrayList<>();
+        worker.lastDiagnosticResult = new VmWorker.DiagnosticResult(new VmProgressJournal.Run(1000), "wrong-run-json");
+        worker.prepareDiagnosticShare("fallback-json", true, results::add);
+        complete(worker);
+        require(worker.progressJournal.input == RAW, "cached report from another Run was reused");
+        require(results.get(0).fullJson() == RAW, "persisted fallback lost");
+        worker.prepareDiagnosticShare("historic literal", false, results::add);
+        complete(worker);
+        require(results.get(1).fullJson().equals("historic literal"), "explicit historical input overwritten");
+        worker.prepareDiagnosticShare(null, false, results::add);
+        complete(worker);
+        require(results.get(2).fullJson().equals(""), "null worker fallback not normalized safely");
+    }
+
+    static void lifecycleAndOldCallbacks() {
+        MainFixture ui = new MainFixture();
+        var first = ui.beginDiagnosticRequest();
+        require(first != null && ui.requestingDiagnostic && !ui.evidence.enabled, "request did not set busy UI");
+        ui.cancelDiagnosticUi();
+        var second = ui.beginDiagnosticRequest();
+        require(!ui.finishDiagnosticRequest(first) && ui.requestingDiagnostic,
+                "obsolete callback cleared a newer busy state");
+        require(ui.finishDiagnosticRequest(second) && !ui.requestingDiagnostic && ui.evidence.enabled,
+                "current callback failed to restore controls");
+        require(!ui.finishDiagnosticRequest(second), "callback completed twice");
+
+        for (int change = 0; change < 5; ++change) {
+            ui = new MainFixture(); var request = ui.beginDiagnosticRequest();
+            switch (change) {
+                case 0 -> ui.worker = new VmWorker();
+                case 1 -> ui.liveProgress = progress(2, 1000);
+                case 2 -> ui.session = false;
+                case 3 -> ui.pending = true;
+                case 4 -> ui.liveProgress = null;
+            }
+            require(!ui.finishDiagnosticRequest(request) && !ui.requestingDiagnostic,
+                    "changed session accepted old callback: " + change);
+        }
+        for (int state = 0; state < 4; ++state) {
+            ui = new MainFixture();
+            if (state == 0) ui.bound = false;
+            if (state == 1) ui.finishing = true;
+            if (state == 2) ui.destroyed = true;
+            if (state == 3) ui.worker = null;
+            require(ui.beginDiagnosticRequest() == null && !ui.requestingDiagnostic, "inactive activity accepted request");
+        }
+
+        ui = new MainFixture();
+        var request = ui.beginDiagnosticRequest();
+        ui.prepareDiagnosticShare(request, RAW, false);
+        VmWorker owner = ui.worker;
+        VmWorker.DIAGNOSTIC_EXPORT.next("diagnostic-export-test");
+        ui.cancelDiagnosticUi();
+        owner.main.next("ui-main-test");
+        require(ui.diagnosticDialog == null && !ui.requestingDiagnostic, "rotated activity opened stale dialog");
+
+        ui = new MainFixture();
+        request = ui.beginDiagnosticRequest();
+        ui.prepareDiagnosticShare(request, RAW, false);
+        complete(ui.worker);
+        require(ui.diagnosticDialog != null && ui.diagnosticDialog.visible && !ui.requestingDiagnostic,
+                "normal worker-to-main completion did not open menu");
+        AlertDialog dialog = ui.diagnosticDialog;
+        ui.cancelDiagnosticUi();
+        require(ui.diagnosticDialog == null && dialog.dismissed, "stop/disconnect did not close dialog");
+        dialog.choose(0);
+        require(ui.actions.isEmpty(), "dismissed stale menu copied data");
+    }
+
+    static void menuPolicyAndExportIdentity() {
+        for (int variant = 0; variant < 5; ++variant) {
+            MainFixture ui = new MainFixture();
+            var request = ui.beginDiagnosticRequest(); ui.finishDiagnosticRequest(request);
+            String full = variant == 0 ? "😀".repeat(3000) : RAW;
+            boolean current = variant != 1, known = variant != 2;
+            long wall = variant == 3 ? 999 : 1000;
+            if (variant == 4) ui.pending = true;
+            var prepared = report(full, known, false, wall, current);
+            ui.showDiagnosticDialog(prepared, request);
+            String[] choices = ui.diagnosticDialog.choices;
+            boolean timing = current && known && wall == 1000 && !ui.pending;
+            require(choices.length == 3 + (variant == 0 ? 0 : 1) + (timing ? 1 : 0), "menu options mismatched eligibility");
+            require(choices[0].equals("Copiar resumen corto") && choices[1].equals("Guardar JSON completo")
+                    && choices[2].equals("Guardar TXT completo"), "basic export actions missing");
+            require(Arrays.stream(choices).anyMatch(s -> s.equals("Copiar JSON completo")) == (variant != 0),
+                    "full JSON copy did not follow both size bounds");
+            require(Arrays.stream(choices).anyMatch(s -> s.contains("cronómetros")) == timing,
+                    "timing action offered for unverified/historical/pending report");
+        }
+        MainFixture ui = new MainFixture();
+        var request = ui.beginDiagnosticRequest(); ui.finishDiagnosticRequest(request);
+        var p = report(new String(RAW), true, false, 1000, true);
+        ui.showDiagnosticDialog(p, request);
+        ui.diagnosticDialog.choose(0);
+        require(ui.lastCopy == p.shortJson(), "copy summary used full report");
+        ui.diagnosticDialog.choose(1);
+        require(ui.lastSave == p.fullJson() && !ui.savedTxt, "JSON export changed the original payload");
+        ui.diagnosticDialog.choose(2);
+        require(ui.lastSave == p.fullJson() && ui.savedTxt, "TXT export changed the original payload");
+        ui.diagnosticDialog.choose(3);
+        require(ui.lastCopy == p.fullJson(), "small full copy changed payload");
+        ui.diagnosticDialog.choose(4);
+        require(ui.actions.get(ui.actions.size() - 1).equals("timing-true"), "timing toggle chose wrong target");
+        int before = ui.actions.size();
+        ui.worker = new VmWorker();
+        ui.diagnosticDialog.choose(4);
+        require(ui.actions.size() == before, "old menu changed new worker timing");
+    }
+
+    public static void main(String[] args) {
+        workerQueueAndIdentity();
+        workerFailuresAndFallbacks();
+        lifecycleAndOldCallbacks();
+        menuPolicyAndExportIdentity();
+        System.out.println("VM_DIAGNOSTIC_SHARE_FLOW_PASS checks=" + checks
+                + " source=actual_extracted_methods Android_Binder_UI_runtime=false");
+    }
+}
