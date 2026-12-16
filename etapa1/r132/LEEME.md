@@ -53,6 +53,14 @@ El motor hacía lo correcto y la prueba esperaba el comportamiento anterior.
 | `x86_ether_jit_safety` (ARM64) | que `NEG` quedara fuera del bloque traducido, y que nada retirara la instrucción desconocida dentro del despacho | Éter traduce `NEG`; el director de Laplace retira esa instrucción en el mismo despacho. La prueba aparta al director, usa `XCHG` y añade una etapa que compara al director con el intérprete: 1.035.122 comprobaciones |
 | `laplace_family_diagnostic` (ARM64) | `CALL` y `RET` como fronteras de despacho, y al director fuera | Éter lee `CALL` y `RET`; la frontera que queda es `RET imm16`. Se añade la comprobación de que el retiro del director conserva su causa |
 
+`lab_engine` no compilaba: la entrega trae la prueba del Laboratorio de instrucciones y
+`tools/laboratorio/`, pero no las dos cabeceras que la prueba incluye (`lab_engine.hpp` y
+`lab_programs.hpp`). Se restauran tal como están en el parche del Laboratorio (rama
+`ci/laboratorio-mundo-x`, commit `6bda4c0`); compilan contra el motor de la 132.15 sin tocar nada y
+la prueba pasa en x86 y en ARM64 bajo qemu: seis programas, tres modos, mismo resultado y mismos
+pasos. La parte de la app del Laboratorio (`LabActivity`, `LabNative`, `lab_native.cpp`) tampoco
+está en la entrega y no se añadió.
+
 Además `x86_ether_arm64.hpp` incluía `<cstring>` solo en ARM64 y `x86_laplace_terminal.hpp` lo usa en
 todo anfitrión: `x86_ether_cache_abi` no compilaba en x86.
 
@@ -83,7 +91,6 @@ tocan el camino de una sola CPU, B ya iba un 27,5 % más lento antes de la prime
 
 | Prueba | Dónde | Diagnóstico |
 |---|---|---|
-| `lab_engine` | x86 y ARM64 | no compila: la entrega no trae `android/app/src/main/cpp/lab_engine.hpp` |
 | `ci_mulsub32_smp` | ARM64 | ver abajo: una configuración que la app no usa |
 | `smp_guest` | x86 en CI, una vez | «IPI must observe the scan within its normal turn». Pasó en ARM64, en local y en la corrida siguiente: depende del reparto de turnos |
 

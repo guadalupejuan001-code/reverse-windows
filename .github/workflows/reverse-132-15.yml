@@ -274,12 +274,34 @@ jobs:
         echo "ctest rc=$?" | tee -a "$RUNNER_TEMP/ctest.txt"
         grep -E "tests passed|tests failed|\(Failed\)|\(Timeout\)|\(SEGFAULT\)|\(Subprocess aborted\)|Not Run|\*\*\*|ctest rc=" "$RUNNER_TEMP/ctest.txt" | head -120 | tee "$RUNNER_TEMP/ctest-resumen.txt"
         cat "$RUNNER_TEMP/ctest-resumen.txt" >> "$GITHUB_STEP_SUMMARY"
+        # What each failed test said, so the log alone explains a failure.
+        python3 - "$RUNNER_TEMP/ctest.txt" <<'PY' | tee "$RUNNER_TEMP/ctest-fallas.txt"
+        import re, sys
+        text = open(sys.argv[1], errors='replace').read()
+        pattern = r'\n\s*\d+/\d+ Test +#\d+: (\S+) \.*\**(Failed|Subprocess aborted|Exception|SEGFAULT|Timeout)[^\n]*\n(.*?)(?=\n\s*Start +\d+:|\n\s*\d+/\d+ Test|\Z)'
+        for name, how, body in re.findall(pattern, text, re.S):
+            lines = [line for line in body.splitlines() if line.strip()]
+            print(f'FALLA {name} ({how})')
+            for line in lines[-10:]:
+                print('    ' + line[:700])
+        PY
+    - name: Repetir las pruebas que dependen del reparto de hilos
+      shell: bash
+      run: |
+        set +e
+        {
+          bash "$R/repetir-prueba.sh" "$RUNNER_TEMP/r132/lab" "$RUNNER_TEMP/repetir" tests/laplace_board_test.cpp 300
+          bash "$R/repetir-prueba.sh" "$RUNNER_TEMP/r132/lab" "$RUNNER_TEMP/repetir" tests/smp_guest_test.cpp 150
+        } | tee "$RUNNER_TEMP/repetir.txt"
+        grep REPETIR "$RUNNER_TEMP/repetir.txt" >> "$GITHUB_STEP_SUMMARY"
+        exit 0
     - name: Guardar
       if: ${{ !cancelled() }}
       shell: bash
       run: |
         mkdir -p "$RUNNER_TEMP/ev"
-        cp "$RUNNER_TEMP"/{cmake,build,build-resumen,ctest,ctest-resumen}.txt "$RUNNER_TEMP/junit.xml" "$RUNNER_TEMP/ev/" 2>/dev/null || true
+        cp "$RUNNER_TEMP"/{cmake,build,build-resumen,ctest,ctest-resumen,ctest-fallas,repetir}.txt "$RUNNER_TEMP/junit.xml" "$RUNNER_TEMP/ev/" 2>/dev/null || true
+        cp "$RUNNER_TEMP"/repetir/fallas-*.txt "$RUNNER_TEMP/ev/" 2>/dev/null || true
     - uses: actions/upload-artifact@v4
       if: ${{ !cancelled() }}
       with:
@@ -293,7 +315,6 @@ jobs:
         python3 - "$RUNNER_TEMP/junit.xml" "$RUNNER_TEMP/build-resumen.txt" <<'PY'
         import sys, xml.etree.ElementTree as ET
         known = {
-            'reverse_windows_lab_engine': 'la entrega no trae android/app/src/main/cpp/lab_engine.hpp',
             'reverse_windows_ci_mulsub32_smp': 'registro conjunto sin aritmetica de Laplace (la app no lo usa): en ARM64 los bloques traducidos se quedan la fila',
             'reverse_windows_smp_guest': 'depende del reparto de turnos del anfitrion (paso en ARM64 y en local)',
         }
