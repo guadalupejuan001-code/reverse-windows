@@ -182,6 +182,46 @@ jobs:
         done
         test -z "${bad:-}"
 
+  fila-ci:
+    name: Fila CI con pares dormidos - medida nativa en ARM64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.ENTREGA_REF }}
+        path: entrega
+        persist-credentials: false
+    - name: Herramientas
+      run: bash carriles-src/etapa1/carriles/paquetes.sh git python3 build-essential zlib1g-dev
+    - name: Reconstruir e integrar (las fuentes de la APK)
+      run: |
+        python3 -B entrega/laplace-132.15/preparar.py --destino "$RUNNER_TEMP/r132"
+        bash "$GITHUB_WORKSPACE/$R/integrar.sh" "$RUNNER_TEMP/r132"
+    - name: Medir la fila CI de cuatro maneras, 9 rondas alternadas
+      shell: bash
+      run: |
+        set +e
+        lscpu | grep -E "Model name|^CPU\(s\)|BogoMIPS" | tee "$RUNNER_TEMP/fila-ci.txt"
+        bash "$R/medir-fila-ci.sh" "$RUNNER_TEMP/r132/lab" "$RUNNER_TEMP/fila-ci" 9 | tee -a "$RUNNER_TEMP/fila-ci.txt"
+        rc=${PIPESTATUS[0]}
+        cp "$RUNNER_TEMP/fila-ci.txt" "$RUNNER_TEMP/fila-ci/resumen.txt"
+        grep FILA_CI "$RUNNER_TEMP/fila-ci.txt" >> "$GITHUB_STEP_SUMMARY"
+        exit "$rc"
+    - uses: actions/upload-artifact@v4
+      if: ${{ !cancelled() }}
+      with:
+        name: r132-fila-ci
+        path: |
+          ${{ runner.temp }}/fila-ci/resumen.txt
+          ${{ runner.temp }}/fila-ci/muestras.txt
+          ${{ runner.temp }}/fila-ci/errores.txt
+        retention-days: 30
+
   suite:
     name: Suite CTest completa (${{ matrix.arch }})
     strategy:
@@ -254,9 +294,7 @@ jobs:
         import sys, xml.etree.ElementTree as ET
         known = {
             'reverse_windows_lab_engine': 'la entrega no trae android/app/src/main/cpp/lab_engine.hpp',
-            'reverse_windows_x86_ether_jit_safety': 'prueba anterior a que el traductor leyera NEG (solo corre en ARM64)',
-            'reverse_windows_laplace_family_diagnostic': 'prueba anterior al director de Laplace (solo corre en ARM64)',
-            'reverse_windows_ci_mulsub32_smp': 'en ARM64 los bloques traducidos se quedan la fila CI con pares dormidos',
+            'reverse_windows_ci_mulsub32_smp': 'registro conjunto sin aritmetica de Laplace (la app no lo usa): en ARM64 los bloques traducidos se quedan la fila',
             'reverse_windows_smp_guest': 'depende del reparto de turnos del anfitrion (paso en ARM64 y en local)',
         }
         bad, skipped, total = [], 0, 0
@@ -320,7 +358,7 @@ jobs:
     name: Publicar APK y evidencia
     if: ${{ !cancelled() && github.ref == 'refs/heads/ci/terminal-x-arm64' }}
     runs-on: ubuntu-24.04
-    needs: [build, arm64, suite, apk-test]
+    needs: [build, arm64, suite, apk-test, fila-ci]
     steps:
     - uses: actions/checkout@v4
       with:
@@ -339,7 +377,7 @@ jobs:
         mkdir ev && cp -r todo/. ev/ && rm -f ev/r132-apk/*.apk
         cd ev
         printf '%s\n' "REVERSE Windows 132.15 en CI (corrida $GITHUB_RUN_ID, commit $GITHUB_SHA)." \
-          "build=${{ needs.build.result }} arm64=${{ needs.arm64.result }} suite=${{ needs.suite.result }} emulador=${{ needs.apk-test.result }}" > LEEME.md
+          "build=${{ needs.build.result }} arm64=${{ needs.arm64.result }} suite=${{ needs.suite.result }} emulador=${{ needs.apk-test.result }} fila_ci=${{ needs.fila-ci.result }}" > LEEME.md
         git init -q -b evidencia/r132
         git config user.name 'github-actions[bot]'
         git config user.email '41898282+github-actions[bot]@users.noreply.github.com'

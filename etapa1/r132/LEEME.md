@@ -50,6 +50,8 @@ El motor hacía lo correcto y la prueba esperaba el comportamiento anterior.
 | `diagnostic_session_snapshot` | `of_them` pegado a `resolved_by_law_steps` | las cuentas de la 132.10 van en medio |
 | `evolution_law` (fallaba en ARM64) | que nada tocara los bytes que siguen al bucle | el director de Laplace prueba la instrucción siguiente; en ese banco no hay IDT y el fallo quedaba puesto. Con el fallo limpio (ARM64 bajo qemu, semilla 0x2b): 582 de 600 bucles entran y 45 los responde la ley |
 | `x86_ether_jit_safety`, `x86_laplace_cycle` | `std::mutex` | el bus es `cosmic_pc::BusMutex`: no compilaban desde ese cambio |
+| `x86_ether_jit_safety` (ARM64) | que `NEG` quedara fuera del bloque traducido, y que nada retirara la instrucción desconocida dentro del despacho | Éter traduce `NEG`; el director de Laplace retira esa instrucción en el mismo despacho. La prueba aparta al director, usa `XCHG` y añade una etapa que compara al director con el intérprete: 1.035.122 comprobaciones |
+| `laplace_family_diagnostic` (ARM64) | `CALL` y `RET` como fronteras de despacho, y al director fuera | Éter lee `CALL` y `RET`; la frontera que queda es `RET imm16`. Se añade la comprobación de que el retiro del director conserva su causa |
 
 Además `x86_ether_arm64.hpp` incluía `<cstring>` solo en ARM64 y `x86_laplace_terminal.hpp` lo usa en
 todo anfitrión: `x86_ether_cache_abi` no compilaba en x86.
@@ -67,6 +69,7 @@ Las correcciones que tocan solo pruebas van en `pruebas-mundo-x.patch` y `prueba
 | Batería del JIT de Mundo X | no aplica | `PRIME_C03_ARM64_PASS` |
 | Pruebas Java de anfitrión | 12 de 12 | |
 | Suite CTest (197), antes de las correcciones de pruebas | 183 correctas | 185 correctas |
+| Suite CTest (197), corrida 49810139818 | 189 correctas, 7 no aplican, 1 abierta | 192 correctas, 1 no aplica, 4 abiertas |
 
 El fuzzer (`fuzz_lanes.cpp`) compara cada ola de `try_joint_law`, `try_joint_frontier` y los rellenos
 MOVAPS/MOVNTDQ con el intérprete paso a paso: registros, RIP, banderas, XMM y los 4 MiB de RAM.
@@ -81,10 +84,35 @@ tocan el camino de una sola CPU, B ya iba un 27,5 % más lento antes de la prime
 | Prueba | Dónde | Diagnóstico |
 |---|---|---|
 | `lab_engine` | x86 y ARM64 | no compila: la entrega no trae `android/app/src/main/cpp/lab_engine.hpp` |
-| `x86_ether_jit_safety` | ARM64 | ya compila; su primera comprobación supone que el traductor no lee `NEG` y ahora sí lo lee. Hay que rehacer su lista de instrucciones desconocidas |
-| `laplace_family_diagnostic` | ARM64 | «fixture unexpectedly translated»: escrita antes del director de Laplace, que ahora ejecuta esa instrucción dentro del despacho |
-| `ci_mulsub32_smp` | ARM64 | con los pares dormidos, los bloques traducidos se quedan toda la fila CI (`attempts=0`). El resultado es exacto. Falta medir si la fila conjunta era más rápida |
-| `smp_guest` | x86 en CI | «IPI must observe the scan within its normal turn». Pasa en ARM64 y en local: depende del reparto de turnos |
+| `ci_mulsub32_smp` | ARM64 | ver abajo: una configuración que la app no usa |
+| `smp_guest` | x86 en CI, una vez | «IPI must observe the scan within its normal turn». Pasó en ARM64, en local y en la corrida siguiente: depende del reparto de turnos |
+
+### La fila CI con los pares dormidos
+
+`ci_mulsub32_smp` prueba el registro conjunto **sin** la aritmética de Laplace. La app siempre la
+pone (`set_law_composer(nivel >= compositor, true)`: el segundo argumento activa `laplace_arithmetic()`
+en todos los niveles), así que esa configuración no existe en el teléfono. La que sí usa la prueba
+`laplace_ci_smp`, que pasa en x86 y en ARM64.
+
+En esa configuración, y solo en ARM64, los bloques traducidos se quedan toda la fila: el encadenado
+devuelve al despachador la cabeza de Laplace y la entrada de potencia, no la forma del bucle. Con los
+pares dormidos el procesador recibe turnos de 32 pasos en vez de concesiones de 4.096. El resultado es
+exacto. `MUNDO_X_ETHER_CHAIN_CI_HANDOFF=1` es el experimento de los autores que devuelve también la
+forma; su documento lo deja apagado «hasta disponer de evidencia nativa suficiente».
+
+`medir-fila-ci.sh` compila el mismo invitado y el mismo oráculo de esa prueba de cuatro maneras y
+mide el tiempo del despacho. En ARM64 bajo qemu, 311.396 pasos, mismo estado final en todas:
+
+| | Planificador en serie | Con hilos | Concesiones por ley |
+|---|---:|---:|---:|
+| Registro conjunto, encadenado por omisión | 669 a 698 ms | 445 a 452 ms | 0 en serie, 150 con hilos |
+| Registro conjunto, devolviendo la fila | 91 ms | 94 a 98 ms | 600 |
+| Aritmética de Laplace (la app), por omisión | 99 a 100 ms | 90 a 95 ms | 591 a 604 |
+| Aritmética de Laplace, devolviendo la fila | 84 ms | 77 a 89 ms | 600 |
+
+El trabajo `fila-ci` de la CI repite la medida en ARM64 real en cada corrida (artefacto
+`r132-fila-ci`). No se cambió el motor: en la configuración de la app la diferencia es pequeña y
+activar el experimento devolvería al despachador cualquier bucle de 51 bytes cerrado por `JNE`.
 
 ## Repetir
 

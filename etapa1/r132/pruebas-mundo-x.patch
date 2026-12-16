@@ -83,10 +83,19 @@ index ff0bfca..f398b4d 100644
  
  void evidence() {
 diff --git a/pc-android/native/tests/x86_ether_jit_safety_test.cpp b/pc-android/native/tests/x86_ether_jit_safety_test.cpp
-index 0342ef2..a3cd7aa 100644
+index 0342ef2..6abe28e 100644
 --- a/pc-android/native/tests/x86_ether_jit_safety_test.cpp
 +++ b/pc-android/native/tests/x86_ether_jit_safety_test.cpp
-@@ -156,7 +156,7 @@ void chain_and_budget() {
+@@ -19,6 +19,8 @@ namespace arm64 = cosmic_pc::ether_arm64;
+ constexpr std::uint64_t entry = 0xa000, stack = 0x19000;
+ constexpr std::array<std::uint64_t, 4> heads{0xa000,0xb000,0xe000,0xf000};
+ unsigned checks = 0, differential_cases = 0;
++// The level the Laplace director had when the test started (main turns it off).
++unsigned director_level = 0;
+ void check(bool value, const std::string& context) {
+   ++checks;
+   if (!value) throw std::runtime_error(context);
+@@ -156,7 +158,7 @@ void chain_and_budget() {
  #endif
    for(bool bus:{false,true})for(unsigned budget:{1U,2U,3U,7U,16U,63U,64U}) {
      for(auto* c:{&native.cpu,&scalar.cpu})reset_state(*c,entry,7);
@@ -95,6 +104,67 @@ index 0342ef2..a3cd7aa 100644
      auto retired=native.cpu.try_ether_arm64_block(budget,bus?&lock:nullptr);
      check(retired==(budget/2)*2,"chain returned wrong bounded retirement");
      check(lock.owns_lock(),"chain lost bus ownership");
+@@ -277,9 +279,10 @@ void decoder_and_machine_code() {
+   }
+   // The prefix retires natively, the interpreter owns the next instruction,
+   // and both machines agree after each of them.
++  // NEG left this list when Éter learned to translate it.
+   struct Tail { std::vector<std::uint8_t> bytes; const char* name; };
+   const std::array<Tail,4> tails{{
+-      {{0xf7,0xd8},"neg"},{{0x5c},"pop rsp"},{{0xf0,0x0f,0xc1,0x03},"lock xadd"},{{0x0f,0x94,0xc1},"sete"}}};
++      {{0x87,0xd8},"xchg"},{{0x5c},"pop rsp"},{{0xf0,0x0f,0xc1,0x03},"lock xadd"},{{0x0f,0x94,0xc1},"sete"}}};
+   PcMachine native,scalar;boot(native,true);boot(scalar,false);
+   constexpr std::uint64_t cell=stack-0x400;
+   for(const auto& tail:tails)for(auto value:{0ULL,1ULL,0x7fffffffULL,0xffffffffULL,0xfedcba9876543210ULL}) {
+@@ -313,6 +316,35 @@ void decoder_and_machine_code() {
+     check(a==b,"stack differed after the interpreted instruction");
+     ++differential_cases;
+   }
++  {
++    // With the Laplace director the same dispatch may also run the unfamiliar
++    // instruction, by the interpreter. However many it retires, both machines agree.
++    Cpu::set_laplace_director_level(director_level);
++    for(const auto& tail:tails)for(auto value:{0ULL,1ULL,0x7fffffffULL,0xffffffffULL,0xfedcba9876543210ULL}) {
++      std::vector<std::uint8_t> program{0x83,0xc0,0x01,0x31,0xc2};
++      program.insert(program.end(),tail.bytes.begin(),tail.bytes.end());
++      program.push_back(0xf4);
++      const std::array<std::uint8_t,8> seed{0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88};
++      for(auto* c:{&native.cpu,&scalar.cpu}) {
++        put(*c,entry,program);
++        c->memory.write_block(cell,seed.data(),seed.size());
++        reset_state(*c,entry,value);
++        c->regs[Cpu::EBX]=cell;
++      }
++      const auto retired=warm(native.cpu,64);
++      check(retired>=2 && retired<=3 && retired==2+native.cpu.last_director_steps(),
++            std::string("the director retired something else after the prefix before ")+tail.name);
++      scalar_steps(scalar.cpu,retired,tail.name);
++      same(native.cpu,scalar.cpu,std::string("director after prefix: ")+tail.name);
++      std::array<std::uint8_t,8> a{},b{};
++      native.cpu.memory.read_block(cell,a.data(),a.size());scalar.cpu.memory.read_block(cell,b.data(),b.size());
++      check(a==b,"memory differed after the director's instruction");
++      native.cpu.memory.read_block(stack-8,a.data(),a.size());scalar.cpu.memory.read_block(stack-8,b.data(),b.size());
++      check(a==b,"stack differed after the director's instruction");
++      ++differential_cases;
++    }
++    Cpu::set_laplace_director_level(0);
++  }
+   {
+     // An undefined opcode faults in the interpreter with the prefix retired, on both machines.
+     PcMachine faulting_native,faulting_scalar;boot(faulting_native,true);boot(faulting_scalar,false);
+@@ -383,6 +415,12 @@ int main(int argc,char** argv) {
+   try {
+     if(!Cpu::ether_arm64_host()) { std::cout<<"JIT_SAFETY_SKIP native ARM64 execution required\n";return 77; }
+     const bool bench_only=argc>1 && std::string(argv[1])=="--bench-only";
++    // These stages check where a translated block ends and that a declined
++    // dispatch changes nothing. The Laplace director would retire the next
++    // instruction inside the same dispatch, so it stands aside except in the
++    // one stage that checks it.
++    director_level=Cpu::laplace_director_level();
++    Cpu::set_laplace_director_level(0);
+     if(!bench_only) {
+       decoder_and_machine_code();
+       flag_readers_and_fusions();
 diff --git a/pc-android/native/tests/x86_evolution_law_test.cpp b/pc-android/native/tests/x86_evolution_law_test.cpp
 index 2f6504d..f1c7e46 100644
 --- a/pc-android/native/tests/x86_evolution_law_test.cpp

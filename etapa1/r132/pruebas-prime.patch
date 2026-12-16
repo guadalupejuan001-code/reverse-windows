@@ -13,3 +13,65 @@ index 07dc4ea..3962f62 100644
                              std::string("\"memory\":{\"loops_resolved\":0,\"steps_not_executed\":0,\"regions\":0,\"fill_bytes\":0,\"copy_bytes\":0,\"whole_pages\":0,\"not_answered\":{\"unreadable\":0"),
                              std::string("\"retiros_posteriores_observados_sin_duplicar\":0"),
                              std::string("\"composer\":{\"enabled\":") + (expected >= Session::kStateLevelComposer ? "true" : "false") +
+diff --git a/tests/laplace_family_diagnostic_test.cpp b/tests/laplace_family_diagnostic_test.cpp
+index 559155b..963959f 100644
+--- a/tests/laplace_family_diagnostic_test.cpp
++++ b/tests/laplace_family_diagnostic_test.cpp
+@@ -103,19 +103,25 @@ static void scalar_fallback_differential() {
+ 
+ #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
+   cpu.enable_ether_arm64_blocks(true);
++  // These fixtures stage one decline and then retire it with a scalar step.
++  // The Laplace director would retire the same instruction inside the
++  // dispatch, so it stands aside here and has its own check below.
++  const auto director = cosmic_pc::Cpu::laplace_director_level();
++  cosmic_pc::Cpu::set_laplace_director_level(0);
+   auto declined = [&](unsigned grant, F family, R reason) {
+     const auto before = count(family, reason);
+     require(cpu.try_ether_arm64_block(grant) == 0, "fixture unexpectedly translated");
+     step();
+     require(count(family, reason) == before + 1, "missing causal decode evidence");
+   };
+-  prepare({0xe8, 0, 0, 0, 0});
++  // RET imm16 is still an explicit boundary; Éter now reads CALL and RET.
++  prepare({0xc2, 0, 0});
+   declined(64, F::Control, R::DispatchBoundary);
+   prepare({0x66,0x0f,0x38,0xf6,0xc1});
+   declined(64, F::Arithmetic, R::UnreadForm);
+   prepare({0x89,0xd8,0x66,0x0f,0x38,0xf6,0xc1});
+   declined(64, F::Registers, R::RejectedSuffix);
+-  prepare({0x89,0xd8,0xc3});
++  prepare({0x89,0xd8,0xc2,0,0});
+   declined(64, F::Registers, R::SingleInstruction);
+   prepare({0x83,0xc0,1,0x83,0xc0,1,0x75,0xf8});
+   declined(2, F::Arithmetic, R::BlockOverGrant);
+@@ -126,7 +132,7 @@ static void scalar_fallback_differential() {
+   for (auto* c : {&cpu, &peer}) c->memory.write_byte(entry + 2, 0xc3);
+   step();
+   require(count(F::Registers, R::ChangedEvidence) == 1, "changed suffix inherited old rejection");
+-  prepare({0x89,0xd8,0xc3});
++  prepare({0x89,0xd8,0xc2,0,0});
+   require(cpu.try_ether_arm64_block(64) == 0, "missing pending singleton rejection");
+   cpu.memory.invalidate_page_tables();
+   step();
+@@ -137,6 +143,20 @@ static void scalar_fallback_differential() {
+   require(peer.step() == StepResult::Executed && cpu.regs == peer.regs && cpu.eip == peer.eip &&
+           cpu.instructions == peer.instructions && count(F::Arithmetic, R::InsufficientGrant) == 2,
+           "scheduler's one-step boundary was not attributed to the actual scalar retire");
++  cosmic_pc::Cpu::set_laplace_director_level(director);
++  if (director) {
++    // With the director the unread form retires inside the dispatch, by the
++    // interpreter, and its cause is attributed there: same state, same count.
++    // CLI after it is a boundary the director leaves to the scheduler.
++    prepare({0x66,0x0f,0x38,0xf6,0xc1,0xfa});
++    const auto before = count(F::Arithmetic, R::UnreadForm);
++    const auto ran = cpu.try_ether_arm64_block(64);
++    require(ran == 1 && cpu.last_director_steps() == 1, "the director did not run the unread form");
++    require(peer.step() == StepResult::Executed, "reference step");
++    require(cpu.instructions == peer.instructions && cpu.regs == peer.regs && cpu.eflags == peer.eflags &&
++            cpu.eip == peer.eip, "the director changed architectural retirement");
++    require(count(F::Arithmetic, R::UnreadForm) == before + 1, "the director's retire lost its cause");
++  }
+ #endif
+   for (unsigned row = 0; row < ret::scalar_probe_families.size(); ++row) {
+     const auto& counts = cpu.scalar_fallbacks().by_family[row];
