@@ -538,6 +538,7 @@ void board_trial(Fixture& f, Gen& g, U seed, unsigned trial) {
   const auto prev = f.board->threaded_smp_stats();
   const auto native = [&] { U n = 0; for (unsigned j = 0; j < N; ++j) n += f.cpu[j]->ether_arm64_stats().steps; return n; };
   const auto native_before = native();
+  const auto lane_before = f.board->ram_lane_stats();
   const auto began = std::chrono::steady_clock::now();
   // The fixture allows 12 s; FUZZ_BOARD_SECONDS extends it to tell a slow run from one that never ends.
   static const long allowed = std::getenv("FUZZ_BOARD_SECONDS") ? std::atol(std::getenv("FUZZ_BOARD_SECONDS")) : 0;
@@ -559,7 +560,11 @@ void board_trial(Fixture& f, Gen& g, U seed, unsigned trial) {
   if (took() > 3000) {
     ++tally["board_slow_trials"];
     U total = 0; for (unsigned j = 0; j < N; ++j) total += truth[j].steps;
-    std::cerr << "SLOW trial=" << trial << " ms=" << took() << " steps=" << total << " native=" << native() - native_before << "\n";
+    const auto lane = f.board->ram_lane_stats();
+    std::cerr << "SLOW trial=" << trial << " ms=" << took() << " steps=" << total << " native=" << native() - native_before
+              << " escalations=" << lane.escalations - lane_before.escalations << " lane_steps=" << lane.steps - lane_before.steps << " code:";
+    for (auto b : code) { char two[4]; std::snprintf(two, sizeof two, "%02x", unsigned(b)); std::cerr << ' ' << two; }
+    std::cerr << "\n";
   }
   ++tally["board_trials"];
   for (unsigned j = 0; j < N; ++j) {

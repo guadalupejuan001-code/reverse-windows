@@ -1,0 +1,139 @@
+diff --git a/pc-android/native/tests/pc_memory_fabric_test.cpp b/pc-android/native/tests/pc_memory_fabric_test.cpp
+index 29fb8db..0060d67 100644
+--- a/pc-android/native/tests/pc_memory_fabric_test.cpp
++++ b/pc-android/native/tests/pc_memory_fabric_test.cpp
+@@ -152,7 +152,9 @@ void test_exclusive_spill_cache_reads() {
+ void test_code_page_versions() {
+   using cosmic_pc::MemoryFabric;
+   constexpr auto page = MemoryFabric::kPageSize;
+-  MemoryFabric ram(512 * page);
++  // The version table has 2048 slots: the first page that shares a slot with
++  // page 0 is page 2080, so the collision check below needs RAM beyond it.
++  MemoryFabric ram(4096 * page);
+   need(ram.watch_code_page(0) == 0, "unrequested code watch was enabled");
+   ram.enable_code_page_versions(true);
+   const auto first = ram.watch_code_page(0);
+diff --git a/pc-android/native/tests/x86_c09r1_stage4_x87_test.cpp b/pc-android/native/tests/x86_c09r1_stage4_x87_test.cpp
+index 63ab4e6..27ef18a 100644
+--- a/pc-android/native/tests/x86_c09r1_stage4_x87_test.cpp
++++ b/pc-android/native/tests/x86_c09r1_stage4_x87_test.cpp
+@@ -1,3 +1,4 @@
++#include <utility>
+ #include "../x86_cpu.hpp"
+ #include <array>
+ #include <cstdint>
+@@ -113,16 +114,23 @@ void modes(){
+                      std::uint16_t{0x037f},std::uint16_t{0x047f},
+                      std::uint16_t{0x087f},std::uint16_t{0x0c7f}})
+     precision_mode(cw);
+-  Cpu cpu(2*1024*1024);
+-  cpu.reset(0,0x1000);cpu.a20_enabled=true;
+-  cpu.fpu_control=0x017f; // reserved precision PC=01
+-  execute(cpu,{0xd9,0xe8});execute(cpu,{0xd9,0xe8});
+-  std::vector<std::uint8_t> code{0xd8,0xc1};
+-  cpu.memory.write_block(0x1000,code.data(),code.size());
+-  cpu.eip=0x1000;cpu.fault.reset();
+-  need(cpu.step()==StepResult::Faulted&&cpu.fault &&
+-       cpu.fault->code==cosmic_pc::FaultCode::UnsupportedState,
+-       "reserved precision control must fail visibly, not invent result");
++  // The reserved precision control PC=01 rounds to 64 bits on Intel
++  // processors, like PC=11: same sum, same status word, no fault.
++  const auto sum=[](std::uint16_t control){
++    Cpu cpu(2*1024*1024);
++    cpu.reset(0,0x1000);cpu.a20_enabled=true;
++    cpu.write32(0x5000,0x33000000U); // +2^-25
++    cpu.fpu_control=control;
++    execute(cpu,{0xd9,0xe8});           // FLD1
++    execute(cpu,{0xd9,0x06,0x00,0x50}); // FLD m32real
++    execute(cpu,{0xd8,0xc1});           // FADD ST0,ST1
++    std::array<std::uint8_t,10> value{};
++    execute(cpu,{0xdb,0x3e,0x00,0x70}); // FSTP m80real [7000]
++    cpu.memory.read_block(0x7000,value.data(),value.size());
++    return std::pair<std::array<std::uint8_t,10>,std::uint16_t>{value,cpu.fpu_status};
++  };
++  need(sum(0x017f)==sum(0x037f),
++       "reserved precision control PC=01 must round to 64 bits like PC=11");
+   std::cout<<"C09R1_STAGE4_X87_PC_RC_HW_ORACLE_PASS precision_modes=6\n";
+ }
+ void rounding_status_is_per_instruction(){
+diff --git a/pc-android/native/tests/x86_declared_identity_test.cpp b/pc-android/native/tests/x86_declared_identity_test.cpp
+index ff0bfca..f398b4d 100644
+--- a/pc-android/native/tests/x86_declared_identity_test.cpp
++++ b/pc-android/native/tests/x86_declared_identity_test.cpp
+@@ -94,8 +94,10 @@ void baseline() {
+   need(!(cpuid(cpu, 1)[2] & (1U << 31)), "the processor never says it runs under a hypervisor");
+   need(cpuid(cpu, 0x40000000U) == Registers{}, "the software range has no interface");
+   const auto read = msr(cpu, Cpu::kArchCapabilitiesMsr, false);
+-  need(read.step != StepResult::Executed && read.fault && read.code == FaultCode::UnsupportedState,
+-       "a register CPUID does not enumerate stops the machine instead of inventing a value");
++  // RDMSR of a register this processor lacks raises #GP(0), as on a real
++  // one: systems probe optional registers that way. No value is invented.
++  need(read.step != StepResult::Executed && read.fault && read.code == FaultCode::ProtectionFault,
++       "a register CPUID does not enumerate raises #GP(0) instead of inventing a value");
+   need(difference({}).empty(), "declaring nothing changes nothing");
+ }
+ 
+@@ -159,7 +161,7 @@ void capabilities_register() {
+   need(cpuid(plain, 7)[3] == 0 && cpuid(plain, 0x80000007U) == Registers{} && cpuid(plain, 1)[0] == 0x00000663U,
+        "only the Intel-compatible profile declares");
+   const auto absent = msr(plain, Cpu::kArchCapabilitiesMsr, false);
+-  need(absent.fault && absent.code == FaultCode::UnsupportedState, "and its register does not exist");
++  need(absent.fault && absent.code == FaultCode::ProtectionFault, "and its register does not exist");
+ }
+ 
+ void evidence() {
+diff --git a/pc-android/native/tests/x86_ether_jit_safety_test.cpp b/pc-android/native/tests/x86_ether_jit_safety_test.cpp
+index 0342ef2..a3cd7aa 100644
+--- a/pc-android/native/tests/x86_ether_jit_safety_test.cpp
++++ b/pc-android/native/tests/x86_ether_jit_safety_test.cpp
+@@ -156,7 +156,7 @@ void chain_and_budget() {
+ #endif
+   for(bool bus:{false,true})for(unsigned budget:{1U,2U,3U,7U,16U,63U,64U}) {
+     for(auto* c:{&native.cpu,&scalar.cpu})reset_state(*c,entry,7);
+-    std::mutex mutex;std::unique_lock<std::mutex> lock(mutex);
++    cosmic_pc::BusMutex mutex;std::unique_lock<cosmic_pc::BusMutex> lock(mutex);
+     auto retired=native.cpu.try_ether_arm64_block(budget,bus?&lock:nullptr);
+     check(retired==(budget/2)*2,"chain returned wrong bounded retirement");
+     check(lock.owns_lock(),"chain lost bus ownership");
+diff --git a/pc-android/native/tests/x86_evolution_law_test.cpp b/pc-android/native/tests/x86_evolution_law_test.cpp
+index 2f6504d..f1c7e46 100644
+--- a/pc-android/native/tests/x86_evolution_law_test.cpp
++++ b/pc-android/native/tests/x86_evolution_law_test.cpp
+@@ -563,6 +563,10 @@ Tally translated_differential(std::uint64_t seed, unsigned cases) {
+     const auto address = pool + (i % slots) * slot_bytes;
+     load(native.cpu, test, address);
+     load(scalar.cpu, test, address);
++    // The Laplace director may try the bytes that follow a loop inside the
++    // same dispatch. This fixture has no IDT, so a fault there is recorded
++    // (and undone, and not counted as retired): clear it for the next case.
++    native.cpu.fault.reset();
+     ++tally.cases;
+     const auto before = capture(native.cpu);
+     const auto answered_before = native.cpu.evolution_stats().compare_exit_batches;
+diff --git a/pc-android/native/tests/x86_laplace_cycle_test.cpp b/pc-android/native/tests/x86_laplace_cycle_test.cpp
+index 91855f7..cb3d4fe 100644
+--- a/pc-android/native/tests/x86_laplace_cycle_test.cpp
++++ b/pc-android/native/tests/x86_laplace_cycle_test.cpp
+@@ -244,8 +244,8 @@ void hand_over_with_bus() {
+   run_grants(off, 2, 1000);
+   same(act.cpu, off.cpu, "hand-over warm-up");
+   const auto jumps = act.cpu.laplace_cycle_stats().jumps;
+-  std::mutex mutex;
+-  std::unique_lock<std::mutex> lock(mutex);
++  cosmic_pc::BusMutex mutex;
++  std::unique_lock<cosmic_pc::BusMutex> lock(mutex);
+   const auto far = PcMachine::RunClock::now() + std::chrono::hours(1);
+   std::uint64_t handed = 0;
+   for (unsigned turn = 0; turn < 4; ++turn) {
+diff --git a/pc-android/native/x86_ether_arm64.hpp b/pc-android/native/x86_ether_arm64.hpp
+index 79444df..6b3e997 100644
+--- a/pc-android/native/x86_ether_arm64.hpp
++++ b/pc-android/native/x86_ether_arm64.hpp
+@@ -6,6 +6,7 @@
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>  // x86_laplace_terminal.hpp, on every host
+ 
+ #ifndef MUNDO_X_ETHER_UNIFIED_READ_PROBE
+ #define MUNDO_X_ETHER_UNIFIED_READ_PROBE 1
