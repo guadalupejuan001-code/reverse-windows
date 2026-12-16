@@ -95,3 +95,32 @@ La única medida de Windows con esta versión es la de la entrega (`laplace-132.
 x86 sin traductor): 1.718 s hasta el modo usuario, 15.471 millones de pasos (9,0 millones por
 segundo), 0,95 procesadores ocupados, el 0,69 % de los pasos con más de un trabajador y el 0,45 %
 (71,1 millones) por la ley conjunta de 16 carriles.
+
+## El mismo Ubuntu en un emulador de referencia (corrida 49906364070)
+
+QEMU 8.2.2 con TCG (sin virtualización), mismo kernel, initrd y medio, 64 GB, en Neoverse-N2
+(calibración 2,17 s, como las máquinas del motor). El trabajo es `trabajo-portable.txt`.
+
+| | Hasta el prompt | Trabajo | Total |
+|---|---:|---:|---:|
+| QEMU, 16 procesadores, un hilo por procesador | 36,3 s | 15,9 s | 52,2 s |
+| QEMU, 16 procesadores, un solo hilo | 49,8 s | 31,7 s | 81,5 s |
+| QEMU, 4 procesadores, un hilo por procesador | 23,5 s | 16,4 s | 39,9 s |
+| QEMU, 4 procesadores, un solo hilo | 47,7 s | 34,5 s | 82,2 s |
+| Motor 132.15, 16 procesadores, hilos (la app) | 1.045 s | 1.279 s | 2.331 s |
+| Motor 132.15, 16 procesadores, un solo hilo | 918 s | 1.160 s | 2.086 s |
+| Motor 132.15, 4 procesadores, hilos | 927 s | 1.071 s | 2.003 s |
+
+El motor tarda 45 veces más que QEMU con hilos y 26 veces más con un solo hilo. QEMU arranca por
+`-kernel`; el motor pasa además por su firmware UEFI.
+
+Opciones de núcleos de la app en N2 (validación entera): 16 procesadores 2.131 y 2.213 s;
+8 procesadores 1.937 s (un hilo: 1.634 y 1.720 s); 4 procesadores 1.837 y 1.683 s (un hilo: 1.330
+y 1.357 s). Las réplicas que cayeron en Neoverse-V3 (calibración 1,59 s) no se cuentan.
+
+## El teléfono (informes de sesión del Samsung S22+, SM8450, versiones del 6 y 7 de diciembre)
+
+`hito-windows-setup/evidencia` y el diagnóstico 11: 1,63 a 3,52 millones de pasos por segundo con
+Windows; 1,15 a 1,25 núcleos ocupados de 8; frecuencias leídas entre 633.600 y 1.785.600 kHz;
+sesión de rendimiento de Android `NOT_GRANTED` tras 288, 915 y 5.569 solicitudes; traducidos del
+33,6 % al 55,1 % de los pasos; intérprete 894 a 1.203 ns por paso en el muestreo del bucle.
