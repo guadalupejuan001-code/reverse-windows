@@ -101,18 +101,29 @@ exacto. `MUNDO_X_ETHER_CHAIN_CI_HANDOFF=1` es el experimento de los autores que 
 forma; su documento lo deja apagado «hasta disponer de evidencia nativa suficiente».
 
 `medir-fila-ci.sh` compila el mismo invitado y el mismo oráculo de esa prueba de cuatro maneras y
-mide el tiempo del despacho. En ARM64 bajo qemu, 311.396 pasos, mismo estado final en todas:
+mide el tiempo del despacho. En ARM64 real (Neoverse-N2, corrida 49832298014), 6.224.196 pasos,
+mediana de 9 rondas alternadas, mismo estado final en las 108 ejecuciones:
 
-| | Planificador en serie | Con hilos | Concesiones por ley |
+| | En serie | Con hilos | Pasos traducidos (en serie) |
 |---|---:|---:|---:|
-| Registro conjunto, encadenado por omisión | 669 a 698 ms | 445 a 452 ms | 0 en serie, 150 con hilos |
-| Registro conjunto, devolviendo la fila | 91 ms | 94 a 98 ms | 600 |
-| Aritmética de Laplace (la app), por omisión | 99 a 100 ms | 90 a 95 ms | 591 a 604 |
-| Aritmética de Laplace, devolviendo la fila | 84 ms | 77 a 89 ms | 600 |
+| Registro conjunto, encadenado por omisión | 478,6 ms | 305,4 ms | 5.732.028 |
+| Registro conjunto, devolviendo la fila | 29,0 ms | 29,1 ms | 132.027 |
+| Registro conjunto, sin bloques traducidos | 51,0 ms | 51,1 ms | 0 |
+| Aritmética de Laplace (la app), por omisión | 28,0 ms | 28,1 ms | 136.123 |
+| Aritmética de Laplace, devolviendo la fila | 27,0 ms | 28,2 ms | 132.027 |
+| Aritmética de Laplace, sin bloques traducidos | 32,0 ms | 33,0 ms | 0 |
 
-El trabajo `fila-ci` de la CI repite la medida en ARM64 real en cada corrida (artefacto
-`r132-fila-ci`). No se cambió el motor: en la configuración de la app la diferencia es pequeña y
-activar el experimento devolvería al despachador cualquier bucle de 51 bytes cerrado por `JNE`.
+El reloj resuelve 1 ms. Dos conclusiones:
+
+- **En la configuración de la app no hay nada que ganar**: 28,0 ms contra 27,0 ms, dentro de la
+  resolución. Es la evidencia nativa que el documento de los autores pedía para su experimento.
+- **En el registro conjunto, el encadenado por omisión es 16,5 veces más lento** que devolver la
+  fila, y 9,4 veces más lento que no traducir nada. Eso es lo que la prueba abierta detecta.
+
+No se cambió el motor. Devolver la forma del bucle al despachador también devuelve cualquier bucle
+de 51 bytes cerrado por `JNE`, que sin ser la fila verificada pasaría a ejecutarse una vuelta por
+despacho: es una decisión de diseño de Mundo X para una configuración que la app no selecciona.
+El trabajo `fila-ci` repite la medida en cada corrida (artefacto `r132-fila-ci`).
 
 ## Repetir
 
