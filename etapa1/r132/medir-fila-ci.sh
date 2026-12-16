@@ -29,6 +29,11 @@ replace('0x41,0xbe,0xc8,0x00,0x00,0x00,', '0x41,0xbe,0xa0,0x0f,0x00,0x00,')
 replace('        board.run(UINT32_MAX, now + std::chrono::milliseconds(8));',
         '        if (std::getenv("SIN_BLOQUES")) board.set_ether_blocks(false);\n'
         '        board.run(UINT32_MAX, now + std::chrono::milliseconds(1));')
+# The worker sets its flag two instructions before it halts (cli; hlt). With
+# 1 ms dispatches a deadline can fall between them: one execution in 108 on a
+# Neoverse-N2 ended one step short. Work ends when the worker has halted.
+replace('return sleeping_peers ? cpu.read32(kDoneFlag) == 0 :',
+        'return sleeping_peers ? cpu.read32(kDoneFlag) == 0 || !std::strcmp(board.processor_state(1), "running") :')
 # The coverage requirement for parked peers is what this script measures instead.
 begin = text.index('        require(board.sleeping_peer_ci_rows() > 0 && board.sleeping_peer_ci_rows() <= secondary.hits &&')
 tail = '" sleeping_rows=" + std::to_string(board.sleeping_peer_ci_rows()));'
@@ -45,7 +50,7 @@ text = text[:begin] + '''        for (const bool threaded : {false, true}) {
                       << " joint_limbs=" << t.joint_limbs << " digest=" << t.state_digest << "\\n";
         }
         return 0;''' + text[end:]
-open(sys.argv[2], 'w', encoding='utf-8').write('#include <cstdlib>\n' + text)
+open(sys.argv[2], 'w', encoding='utf-8').write('#include <cstdlib>\n#include <cstring>\n' + text)
 PY
 build() {  # NAME FLAGS...
   local name=$1; shift

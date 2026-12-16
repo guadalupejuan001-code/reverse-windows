@@ -78,6 +78,7 @@ Las correcciones que tocan solo pruebas van en `pruebas-mundo-x.patch` y `prueba
 | Pruebas Java de anfitrión | 12 de 12 | |
 | Suite CTest (197), antes de las correcciones de pruebas | 183 correctas | 185 correctas |
 | Suite CTest (197), corrida 49810139818 | 189 correctas, 7 no aplican, 1 abierta | 192 correctas, 1 no aplica, 4 abiertas |
+| Suite CTest (197), corrida 49843964090 | **190 correctas, 7 no aplican, ninguna falla** | 193 correctas, 1 no aplica, 3 abiertas |
 
 El fuzzer (`fuzz_lanes.cpp`) compara cada ola de `try_joint_law`, `try_joint_frontier` y los rellenos
 MOVAPS/MOVNTDQ con el intérprete paso a paso: registros, RIP, banderas, XMM y los 4 MiB de RAM.
@@ -89,10 +90,42 @@ tocan el camino de una sola CPU, B ya iba un 27,5 % más lento antes de la prime
 
 ## Abierto
 
-| Prueba | Dónde | Diagnóstico |
-|---|---|---|
-| `ci_mulsub32_smp` | ARM64 | ver abajo: una configuración que la app no usa |
-| `smp_guest` | x86 en CI, una vez | «IPI must observe the scan within its normal turn». Pasó en ARM64, en local y en la corrida siguiente: depende del reparto de turnos |
+En x86 no queda ninguna. En ARM64 quedan tres, ninguna con un resultado mal calculado:
+
+| Prueba | Diagnóstico |
+|---|---|
+| `laplace_board` | con hilos, Laplace demuestra el ciclo de espera en el carril de RAM pero no puede ceder el turno. Ver abajo |
+| `ci_mulsub32_smp` | una configuración que la app no usa. Ver abajo |
+| `smp_guest` | «IPI must observe the scan within its normal turn». Falló dos veces dentro de `ctest -j4` (una en x86, una en ARM64) y 0 de 300 veces ejecutada sola (150 en cada arquitectura): exige un plazo de turnos que la carga del anfitrión puede romper |
+
+### Laplace y los carriles de RAM no están conectados
+
+`laplace_board` solo corre en ARM64 (en x86 se omite), así que la entrega nunca la ejecutó. Su parte
+con hilos pide que Laplace actúe mientras dos procesadores esperan en un bucle sin `PAUSE`. En la
+corrida 49843964090 falló 299 de 300 veces: «no Laplace action while both waited».
+
+La causa: `laplace_answer_cycle` cede el turno solo si quien llama le pasa `yield_turn`. El camino
+del bus lo pasa (`run_secondary`); el carril de RAM llama a `try_ether_arm64_block(grant, &held,
+deadline, nullptr)`. Un procesador que espera leyendo RAM vive en su carril, así que Laplace prueba
+el ciclo y no puede hacer nada con la prueba. La misma prueba, en ARM64 bajo qemu, cambiando solo
+los carriles:
+
+| | Turnos cedidos | Saltos en forma cerrada | Ciclos demostrados |
+|---|---:|---:|---:|
+| Con carriles (como está) | 0 | 2 a 10 | 32.204 a 32.220 |
+| Sin carriles | 541 a 669 | 435 a 494 | 1.520 a 1.576 |
+
+Los pocos saltos con carriles vienen de turnos en serie; la prueba pasa cuando ocurre alguno
+(las dos primeras corridas de la suite en ARM64, y qemu) y falla cuando no (las dos últimas).
+
+En el teléfono esto significa que, con hilos, la respuesta de Laplace a los ciclos de espera sin
+`PAUSE` no se aplica: el procesador sigue girando en su carril. No cambia ningún resultado.
+
+No se conectó aquí porque es una decisión de planificación con dos caras: detener el carril en la
+prueba y dejar que el camino del bus ceda el turno hace que cada procesador en espera tome el bus
+una vez por turno, y mientras alguien tiene el bus los demás carriles se detienen. Hacerlo bien
+(ceder desde el carril y aparcar al procesador con su espera causal) hay que medirlo arrancando
+Windows en el teléfono.
 
 ### La fila CI con los pares dormidos
 
