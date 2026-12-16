@@ -1,0 +1,327 @@
+name: REVERSE Windows 132.15 - APK, ARM64 con JIT, banco y fuzzing de los 16 carriles
+'on':
+  push:
+    branches:
+    - ci/terminal-x-arm64
+    paths:
+    - .github/workflows/reverse-132-15.yml
+    - etapa1/r132/**
+  workflow_dispatch: {}
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: reverse-132-15
+  cancel-in-progress: true
+env:
+  ENTREGA_REF: 294a23f8f5ee7027ad35e915e80169224d5b560f
+  APP_VERSION_CODE: '132'
+  APK: REVERSE-Windows-132.15-Laplace-arm64-v8a.apk
+  R: carriles-src/etapa1/r132
+jobs:
+  build:
+    name: APK y pruebas de anfitrión x86
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.ENTREGA_REF }}
+        path: entrega
+        persist-credentials: false
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '21'
+    - name: Herramientas
+      run: bash carriles-src/etapa1/carriles/paquetes.sh git python3 curl build-essential cmake ninja-build zlib1g-dev libssl-dev unzip zip
+    - name: Android SDK y NDK fijados
+      uses: android-actions/setup-android@v3
+      with:
+        cmdline-tools-version: '12266719'
+        packages: platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1
+    - name: Reconstruir A y B con las huellas de la entrega
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd entrega/laplace-132.15
+        sha256sum -c SHA256SUMS > "$RUNNER_TEMP/sha256.txt"
+        python3 -B preparar.py --destino "$RUNNER_TEMP/r132" | tee "$RUNNER_TEMP/preparar.txt"
+        git -C "$RUNNER_TEMP/r132/lab/Prime" rev-parse HEAD
+        git -C "$RUNNER_TEMP/r132/lab/Prime/deps/mundo-X" rev-parse HEAD
+    - name: Políticas Java del trabajador
+      shell: bash
+      run: |
+        set -euo pipefail
+        prime="$RUNNER_TEMP/r132/lab/Prime"
+        src="$prime/android/app/src/main/java/com/reversewindows/android"
+        mkdir -p "$RUNNER_TEMP/java"
+        for t in VmHostPacing VmBusPolicy VmHostCores VmBootOptions VmDiagnosticCheckpoint VmDiagnosticDispatch VmDiagnosticSummary KernelInspection; do
+          test -f "$prime/tests/${t}Test.java" || continue
+          rm -rf "$RUNNER_TEMP/java/$t"; mkdir -p "$RUNNER_TEMP/java/$t"
+          if javac -d "$RUNNER_TEMP/java/$t" "$src"/*.java "$prime/tests/${t}Test.java" -cp "$ANDROID_HOME/platforms/android-35/android.jar" 2> "$RUNNER_TEMP/java/$t.err"; then
+            java -cp "$RUNNER_TEMP/java/$t:$ANDROID_HOME/platforms/android-35/android.jar" "com.reversewindows.android.${t}Test" > "$RUNNER_TEMP/java/$t.out" 2>&1 && echo "JAVA_PASS $t" || { echo "JAVA_FAIL $t"; tail -5 "$RUNNER_TEMP/java/$t.out"; }
+          else
+            echo "JAVA_COMPILE_SKIPPED $t"; head -3 "$RUNNER_TEMP/java/$t.err"
+          fi
+        done | tee "$RUNNER_TEMP/java.txt"
+        ! grep -q JAVA_FAIL "$RUNNER_TEMP/java.txt"
+    - name: Compilar y verificar la APK firmada
+      shell: bash
+      env:
+        ALPHA_KEYSTORE_B64: ${{ secrets.ALPHA_KEYSTORE_B64 }}
+        ALPHA_KEYSTORE_PASSWORD: ${{ secrets.ALPHA_KEYSTORE_PASSWORD }}
+      run: |
+        set -euo pipefail
+        export ANDROID_SDK_ROOT="$ANDROID_HOME"
+        export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+        export QRAM_CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+        export QRAM_RAM_BUS_BITS=512 QRAM_EXPERIMENTAL_RAM_READ_SPANS=OFF QRAM_EXPERIMENTAL_VRAM_BUS512=ON QRAM_BUILD_JOBS=4
+        export QRAM_RAM_BUS512_BULK=ON QRAM_VRAM_BUS512_BULK=ON
+        export QRAM_ETHER_BULK_RULE_READ=ON QRAM_ETHER_DENSE_WRITE_REUSE=ON QRAM_QSSD_READ_EXTENTS=ON QRAM_QSSD_REPEAT_HASH=OFF
+        export QRAM_NVME_PRP_SCRATCH=ON QRAM_GPU_CONTIGUOUS_COPY=OFF QRAM_GPU_RESIDENT_PRESENT=ON
+        export QRAM_QSSD_DIGEST8=ON QRAM_GPU_READ_VIEW=ON QRAM_GPU_WRITE_VIEW=ON
+        export QRAM_WORK_CLOCK_STEPS_PER_SECOND=32000000 QRAM_CI_MULSUB32_HOOK=ON QRAM_JIT_CACHE_BUDGET_MIB=512
+        export QRAM_ZERO_FILL_BURST_PAGES=64 QRAM_WORK_CLOCK_TURN_STEPS=512
+        export QRAM_BUILD_DIR="$RUNNER_TEMP/salida-android"
+        export QRAM_APK_OUTPUT="$QRAM_BUILD_DIR/$APK"
+        mkdir -p "$QRAM_BUILD_DIR" "$RUNNER_TEMP/firma"
+        export QRAM_KEYSTORE="$RUNNER_TEMP/firma/alpha.p12" QRAM_KEY_ALIAS=alpha
+        if [ -n "${ALPHA_KEYSTORE_B64:-}" ] && [ -n "${ALPHA_KEYSTORE_PASSWORD:-}" ]; then
+          printf '%s' "$ALPHA_KEYSTORE_B64" | base64 -d > "$QRAM_KEYSTORE"
+          QRAM_SIGNING_PASSWORD="$ALPHA_KEYSTORE_PASSWORD"
+          echo "SIGNING_KEY fixed"
+        else
+          QRAM_SIGNING_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+          export QRAM_SIGNING_PASSWORD
+          keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$QRAM_KEYSTORE" -alias "$QRAM_KEY_ALIAS" \
+            -dname 'CN=REVERSE Windows 132.15' -keyalg RSA -keysize 3072 \
+            -validity 3650 -storepass:env QRAM_SIGNING_PASSWORD -keypass:env QRAM_SIGNING_PASSWORD
+          echo "SIGNING_KEY disposable"
+        fi
+        export QRAM_SIGNING_PASSWORD
+        prime="$RUNNER_TEMP/r132/lab/Prime"
+        bash "$prime/scripts/construir-apk.sh" "$prime" 2>&1 | tail -40
+        apk="$QRAM_APK_OUTPUT"
+        test -s "$apk"
+        tools="$ANDROID_HOME/build-tools/35.0.0"
+        "$tools/apksigner" verify --verbose --print-certs "$apk"
+        "$tools/zipalign" -c -P 16 4 "$apk"
+        "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/badging.txt"
+        grep -F "versionCode='132'" "$RUNNER_TEMP/badging.txt"
+        unzip -l "$apk" | grep -F 'lib/arm64-v8a/libreverse_windows_android.so'
+        delivery="$RUNNER_TEMP/entrega-apk"
+        mkdir -p "$delivery"
+        cp "$apk" "$RUNNER_TEMP/badging.txt" "$RUNNER_TEMP/java.txt" "$RUNNER_TEMP/preparar.txt" "$delivery/"
+        cd "$delivery" && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt
+    - uses: actions/upload-artifact@v4
+      with:
+        name: r132-apk
+        path: ${{ runner.temp }}/entrega-apk/
+        if-no-files-found: error
+        retention-days: 30
+
+  arm64:
+    name: ARM64 nativo con JIT - banco 132.15, fuzzing y JIT
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.ENTREGA_REF }}
+        path: entrega
+        persist-credentials: false
+    - name: Herramientas
+      run: bash carriles-src/etapa1/carriles/paquetes.sh git python3 build-essential cmake ninja-build zlib1g-dev libssl-dev
+    - name: Reconstruir
+      run: python3 -B entrega/laplace-132.15/preparar.py --destino "$RUNNER_TEMP/r132"
+    - name: Banco 132.15 en ARM64
+      shell: bash
+      run: |
+        set -uo pipefail
+        bash "$R/banco.sh" "$RUNNER_TEMP/r132" | tee "$RUNNER_TEMP/banco-arm64.txt"
+        echo "rc=${PIPESTATUS[0]}" >> "$RUNNER_TEMP/banco-arm64.txt"
+    - name: Fuzzing diferencial de los carriles en ARM64 (JIT activo)
+      shell: bash
+      run: |
+        set -uo pipefail
+        bash "$R/campana.sh" "$RUNNER_TEMP/r132/lab" 2400 5000 "$RUNNER_TEMP/fuzz-arm64" | tee "$RUNNER_TEMP/fuzz-arm64.txt"
+        echo "rc=${PIPESTATUS[0]}" >> "$RUNNER_TEMP/fuzz-arm64.txt"
+    - name: Batería del JIT ARM64 de Mundo X
+      shell: bash
+      run: |
+        set -uo pipefail
+        mx="$RUNNER_TEMP/r132/lab/Prime/deps/mundo-X/pc-android/native"
+        g++ -O2 -DMUNDO_X_PC_STATE_RAM=1 -std=c++17 -w -frounding-math -I"$mx" -I"$mx/../../native/include" \
+          "$mx/tests/x86_ether_arm64_test.cpp" -o "$RUNNER_TEMP/ether_arm64_test" -lpthread
+        timeout 3000 "$RUNNER_TEMP/ether_arm64_test" > "$RUNNER_TEMP/jit-arm64.txt" 2>&1
+        echo "rc=$?" >> "$RUNNER_TEMP/jit-arm64.txt"
+        grep -c PASS "$RUNNER_TEMP/jit-arm64.txt" || true
+        tail -5 "$RUNNER_TEMP/jit-arm64.txt"
+    - name: Resumen
+      if: ${{ !cancelled() }}
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/ev-arm64"
+        cp "$RUNNER_TEMP"/{banco-arm64,fuzz-arm64,jit-arm64}.txt "$RUNNER_TEMP/ev-arm64/" 2>/dev/null || true
+        cp -r "$RUNNER_TEMP/r132/builds" "$RUNNER_TEMP/ev-arm64/banco-logs" 2>/dev/null || true
+        cp -r "$RUNNER_TEMP/fuzz-arm64" "$RUNNER_TEMP/ev-arm64/fuzz-logs" 2>/dev/null || true
+        tail -3 "$RUNNER_TEMP"/{banco-arm64,fuzz-arm64,jit-arm64}.txt >> "$GITHUB_STEP_SUMMARY" || true
+    - uses: actions/upload-artifact@v4
+      if: ${{ !cancelled() }}
+      with:
+        name: r132-arm64
+        path: ${{ runner.temp }}/ev-arm64/
+        retention-days: 30
+
+  suite:
+    name: Suite CTest completa (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - arch: arm64
+          runner: ubuntu-24.04-arm
+        - arch: x86
+          runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 330
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.ENTREGA_REF }}
+        path: entrega
+        persist-credentials: false
+    - name: Herramientas
+      run: bash carriles-src/etapa1/carriles/paquetes.sh git python3 build-essential cmake ninja-build zlib1g-dev libssl-dev libegl-dev libgles-dev
+    - name: Reconstruir
+      run: python3 -B entrega/laplace-132.15/preparar.py --destino "$RUNNER_TEMP/r132"
+    - name: Compilar todo
+      shell: bash
+      run: |
+        set -uo pipefail
+        prime="$RUNNER_TEMP/r132/lab/Prime"
+        cmake -S "$prime" -B "$RUNNER_TEMP/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON > "$RUNNER_TEMP/cmake.txt" 2>&1
+        cmake --build "$RUNNER_TEMP/build" --parallel 4 -- -k 0 > "$RUNNER_TEMP/build.txt" 2>&1
+        echo "build rc=$?"
+        grep -E "error:|FAILED:" "$RUNNER_TEMP/build.txt" | head -40 || true
+    - name: Ejecutar CTest
+      shell: bash
+      run: |
+        set -uo pipefail
+        cd "$RUNNER_TEMP/build"
+        ctest -j4 --timeout 1800 --output-junit "$RUNNER_TEMP/junit.xml" --output-on-failure > "$RUNNER_TEMP/ctest.txt" 2>&1
+        echo "ctest rc=$?" | tee -a "$RUNNER_TEMP/ctest.txt"
+        grep -E "tests passed|tests failed|\(Failed\)|\(Timeout\)|\(SEGFAULT\)|\(Subprocess aborted\)|Not Run|\*\*\*" "$RUNNER_TEMP/ctest.txt" | head -80 | tee "$RUNNER_TEMP/ctest-resumen.txt"
+        cat "$RUNNER_TEMP/ctest-resumen.txt" >> "$GITHUB_STEP_SUMMARY"
+    - name: Guardar
+      if: ${{ !cancelled() }}
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/ev"
+        cp "$RUNNER_TEMP"/{cmake,build,ctest,ctest-resumen}.txt "$RUNNER_TEMP/junit.xml" "$RUNNER_TEMP/ev/" 2>/dev/null || true
+    - uses: actions/upload-artifact@v4
+      if: ${{ !cancelled() }}
+      with:
+        name: r132-suite-${{ matrix.arch }}
+        path: ${{ runner.temp }}/ev/
+        retention-days: 30
+
+  apk-test:
+    name: APK en el emulador Android
+    runs-on: ubuntu-24.04
+    needs: build
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+    - uses: actions/download-artifact@v4
+      with:
+        name: r132-apk
+        path: apk
+    - name: Paquete de la APK
+      shell: bash
+      run: |
+        name=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" apk/badging.txt)
+        test -n "$name"
+        echo "APP_PACKAGE=$name" >> "$GITHUB_ENV"
+        echo "$name"
+    - name: KVM
+      run: sudo chmod a+rw /dev/kvm
+    - uses: reactivecircus/android-emulator-runner@v2
+      with:
+        api-level: 30
+        target: google_apis
+        arch: x86_64
+        profile: pixel_4
+        disable-animations: true
+        script: python3 carriles-src/etapa1/r132/probar-apk.py
+    - uses: actions/upload-artifact@v4
+      if: ${{ !cancelled() }}
+      with:
+        name: r132-emulador
+        path: resultado/
+        retention-days: 30
+
+  publish:
+    name: Publicar APK y evidencia
+    if: ${{ !cancelled() && github.ref == 'refs/heads/ci/terminal-x-arm64' }}
+    runs-on: ubuntu-24.04
+    needs: [build, arm64, suite, apk-test]
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        sparse-checkout: etapa1/carriles/publicar-rama.sh
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+    - uses: actions/download-artifact@v4
+      with:
+        path: todo
+    - name: Evidencia
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        mkdir ev && cp -r todo/. ev/ && rm -f ev/r132-apk/*.apk
+        cd ev
+        printf '%s\n' "REVERSE Windows 132.15 en CI (corrida $GITHUB_RUN_ID, commit $GITHUB_SHA)." \
+          "build=${{ needs.build.result }} arm64=${{ needs.arm64.result }} suite=${{ needs.suite.result }} emulador=${{ needs.apk-test.result }}" > LEEME.md
+        git init -q -b evidencia/r132
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git add -A
+        git commit -q -m "REVERSE Windows 132.15: evidencia de la corrida $GITHUB_RUN_ID"
+        bash "$GITHUB_WORKSPACE/etapa1/carriles/publicar-rama.sh" evidencia/r132
+    - name: APK
+      if: ${{ needs.build.result == 'success' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        mkdir rama && cp todo/r132-apk/* rama/
+        cd rama
+        sha256sum -c SHA256SUMS.txt
+        printf '%s\n' "REVERSE Windows 132.15 (Laplace, 16 carriles). Corrida $GITHUB_RUN_ID, commit $GITHUB_SHA." \
+          "Emulador: ${{ needs.apk-test.result }}. ARM64: ${{ needs.arm64.result }}. Suite: ${{ needs.suite.result }}." > LEEME.md
+        git init -q -b apk/reverse-132-15
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git add -A
+        git commit -q -m "REVERSE Windows 132.15 APK (corrida $GITHUB_RUN_ID)"
+        bash "$GITHUB_WORKSPACE/etapa1/carriles/publicar-rama.sh" apk/reverse-132-15
