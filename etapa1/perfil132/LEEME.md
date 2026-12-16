@@ -1,30 +1,49 @@
 # Qué frena al invitado en la 132.15 carriles16.2 (ARM64 real, JIT activo)
 
-Medido en CI (`.github/workflows/perfil-132.yml`, corrida 49880296544) con las fuentes de la APK
-(Prime `d31d876`, Mundo X `e04afd0`) en Neoverse-N2 de 4 núcleos. El invitado es Ubuntu 24.04
-(la ISO de Terminal-X Ubuntu, `2a048779…`): arranca hasta el prompt y pasa su validación entera
-(Python, compilador de C, gzip, disco, red). `perf` muestrea el proceso con pilas en ventanas
-seguidas de 60 s. No hay ISO de Windows en CI: el motor es el mismo, la carga no.
+Medido en CI (`.github/workflows/perfil-132.yml`) con las fuentes de la APK (Prime `d31d876`,
+Mundo X `e04afd0`) en máquinas de 4 núcleos. El invitado es Ubuntu 24.04 (la ISO de Terminal-X
+Ubuntu, `2a048779…`): arranca hasta el prompt y pasa su validación entera (Python, compilador de C,
+gzip, disco, red). `perf` muestrea el proceso con pilas en ventanas seguidas de 60 s. No hay ISO de
+Windows en CI: el motor es el mismo, la carga no.
 
-Evidencia: rama `evidencia/perfil-132`. Se lee con `python3 analizar.py CARPETA`.
+Evidencia: rama `evidencia/perfil-132` (la raíz es la corrida 49880296544; las demás, `corrida-N`).
+Se lee con `python3 analizar.py CARPETA`.
 
 ## El mismo trabajo, un cambio cada vez
 
-| Variante | Hasta el prompt | Validación | Total | Procesador gastado | Pasos del invitado |
-|---|---:|---:|---:|---:|---:|
-| La app tal cual (16 procesadores virtuales, hilos, Laplace, Éter) | 1.085 s | 1.039 s | 2.131 s | 3.845 s | 12,06 mil millones |
-| 2 procesadores virtuales (`PROBE_CORES=1`) | 854 s | 693 s | 1.556 s | 2.181 s | 10,94 |
-| Un solo hilo del anfitrión (`PROBE_THREADS=off`) | 1.192 s | 957 s | 2.156 s | 2.142 s | 14,09 |
-| Sin bloques traducidos (`PROBE_ETHER=off`) | 1.548 s | 995 s | 2.577 s | 5.284 s | 12,11 |
-| Laplace apagado (`PROBE_LAPLACE=off`) | 1.360 s | 1.197 s | 2.564 s | 4.112 s | 11,27 |
+Segundos hasta terminar (prompt más validación). Entre paréntesis, segundos de procesador gastados.
 
-Las cinco máquinas son comparables: compilaron la sonda en 108 a 124 s y llevaban entre 2.097 y
-2.195 millones de pasos a los 150 s (la variante de 2 procesadores cayó en la más lenta compilando).
+| Variante | Corrida 49880296544 | Corrida 49892907797 |
+|---|---:|---:|
+| La app tal cual: 16 procesadores virtuales, hilos, Laplace, Éter | 2.131 (3.845) | 2.213 (4.152) |
+| 16 procesadores, un solo hilo del anfitrión (`PROBE_THREADS=off`) | 2.156 (2.142) | 1.823 (1.782) |
+| 4 procesadores, «2 núcleos · 4 hilos» de la app (`PROBE_CORES=2`) | | 1.837 (3.208) |
+| 4 procesadores, un solo hilo | | 1.330 (1.285) |
+| 2 procesadores (`PROBE_CORES=1`; la app no lo ofrece) | 1.556 (2.181) | 1.521 (2.106) |
+| Sin bloques traducidos (`PROBE_ETHER=off`) | 2.577 (5.284) | 2.452 (4.977) |
+| Laplace apagado (`PROBE_LAPLACE=off`) | 2.564 (4.112) | 2.412 (3.833) |
 
-- **Los 16 procesadores virtuales cuestan**: con 2 el mismo trabajo sale un 27 % antes y gasta un 43 % menos de procesador.
-- **Los hilos del anfitrión no dan nada**: un solo hilo tarda lo mismo (2.156 s contra 2.131 s) con un 44 % menos de procesador. En la validación es un 8 % más rápido.
-- **El traductor gana un 17 %** en el total y nada en la validación (995 s sin él contra 1.039 s con él). En los primeros 150 s sí triplica (14,6 contra 4,9 millones de pasos por segundo).
-- **Laplace gana un 17 %** (2.131 s contra 2.564 s). `PROBE_LAPLACE=off` apaga al director, no solo los ciclos.
+Todas esas máquinas son Neoverse-N2 y comparables: llevaban entre 2.097 y 2.206 millones de pasos
+a los 150 s, y en la segunda corrida la calibración (`calibracion_s`) dio 2,17 o 2,18 s en todas.
+«4 núcleos · 8 hilos» (`PROBE_CORES=4`) cayó en una Neoverse-V3 (calibración 1,59 s, 3.266 millones
+de pasos a los 150 s) y tardó 1.126 s: no se compara con las demás; se repite.
+
+Los pasos hasta el prompt se repiten (7,0 a 7,6 mil millones en doce de trece arranques). El
+arranque de un solo hilo de la primera corrida necesitó 9,27 mil millones y 300 s más.
+
+- **Menos procesadores virtuales, más rápido.** Con 4 termina un 17 % antes que con 16; con 2, un 27 % y un 31 % antes.
+- **Los hilos del anfitrión restan.** Un solo hilo tardó lo mismo en la primera corrida (con aquel
+  arranque largo) y un 18 % menos en la segunda, con la mitad de procesador. Con 4 procesadores
+  virtuales, un hilo tarda un 28 % menos (1.330 s contra 1.837 s) con el 40 % del procesador.
+- **Lo mejor medido**: 4 procesadores virtuales y un hilo, 1.330 s. Un 40 % menos que la app tal cual.
+- **El traductor gana un 17 % y un 10 %** en el total. En la validación resta: sin él sale un 4 % y un 10 % antes.
+  En los primeros 150 s sí triplica (14,6 contra 4,9 millones de pasos por segundo).
+- **Laplace gana un 17 % y un 8 %.** `PROBE_LAPLACE=off` apaga al director, no solo los ciclos.
+
+En el teléfono la app ya elige sola entre hilos y un solo hilo: `VmBusPolicy` mide los pasos por
+segundo de cada modo en ventanas de 250 ms y se queda con el más rápido durante 45 s. La sonda no
+tiene esa política: `PROBE_THREADS` fija uno de los dos. Qué modo usa el teléfono lo dice el
+diagnóstico exportado (`bus_policy`).
 
 ## A dónde va el tiempo de procesador
 
