@@ -55,7 +55,7 @@ struct Arg {
 };
 struct T {
   enum Kind { Mov, Movzx, Movsx, Lea, Alu, Inc, Dec, Not, Neg, Shift, Mul, Cmov, Setcc, Jcc, Jmp, Nop,
-              Push, Pop, Ret, JmpInd } kind = Nop;
+              Push, Pop, Ret, JmpInd, Call, CallInd, Leave, Cdq, Xchg } kind = Nop;
   enum Op { Add, Or, And, Sub, Xor, Cmp, Test, Shl, Shr, Sar } op = Add;
   unsigned width = 8, source_width = 1, cond = 0;
   Arg dst, src;
@@ -119,7 +119,22 @@ struct Encoder {
     auto with_reg = [&](const Arg& r) { reg_high = r.high; return r.reg; };
     static const unsigned family[] = {0, 1, 4, 5, 6, 7};
     switch (t.kind) {
-      case T::Nop: b(0x90); break;
+      case T::Nop:
+        word = false;
+        if (t.imm3 == 1) { b(0xf3); b(0x0f); b(0x1e); b(0xfa); }                                   // endbr64
+        else if (t.imm3 == 2) { for (unsigned v : {0x66u, 0x2eu, 0x0fu, 0x1fu, 0x84u, 0u, 0u, 0u, 0u, 0u}) b(v); }
+        else if (t.imm3 == 3) { b(0x0f); b(0x1f); b(0x40); b(0); }
+        else if (t.imm3 == 4) { b(0x66); b(0x90); }
+        else b(0x90);
+        break;
+      case T::Call: b(0xe8); fixes.push_back({unsigned(out.size()), 4, ins, t.target}); imm(0, 4); break;
+      case T::CallInd: word = false; modrm({0xffu}, 2, t.src, t.rel32, false, ins); break;
+      case T::Leave: b(0xc9); break;
+      case T::Cdq: if (w) b(0x48); b(0x99); break;
+      case T::Xchg:
+        if (t.acc) { if (word) b(0x66); const unsigned rex = (w ? 8 : 0) | ((t.src.reg & 8) ? 1 : 0); if (rex) b(0x40 | rex); b(0x90 | (t.src.reg & 7)); }
+        else modrm({0x87u}, t.src.reg, t.dst, w, false, ins);
+        break;
       case T::Alu:
         if (t.op == T::Test) {
           if (t.src.type == Arg::Imm && t.acc) { if (word) b(0x66); if (w) b(0x48); b(byte ? 0xa8 : 0xa9); imm(t.src.imm, byte ? 1 : wide_imm); }
@@ -194,7 +209,7 @@ struct Encoder {
         else modrm({0xffu}, 6, t.src, false, false, ins);
         break;
       case T::Pop: if (t.dst.reg & 8) b(0x41); b(0x58 | (t.dst.reg & 7)); break;
-      case T::Ret: if (t.imm3) { b(0xc2); imm(t.imm3, 2); } else b(0xc3); break;
+      case T::Ret: if (t.imm3) { b(0xc2); imm(t.imm3, 2); } else { if (t.rel32) b(0xf3); b(0xc3); } break;
       case T::JmpInd: word = false; modrm({0xffu}, 4, t.src, t.rel32, false, ins); break;
     }
     t.end = unsigned(out.size());
@@ -427,6 +442,29 @@ static void reference(const Program& p, Run& run, U limit, unsigned count) {
         if (!load(t.src, 8, b) || !canonical(b)) return leave(here, o::Memory);
         ++m.steps;
         return leave(b, o::Left);
+      case T::Call: case T::CallInd: {
+        if (t.kind == T::Call) b = p.address(t.target);
+        else if (!load(t.src, 8, b) || !canonical(b)) return leave(here, o::Memory);
+        const U sp = m.regs[4] - 8;
+        if (!mem.in(sp, 8) || sp + 8 > kBase + kReadOnly) return leave(here, o::Memory);
+        Memory::write(&mem, sp, 8, kHead + t.end);
+        m.regs[4] = sp;
+        ++m.steps;
+        return leave(b, t.kind == T::Call ? o::Called : o::CalledIndirect);
+      }
+      case T::Leave:
+        if (Memory::read(&mem, m.regs[5], 8, &b) != 0) return leave(here, o::Memory);
+        m.regs[4] = m.regs[5] + 8;
+        m.regs[5] = b;
+        break;
+      case T::Cdq:
+        if (t.width == 8) m.regs[2] = (m.regs[0] >> 63) ? ~0ULL : 0;
+        else m.regs[2] = (m.regs[0] & 0x80000000ULL) ? 0xffffffffULL : 0;
+        break;
+      case T::Xchg:
+        a = get(m, t.dst.reg, t.width); b = get(m, t.src.reg, t.width);
+        put(m, t.dst.reg, t.width, b); put(m, t.src.reg, t.width, a);
+        break;
       case T::Jcc: case T::Jmp: {
         ++m.steps;
         if (t.kind == T::Jcc && !condition(t.cond, m.flags)) { ++pc; continue; }
@@ -570,7 +608,16 @@ struct Generator {
   }
   T stack() {
     T t; t.width = 8;
-    const unsigned r = pick(10);
+    const unsigned r = pick(13);
+    if (r == 10) { t.kind = T::Leave; return t; }
+    if (r == 11) { t.kind = T::Cdq; t.width = chance(50) ? 8 : 4; return t; }
+    if (r == 12) {
+      t.kind = T::Xchg; t.width = chance(50) ? 8 : chance(70) ? 4 : 2;
+      t.dst = reg(data_reg()); t.src = reg(data_reg());
+      if (chance(30)) { t.dst = reg(0); t.acc = t.src.reg != 0; }
+      if (t.acc && t.src.reg != 8 && chance(25)) t.src = reg(8);       // 41 90 / 49 90: no es un NOP
+      return t;
+    }
     if (r < 5) {
       t.kind = T::Push;
       const unsigned form = pick(10);
@@ -588,6 +635,7 @@ struct Generator {
     if (chance(30)) p.ins.push_back(reader());
     for (unsigned k = 0; k < n; ++k) {
       T t = chance(22) ? stack() : body();
+      if (t.kind == T::Nop) t.imm3 = pick(5);
       if (chance(8)) {
         Arg* m = t.dst.type == Arg::Mem ? &t.dst : t.src.type == Arg::Mem ? &t.src : nullptr;
         if (m && t.kind != T::Lea) m->segment = 1 + pick(2);
@@ -595,9 +643,11 @@ struct Generator {
       p.ins.push_back(t);
       if (chance(sets(t) ? 40 : 6)) p.ins.push_back(reader());
     }
-    const unsigned end = pick(10);
+    const unsigned end = pick(14);
     T t; t.width = 8;
-    if (end < 3) { t.kind = T::Ret; if (chance(25)) t.imm3 = 8 * pick(5); }
+    if (end >= 10 && end < 12) { t.kind = T::Call; t.target = chance(50) ? kOutAfter : kOutBefore; }
+    else if (end >= 12) { t.kind = T::CallInd; t.src = chance(60) ? reg(data_reg()) : memory(); t.rel32 = chance(30); }
+    else if (end < 3) { t.kind = T::Ret; if (chance(25)) t.imm3 = 8 * pick(5); else t.rel32 = chance(30); }
     else if (end < 5) { t.kind = T::JmpInd; t.src = chance(60) ? reg(data_reg()) : memory(); t.rel32 = chance(30); if (t.src.type == Arg::Mem && chance(20)) t.src.segment = 2; }
     else if (end < 6) { t.kind = T::Jmp; t.rel32 = chance(50); t.target = kOutAfter; }
     else if (end < 8) { t.kind = T::Jcc; t.cond = 5; t.rel32 = chance(50); t.target = kOutBefore; }   // hacia atrás: Órbita debe parar antes
@@ -666,7 +716,7 @@ struct Generator {
 int main(int argc, char** argv) {
   const U seeds = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 20000;
   U compiled = 0, rejected = 0, runs = 0, differences = 0, steps = 0, exits[3] = {0, 0, 0}, flag_checks = 0;
-  U reject_flags = 0, reject_other = 0, traces = 0, trace_ins = 0, trace_total = 0, cut_back = 0;
+  U reject_flags = 0, reject_other = 0, traces = 0, trace_ins = 0, trace_total = 0, cut_back = 0, calls = 0;
   for (U seed = 1; seed <= seeds; ++seed) {
     Generator g(seed * 0x9e3779b97f4a7c15ULL + 7);
     const bool trace = seed % 2 == 0;
@@ -721,6 +771,7 @@ int main(int argc, char** argv) {
         else if (edge == 2) sp = kBase + kSize - 8 * g.pick(3);
         else if (edge == 3) sp += 1 + g.pick(7);
         expected.machine.regs[4] = sp;
+        if (g.chance(60)) expected.machine.regs[5] = kBase + 4096 + 8 * g.pick(unsigned((kSize - 16384) / 8)) + (g.chance(10) ? 3 : 0);
         if (tidy) for (unsigned r : Generator::data) if (g.chance(50)) expected.machine.regs[r] = 0x00007ff000000000ULL | (g.rng() & 0xffffffffULL);
         expected.machine.fs = expected.memory.fs = g.chance(50) ? g.pick(4096) : 0;
         expected.machine.gs = expected.memory.gs = g.chance(50) ? g.pick(4096) : g.rng();
@@ -743,7 +794,10 @@ int main(int argc, char** argv) {
       bool same = std::memcmp(state.regs, e.regs, sizeof state.regs) == 0 && state.rip == e.rip &&
           state.steps == e.steps && state.exit_reason == e.exit && actual.memory.bytes == expected.memory.bytes &&
           ((flags ^ e.flags) & mask) == 0;
-      ++runs; steps += state.steps; ++exits[state.exit_reason < 3 ? state.exit_reason : 0]; flag_checks += touched;
+      if (same && (e.exit == o::Called || e.exit == o::CalledIndirect))     // lo que la llamada deja anotado
+        same = state.scratch[2] == kHead + p.ins[count - 1].offset && state.scratch[1] == kHead + p.ins[count - 1].end;
+      calls += e.exit == o::Called || e.exit == o::CalledIndirect;
+      ++runs; steps += state.steps; ++exits[state.exit_reason < 3 ? state.exit_reason : 1]; flag_checks += touched;
       if (!same) {
         ++differences;
         if (differences <= 6) {
@@ -767,6 +821,6 @@ int main(int argc, char** argv) {
               seeds, compiled, rejected, reject_flags, reject_other, runs, steps, exits[0], exits[1], exits[2],
               flag_checks, differences);
   std::printf("ORBITA_TRAYECTORIAS compiladas=%" PRIu64 " instrucciones_cubiertas=%" PRIu64 " de=%" PRIu64
-              " cortes_ante_arista_atras=%" PRIu64 "\n", traces, trace_ins, trace_total, cut_back);
+              " cortes_ante_arista_atras=%" PRIu64 " salidas_por_llamada=%" PRIu64 "\n", traces, trace_ins, trace_total, cut_back, calls);
   return differences ? 1 : 0;
 }

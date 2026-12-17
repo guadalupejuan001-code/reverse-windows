@@ -36,7 +36,8 @@
 namespace cosmic_pc::orbita {
 
 enum class Flag : std::uint8_t { None, Add, Sub, Logic, Inc, Dec, Shl, Shr, Sar, Mul };
-enum Exit : std::uint64_t { Budget = 0, Left = 1, Memory = 2 };
+// Called y CalledIndirect: salió por un CALL (directo o indirecto); scratch[2] = su RIP, scratch[1] = el de retorno.
+enum Exit : std::uint64_t { Budget = 0, Left = 1, Memory = 2, Called = 3, CalledIndirect = 4 };
 
 struct State {
   std::uint64_t regs[16];
@@ -57,6 +58,7 @@ struct State {
   std::uint64_t overflow;     // entra: OF; sale: OF si la región lo lleva al día
   std::uint64_t eager;        // sale: bit 0 = carry vale, bit 1 = overflow vale
   std::uint64_t flags;        // entra: EFLAGS del invitado, para condiciones que leen lo de antes de la región
+  std::uint64_t rip_next;     // de uso interno: destino de un CALL mientras se escribe el retorno
   std::uint64_t scratch[4];
   void* context;
   int (*read)(void*, std::uint64_t linear, std::uint64_t bytes, std::uint64_t* value);
@@ -77,7 +79,7 @@ struct Operand {
 struct Ins {
   enum Kind : std::uint8_t {
     Mov, Movzx, Movsx, Lea, Alu, Inc, Dec, Not, Neg, Shift, Mul, Cmov, Setcc, Jcc, Jmp, Nop,
-    Push, Pop, Ret, JmpInd
+    Push, Pop, Ret, JmpInd, Call, CallInd, Leave, Cdq, Xchg
   } kind = Nop;
   enum Op : std::uint8_t { Add, Or, And, Sub, Xor, Cmp, Test, Shl, Shr, Sar } op = Add;
   std::uint8_t width = 8, source_width = 0, cond = 0;
@@ -90,10 +92,12 @@ struct Ins {
     return kind == Alu || kind == Inc || kind == Dec || kind == Neg || kind == Shift || kind == Mul;
   }
   bool memory() const noexcept {
-    return dst.type == Operand::Mem || (src.type == Operand::Mem && kind != Lea) || kind == Push || kind == Pop || kind == Ret;
+    return dst.type == Operand::Mem || (src.type == Operand::Mem && kind != Lea) || kind == Push || kind == Pop ||
+        kind == Ret || kind == Call || kind == CallInd || kind == Leave;
   }
   bool branch() const noexcept { return kind == Jcc || kind == Jmp; }
-  bool terminator() const noexcept { return kind == Jmp || kind == Ret || kind == JmpInd; }
+  bool terminator() const noexcept { return kind == Jmp || kind == Ret || kind == JmpInd || kind == Call || kind == CallInd; }
+  bool stack() const noexcept { return kind == Push || kind == Pop || kind == Ret || kind == Call || kind == CallInd || kind == Leave; }
   bool reads_flags() const noexcept { return kind == Jcc || kind == Cmov || kind == Setcc; }
 };
 
@@ -107,9 +111,19 @@ class Decoder {
   unsigned count = 0, length = 0;
   std::uint64_t head = 0;
   const char* reject = "";
+  // Por qué terminó una trayectoria y en qué byte: para saber qué falta por cubrir.
+  enum Stop : std::uint8_t { Unknown, Backward, Flags, Limit, End };
+  Stop stop = End;
+  unsigned stop_at = 0;
+  // Las llamadas tienen ganchos en el procesador virtual (el códec, el WIM);
+  // cuando están armados, las ejecuta el intérprete y la trayectoria para antes.
+  bool allow_calls = true;
 
   bool decode(const std::uint8_t* code, unsigned bytes, std::uint64_t head_rip) noexcept {
     count = 0; length = bytes; head = head_rip; reject = "";
+    // Un bucle con una llamada dentro saldría del circuito en cada vuelta: no es un bucle para Órbita.
+    struct Calls { bool& flag; bool saved; ~Calls() { flag = saved; } } calls{allow_calls, allow_calls};
+    allow_calls = false;
     if (bytes < 2 || bytes > kMaxBytes) return fail("tamaño");
     unsigned at = 0;
     while (at < bytes) {
@@ -139,24 +153,26 @@ class Decoder {
     count = 0; length = 0; head = head_rip; reject = "";
     if (bytes > kMaxBytes) bytes = kMaxBytes;
     unsigned at = 0;
+    stop = Limit;
     while (at < bytes && count < kMaxIns) {
       Ins& i = ins[count];
       i = Ins{};
       i.begin = std::uint16_t(at);
       unsigned next = at;
-      if (!one(code, bytes, next, i)) break;
-      if (i.branch() && i.target <= head + at) { reject = "arista hacia atrás"; break; }
+      if (!one(code, bytes, next, i)) { stop = Unknown; break; }
+      if (i.branch() && i.target <= head + at) { reject = "arista hacia atrás"; stop = Backward; break; }
       i.end = std::uint16_t(next);
       at = next;
       ++count;
-      if (i.terminator()) break;
+      if (i.terminator()) { stop = End; break; }
     }
     length = at;
+    stop_at = at;
     if (!count) return false;
     reject = "";
     return true;
   }
-  void truncate(unsigned keep) noexcept { count = keep; length = ins[keep].begin; }
+  void truncate(unsigned keep) noexcept { count = keep; length = ins[keep].begin; stop = Flags; stop_at = length; }
   unsigned index_at(unsigned offset) const noexcept {
     for (unsigned k = 0; k < count; ++k) if (ins[k].begin == offset) return k;
     return count;
@@ -224,6 +240,7 @@ class Decoder {
   }
  public:
   static Operand stack_pointer() noexcept { return reg_operand(4); }
+  static Operand frame_pointer(unsigned r = 5) noexcept { return reg_operand(r); }
  private:
   static Operand imm_operand(std::uint64_t v) noexcept {
     Operand o; o.type = Operand::Imm; o.imm = v; return o;
@@ -231,14 +248,16 @@ class Decoder {
 
   bool one(const std::uint8_t* code, unsigned bytes, unsigned& at, Ins& i) noexcept {
     unsigned rex = 0;
-    bool has_rex = false, word = false;
+    bool has_rex = false, word = false, padding = false, repeat = false;
     std::uint8_t segment = 0;
     std::uint8_t op = code[at];
     for (unsigned prefixes = 0;; ++prefixes) {
       if (op == 0x66 && !word) word = true;
       else if ((op == 0x64 || op == 0x65) && !segment) segment = op == 0x64 ? 1 : 2;
+      else if (op == 0x2e && !padding) padding = true;      // solo en los NOP de relleno
+      else if (op == 0xf3 && !repeat) repeat = true;        // solo REP RET y ENDBR64
       else break;
-      if (prefixes == 2 || ++at >= bytes) return fail("prefijo");
+      if (prefixes == 3 || ++at >= bytes) return fail("prefijo");
       op = code[at];
     }
     switch (op) {
@@ -370,10 +389,10 @@ class Decoder {
     } else if (op == 0xfe || op == 0xff) {
       if (!modrm(code, bytes, at, rex, m)) return false;
       const unsigned digit = m.reg & 7;
-      if (op == 0xff && (digit == 4 || digit == 6)) {
-        // JMP r/m64 y PUSH r/m64: en 64 bits el operando siempre es de 8 bytes.
-        if (word) return fail("prefijo");
-        i.kind = digit == 4 ? Ins::JmpInd : Ins::Push; i.width = 8;
+      if (op == 0xff && (digit == 2 || digit == 4 || digit == 6)) {
+        // CALL, JMP y PUSH r/m64: en 64 bits el operando siempre es de 8 bytes.
+        if (word || (digit == 2 && !allow_calls)) return fail("prefijo");
+        i.kind = digit == 2 ? Ins::CallInd : digit == 4 ? Ins::JmpInd : Ins::Push; i.width = 8;
         i.src = m.rm;
       } else {
         if (digit > 1) return fail("grupo 5");
@@ -404,8 +423,8 @@ class Decoder {
       std::uint64_t v = 0;
       if (!imm(4, v)) return fail("salto");
       i.kind = Ins::Jmp; i.target = head + at + v;
-    } else if (op == 0x90) {
-      i.kind = Ins::Nop;
+    } else if (op == 0x90 && !(rex & 1)) {
+      i.kind = Ins::Nop;                  // con REX.B es XCHG con R8, no un NOP
     } else if (op >= 0x50 && op <= 0x5f) {
       if (word) return fail("pila de 16 bits");
       const unsigned r = (op & 7) | ((rex & 1) ? 8 : 0);
@@ -417,7 +436,26 @@ class Decoder {
       std::uint64_t v = 0;
       if (!imm(op == 0x68 ? 4 : 1, v)) return fail("inmediato");
       i.kind = Ins::Push; i.width = 8; i.src = imm_operand(v);
+    } else if (op == 0xe8) {
+      std::uint64_t v = 0;
+      if (word || !allow_calls || !imm(4, v)) return fail("call");
+      i.kind = Ins::Call; i.width = 8; i.target = head + at + v;
+      if (std::uint64_t(std::int64_t(i.target << 16) >> 16) != i.target) return fail("call fuera de rango");
+    } else if (op == 0xc9) {
+      if (word) return fail("leave de 16 bits");
+      i.kind = Ins::Leave; i.width = 8;
+    } else if (op == 0x99) {
+      if (word) return fail("cwd");
+      i.kind = Ins::Cdq; i.width = std::uint8_t(wide);
+    } else if (op == 0x87 || (op >= 0x90 && op <= 0x97)) {
+      i.kind = Ins::Xchg; i.width = std::uint8_t(wide);
+      if (op == 0x87) {
+        if (!modrm(code, bytes, at, rex, m)) return false;
+        if (m.rm.type != Operand::Reg) return fail("xchg con memoria");
+        i.dst = m.rm; i.src = reg_operand(m.reg);
+      } else { i.dst = reg_operand(0); i.src = reg_operand((op & 7) | ((rex & 1) ? 8 : 0)); }
     } else if (op == 0xc3 || op == 0xc2) {
+      repeat = false;                     // REP RET es un RET
       i.kind = Ins::Ret; i.width = 8;
       if (op == 0xc2) {
         if (at + 2 > bytes) return fail("inmediato");
@@ -459,6 +497,9 @@ class Decoder {
       } else if (second == 0x1f) {
         if (!modrm(code, bytes, at, rex, m)) return false;
         i.kind = Ins::Nop;
+        padding = false;
+      } else if (second == 0x1e && repeat && at < bytes && code[at] == 0xfa) {
+        ++at; i.kind = Ins::Nop; repeat = false;           // ENDBR64
       } else return fail("0f sin soporte");
     } else return fail("opcode sin soporte");
 
@@ -469,8 +510,10 @@ class Decoder {
       mem.disp = std::int64_t(head + at + std::uint64_t(m.rip_disp));
     }
     if (i.dst.type == Operand::Mem && i.src.type == Operand::Mem) return fail("dos memorias");
+    if (padding || repeat) return fail("prefijo");
+    if (i.kind == Ins::Nop) return true;
     if (segment) {
-      if (i.branch() || i.kind == Ins::Ret) return fail("salto con prefijo");
+      if (i.branch() || i.kind == Ins::Ret || i.kind == Ins::Call) return fail("salto con prefijo");
       if (i.kind != Ins::Lea) {
         if (i.dst.type == Operand::Mem) i.dst.segment = segment;
         if (i.src.type == Operand::Mem) i.src.segment = segment;
@@ -716,7 +759,10 @@ class Emitter {
           !(i.kind == Ins::Alu && (i.op == Ins::Cmp || i.op == Ins::Test));
       touch(i.dst, writes);
       touch(i.src, false);
-      if (i.kind == Ins::Push || i.kind == Ins::Pop || i.kind == Ins::Ret) touch(Decoder::stack_pointer(), true);
+      if (i.stack()) touch(Decoder::stack_pointer(), true);
+      if (i.kind == Ins::Leave) { touch(Decoder::frame_pointer(), true); }
+      if (i.kind == Ins::Cdq) { touch(Decoder::frame_pointer(0), false); touch(Decoder::frame_pointer(2), true); }
+      if (i.kind == Ins::Xchg) touch(i.src, true);
     }
     for (unsigned slot = 0; slot < kGuestRegs; ++slot) {
       unsigned best = 16;
@@ -1175,6 +1221,60 @@ class Emitter {
         else mov(T0, source(i.src.reg, T0));
         canonical_or_exit(k, T0);
         dynamic_exit(T0);
+        return true;
+      }
+      case Ins::Call: case Ins::CallInd: {
+        // Destino comprobado, luego el retorno a la pila, y solo entonces RSP y RIP.
+        if (i.kind == Ins::CallInd) {
+          if (i.src.type == Operand::Mem) { address(i.src, T0); read(k, 8, true); }
+          else mov(T0, source(i.src.reg, T0));
+          canonical_or_exit(k, T0);
+        } else movimm(T0, i.target);
+        str(T0, kState, ORBITA_OFF(rip_next));
+        movimm(3, d_->head + i.end);
+        add_imm(1, source(4, T1), 8, false);
+        str(1, kState, ORBITA_OFF(scratch) + 1);
+        segment_ = 3;
+        write(k, 8, true);
+        ldr(T0, kState, ORBITA_OFF(scratch) + 1);
+        store(4, T0);
+        movimm(T0, d_->head + i.end); str(T0, kState, ORBITA_OFF(scratch) + 1);
+        movimm(T0, d_->head + i.begin); str(T0, kState, ORBITA_OFF(scratch) + 2);
+        ldr(T0, kState, ORBITA_OFF(rip_next));
+        str(T0, kState, ORBITA_OFF(rip));
+        movimm(T1, i.kind == Ins::Call ? Called : CalledIndirect);
+        str(T1, kState, ORBITA_OFF(exit_reason));
+        branch(FixB, exit_label(kDynamic, 0, Left), true, 0x14000000u);
+        return true;
+      }
+      case Ins::Leave: {
+        // RSP = RBP; POP RBP. Nada cambia si la lectura falla.
+        mov(T0, source(5, T0));
+        str(T0, kState, ORBITA_OFF(scratch) + 1);
+        segment_ = 3;
+        read(k, 8, true);
+        ldr(T1, kState, ORBITA_OFF(scratch) + 1);
+        add_imm(T1, T1, 8, true);
+        store(4, T1);
+        store(5, T0);
+        return true;
+      }
+      case Ins::Cdq: {
+        const unsigned value = source(0, T1);
+        if (x) asr(T0, value, 63); else { asr(T0, value, 31, false); }
+        store(2, T0);
+        return true;
+      }
+      case Ins::Xchg: {
+        if (i.width < 4) {
+          // 16 bits: cada mitad baja cambia de dueño; lo de arriba se queda.
+          mov(T0, source(i.dst.reg, T0)); mov(T1, source(i.src.reg, T1));
+          insert(i.dst.reg, T1, 16, false); insert(i.src.reg, T0, 16, false);
+          return true;
+        }
+        mov(T0, source(i.dst.reg, T0), x); mov(T1, source(i.src.reg, T1), x);
+        if (!x) { mov(T0, T0, false); mov(T1, T1, false); }
+        store(i.dst.reg, T1); store(i.src.reg, T0);
         return true;
       }
     }

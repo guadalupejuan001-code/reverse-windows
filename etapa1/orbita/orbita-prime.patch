@@ -1,8 +1,8 @@
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index eefcbdc..f44982a 100644
+index eefcbdc..379f846 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
-@@ -2317,6 +2317,18 @@ class AndroidBootSession final {
+@@ -2317,6 +2317,31 @@ class AndroidBootSession final {
          << ",\"alu_operations\":[";
      for(unsigned i=0;i<8;++i) out << (i?",":"") << qx.operations[i];
      out << "]}";
@@ -16,13 +16,26 @@ index eefcbdc..f44982a 100644
 +          << ",\"trace_attempts\":" << orbit.trace_attempts << ",\"trace_compiled\":" << orbit.trace_compiled
 +          << ",\"trace_rejected\":" << orbit.trace_rejected << ",\"trace_runs\":" << orbit.trace_runs
 +          << ",\"trace_steps\":" << orbit.trace_steps << ",\"trace_chained\":" << orbit.trace_chained
-+          << ",\"arena_resets\":" << orbit.arena_resets << "}";
++          << ",\"arena_resets\":" << orbit.arena_resets << ",\"calls\":" << orbit.calls << ",\"stops\":[";
++      bool first_stop = true;
++      for (const auto& stop : board_->orbita_stops()) {
++        static const char hex[] = "0123456789abcdef";
++        std::string bytes;
++        for (unsigned k = 0; k < stop.length; ++k) {
++          const auto byte = unsigned(stop.bytes >> (8 * k)) & 255U;
++          bytes += hex[byte >> 4]; bytes += hex[byte & 15U];
++        }
++        out << (first_stop ? "" : ",") << "{\"why\":" << unsigned(stop.why) << ",\"bytes\":\"" << bytes
++            << "\",\"hits\":" << stop.hits << "}";
++        first_stop = false;
++      }
++      out << "]}";
 +    }
      {
        // Censo de bucles que ninguna ruta de Laplace resolvió, con sus bytes.
        const auto census = board_->loop_census();
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index ef75443..dea5977 100644
+index ef75443..b1be75b 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -3150,11 +3150,14 @@ class PcMotherboardC06 {
@@ -43,7 +56,7 @@ index ef75443..dea5977 100644
                           cpu.ether_arm64_block_candidate() && !cpu.ether_arm64_known_decline();
        if (remaining == 1) cpu.note_short_ether_grant();
        if (remaining > 1 && (simple || packed || law || vector) &&
-@@ -4655,6 +4658,19 @@ class PcMotherboardC06 {
+@@ -4655,6 +4658,33 @@ class PcMotherboardC06 {
      for (unsigned id=0;id<processor_count_;++id) apics_[id].cpu->enable_quantum_x86(on);
    }
    bool quantum_x86_enabled() const noexcept { return pc_.cpu.quantum_x86_enabled(); }
@@ -56,9 +69,23 @@ index ef75443..dea5977 100644
 +      total.left_exits+=s.left_exits; total.memory_exits+=s.memory_exits; total.empty_runs+=s.empty_runs;
 +      total.trace_attempts+=s.trace_attempts; total.trace_compiled+=s.trace_compiled;
 +      total.trace_rejected+=s.trace_rejected; total.trace_runs+=s.trace_runs; total.trace_steps+=s.trace_steps;
-+      total.trace_chained+=s.trace_chained; total.arena_resets+=s.arena_resets;
++      total.trace_chained+=s.trace_chained; total.arena_resets+=s.arena_resets; total.calls+=s.calls;
 +    }
 +    return total;
++  }
++  // Dónde se cortan las trayectorias de Órbita, sumado entre las vCPU, de más a menos.
++  std::vector<cosmic_pc::Cpu::OrbitaStop> orbita_stops() const {
++    std::vector<cosmic_pc::Cpu::OrbitaStop> rows;
++    for (unsigned id=0;id<processor_count_;++id)
++      for (const auto& stop : apics_[id].cpu->orbita_stops()) {
++        if (!stop.hits) continue;
++        auto same=std::find_if(rows.begin(),rows.end(),[&](const auto& r){
++          return r.bytes==stop.bytes&&r.why==stop.why&&r.length==stop.length;});
++        if (same==rows.end()) rows.push_back(stop); else same->hits+=stop.hits;
++      }
++    std::sort(rows.begin(),rows.end(),[](const auto& a,const auto& b){return a.hits>b.hits;});
++    if (rows.size()>48) rows.resize(48);
++    return rows;
 +  }
    // Los bucles sin resolver de todas las vCPU, del más repetido al menos.
    struct LoopCensusRow { std::uint64_t rip=0, hits=0; unsigned cpus=0; std::vector<std::uint8_t> bytes; };
