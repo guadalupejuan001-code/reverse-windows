@@ -16,7 +16,7 @@ index 9731274..9ea4f28 100644
      const bool simple=counter&&cpu.laplace_short_counter();
      if (!rep && !shift && !scan && !zero && !forward_copy && !movntdq && !affine_ram && !counter && !memory_law &&
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index d6fad58..1a14771 100644
+index d6fad58..b3506b5 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -40,6 +40,7 @@
@@ -37,7 +37,7 @@ index d6fad58..1a14771 100644
      return govern<LaplaceGovernor::NativeBlock>(budget, [&] {
        return execute_ether_arm64_block(budget, bus, deadline, yield_turn);
      });
-@@ -1794,6 +1798,29 @@ class Cpu {
+@@ -1794,6 +1798,31 @@ class Cpu {
    const StateVectorInterpreterStats& state_vector_interpreter_stats() const noexcept {
      return state_vector_interpreter_stats_;
    }
@@ -48,6 +48,8 @@ index d6fad58..1a14771 100644
 +    // Trayectorias: código que no es un bucle.
 +    std::uint64_t trace_attempts = 0, trace_compiled = 0, trace_rejected = 0, trace_runs = 0, trace_steps = 0;
 +    std::uint64_t trace_chained = 0, arena_resets = 0, calls = 0;
++    // Veces que se pidió una trayectoria y no se corrió ninguna, por motivo.
++    std::uint64_t trace_not_ready = 0, trace_none = 0, trace_short_budget = 0;
 +  };
 +  // Dónde se cortan las trayectorias: los bytes del invitado en el corte y cuántas
 +  // veces se llegó a él. why: 0 instrucción que Órbita no conoce, 1 salto hacia
@@ -67,7 +69,7 @@ index d6fad58..1a14771 100644
    bool state_vector_batch_candidate() const noexcept {
      if (rejected_register_loop_ && rejected_register_loop_->rip == eip &&
          rejected_register_loop_->cr3 == cr3 && rejected_register_loop_->cs == segments[CS] &&
-@@ -1834,6 +1861,8 @@ class Cpu {
+@@ -1834,6 +1863,8 @@ class Cpu {
    // Use the same ownership as step() and stop at the caller's device boundary.
    unsigned try_state_vector_batch(unsigned budget, EtherLoopWork::Clock::time_point deadline =
        EtherLoopWork::Clock::time_point::max());
@@ -76,7 +78,7 @@ index d6fad58..1a14771 100644
    unsigned try_register_projection(unsigned budget, EtherLoopWork::Clock::time_point deadline =
        EtherLoopWork::Clock::time_point::max()) {
      return govern<LaplaceGovernor::Projection>(budget, [&] {
-@@ -3227,6 +3256,22 @@ class Cpu {
+@@ -3227,6 +3258,22 @@ class Cpu {
    bool quantum_x86_enabled_=false;
    bool salto_enabled_=true;
    quantum_x86::Stats quantum_stats_{};
@@ -99,7 +101,7 @@ index d6fad58..1a14771 100644
    LoopCensus loop_census_{};
    void note_unresolved_loop(std::uint64_t head, unsigned length) noexcept {
      auto& census=loop_census_;
-@@ -7039,6 +7084,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+@@ -7039,6 +7086,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
  #include "x86_causal_wait.inc"
  #include "x86_movntdq_store_batch.inc"
  #include "x86_laplace_dispatch.inc"
@@ -107,7 +109,7 @@ index d6fad58..1a14771 100644
  #include "x86_laplace_series.inc"
  #include "x86_streaming_zero_loop.inc"
  #include "x86_memory_law.inc"
-@@ -7155,6 +7201,12 @@ inline unsigned Cpu::run_decoded_register_loop(const ether_arm64::Block& block,
+@@ -7155,6 +7203,12 @@ inline unsigned Cpu::run_decoded_register_loop(const ether_arm64::Block& block,
  #include "x86_laplace_lanes.inc"
  
  inline unsigned Cpu::try_state_vector_batch(unsigned budget, EtherLoopWork::Clock::time_point deadline) {
@@ -1603,10 +1605,10 @@ index 0000000..7923932
 +}  // namespace cosmic_pc::orbita
 diff --git a/pc-android/native/x86_orbita.inc b/pc-android/native/x86_orbita.inc
 new file mode 100644
-index 0000000..214a43f
+index 0000000..53d9840
 --- /dev/null
 +++ b/pc-android/native/x86_orbita.inc
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,397 @@
 +// Órbita dentro del procesador virtual. Ver x86_orbita.hpp.
 +//
 +// Orden de las rutas en una arista hacia atrás: primero las leyes (Laplace,
@@ -1639,6 +1641,7 @@ index 0000000..214a43f
 +  std::uint8_t state = Empty, empty_runs = 0, unchecked = 0;
 +  std::uint8_t stop = 0xff;       // fila de orbita_stops_ del corte; 0xff = terminó por su final natural
 +  bool calls = false;             // compilada con las llamadas dentro (sin ganchos armados)
++  bool recent = false;            // la vía usada más recientemente de su conjunto
 +  std::array<std::uint8_t, kBytes> bytes{};
 +};
 +
@@ -1655,7 +1658,21 @@ index 0000000..214a43f
 +    compiler.standalone = false;
 +    usable = arena.open(kArenaBytes);
 +  }
-+  static std::size_t index(std::uint64_t rip) noexcept { return std::size_t((rip * 0x9e3779b97f4a7c15ULL) >> 50); }
++  // Dos vías por conjunto: dos cabezas que chocan ya no se expulsan una a otra.
++  static std::size_t index(std::uint64_t rip) noexcept { return std::size_t((rip * 0x9e3779b97f4a7c15ULL) >> 51) * 2; }
++  OrbitaTrace& find(std::uint64_t rip, std::uint64_t cr3, bool calls) noexcept {
++    auto* set = &slots[index(rip)];
++    for (unsigned way = 0; way < 2; ++way)
++      if (set[way].state != OrbitaTrace::Empty && set[way].rip == rip && set[way].cr3 == cr3 && set[way].calls == calls) {
++        set[way].recent = true; set[way ^ 1].recent = false;
++        return set[way];
++      }
++    // Sitio para una nueva: la vacía, o un rechazo antes que una lista, o la menos reciente.
++    unsigned victim = set[0].state == OrbitaTrace::Empty ? 0 : set[1].state == OrbitaTrace::Empty ? 1 :
++        set[0].state != set[1].state ? (set[0].state == OrbitaTrace::Rejected ? 0 : 1) : set[0].recent ? 1 : 0;
++    set[victim].recent = true; set[victim ^ 1].recent = false;
++    return set[victim];
++  }
 +};
 +
 +struct Cpu::OrbitaContext {
@@ -1853,10 +1870,10 @@ index 0000000..214a43f
 +  if (!orbita_traces_) orbita_traces_ = std::make_unique<OrbitaTraces>();
 +  auto& store = *orbita_traces_;
 +  if (!store.usable) return nullptr;
-+  auto& slot = store.slots[OrbitaTraces::index(eip)];
 +  // Las llamadas de usuario con el códec activo, y las del núcleo mientras se lee
 +  // un WIM, tienen un gancho: esas las hace el intérprete.
 +  const bool calls = !codec_enabled_ || (cpl() == 0 && !wim_source_);
++  auto& slot = store.find(eip, cr3, calls);
 +  const bool known = slot.state != OrbitaTrace::Empty && slot.rip == eip && slot.cr3 == cr3 && slot.calls == calls;
 +  // Camino corto: la página de código y las tablas de páginas no cambiaron
 +  // desde la última comprobación byte a byte.
@@ -1900,7 +1917,7 @@ index 0000000..214a43f
 +  }
 +  ++orbita_stats_.trace_attempts;
 +  slot = OrbitaTrace{};
-+  slot.rip = eip; slot.cr3 = cr3; slot.calls = calls;
++  slot.rip = eip; slot.cr3 = cr3; slot.calls = calls; slot.recent = true;
 +  auto& compiler = store.compiler;
 +  compiler.decoder.allow_calls = calls;
 +  orbita::Arena::Entry entry = nullptr;
@@ -1919,7 +1936,7 @@ index 0000000..214a43f
 +      store.arena.reset();
 +      for (auto& other : store.slots) other = OrbitaTrace{};
 +      ++orbita_stats_.arena_resets;
-+      slot.rip = eip; slot.cr3 = cr3; slot.calls = calls;
++      slot.rip = eip; slot.cr3 = cr3; slot.calls = calls; slot.recent = true;
 +      entry = store.arena.install(compiler.words);
 +    }
 +  }
@@ -1946,11 +1963,12 @@ index 0000000..214a43f
 +// Trayectorias encadenadas: mientras la siguiente ya esté lista y quede
 +// presupuesto, se sigue sin volver al despachador.
 +inline unsigned Cpu::try_orbita_trace(unsigned budget) {
-+  if (budget < 2 || !orbita_ready()) return 0;
++  if (budget < 2 || !orbita_ready()) { ++orbita_stats_.trace_not_ready; return 0; }
 +  unsigned total = 0;
 +  while (total < budget) {
 +    auto* trace = orbita_trace_here();
-+    if (!trace || budget - total < trace->count) break;
++    if (!trace) { if (!total) ++orbita_stats_.trace_none; break; }
++    if (budget - total < trace->count) { if (!total) ++orbita_stats_.trace_short_budget; break; }
 +    std::uint64_t reason = 0;
 +    const auto retired = orbita_execute(trace->entry, ~0ULL >> 1, trace->physical,
 +                                        trace->physical + trace->length, reason);
