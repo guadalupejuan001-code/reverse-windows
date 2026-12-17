@@ -1,0 +1,237 @@
+name: Órbita - oráculo y arranque en ARM64 real, y APK de Windows Reverse
+'on':
+  push:
+    branches:
+    - ci/salto-1-apk
+    paths:
+    - .github/workflows/orbita.yml
+    - etapa1/orbita/**
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  arm64:
+    name: Órbita en ARM64 real (oráculo y arranque de Linux con y sin Órbita)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Dependencias
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y git python3 build-essential cmake ninja-build zlib1g-dev libssl-dev
+    - name: Oráculo de Órbita en ARM64 real
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/evidencia"
+        g++ -std=c++17 -O2 etapa1/orbita/oraculo.cpp -o "$RUNNER_TEMP/oraculo"
+        "$RUNNER_TEMP/oraculo" 300000 | tee "$RUNNER_TEMP/evidencia/oraculo.txt" | tail -3 | tee -a "$GITHUB_STEP_SUMMARY"
+        grep -q 'DIFERENCIAS=0$' "$RUNNER_TEMP/evidencia/oraculo.txt"
+    - name: Restaurar Salto 1.0 y montar Órbita
+      shell: bash
+      run: |
+        set -euo pipefail
+        cp -a -- laplace/salto-1/Q3-Salto-1 "$RUNNER_TEMP/"
+        cd "$RUNNER_TEMP/Q3-Salto-1"
+        sha256sum --quiet -c SHA256SUMS
+        python3 -B preparar.py
+        bash "$GITHUB_WORKSPACE/etapa1/orbita/aplicar.sh" "$PWD" | tee "$RUNNER_TEMP/mundo-head.txt"
+        cmake -S Prime -B "$RUNNER_TEMP/host" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+          -DREVERSE_WINDOWS_GLES_GUEST=OFF -DREVERSE_WINDOWS_RAM_BUS_BITS=512 -DREVERSE_WINDOWS_RAM_BUS512_BULK=ON \
+          -DREVERSE_WINDOWS_EXPERIMENTAL_RAM_READ_SPANS=OFF -DREVERSE_WINDOWS_CI_MULSUB32_HOOK=ON \
+          -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 \
+          -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512
+        cmake --build "$RUNNER_TEMP/host" --parallel 4 --target reverse_windows_linux_boot_probe
+    - name: Arrancar Linux con y sin Órbita
+      shell: bash
+      run: |
+        set -uo pipefail
+        probe="$RUNNER_TEMP/host/reverse_windows_linux_boot_probe"
+        iso="$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso"
+        out="$RUNNER_TEMP/evidencia"
+        fallos=0
+        for corrida in sin-1 con-1 con-2 sin-2; do
+          modo=on; case "$corrida" in sin-*) modo=off;; esac
+          dir="$RUNNER_TEMP/arranque-$corrida"; mkdir -p "$dir"
+          inicio=$(date +%s.%N)
+          PROBE_ORBITA=$modo PROBE_CORES=4 PROBE_THREADS=off PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 \
+            PROBE_OPTICAL=ether timeout 2400 "$probe" "$iso" "$dir/disco" 2300 "root@mundo-x" \
+            'md5sum /bin/busybox; echo LISTO-$((6*7))|' LISTO-42 > "$dir/salida.txt" 2> "$dir/motor.err"
+          rc=$?
+          fin=$(date +%s.%N)
+          [ "$rc" = 0 ] || fallos=$((fallos+1))
+          python3 - "$corrida" "$modo" "$rc" "$inicio" "$fin" "$dir" <<'PY' | tee -a "$out/arranque.txt" "$GITHUB_STEP_SUMMARY"
+        import json, re, sys
+        corrida, modo, rc, inicio, fin, carpeta = sys.argv[1:]
+        def find(node, key):
+            if isinstance(node, dict):
+                if key in node:
+                    return node[key]
+                for value in node.values():
+                    found = find(value, key)
+                    if found is not None:
+                        return found
+            elif isinstance(node, list):
+                for value in node:
+                    found = find(value, key)
+                    if found is not None:
+                        return found
+            return None
+        segundos = float(fin) - float(inicio)
+        texto = open(carpeta + '/salida.txt', errors='replace').read()
+        md5 = re.findall(r'([0-9a-f]{32})\s+/bin/busybox', texto)
+        linea = f'ARRANQUE {corrida} orbita={modo} rc={rc} segundos={segundos:.1f} md5={md5[-1] if md5 else "?"}'
+        try:
+            d = json.load(open(carpeta + '/disco/diagnostic.json'))
+            cobertura = find(d, 'ether_coverage') or {}
+            pasos = cobertura.get('phase_steps', 0)
+            linea += (f" pasos={pasos} pasos_por_s={pasos / segundos:.0f} traducidos={cobertura.get('translated_steps')}"
+                      f" interpretados={cobertura.get('interpreted_steps')} orbita={json.dumps(find(d, 'orbita'))}")
+        except Exception as error:
+            linea += f' diagnostico={error!r}'
+        print(linea)
+        PY
+          cp "$dir/disco/diagnostic.json" "$out/diagnostic-$corrida.json" 2>/dev/null || true
+          tail -c 600 "$dir/salida.txt" > "$out/salida-$corrida.txt" || true
+        done
+        exit "$fallos"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: Orbita-ARM64
+        path: ${{ runner.temp }}/evidencia/
+        if-no-files-found: warn
+        retention-days: 30
+    - name: Publicar la evidencia
+      if: always()
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        tag="orbita-r${GITHUB_RUN_NUMBER}"
+        cd "$RUNNER_TEMP/evidencia"
+        cat oraculo.txt arranque.txt > orbita-arm64.txt 2>/dev/null || true
+        gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Órbita (corrida ${GITHUB_RUN_NUMBER})" --notes "Traductor Órbita: oráculo y arranque en ARM64 real, y APK de Windows Reverse." || true
+        gh release upload "$tag" orbita-arm64.txt --repo "$GITHUB_REPOSITORY" --clobber || true
+  apk:
+    name: Windows Reverse Órbita 1 (APK ARM64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    env:
+      APK: Windows-Reverse-Orbita-1-arm64-v8a.apk
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '21'
+    - name: Dependencias de compilación
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y git python3 curl build-essential autoconf automake libtool pkg-config perl unzip zip util-linux cmake ninja-build zlib1g-dev libssl-dev
+    - name: Android SDK y NDK fijados
+      uses: android-actions/setup-android@v3
+      with:
+        cmdline-tools-version: '12266719'
+        packages: platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1
+    - name: Restaurar Salto 1.0, pasar la puerta y montar Órbita
+      shell: bash
+      run: |
+        set -euo pipefail
+        cp -a -- laplace/salto-1/Q3-Salto-1 "$RUNNER_TEMP/"
+        cd "$RUNNER_TEMP/Q3-Salto-1"
+        sha256sum --quiet -c SHA256SUMS
+        python3 -B preparar.py
+        export SALTO_OUT="$RUNNER_TEMP/pruebas"
+        bash probar.sh oraculo uefi
+        grep -q SALTO_DIFFERENTIAL_PASS "$SALTO_OUT/oraculo.txt"
+        grep -q 'SALTO_UEFI_PASS .*differences=0' "$SALTO_OUT/uefi.txt"
+        bash "$GITHUB_WORKSPACE/etapa1/orbita/aplicar.sh" "$PWD" | tee "$RUNNER_TEMP/mundo-head.txt"
+        cd Prime
+        python3 - <<'PY'
+        from pathlib import Path
+        p = Path('config/integration-manifest.json'); s = p.read_text(encoding='utf-8')
+        for old, new in (('"version_name": "1.0.0-132.15-q3.salto.1"', '"version_name": "1.0.0-132.15-q3.salto.1-orbita.1"'),
+                         ('"package_suffix": ".alpha1.laplace.salto1"', '"package_suffix": ".alpha1.laplace.orbita1"'),
+                         ('"label": "Windows Reverse Salto 1"', '"label": "Windows Reverse Orbita 1"')):
+            assert s.count(old) == 1, old
+            s = s.replace(old, new)
+        p.write_text(s, encoding='utf-8')
+        PY
+        git add -A
+        git -c user.name=Claude -c user.email=noreply@anthropic.com -c commit.gpgsign=false commit -qm 'Windows Reverse Órbita 1: app aparte'
+        test -z "$(git status --porcelain)"
+        git rev-parse HEAD | tee "$RUNNER_TEMP/prime-head.txt"
+    - name: Compilar, firmar y verificar la APK
+      shell: bash
+      env:
+        ALPHA_KEYSTORE_B64: ${{ secrets.ALPHA_KEYSTORE_B64 }}
+        ALPHA_KEYSTORE_PASSWORD: ${{ secrets.ALPHA_KEYSTORE_PASSWORD }}
+      run: |
+        set -euo pipefail
+        export ANDROID_SDK_ROOT="$ANDROID_HOME"
+        export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+        export QRAM_CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+        export QRAM_RAM_BUS_BITS=512 QRAM_EXPERIMENTAL_RAM_READ_SPANS=OFF QRAM_EXPERIMENTAL_VRAM_BUS512=ON QRAM_BUILD_JOBS=4
+        export QRAM_RAM_BUS512_BULK=ON QRAM_VRAM_BUS512_BULK=ON
+        export QRAM_ETHER_BULK_RULE_READ=ON QRAM_ETHER_DENSE_WRITE_REUSE=ON QRAM_QSSD_READ_EXTENTS=ON QRAM_QSSD_REPEAT_HASH=OFF
+        export QRAM_NVME_PRP_SCRATCH=ON QRAM_GPU_CONTIGUOUS_COPY=OFF QRAM_GPU_RESIDENT_PRESENT=ON
+        export QRAM_QSSD_DIGEST8=ON QRAM_GPU_READ_VIEW=ON QRAM_GPU_WRITE_VIEW=ON
+        export QRAM_WORK_CLOCK_STEPS_PER_SECOND=32000000 QRAM_CI_MULSUB32_HOOK=ON QRAM_JIT_CACHE_BUDGET_MIB=512
+        export QRAM_ZERO_FILL_BURST_PAGES=64 QRAM_WORK_CLOCK_TURN_STEPS=512
+        export QRAM_BUILD_DIR="$RUNNER_TEMP/salida-android"
+        export QRAM_APK_OUTPUT="$QRAM_BUILD_DIR/$APK"
+        mkdir -p "$QRAM_BUILD_DIR"
+        source "$GITHUB_WORKSPACE/etapa1/salto1/firma.sh"
+        prime="$RUNNER_TEMP/Q3-Salto-1/Prime"
+        bash "$prime/scripts/construir-apk.sh" "$prime"
+        apk="$QRAM_APK_OUTPUT"
+        test -s "$apk"
+        python3 - "$apk" "$RUNNER_TEMP/mundo-head.txt" <<'PY'
+        import json, sys, zipfile
+        with zipfile.ZipFile(sys.argv[1]) as apk:
+            dep = json.loads(apk.read('assets/dependencies.lock.json'))
+            cpu = next(e['commit'] for e in dep['components'] if e['key'] == 'mundo_x')
+            assert cpu == open(sys.argv[2]).read().strip(), cpu
+            lib = apk.read('lib/arm64-v8a/libreverse_windows_android.so')
+            for field in ('salto_steps', 'quantum_x86', 'loop_census', 'orbita', 'budget_exits'):
+                assert field.encode() in lib, field
+            print('ORBITA_ANDROID_PASS', cpu)
+        PY
+        tools="$ANDROID_HOME/build-tools/35.0.0"
+        "$tools/apksigner" verify --verbose --print-certs "$apk"
+        "$tools/zipalign" -c -P 16 4 "$apk"
+        "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/badging.txt"
+        grep -F "package: name='com.reversewindows.android.eter.alpha1.laplace.orbita1' versionCode='132' versionName='1.0.0-132.15-q3.salto.1-orbita.1'" "$RUNNER_TEMP/badging.txt"
+        grep -F "application-label:'Windows Reverse Orbita 1'" "$RUNNER_TEMP/badging.txt"
+        delivery="$RUNNER_TEMP/entrega"
+        mkdir -p "$delivery"
+        cp "$apk" "$RUNNER_TEMP/badging.txt" "$RUNNER_TEMP/prime-head.txt" "$delivery/"
+        cd "$delivery"
+        sha256sum *.apk | tee SHA256SUMS-apk.txt | tee -a "$GITHUB_STEP_SUMMARY"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: Windows-Reverse-Orbita-1-arm64
+        path: ${{ runner.temp }}/entrega/
+        if-no-files-found: error
+        retention-days: 30
+    - name: Publicar la APK para descargarla desde el teléfono
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        tag="orbita-r${GITHUB_RUN_NUMBER}"
+        cd "$RUNNER_TEMP/entrega"
+        gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Órbita (corrida ${GITHUB_RUN_NUMBER})" --notes "Traductor Órbita: oráculo y arranque en ARM64 real, y APK de Windows Reverse." || true
+        gh release upload "$tag" *.apk SHA256SUMS-apk.txt --repo "$GITHUB_REPOSITORY" --clobber
+        echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" | tee -a "$GITHUB_STEP_SUMMARY"
