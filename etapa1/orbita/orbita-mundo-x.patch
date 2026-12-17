@@ -1603,10 +1603,10 @@ index 0000000..7923932
 +}  // namespace cosmic_pc::orbita
 diff --git a/pc-android/native/x86_orbita.inc b/pc-android/native/x86_orbita.inc
 new file mode 100644
-index 0000000..cba26d7
+index 0000000..214a43f
 --- /dev/null
 +++ b/pc-android/native/x86_orbita.inc
-@@ -0,0 +1,377 @@
+@@ -0,0 +1,381 @@
 +// Órbita dentro del procesador virtual. Ver x86_orbita.hpp.
 +//
 +// Orden de las rutas en una arista hacia atrás: primero las leyes (Laplace,
@@ -1631,7 +1631,7 @@ index 0000000..cba26d7
 +
 +// Una trayectoria compilada. El circuito vive en el almacén del procesador.
 +struct Cpu::OrbitaTrace {
-+  static constexpr unsigned kBytes = 128;
++  static constexpr unsigned kBytes = 96;
 +  enum : std::uint8_t { Empty, Ready, Rejected };
 +  std::uint64_t rip = 0, cr3 = 0, physical = 0, version = 0, epoch = 0;
 +  orbita::Arena::Entry entry = nullptr;
@@ -1643,7 +1643,10 @@ index 0000000..cba26d7
 +};
 +
 +struct Cpu::OrbitaTraces {
-+  static constexpr std::size_t kSlots = 4096, kArenaBytes = 4u << 20;
++  // En el arranque de Linux un almacén de 4 MiB se llenaba cada ~7.000
++  // trayectorias y se recompilaban 4,7 millones. Con 24 MiB caben las de un
++  // arranque entero. La memoria solo se ocupa según se usa.
++  static constexpr std::size_t kSlots = 16384, kArenaBytes = 24u << 20;
 +  std::vector<OrbitaTrace> slots = std::vector<OrbitaTrace>(kSlots);
 +  orbita::Arena arena;
 +  orbita::Region compiler;
@@ -1652,7 +1655,7 @@ index 0000000..cba26d7
 +    compiler.standalone = false;
 +    usable = arena.open(kArenaBytes);
 +  }
-+  static std::size_t index(std::uint64_t rip) noexcept { return std::size_t((rip * 0x9e3779b97f4a7c15ULL) >> 52); }
++  static std::size_t index(std::uint64_t rip) noexcept { return std::size_t((rip * 0x9e3779b97f4a7c15ULL) >> 50); }
 +};
 +
 +struct Cpu::OrbitaContext {
@@ -1851,8 +1854,9 @@ index 0000000..cba26d7
 +  auto& store = *orbita_traces_;
 +  if (!store.usable) return nullptr;
 +  auto& slot = store.slots[OrbitaTraces::index(eip)];
-+  // Con el códec armado cada llamada tiene un gancho: las hace el intérprete.
-+  const bool calls = !codec_enabled_;
++  // Las llamadas de usuario con el códec activo, y las del núcleo mientras se lee
++  // un WIM, tienen un gancho: esas las hace el intérprete.
++  const bool calls = !codec_enabled_ || (cpl() == 0 && !wim_source_);
 +  const bool known = slot.state != OrbitaTrace::Empty && slot.rip == eip && slot.cr3 == cr3 && slot.calls == calls;
 +  // Camino corto: la página de código y las tablas de páginas no cambiaron
 +  // desde la última comprobación byte a byte.
