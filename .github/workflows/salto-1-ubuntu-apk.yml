@@ -1,0 +1,256 @@
+name: Salto 1 - APK de Terminal-X Ubuntu con Q3 y Salto siempre activos
+'on':
+  push:
+    branches:
+    - ci/salto-1-apk
+    paths:
+    - .github/workflows/salto-1-ubuntu-apk.yml
+    - etapa1/salto1/terminalx-ubuntu.patch
+  workflow_dispatch: {}
+permissions:
+  contents: read
+env:
+  PC10_SHA: 306fb3ad5cf60f4e59616747217a417a76cab22d
+  TX: etapa1/terminalx/ubuntu-real
+  C: carriles-src/etapa1/carriles
+  SOURCE_ZIP_SHA256: 50ea3196cf07ec96ecd46949b8cff981a8ceec5cea730e87bb729eab8cc1eeab
+  SOURCE_PARTS: '32'
+  PRIME_108_SHA: 33b3c0c965f46ef9dc31724f7723924523e38786
+  MUNDO_X_108_SHA: dae1e9176a139d21f9725f48f712d7c536e4d8cd
+  PRIME_SHA: 3b8f4269dda2beefd94ca984e32cc3b55c9940c4
+  MUNDO_X_SHA: 65b56d9e9dd74f1ea256c88d4d960961098c70c5
+jobs:
+  iso:
+    name: ISO de Ubuntu (la misma de Terminal-X Ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.PC10_SHA }}
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+    - name: Ubuntu Noble con su kernel EFI
+      run: |
+        bash "$C/paquetes.sh" debootstrap squashfs-tools xorriso dosfstools mtools cpio kmod zstd
+        cp carriles-src/etapa1/carriles/laplace-gzip.c "$TX/laplace-gzip.c"
+        TX_HEADERS_ONLY=1 bash "$TX/restaurar.sh"
+        sudo bash "$TX/crear-iso.sh" "$PWD/iso" "$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: Ubuntu-Mundo-X
+        path: iso/
+        compression-level: 0
+        retention-days: 7
+        if-no-files-found: error
+  apk:
+    name: Terminal-X Ubuntu Salto 1 (APK ARM64)
+    needs: iso
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    env:
+      APK: Terminal-X-Ubuntu-Salto-1-arm64-v8a.apk
+      S: laplace/salto-1/Q3-Salto-1
+      P: etapa1/salto1
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/download-artifact@v4
+      with:
+        name: Ubuntu-Mundo-X
+        path: iso
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '21'
+    - name: Dependencias de compilación
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y git python3 curl build-essential autoconf automake libtool pkg-config perl unzip zip util-linux cmake ninja-build zlib1g-dev libssl-dev
+    - name: Android SDK y NDK fijados
+      uses: android-actions/setup-android@v3
+      with:
+        cmdline-tools-version: '12266719'
+        packages: platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1
+    - name: Restaurar Salto 1.0 y montar la terminal de Ubuntu encima
+      shell: bash
+      run: |
+        set -euo pipefail
+        (cd iso && sha256sum -c SHA256SUMS)
+        cp -a -- "$S" "$RUNNER_TEMP/"
+        cd "$RUNNER_TEMP/Q3-Salto-1"
+        sha256sum --quiet -c SHA256SUMS
+        python3 -B preparar.py
+        cd Prime
+        git apply --index "$GITHUB_WORKSPACE/$P/siempre-activo.patch"
+        git apply --index "$GITHUB_WORKSPACE/$P/terminalx-ubuntu.patch"
+        grep -q 'machine->enable_quantum_x86(true);' android/app/src/main/cpp/native_machine.cpp
+        grep -q 'machine->enable_quantum_x86(true);' android/app/src/main/cpp/terminal_native.cpp
+        mkdir -p android/app/src/main/assets/linux
+        cp "$GITHUB_WORKSPACE/iso/ubuntu.iso" android/app/src/main/assets/linux/terminal-x.iso
+        git add -A && git add -f android/app/src/main/assets/linux/terminal-x.iso
+        git -c user.name=Claude -c user.email=noreply@anthropic.com -c commit.gpgsign=false \
+          commit -qm 'Salto 1: Terminal-X Ubuntu sobre el motor 132.15 con Q3 y Salto siempre activos'
+        test -z "$(git status --porcelain)"
+        git rev-parse HEAD | tee "$RUNNER_TEMP/prime-head.txt"
+    - name: Compilar, firmar y verificar la APK con su ISO
+      shell: bash
+      env:
+        ALPHA_KEYSTORE_B64: ${{ secrets.ALPHA_KEYSTORE_B64 }}
+        ALPHA_KEYSTORE_PASSWORD: ${{ secrets.ALPHA_KEYSTORE_PASSWORD }}
+      run: |
+        set -euo pipefail
+        export ANDROID_SDK_ROOT="$ANDROID_HOME"
+        export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+        export QRAM_CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+        export QRAM_RAM_BUS_BITS=512 QRAM_EXPERIMENTAL_RAM_READ_SPANS=OFF QRAM_EXPERIMENTAL_VRAM_BUS512=ON QRAM_BUILD_JOBS=4
+        export QRAM_RAM_BUS512_BULK=ON QRAM_VRAM_BUS512_BULK=ON
+        export QRAM_ETHER_BULK_RULE_READ=ON QRAM_ETHER_DENSE_WRITE_REUSE=ON QRAM_QSSD_READ_EXTENTS=ON QRAM_QSSD_REPEAT_HASH=OFF
+        export QRAM_NVME_PRP_SCRATCH=ON QRAM_GPU_CONTIGUOUS_COPY=OFF QRAM_GPU_RESIDENT_PRESENT=ON
+        export QRAM_QSSD_DIGEST8=ON QRAM_GPU_READ_VIEW=ON QRAM_GPU_WRITE_VIEW=ON
+        export QRAM_WORK_CLOCK_STEPS_PER_SECOND=128000000 QRAM_CI_MULSUB32_HOOK=ON QRAM_JIT_CACHE_BUDGET_MIB=512
+        export QRAM_ZERO_FILL_BURST_PAGES=64 QRAM_WORK_CLOCK_TURN_STEPS=512
+        export QRAM_BUILD_DIR="$RUNNER_TEMP/salida-android"
+        export QRAM_APK_OUTPUT="$QRAM_BUILD_DIR/$APK"
+        mkdir -p "$QRAM_BUILD_DIR"
+        source "$GITHUB_WORKSPACE/$P/firma.sh"
+        prime="$RUNNER_TEMP/Q3-Salto-1/Prime"
+        bash "$prime/scripts/construir-apk.sh" "$prime"
+        apk="$QRAM_APK_OUTPUT"
+        test -s "$apk"
+        unzip -p "$apk" assets/linux/terminal-x.iso | cmp - iso/ubuntu.iso
+        python3 - "$apk" <<'PY'
+        import json, sys, zipfile
+        with zipfile.ZipFile(sys.argv[1]) as apk:
+            dep = json.loads(apk.read('assets/dependencies.lock.json'))
+            cpu = next(e['commit'] for e in dep['components'] if e['key'] == 'mundo_x')
+            assert cpu == '02692f62ba16732fba5cd92fca43cb33e5b9a2d4', cpu
+            lib = apk.read('lib/arm64-v8a/libreverse_windows_android.so')
+            for field in ('salto_steps', 'salto_batches', 'quantum_x86', 'TerminalNative_open', 'TerminalNative_step'):
+                assert field.encode() in lib, field
+            print('SALTO_UBUNTU_ANDROID_PASS', cpu)
+        PY
+        tools="$ANDROID_HOME/build-tools/35.0.0"
+        "$tools/apksigner" verify --verbose --print-certs "$apk"
+        "$tools/zipalign" -c -P 16 4 "$apk"
+        "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/badging.txt"
+        grep -F "package: name='com.reversewindows.android.eter.terminalx.ubuntu.salto1' versionCode='132' versionName='1.0.0-132.15-q3.salto.1-ubuntu'" "$RUNNER_TEMP/badging.txt"
+        grep -F "application-label:'Terminal-X Ubuntu Salto 1'" "$RUNNER_TEMP/badging.txt"
+        grep -F 'TerminalActivity' "$RUNNER_TEMP/badging.txt"
+        delivery="$RUNNER_TEMP/entrega"
+        mkdir -p "$delivery"
+        cp "$apk" "$RUNNER_TEMP/badging.txt" "$RUNNER_TEMP/prime-head.txt" "$delivery/"
+        cp iso/SHA256SUMS "$delivery/ISO.sha256"
+        cd "$delivery"
+        sha256sum *.apk | tee SHA256SUMS-ubuntu.txt | tee -a "$GITHUB_STEP_SUMMARY"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: Terminal-X-Ubuntu-Salto-1-arm64
+        path: ${{ runner.temp }}/entrega/
+        compression-level: 0
+        if-no-files-found: error
+        retention-days: 30
+    - name: Publicar la APK para descargarla desde el teléfono
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        tag="salto-1-ubuntu-r${GITHUB_RUN_NUMBER}"
+        cd "$RUNNER_TEMP/entrega"
+        gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+          --title "Salto 1 · Terminal-X Ubuntu (corrida ${GITHUB_RUN_NUMBER})" \
+          --notes "Terminal-X Ubuntu sobre el motor 132.15 con Q3 y Salto 1.0 siempre activos. Se instala como app aparte (Terminal-X Ubuntu Salto 1) y no toca las anteriores." \
+          || true
+        gh release upload "$tag" *.apk SHA256SUMS-ubuntu.txt --repo "$GITHUB_REPOSITORY" --clobber
+        echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" | tee -a "$GITHUB_STEP_SUMMARY"
+  arranque:
+    name: 'Ubuntu en ARM64 con Q3 y Salto: arranque y contadores'
+    needs: iso
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 330
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.PC10_SHA }}
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        path: carriles-src
+        persist-credentials: false
+    - uses: actions/download-artifact@v4
+      with:
+        name: Ubuntu-Mundo-X
+        path: iso
+    - name: Restaurar Salto 1.0 con la sonda de Linux
+      shell: bash
+      run: |
+        set -euo pipefail
+        (cd iso && sha256sum -c SHA256SUMS)
+        bash "$C/paquetes.sh" build-essential cmake ninja-build zlib1g-dev libssl-dev libegl-dev libgles-dev libgl1-mesa-dri
+        cp -a -- carriles-src/laplace/salto-1/Q3-Salto-1 "$RUNNER_TEMP/"
+        cd "$RUNNER_TEMP/Q3-Salto-1"
+        sha256sum --quiet -c SHA256SUMS
+        python3 -B preparar.py
+        cd Prime
+        git apply --index "$GITHUB_WORKSPACE/carriles-src/etapa1/salto1/siempre-activo.patch"
+        git apply --index "$GITHUB_WORKSPACE/carriles-src/etapa1/salto1/terminalx-ubuntu.patch"
+        grep -q 'PROBE_QUANTUM' tests/linux_boot_probe.cpp
+        mkdir -p "$RUNNER_TEMP/laplace-v11/Fuentes"
+        ln -s "$RUNNER_TEMP/Q3-Salto-1/Prime" "$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+    - name: Arrancar Ubuntu por UEFI y validar con Q3 y Salto encendidos
+      shell: bash
+      run: |
+        set -uo pipefail
+        sed 's/ PROBE_THREADS=off//' "$TX/prueba.sh" > "$RUNNER_TEMP/prueba-salto.sh"
+        start=$(date +%s)
+        rc=0
+        bash "$RUNNER_TEMP/prueba-salto.sh" || rc=$?
+        mkdir -p evidencia
+        echo "UBUNTU_SALTO rc=$rc segundos=$(( $(date +%s) - start ))" | tee evidencia/salto-ubuntu.txt | tee -a "$GITHUB_STEP_SUMMARY"
+        python3 - "$RUNNER_TEMP/prueba/diagnostic.json" <<'PY' | tee -a evidencia/salto-ubuntu.txt "$GITHUB_STEP_SUMMARY" || true
+        import json, sys
+        def find(node, key):
+            if isinstance(node, dict):
+                if key in node:
+                    return node[key]
+                for value in node.values():
+                    found = find(value, key)
+                    if found is not None:
+                        return found
+            elif isinstance(node, list):
+                for value in node:
+                    found = find(value, key)
+                    if found is not None:
+                        return found
+            return None
+        d = json.load(open(sys.argv[1]))
+        print('QUANTUM_X86', json.dumps(find(d, 'quantum_x86')))
+        print('RAM_LANES', json.dumps(find(d, 'ram_lanes')))
+        PY
+        cp "$RUNNER_TEMP/prueba/diagnostic.json" evidencia/ 2>/dev/null || true
+        exit "$rc"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: Ubuntu-Salto-1-arranque
+        path: evidencia/
+        if-no-files-found: warn
+        retention-days: 30
+    - name: Publicar los contadores
+      if: always()
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        tag="salto-1-ubuntu-r${GITHUB_RUN_NUMBER}"
+        gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Salto 1 · Terminal-X Ubuntu (corrida ${GITHUB_RUN_NUMBER})" --notes "Evidencia del arranque de Ubuntu con Q3 y Salto." || true
+        gh release upload "$tag" evidencia/salto-ubuntu.txt --repo "$GITHUB_REPOSITORY" --clobber || true
