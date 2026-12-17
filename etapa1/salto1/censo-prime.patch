@@ -1,0 +1,62 @@
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index adae8ea..eefcbdc 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -2317,6 +2317,21 @@ class AndroidBootSession final {
+         << ",\"alu_operations\":[";
+     for(unsigned i=0;i<8;++i) out << (i?",":"") << qx.operations[i];
+     out << "]}";
++    {
++      // Censo de bucles que ninguna ruta de Laplace resolvió, con sus bytes.
++      const auto census = board_->loop_census();
++      static const char* digits = "0123456789abcdef";
++      out << ",\"loop_census\":{\"notes\":" << census.notes << ",\"displaced\":" << census.displaced << ",\"loops\":[";
++      bool first_loop = true;
++      for (const auto& row : census.rows) {
++        out << (first_loop ? "" : ",") << "{\"rip\":" << row.rip << ",\"hits\":" << row.hits
++            << ",\"cpus\":" << row.cpus << ",\"bytes\":\"";
++        for (const auto byte : row.bytes) out << digits[byte >> 4] << digits[byte & 15];
++        out << "\"}";
++        first_loop = false;
++      }
++      out << "]}";
++    }
+     board_->write_circuit(out);
+     const auto opcode_counts = write_interpreted_opcodes(out);
+     write_processor_identity(out);
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index 7b4b18b..ef75443 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -4655,6 +4655,31 @@ class PcMotherboardC06 {
+     for (unsigned id=0;id<processor_count_;++id) apics_[id].cpu->enable_quantum_x86(on);
+   }
+   bool quantum_x86_enabled() const noexcept { return pc_.cpu.quantum_x86_enabled(); }
++  // Los bucles sin resolver de todas las vCPU, del más repetido al menos.
++  struct LoopCensusRow { std::uint64_t rip=0, hits=0; unsigned cpus=0; std::vector<std::uint8_t> bytes; };
++  struct LoopCensusReport { std::uint64_t notes=0, displaced=0; std::vector<LoopCensusRow> rows; };
++  LoopCensusReport loop_census(std::size_t limit=48) const {
++    LoopCensusReport report;
++    for (unsigned id=0;id<processor_count_;++id) {
++      const auto census=apics_[id].cpu->loop_census();  // copia: la vCPU puede seguir corriendo
++      report.notes+=census.notes; report.displaced+=census.displaced;
++      for (const auto& entry:census.table) {
++        if(!entry.hits || !entry.captured || entry.captured>entry.bytes.size())continue;
++        auto row=std::find_if(report.rows.begin(),report.rows.end(),[&](const LoopCensusRow& r) {
++          return r.rip==entry.rip && r.bytes.size()==entry.captured &&
++              std::equal(r.bytes.begin(),r.bytes.end(),entry.bytes.begin());
++        });
++        if(row==report.rows.end()) {
++          report.rows.push_back({entry.rip,0,0,{entry.bytes.begin(),entry.bytes.begin()+entry.captured}});
++          row=report.rows.end()-1;
++        }
++        row->hits+=entry.hits; ++row->cpus;
++      }
++    }
++    std::sort(report.rows.begin(),report.rows.end(),[](const LoopCensusRow& a,const LoopCensusRow& b){return a.hits>b.hits;});
++    if(report.rows.size()>limit)report.rows.resize(limit);
++    return report;
++  }
+   cosmic_pc::quantum_x86::Stats quantum_x86_totals() const noexcept {
+     cosmic_pc::quantum_x86::Stats total;
+     for (unsigned id=0;id<processor_count_;++id) total.add(apics_[id].cpu->quantum_x86_stats());

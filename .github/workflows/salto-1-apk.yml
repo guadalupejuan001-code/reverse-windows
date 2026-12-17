@@ -6,6 +6,8 @@ name: Salto 1 - APK de Windows Reverse con Q3 y Salto siempre activos
     paths:
     - .github/workflows/salto-1-apk.yml
     - etapa1/salto1/siempre-activo.patch
+    - etapa1/salto1/censo-mundo-x.patch
+    - etapa1/salto1/censo-prime.patch
   workflow_dispatch: {}
 permissions:
   contents: read
@@ -20,7 +22,7 @@ jobs:
     permissions:
       contents: write
     env:
-      APK: Windows-Reverse-Salto-1-arm64-v8a.apk
+      APK: Windows-Reverse-Salto-1-Censo-arm64-v8a.apk
     steps:
     - uses: actions/checkout@v4
       with:
@@ -66,8 +68,32 @@ jobs:
         cd "$RUNNER_TEMP/Q3-Salto-1/Prime"
         git apply --index "$GITHUB_WORKSPACE/$P/siempre-activo.patch"
         grep -q 'machine->enable_quantum_x86(true);' android/app/src/main/cpp/native_machine.cpp
+        # Censo de bucles interpretados: nueva revisión de Mundo X y su fijación en Prime.
+        git -C deps/mundo-X apply --index "$GITHUB_WORKSPACE/$P/censo-mundo-x.patch"
+        GIT_AUTHOR_NAME=Claude GIT_AUTHOR_EMAIL=noreply@anthropic.com GIT_COMMITTER_NAME=Claude \
+        GIT_COMMITTER_EMAIL=noreply@anthropic.com GIT_AUTHOR_DATE='2026-12-17T09:00:00Z' \
+        GIT_COMMITTER_DATE='2026-12-17T09:00:00Z' git -C deps/mundo-X -c commit.gpgsign=false \
+          commit -qm 'Censo de bucles interpretados: qué aristas hacia atrás no resuelve ninguna ley'
+        mundo=$(git -C deps/mundo-X rev-parse HEAD)
+        echo "$mundo" | tee "$RUNNER_TEMP/mundo-head.txt"
+        sed -i "s/02692f62ba16732fba5cd92fca43cb33e5b9a2d4/$mundo/" config/dependencies.lock.json
+        grep -q "$mundo" config/dependencies.lock.json
+        git apply "$GITHUB_WORKSPACE/$P/censo-prime.patch"
+        grep -q 'loop_census' src/android_boot_session.hpp
+        python3 - <<'PY'
+        from pathlib import Path
+        p = Path('config/integration-manifest.json'); s = p.read_text(encoding='utf-8')
+        for old, new in (('"version_name": "1.0.0-132.15-q3.salto.1"', '"version_name": "1.0.0-132.15-q3.salto.1-censo"'),
+                         ('"package_suffix": ".alpha1.laplace.salto1"', '"package_suffix": ".alpha1.laplace.salto1.censo"'),
+                         ('"label": "Windows Reverse Salto 1"', '"label": "Windows Reverse Salto 1 Censo"')):
+            assert s.count(old) == 1, old
+            s = s.replace(old, new)
+        p.write_text(s, encoding='utf-8')
+        PY
+        python3 -B scripts/verify_deps.py
+        git add -A
         git -c user.name=Claude -c user.email=noreply@anthropic.com -c commit.gpgsign=false \
-          commit -qm 'Salto 1: Q3 y Salto siempre activos; app aparte'
+          commit -qm 'Salto 1: Q3 y Salto siempre activos, censo de bucles; app aparte'
         test -z "$(git status --porcelain)"
         git rev-parse HEAD | tee "$RUNNER_TEMP/prime-head.txt"
     - name: Compilar, firmar y verificar la APK
@@ -95,14 +121,14 @@ jobs:
         bash "$prime/scripts/construir-apk.sh" "$prime"
         apk="$QRAM_APK_OUTPUT"
         test -s "$apk"
-        python3 - "$apk" <<'PY'
+        python3 - "$apk" "$RUNNER_TEMP/mundo-head.txt" <<'PY'
         import json, sys, zipfile
         with zipfile.ZipFile(sys.argv[1]) as apk:
             dep = json.loads(apk.read('assets/dependencies.lock.json'))
             cpu = next(e['commit'] for e in dep['components'] if e['key'] == 'mundo_x')
-            assert cpu == '02692f62ba16732fba5cd92fca43cb33e5b9a2d4', cpu
+            assert cpu == open(sys.argv[2]).read().strip(), cpu
             lib = apk.read('lib/arm64-v8a/libreverse_windows_android.so')
-            for field in ('salto_steps', 'salto_batches', 'salto_max_degree', 'quantum_x86'):
+            for field in ('salto_steps', 'salto_batches', 'salto_max_degree', 'quantum_x86', 'loop_census'):
                 assert field.encode() in lib, field
             print('SALTO_ANDROID_PASS', cpu)
         PY
@@ -110,8 +136,8 @@ jobs:
         "$tools/apksigner" verify --verbose --print-certs "$apk"
         "$tools/zipalign" -c -P 16 4 "$apk"
         "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/badging.txt"
-        grep -F "package: name='com.reversewindows.android.eter.alpha1.laplace.salto1' versionCode='132' versionName='1.0.0-132.15-q3.salto.1'" "$RUNNER_TEMP/badging.txt"
-        grep -F "application-label:'Windows Reverse Salto 1'" "$RUNNER_TEMP/badging.txt"
+        grep -F "package: name='com.reversewindows.android.eter.alpha1.laplace.salto1.censo' versionCode='132' versionName='1.0.0-132.15-q3.salto.1-censo'" "$RUNNER_TEMP/badging.txt"
+        grep -F "application-label:'Windows Reverse Salto 1 Censo'" "$RUNNER_TEMP/badging.txt"
         delivery="$RUNNER_TEMP/entrega"
         mkdir -p "$delivery/evidence"
         cp "$apk" "$RUNNER_TEMP/badging.txt" "$RUNNER_TEMP/prime-head.txt" "$delivery/"
@@ -136,7 +162,7 @@ jobs:
         cd "$RUNNER_TEMP/entrega"
         gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
           --title "Salto 1 · APK (corrida ${GITHUB_RUN_NUMBER})" \
-          --notes "Windows Reverse con Q3 y Salto 1.0 siempre activos. Se instala como app aparte (Windows Reverse Salto 1) y no toca las anteriores." \
+          --notes "Windows Reverse con Q3 y Salto 1.0 siempre activos y censo de bucles en el diagnóstico (quantum_x86 / loop_census). Se instala como app aparte (Windows Reverse Salto 1 Censo) y no toca las anteriores." \
           || true
         gh release upload "$tag" *.apk SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
         echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" | tee -a "$GITHUB_STEP_SUMMARY"

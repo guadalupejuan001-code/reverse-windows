@@ -1,0 +1,61 @@
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index 96f4171..d6fad58 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -436,6 +436,19 @@ class Cpu {
+   void enable_quantum_x86(bool enabled) noexcept { quantum_x86_enabled_=enabled; }
+   bool quantum_x86_enabled() const noexcept { return quantum_x86_enabled_; }
+   const quantum_x86::Stats& quantum_x86_stats() const noexcept { return quantum_stats_; }
++  // Censo de bucles sin resolver: qué aristas hacia atrás llegan al despacho de
++  // Laplace y ninguna ruta las toma. Solo observa: no cambia ninguna decisión.
++  struct LoopCensus {
++    static constexpr unsigned kSlots=256, kBytes=96;
++    struct Entry {
++      std::uint64_t rip=0, cr3=0, hits=0;
++      std::uint16_t length=0, captured=0;
++      std::array<std::uint8_t,kBytes> bytes{};
++    };
++    std::array<Entry,kSlots> table{};
++    std::uint64_t notes=0, displaced=0;
++  };
++  const LoopCensus& loop_census() const noexcept { return loop_census_; }
+   enum class LaplaceCycleMode : unsigned char { Off, Observe, Act };
+   struct LaplaceCycleStats {
+     std::uint64_t multi_return_proofs = 0, changed_returns = 0, writes_stopped = 0;
+@@ -2249,6 +2262,11 @@ class Cpu {
+     materialize_ether_flags();
+     if (fault) return StepResult::Faulted;
+     if (halted) return StepResult::Halted;
++    // Censo: la instrucción anterior fue un salto corto hacia atrás y esta vuelta
++    // se va a interpretar. La vuelta final de una ley ya resuelta no cuenta.
++    if (source != Fallback::CanonicalLawTail && ip_written_ && eip < start_ip_ && start_ip_ < cursor_ &&
++        cursor_ - eip <= LoopCensus::kBytes && start_cs_ == segments[CS])
++      note_unresolved_loop(eip, unsigned(cursor_ - eip));
+     failed_idt_count_ = 0;
+     // Declared first, so it runs after every other guard of this step.
+     const bool oracle = oracle_before_step && is_long_mode() && cpl() == 3;
+@@ -3209,6 +3227,24 @@ class Cpu {
+   bool quantum_x86_enabled_=false;
+   bool salto_enabled_=true;
+   quantum_x86::Stats quantum_stats_{};
++  LoopCensus loop_census_{};
++  void note_unresolved_loop(std::uint64_t head, unsigned length) noexcept {
++    auto& census=loop_census_;
++    ++census.notes;
++    auto& slot=census.table[std::size_t((head*0x9e3779b97f4a7c15ULL)>>56)];
++    if(slot.rip==head && slot.cr3==cr3 && slot.length==length) { ++slot.hits; return; }
++    if(slot.hits>1) { --slot.hits; ++census.displaced; return; }
++    slot=LoopCensus::Entry{};
++    slot.rip=head; slot.cr3=cr3; slot.hits=1; slot.length=std::uint16_t(length);
++    try {
++      const auto linear=segment_linear(CS,head,length,Access::Execute);
++      if(linear%MemoryFabric::kPageSize>MemoryFabric::kPageSize-length)return;
++      const auto physical=translate(linear,Access::Execute,nullptr,true);
++      if(!bulk_ram_range(physical,length))return;
++      memory.read_block(bus_address(physical),slot.bytes.data(),length);
++      slot.captured=std::uint16_t(length);
++    } catch(const std::exception&) {}
++  }
+   bool private_laws_=false, laplace_circuit_=true;
+   std::uint64_t circuit_steps_[2]{}, circuit_batches_=0;
+   std::uint64_t private_law_steps_=0, private_law_conflicts_=0;
