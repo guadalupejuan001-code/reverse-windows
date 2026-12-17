@@ -1,0 +1,242 @@
+name: REVERSE PRISMA 2.3.0 — Release QA
+on:
+  push:
+    branches: [main, codex/prisma-rhythm-20261028]
+    paths: ['reverse-os-android/**', 'bbyq-interface/**', 'src/**', 'scripts/**', 'apps/prisma/**', 'tests/prisma-*.mjs', '.github/workflows/workbench-android.yml']
+  pull_request:
+    branches: [main, feature/regraphics-adaptive-fidelity-20261112, feature/reverse-pc-unified-fabric-c01-20261112, feature/reverse-pc-rvpc2-workers-c02-20261112]
+    paths: ['reverse-os-android/**', 'bbyq-interface/**', 'src/**', 'scripts/**', '.github/workflows/workbench-android.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: reverse-integrated-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      REVERSE_SIGNING_KEYSTORE: ${{ github.workspace }}/build-signing/ci-only.jks
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Verify PRISMA musical timing, spectral cues and beatmaps
+        shell: bash
+        run: |
+          set -euo pipefail
+          node tests/prisma-stage.mjs
+          node tests/prisma-music-analysis.mjs
+          node tests/prisma-concert-rig.mjs
+          node tests/prisma-combo-spectacle.mjs
+          node tests/prisma-materials.mjs
+          node tests/prisma-quality.mjs
+          node tests/prisma-gameplay-qa.mjs | tee prisma-gameplay-qa.json
+          test -s prisma-gameplay-qa.json
+          python3 -m json.tool prisma-gameplay-qa.json >/dev/null
+      - uses: actions/checkout@v4
+        with:
+          repository: guadalupejuan001-code/REVERSE-PC
+          ref: 481bff8b68ba5a41e55f32e2516d3b079470aaa0
+          path: deps/prisma-previous
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: guadalupejuan001-code/mundo-X
+          ref: e2778d962af22f6f1a0794058dd4685fc2573966
+          path: deps/mundo-x
+          persist-credentials: false
+      # Additive components for real REVERSE Fabric. The legacy RVPC2 pin above
+      # is NOT replaced by the modern Mundo PC code.
+      - uses: actions/checkout@v4
+        with:
+          repository: guadalupejuan001-code/mundo-X
+          ref: fd66d20a4ef040d31d529300c5fd46a2d4ec57ed
+          path: deps/mundo-x-c03
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: guadalupejuan001-code/GPU-VIRTUAL
+          ref: dd89b4c2ba8cb7908bb8f0bb9eb8f20b75ead7d9
+          path: deps/gpu-virtual-c08
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: guadalupejuan001-code/Virtual-qSSD-
+          ref: 5555f1cfc95e50d60df5d7481317380a6c5891d8
+          path: deps/qssd-c08
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: guadalupejuan001-code/BBY-Q
+          ref: ed32ab6b73a31e96080b62269ad1eb9f3e15709d
+          path: deps/bbyq-latest
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: guadalupejuan001-code/BBY-Q
+          ref: 86b52437d851c7c6db8a80a1d2d4c3e5e2affb09
+          path: deps/bbyq-legacy
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: guadalupejuan001-code/BBY-Q
+          ref: 7dfa6c31247cf609128db78908313a6ce41c0b80
+          path: deps/bbyq-classic
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.9'}
+      - name: Build pinned runtime and reproduce the E025 capsule
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build dist evidence build-signing
+          python3 scripts/verify-fabric-deps.py > evidence/fabric-pins.log
+          cmake -S tests/fabric -B build/fabric-host -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/fabric-host --parallel 2
+          ctest --test-dir build/fabric-host --output-on-failure | tee evidence/fabric-host-tests.log
+          python3 scripts/prepare-ether-compat.py deps/mundo-x build/ether-compat
+          g++ -std=c++17 -O2 -pthread -DREVERSE_PC_HAVE_BOUNDED_PRODUCT_IMPORT=1 \
+            -Isrc -Ibuild/ether-compat -Ideps/mundo-x/native/include \
+            tests/reverse_workers.cpp -o build/reverse-workers-c02
+          build/reverse-workers-c02 > evidence/reverse-workers-c02.json
+          g++ -std=c++17 -O2 -pthread -DREVERSE_PC_HAVE_BOUNDED_PRODUCT_IMPORT=1 -Ibuild/ether-compat -Ideps/mundo-x/native/include -Isrc src/reverse_pc.cpp -o build/reverse_pc
+          g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Ibuild/ether-compat -Ideps/mundo-x/native/include -Isrc tests/prisma_xrender.cpp -o build/test-prisma-xrender
+          build/test-prisma-xrender > evidence/prisma-xrender-exact.json
+          g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Ibuild/ether-compat -Ideps/mundo-x/native/include -Isrc tests/prisma_performance.cpp -o build/prisma-performance
+          build/prisma-performance > evidence/prisma-native-performance.json
+          cp prisma-gameplay-qa.json evidence/prisma-gameplay-qa.json
+          g++ -std=c++17 -O2 -Ibuild/ether-compat -Ideps/mundo-x/native/include deps/mundo-x/native/tests/ether_render_spatial.cpp -o build/test-xrender-spheres
+          build/test-xrender-spheres > evidence/xrender-spheres.txt
+          g++ -std=c++17 -O2 -Ibuild/ether-compat -Ideps/mundo-x/native/include deps/mundo-x/native/tests/ether_surface_buffer.cpp -o build/test-xrender-surfaces
+          build/test-xrender-surfaces > evidence/xrender-surfaces.txt
+          node scripts/build-prisma.mjs build/reverse_pc build/prisma "$GITHUB_SHA" > evidence/prisma-manifest.json
+          python3 tests/rxe_graphics_cli.py build/reverse_pc build/prisma/PRISMA.rxe > evidence/prisma-native-tests.json
+          python3 tests/rxe_cli.py build/reverse_pc > evidence/rxe1-regression.json
+          python3 tests/rxe_app_cli.py build/reverse_pc > evidence/rxe2-regression.json
+          mkdir -p reverse-os-android/app/src/main/assets/native-apps
+          cp build/prisma/PRISMA.rxe reverse-os-android/app/src/main/assets/native-apps/PRISMA.rxe
+          cp build/prisma/PRISMA.rxe dist/PRISMA.rxe
+          node deps/prisma-previous/scripts/build-prisma.mjs "$PWD/build/reverse_pc" "$PWD/build/prisma-previous" 2deb6c918ef94e77274d66a76ce20c0e9896c6da > evidence/prisma-previous.json
+          echo 'be811baf5404d97fae1803185b3e4679ec81fe2524a613ff81451a13d3fa3e64  build/prisma-previous/PRISMA.rxe' | sha256sum -c -
+          mkdir -p reverse-os-android/app/src/androidTest/assets
+          cp build/prisma-previous/PRISMA.rxe reverse-os-android/app/src/androidTest/assets/prisma-1.1.rxe
+          g++ -std=c++17 -O2 -pthread -DREVERSE_PC_HAVE_BOUNDED_PRODUCT_IMPORT=1 -Ibuild/ether-compat -Ideps/mundo-x/native/include -Isrc tests/core-profile.cpp -o build/core-profile
+          python3 deps/bbyq-latest/ai/releases/e025/build.py build/reverse_pc build/e025 --assets reverse-os-android/app/src/main/assets > evidence/e025-build.json
+          python3 deps/bbyq-latest/ai/releases/e025/test.py build/reverse_pc build/e025-tests > evidence/e025-tests.json
+          node bbyq-interface/install-personal-x01.mjs build/reverse_pc build/e025 build/personal-x01 reverse-os-android/app/src/main/assets > evidence/x01-build.json
+          node bbyq-interface/verify-personal-x01.mjs reverse-os-android/app/src/main/assets > evidence/x01-assets.json
+          node bbyq-interface/tests/personal-x01.mjs build/reverse_pc build/e025 build/personal-x01 build/x01-tests > evidence/x01-tests.json
+          node deps/bbyq-latest/ai/xi/w4u/tests/native-w4u.mjs build/reverse_pc build/w4u > evidence/w4u.log
+          node reverse-os-android/tests/quantum-workbench-native.cjs build/reverse_pc build/core-profile build/quantum > evidence/quantum.log
+          node bbyq-interface/build.mjs build/reverse_pc deps/bbyq-legacy build/legacy - > evidence/legacy-build.json
+          mkdir -p reverse-os-android/app/src/androidTest/assets
+          cp build/legacy/BBY-Q.rxe reverse-os-android/app/src/androidTest/assets/legacy-BBY-Q.rxe
+          cp build/e025/BBY-Q.rxe reverse-os-android/app/src/androidTest/assets/legacy-e025-BBY-Q.rxe
+          bash reverse-os-android/scripts/prepare-bbyq.sh deps/bbyq-classic
+          cp build/personal-x01/BBY-Q.rxe dist/BBY-Q-E025-X01.rxe
+          cp build/e025/W4u.rxe dist/W4u-0.1.rxe
+          python3 -c 'import json,os; from pathlib import Path; Path("reverse-os-android/app/src/main/assets/workbench/build-info.json").write_text(json.dumps({"source_commit":os.environ["GITHUB_SHA"],"bbyq_commit":"ed32ab6b73a31e96080b62269ad1eb9f3e15709d","bbyq_version":"E025-Chain-X01-1","bbyq_personalization":"X01","w4u_version":"0.1","mundo_x_commit":"e2778d962af22f6f1a0794058dd4685fc2573966"})+"\n")'
+      - name: Test desktop and keyboard with the real XI backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/reverse-ui" playwright@1.56.1
+          node "$RUNNER_TEMP/reverse-ui/node_modules/playwright/cli.js" install --with-deps chromium
+          export NODE_PATH="$RUNNER_TEMP/reverse-ui/node_modules"
+          node reverse-os-android/tests/native-shell-ui.cjs build/reverse_pc build/e025 build/core-profile evidence/desktop
+          node reverse-os-android/tests/keyboard-ui.cjs build/reverse_pc build/e025 build/core-profile evidence/keyboard
+      - name: Compile ARM64 and x86_64 Android packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          keytool -genkeypair -keystore "$REVERSE_SIGNING_KEYSTORE" -storetype JKS -storepass android -keypass android -alias reverse-desktop -keyalg RSA -keysize 2048 -validity 30 -dname 'CN=REVERSE Disposable CI'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018' 'cmake;3.22.1' platform-tools emulator 'system-images;android-35;default;x86_64' > evidence/sdk.log
+          gradle -p reverse-os-android --no-daemon :app:assembleControlDebug :app:assembleControlDebugAndroidTest > evidence/gradle.log 2>&1 || { tail -180 evidence/gradle.log; exit 1; }
+          cp reverse-os-android/app/build/outputs/apk/control/debug/app-control-debug.apk dist/REVERSE-PRISMA-2.3.0-cycle6-ci.apk
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          apk='dist/REVERSE-PRISMA-2.3.0-cycle6-ci.apk'
+          with ZipFile(apk) as z:
+              for arch in ('arm64-v8a','x86_64'):
+                  assert 'lib/'+arch+'/libreverse_fabric.so' in z.namelist(), arch
+                  assert 'lib/'+arch+'/libreverse_os.so' in z.namelist(), arch
+          print('REVERSE_FABRIC_APK_NATIVE_CONNECTED')
+          PY
+          cp "$ANDROID_HOME/build-tools/35.0.0/lib/apksigner.jar" dist/apksigner.jar
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs dist/REVERSE-PRISMA-2.3.0-cycle6-ci.apk > evidence/ci-signature.txt
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -p 4 dist/REVERSE-PRISMA-2.3.0-cycle6-ci.apk > evidence/alignment.txt
+      - name: Run migration, keyboard and desktop on Android 15
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          sudo chmod a+rw /dev/kvm
+          export ANDROID_AVD_HOME="$(mktemp -d /tmp/reverse-integrated-avd.XXXXXX)"
+          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force -n reverse -p "$ANDROID_AVD_HOME/reverse.avd" -k 'system-images;android-35;default;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -avd reverse -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -feature -Vulkan -memory 2048 > evidence/emulator.log 2>&1 &
+          EMU_PID=$!
+          trap 'adb logcat -d > evidence/logcat.txt 2>/dev/null || true; adb exec-out screencap -p > evidence/last-screen.png 2>/dev/null || true; kill "$EMU_PID" 2>/dev/null || true' EXIT
+          ready=false
+          for i in $(seq 1 115); do
+            if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; then ready=true;break;fi
+            sleep 2
+          done
+          test "$ready" = true
+          adb shell wm size 720x1600
+          adb shell wm density 280
+          adb shell settings put system accelerometer_rotation 0
+          adb shell settings put system user_rotation 1
+          adb shell settings put secure show_ime_with_hard_keyboard 1
+          adb shell settings put secure immersive_mode_confirmations confirmed
+          adb shell settings put system screen_off_timeout 600000
+          adb shell input keyevent 82
+          adb install -r dist/REVERSE-PRISMA-2.3.0-cycle6-ci.apk
+          adb install -r reverse-os-android/app/build/outputs/apk/androidTest/control/debug/app-control-debug-androidTest.apk
+          sleep 20
+          adb logcat -c
+          timeout 360s adb shell am instrument -w -e mode migration com.reversepc.control.workbench.test/com.reversepc.os.WorkbenchTestRunner | tee evidence/android-migration.txt
+          grep 'WORKBENCH_TESTS_OK mode=migration' evidence/android-migration.txt
+          adb shell pm clear com.reversepc.control.workbench
+          adb shell am force-stop com.android.launcher3 || true
+          timeout 240s adb shell am instrument -w -e mode full com.reversepc.control.workbench.test/com.reversepc.os.WorkbenchTestRunner | tee evidence/android-full.txt
+          grep 'WORKBENCH_TESTS_OK mode=full' evidence/android-full.txt
+          adb shell am force-stop com.reversepc.control.workbench
+          timeout 180s adb shell am instrument -w -e mode graphics com.reversepc.control.workbench.test/com.reversepc.os.WorkbenchTestRunner | tee evidence/android-graphics.txt
+          grep 'WORKBENCH_TESTS_OK mode=graphics' evidence/android-graphics.txt
+          adb pull /sdcard/Android/data/com.reversepc.control.workbench/files/ui-evidence evidence/prisma-ui || true
+          adb shell am force-stop com.reversepc.control.workbench
+          timeout 180s adb shell am instrument -w -e mode restore com.reversepc.control.workbench.test/com.reversepc.os.WorkbenchTestRunner | tee evidence/android-restore.txt
+          grep 'WORKBENCH_TESTS_OK mode=restore' evidence/android-restore.txt
+          adb shell am force-stop com.reversepc.control.workbench
+          timeout 120s adb shell am instrument -w -e mode laplace com.reversepc.control.workbench.test/com.reversepc.os.WorkbenchTestRunner | tee evidence/android-laplace.txt
+          grep 'WORKBENCH_TESTS_OK mode=laplace' evidence/android-laplace.txt
+          adb exec-out run-as com.reversepc.control.workbench cat files/laplace-auditoria.png > evidence/android-laplace.png
+          adb shell am force-stop com.reversepc.control.workbench
+          timeout 210s adb shell am instrument -w -e mode fabric com.reversepc.control.workbench.test/com.reversepc.os.WorkbenchTestRunner | tee evidence/android-reverse-fabric.txt
+          grep 'WORKBENCH_TESTS_OK mode=fabric' evidence/android-reverse-fabric.txt
+          adb exec-out run-as com.reversepc.control.workbench cat files/reverse-fabric-android.json > evidence/reverse-fabric-android.json
+          adb exec-out run-as com.reversepc.control.workbench cat files/reverse-pc-gpu-webgl.png > evidence/reverse-pc-gpu-webgl.png
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          r=json.loads(Path('evidence/reverse-fabric-android.json').read_text())
+          assert r.get('gpu_physical_drawn') is True, r
+          assert r.get('gpu_draw_calls') == 1, r
+          assert r.get('gpu_readback_pixels',0) > 0, r
+          assert r.get('gpu_backend') in ('Android EGL/GLES2 pbuffer','WebGL'), r
+          assert Path('evidence/reverse-pc-gpu-webgl.png').read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
+          print('REVERSE_GPU_PHYSICAL_QSSD_PASSED')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: REVERSE-PRISMA-2.3.0-cycle6
+          path: |
+            dist/
+            evidence/
+          retention-days: 14

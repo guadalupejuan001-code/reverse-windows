@@ -1,5 +1,11 @@
 # REVERSE Windows 132.15 · Entrega para Claude
 
+## Fruta del Salto 1.0 · Q3 y Laplace
+
+Para instalar, probar o modificar Salto en esta rama, empieza por la [guía de instalación y desarrollo](laplace/salto-1/README.md). El [árbol editable de Salto 1.0](laplace/salto-1/Q3-Salto-1/) incluye Prime, Mundo X, las demás dependencias, los bancos y sus resultados. Sigue la guía para restaurar las cinco revisiones en una copia de trabajo. El [proyector de Salto](laplace/salto-1/Q3-Salto-1/Prime/deps/mundo-X/pc-android/native/x86_salto.inc) y el [oráculo independiente](laplace/salto-1/Q3-Salto-1/pruebas/oraculo.cpp) son los dos puntos de entrada para ampliar el algoritmo.
+
+## Entrega anterior de los 16 carriles
+
 La versión que se probó el 16 de diciembre de 2026 está en [laplace-132.15](laplace-132.15/). La raíz conserva la base histórica de la rama `test/revision-132-k-cpu` en `334c0b56c1be4f609803132588d8eb818bb2c095`. En particular, el archivo de la placa que corresponde a la prueba es [laplace-132.15/Prime/src/c06_motherboard.hpp](laplace-132.15/Prime/src/c06_motherboard.hpp).
 
 ## Primera comprobación sin descargar componentes
