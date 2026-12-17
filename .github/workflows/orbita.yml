@@ -11,9 +11,9 @@ permissions:
   contents: read
 jobs:
   arm64:
-    name: Órbita en ARM64 real (oráculo y arranque de Linux con y sin Órbita)
+    name: Órbita en ARM64 real (oráculo y arranque de Linux con, sin y solo con Órbita)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 150
+    timeout-minutes: 240
     permissions:
       contents: write
     steps:
@@ -55,17 +55,22 @@ jobs:
         iso="$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso"
         out="$RUNNER_TEMP/evidencia"
         fallos=0
-        for corrida in sin-1 con-1 con-2 sin-2; do
-          modo=on; case "$corrida" in sin-*) modo=off;; esac
+        # sin: sin Órbita (el traductor viejo solo). con: Órbita delante y el viejo detrás.
+        # solo: Órbita sin el traductor viejo. nada: ni uno ni otro (leyes e intérprete).
+        # hilos-*: lo mismo con las vCPU en hilos, como en el teléfono.
+        for corrida in sin-1 con-1 solo-1 nada-1 solo-2 con-2 sin-2 hilos-sin hilos-con hilos-solo; do
+          modo=on; viejo=on; hilos=off
+          case "$corrida" in *sin*) modo=off;; *solo*) viejo=off;; *nada*) modo=off; viejo=off;; esac
+          case "$corrida" in hilos-*) hilos=on;; esac
           dir="$RUNNER_TEMP/arranque-$corrida"; mkdir -p "$dir"
           inicio=$(date +%s.%N)
-          PROBE_ORBITA=$modo PROBE_CORES=4 PROBE_THREADS=off PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 \
+          PROBE_ORBITA=$modo PROBE_VIEJO=$viejo PROBE_CORES=4 PROBE_THREADS=$hilos PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 \
             PROBE_OPTICAL=ether timeout 2400 "$probe" "$iso" "$dir/disco" 2300 "root@mundo-x" \
             'md5sum /bin/busybox; echo LISTO-$((6*7))|' LISTO-42 > "$dir/salida.txt" 2> "$dir/motor.err"
           rc=$?
           fin=$(date +%s.%N)
           [ "$rc" = 0 ] || fallos=$((fallos+1))
-          python3 - "$corrida" "$modo" "$rc" "$inicio" "$fin" "$dir" <<'PY' | tee -a "$out/arranque.txt" "$GITHUB_STEP_SUMMARY"
+          python3 - "$corrida" "$modo/viejo=$viejo/hilos=$hilos" "$rc" "$inicio" "$fin" "$dir" <<'PY' | tee -a "$out/arranque.txt" "$GITHUB_STEP_SUMMARY"
         import json, re, sys
         corrida, modo, rc, inicio, fin, carpeta = sys.argv[1:]
         def find(node, key):
@@ -119,13 +124,13 @@ jobs:
         gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Órbita (corrida ${GITHUB_RUN_NUMBER})" --notes "Traductor Órbita: oráculo y arranque en ARM64 real, y APK de Windows Reverse." || true
         gh release upload "$tag" orbita-arm64.txt --repo "$GITHUB_REPOSITORY" --clobber || true
   apk:
-    name: Windows Reverse Órbita 1 (APK ARM64)
+    name: Windows Reverse Órbita 2 (APK ARM64)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
       contents: write
     env:
-      APK: Windows-Reverse-Orbita-1-arm64-v8a.apk
+      APK: Windows-Reverse-Orbita-2-arm64-v8a.apk
     steps:
     - uses: actions/checkout@v4
       with:
@@ -160,15 +165,15 @@ jobs:
         python3 - <<'PY'
         from pathlib import Path
         p = Path('config/integration-manifest.json'); s = p.read_text(encoding='utf-8')
-        for old, new in (('"version_name": "1.0.0-132.15-q3.salto.1"', '"version_name": "1.0.0-132.15-q3.salto.1-orbita.1"'),
-                         ('"package_suffix": ".alpha1.laplace.salto1"', '"package_suffix": ".alpha1.laplace.orbita1"'),
-                         ('"label": "Windows Reverse Salto 1"', '"label": "Windows Reverse Orbita 1"')):
+        for old, new in (('"version_name": "1.0.0-132.15-q3.salto.1"', '"version_name": "1.0.0-132.15-q3.salto.1-orbita.2"'),
+                         ('"package_suffix": ".alpha1.laplace.salto1"', '"package_suffix": ".alpha1.laplace.orbita2"'),
+                         ('"label": "Windows Reverse Salto 1"', '"label": "Windows Reverse Orbita 2"')):
             assert s.count(old) == 1, old
             s = s.replace(old, new)
         p.write_text(s, encoding='utf-8')
         PY
         git add -A
-        git -c user.name=Claude -c user.email=noreply@anthropic.com -c commit.gpgsign=false commit -qm 'Windows Reverse Órbita 1: app aparte'
+        git -c user.name=Claude -c user.email=noreply@anthropic.com -c commit.gpgsign=false commit -qm 'Windows Reverse Órbita 2: app aparte'
         test -z "$(git status --porcelain)"
         git rev-parse HEAD | tee "$RUNNER_TEMP/prime-head.txt"
     - name: Compilar, firmar y verificar la APK
@@ -203,7 +208,7 @@ jobs:
             cpu = next(e['commit'] for e in dep['components'] if e['key'] == 'mundo_x')
             assert cpu == open(sys.argv[2]).read().strip(), cpu
             lib = apk.read('lib/arm64-v8a/libreverse_windows_android.so')
-            for field in ('salto_steps', 'quantum_x86', 'loop_census', 'orbita', 'budget_exits'):
+            for field in ('salto_steps', 'quantum_x86', 'loop_census', 'orbita', 'budget_exits', 'trace_steps'):
                 assert field.encode() in lib, field
             print('ORBITA_ANDROID_PASS', cpu)
         PY
@@ -211,8 +216,8 @@ jobs:
         "$tools/apksigner" verify --verbose --print-certs "$apk"
         "$tools/zipalign" -c -P 16 4 "$apk"
         "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/badging.txt"
-        grep -F "package: name='com.reversewindows.android.eter.alpha1.laplace.orbita1' versionCode='132' versionName='1.0.0-132.15-q3.salto.1-orbita.1'" "$RUNNER_TEMP/badging.txt"
-        grep -F "application-label:'Windows Reverse Orbita 1'" "$RUNNER_TEMP/badging.txt"
+        grep -F "package: name='com.reversewindows.android.eter.alpha1.laplace.orbita2' versionCode='132' versionName='1.0.0-132.15-q3.salto.1-orbita.2'" "$RUNNER_TEMP/badging.txt"
+        grep -F "application-label:'Windows Reverse Orbita 2'" "$RUNNER_TEMP/badging.txt"
         delivery="$RUNNER_TEMP/entrega"
         mkdir -p "$delivery"
         cp "$apk" "$RUNNER_TEMP/badging.txt" "$RUNNER_TEMP/prime-head.txt" "$delivery/"
@@ -220,7 +225,7 @@ jobs:
         sha256sum *.apk | tee SHA256SUMS-apk.txt | tee -a "$GITHUB_STEP_SUMMARY"
     - uses: actions/upload-artifact@v4
       with:
-        name: Windows-Reverse-Orbita-1-arm64
+        name: Windows-Reverse-Orbita-2-arm64
         path: ${{ runner.temp }}/entrega/
         if-no-files-found: error
         retention-days: 30

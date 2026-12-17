@@ -16,7 +16,7 @@ index 9731274..9ea4f28 100644
      const bool simple=counter&&cpu.laplace_short_counter();
      if (!rep && !shift && !scan && !zero && !forward_copy && !movntdq && !affine_ram && !counter && !memory_law &&
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index d6fad58..e9959f4 100644
+index d6fad58..db58e22 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -40,6 +40,7 @@
@@ -27,7 +27,17 @@ index d6fad58..e9959f4 100644
  #include "x86_quantum_window.hpp"
  #include "x86_ether_arm64.hpp"
  #include "x86_ether_lazy_flags.hpp"
-@@ -1794,6 +1795,16 @@ class Cpu {
+@@ -404,6 +405,9 @@ class Cpu {
+   unsigned try_ether_arm64_block(unsigned budget, std::unique_lock<BusMutex>* bus = nullptr,
+       std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
+       bool* yield_turn = nullptr) {
++    // Órbita va delante: toma la trayectoria que empieza aquí si la conoce.
++    if (const auto steps = try_orbita_trace(budget)) return steps;
++    if (ether_blocks_retired()) return 0;
+     return govern<LaplaceGovernor::NativeBlock>(budget, [&] {
+       return execute_ether_arm64_block(budget, bus, deadline, yield_turn);
+     });
+@@ -1794,6 +1798,23 @@ class Cpu {
    const StateVectorInterpreterStats& state_vector_interpreter_stats() const noexcept {
      return state_vector_interpreter_stats_;
    }
@@ -35,16 +45,23 @@ index d6fad58..e9959f4 100644
 +  struct OrbitaStats {
 +    std::uint64_t attempts = 0, compiled = 0, rejected = 0, runs = 0, steps = 0, native_bytes = 0;
 +    std::uint64_t budget_exits = 0, left_exits = 0, memory_exits = 0, empty_runs = 0;
++    // Trayectorias: código que no es un bucle.
++    std::uint64_t trace_attempts = 0, trace_compiled = 0, trace_rejected = 0, trace_runs = 0, trace_steps = 0;
++    std::uint64_t trace_chained = 0, arena_resets = 0;
 +  };
 +  const OrbitaStats& orbita_stats() const noexcept { return orbita_stats_; }
 +  // Solo para medir A contra B en los bancos; la app no lo toca.
 +  static void set_orbita(bool enabled) noexcept { orbita_enabled_.store(enabled, std::memory_order_relaxed); }
 +  bool orbita_candidate() const noexcept;
 +  unsigned try_orbita(unsigned budget);
++  unsigned try_orbita_trace(unsigned budget);
++  // Solo para los bancos: medir la máquina sin el traductor por bloques antiguo.
++  static void set_ether_blocks_retired(bool retired) noexcept { ether_blocks_retired_.store(retired, std::memory_order_relaxed); }
++  static bool ether_blocks_retired() noexcept { return ether_blocks_retired_.load(std::memory_order_relaxed); }
    bool state_vector_batch_candidate() const noexcept {
      if (rejected_register_loop_ && rejected_register_loop_->rip == eip &&
          rejected_register_loop_->cr3 == cr3 && rejected_register_loop_->cs == segments[CS] &&
-@@ -1834,6 +1845,8 @@ class Cpu {
+@@ -1834,6 +1855,8 @@ class Cpu {
    // Use the same ownership as step() and stop at the caller's device boundary.
    unsigned try_state_vector_batch(unsigned budget, EtherLoopWork::Clock::time_point deadline =
        EtherLoopWork::Clock::time_point::max());
@@ -53,20 +70,28 @@ index d6fad58..e9959f4 100644
    unsigned try_register_projection(unsigned budget, EtherLoopWork::Clock::time_point deadline =
        EtherLoopWork::Clock::time_point::max()) {
      return govern<LaplaceGovernor::Projection>(budget, [&] {
-@@ -3227,6 +3240,12 @@ class Cpu {
+@@ -3227,6 +3250,20 @@ class Cpu {
    bool quantum_x86_enabled_=false;
    bool salto_enabled_=true;
    quantum_x86::Stats quantum_stats_{};
 +  OrbitaStats orbita_stats_{};
 +  inline static std::atomic<bool> orbita_enabled_{true};
++  inline static std::atomic<bool> ether_blocks_retired_{false};
 +  struct OrbitaSlot;
 +  struct OrbitaContext;
++  struct OrbitaTrace;
++  struct OrbitaTraces;
++  std::unique_ptr<OrbitaTraces> orbita_traces_;
++  bool orbita_ready() const noexcept;
++  unsigned orbita_execute(void (*entry)(orbita::State*), std::uint64_t limit, std::uint64_t code_begin,
++                          std::uint64_t code_end, std::uint64_t& reason);
++  OrbitaTrace* orbita_trace_here();
 +  std::unique_ptr<std::array<OrbitaSlot, 64>> orbita_slots_;
 +  static std::size_t orbita_slot_index(std::uint64_t rip) noexcept;
    LoopCensus loop_census_{};
    void note_unresolved_loop(std::uint64_t head, unsigned length) noexcept {
      auto& census=loop_census_;
-@@ -7039,6 +7058,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+@@ -7039,6 +7076,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
  #include "x86_causal_wait.inc"
  #include "x86_movntdq_store_batch.inc"
  #include "x86_laplace_dispatch.inc"
@@ -74,7 +99,7 @@ index d6fad58..e9959f4 100644
  #include "x86_laplace_series.inc"
  #include "x86_streaming_zero_loop.inc"
  #include "x86_memory_law.inc"
-@@ -7155,6 +7175,12 @@ inline unsigned Cpu::run_decoded_register_loop(const ether_arm64::Block& block,
+@@ -7155,6 +7193,12 @@ inline unsigned Cpu::run_decoded_register_loop(const ether_arm64::Block& block,
  #include "x86_laplace_lanes.inc"
  
  inline unsigned Cpu::try_state_vector_batch(unsigned budget, EtherLoopWork::Clock::time_point deadline) {
@@ -89,17 +114,21 @@ index d6fad58..e9959f4 100644
        fault || halted || transaction_ || interrupt_shadow_ ||
 diff --git a/pc-android/native/x86_orbita.hpp b/pc-android/native/x86_orbita.hpp
 new file mode 100644
-index 0000000..9021a56
+index 0000000..7f8ef96
 --- /dev/null
 +++ b/pc-android/native/x86_orbita.hpp
-@@ -0,0 +1,1088 @@
+@@ -0,0 +1,1375 @@
 +#pragma once
 +// Órbita: traductor propio de regiones x86-64 -> ARM64.
 +//
-+// Una región es un bucle entero del invitado: todos los bytes entre la cabeza y
-+// el salto hacia atrás, con sus ramas internas y sus accesos a memoria. Órbita la
-+// compila como un solo circuito nativo que gira sin volver al despachador. Sale
-+// de órbita solo por tres motivos: el invitado abandona la región, se agota el
++// Hay dos clases de región:
++//   - Bucle: todos los bytes entre la cabeza y el salto hacia atrás, con sus
++//     ramas internas y sus accesos a memoria. Gira sin volver al despachador.
++//   - Trayectoria: código cualquiera desde un RIP hasta el primer punto que
++//     Órbita no toma (una llamada, una instrucción que no conoce, un salto hacia
++//     atrás que primero deben ver las leyes). Incluye pila, RET y saltos
++//     indirectos. No tiene aristas hacia atrás.
++// Órbita compila la región como un solo circuito nativo. Sale solo por tres motivos: el invitado abandona la región, se agota el
 +// presupuesto del turno en una arista hacia atrás, o la memoria se niega (fallo
 +// de página, E/S, código que se modifica). En ese último caso el estado queda
 +// exactamente antes de la instrucción y el intérprete la repite.
@@ -120,6 +149,8 @@ index 0000000..9021a56
 +#if defined(__aarch64__) && defined(__linux__)
 +#define COSMIC_ORBITA_NATIVE 1
 +#include <sys/mman.h>
++#include <sys/syscall.h>
++#include <unistd.h>
 +#endif
 +
 +namespace cosmic_pc::orbita {
@@ -145,6 +176,7 @@ index 0000000..9021a56
 +  std::uint64_t carry;        // entra: CF; sale: CF si la región lo lleva al día
 +  std::uint64_t overflow;     // entra: OF; sale: OF si la región lo lleva al día
 +  std::uint64_t eager;        // sale: bit 0 = carry vale, bit 1 = overflow vale
++  std::uint64_t flags;        // entra: EFLAGS del invitado, para condiciones que leen lo de antes de la región
 +  std::uint64_t scratch[4];
 +  void* context;
 +  int (*read)(void*, std::uint64_t linear, std::uint64_t bytes, std::uint64_t* value);
@@ -157,13 +189,15 @@ index 0000000..9021a56
 +  std::uint8_t reg = 0, base = 16, index = 16, scale = 0;   // 16 = ausente
 +  bool absolute = false;                                      // RIP-relativo ya resuelto
 +  bool high = false;                                          // AH, CH, DH o BH
++  std::uint8_t segment = 0;                                   // 0 = el normal, 1 = FS, 2 = GS, 3 = pila
 +  std::int64_t disp = 0;
 +  std::uint64_t imm = 0;
 +};
 +
 +struct Ins {
 +  enum Kind : std::uint8_t {
-+    Mov, Movzx, Movsx, Lea, Alu, Inc, Dec, Not, Neg, Shift, Mul, Jcc, Jmp, Nop
++    Mov, Movzx, Movsx, Lea, Alu, Inc, Dec, Not, Neg, Shift, Mul, Cmov, Setcc, Jcc, Jmp, Nop,
++    Push, Pop, Ret, JmpInd
 +  } kind = Nop;
 +  enum Op : std::uint8_t { Add, Or, And, Sub, Xor, Cmp, Test, Shl, Shr, Sar } op = Add;
 +  std::uint8_t width = 8, source_width = 0, cond = 0;
@@ -175,8 +209,12 @@ index 0000000..9021a56
 +  bool writes_flags() const noexcept {
 +    return kind == Alu || kind == Inc || kind == Dec || kind == Neg || kind == Shift || kind == Mul;
 +  }
-+  bool memory() const noexcept { return dst.type == Operand::Mem || (src.type == Operand::Mem && kind != Lea); }
++  bool memory() const noexcept {
++    return dst.type == Operand::Mem || (src.type == Operand::Mem && kind != Lea) || kind == Push || kind == Pop || kind == Ret;
++  }
 +  bool branch() const noexcept { return kind == Jcc || kind == Jmp; }
++  bool terminator() const noexcept { return kind == Jmp || kind == Ret || kind == JmpInd; }
++  bool reads_flags() const noexcept { return kind == Jcc || kind == Cmov || kind == Setcc; }
 +};
 +
 +// ---------------------------------------------------------------------------
@@ -213,9 +251,40 @@ index 0000000..9021a56
 +    }
 +    return true;
 +  }
++  // Trayectoria: decodifica desde head hasta el primer punto que Órbita no toma.
++  // Lo que no conoce no rechaza la región: la corta ahí y el intérprete sigue.
++  // Un salto directo hacia atrás tampoco entra: las leyes lo reconocen cuando lo
++  // ejecuta el intérprete, y deben verlo antes que nadie.
++  bool decode_trace(const std::uint8_t* code, unsigned bytes, std::uint64_t head_rip) noexcept {
++    count = 0; length = 0; head = head_rip; reject = "";
++    if (bytes > kMaxBytes) bytes = kMaxBytes;
++    unsigned at = 0;
++    while (at < bytes && count < kMaxIns) {
++      Ins& i = ins[count];
++      i = Ins{};
++      i.begin = std::uint16_t(at);
++      unsigned next = at;
++      if (!one(code, bytes, next, i)) break;
++      if (i.branch() && i.target <= head + at) { reject = "arista hacia atrás"; break; }
++      i.end = std::uint16_t(next);
++      at = next;
++      ++count;
++      if (i.terminator()) break;
++    }
++    length = at;
++    if (!count) return false;
++    reject = "";
++    return true;
++  }
++  void truncate(unsigned keep) noexcept { count = keep; length = ins[keep].begin; }
 +  unsigned index_at(unsigned offset) const noexcept {
 +    for (unsigned k = 0; k < count; ++k) if (ins[k].begin == offset) return k;
 +    return count;
++  }
++  // Índice de la instrucción que empieza en target, o count si cae fuera.
++  unsigned index_of(std::uint64_t target) const noexcept {
++    if (target < head || target >= head + length) return count;
++    return index_at(unsigned(target - head));
 +  }
 +
 + private:
@@ -273,6 +342,9 @@ index 0000000..9021a56
 +  static Operand reg_operand(unsigned r) noexcept {
 +    Operand o; o.type = Operand::Reg; o.reg = std::uint8_t(r); return o;
 +  }
++ public:
++  static Operand stack_pointer() noexcept { return reg_operand(4); }
++ private:
 +  static Operand imm_operand(std::uint64_t v) noexcept {
 +    Operand o; o.type = Operand::Imm; o.imm = v; return o;
 +  }
@@ -280,10 +352,13 @@ index 0000000..9021a56
 +  bool one(const std::uint8_t* code, unsigned bytes, unsigned& at, Ins& i) noexcept {
 +    unsigned rex = 0;
 +    bool has_rex = false, word = false;
++    std::uint8_t segment = 0;
 +    std::uint8_t op = code[at];
-+    if (op == 0x66) {
-+      word = true;
-+      if (++at >= bytes) return fail("prefijo");
++    for (unsigned prefixes = 0;; ++prefixes) {
++      if (op == 0x66 && !word) word = true;
++      else if ((op == 0x64 || op == 0x65) && !segment) segment = op == 0x64 ? 1 : 2;
++      else break;
++      if (prefixes == 2 || ++at >= bytes) return fail("prefijo");
 +      op = code[at];
 +    }
 +    switch (op) {
@@ -297,7 +372,7 @@ index 0000000..9021a56
 +      if (++at >= bytes) return fail("rex");
 +      op = code[at];
 +    }
-+    ++at;
++    if (++at > bytes) return fail("corte");
 +    const unsigned wide = (rex & 8) ? 8 : word ? 2 : 4;
 +    const unsigned wide_imm = wide == 2 ? 2 : 4;
 +    ModRm m;
@@ -415,10 +490,17 @@ index 0000000..9021a56
 +    } else if (op == 0xfe || op == 0xff) {
 +      if (!modrm(code, bytes, at, rex, m)) return false;
 +      const unsigned digit = m.reg & 7;
-+      if (digit > 1) return fail("grupo 5");
-+      i.kind = digit ? Ins::Dec : Ins::Inc;
-+      i.width = op == 0xff ? std::uint8_t(wide) : 1;
-+      i.dst = m.rm; i.src = imm_operand(1);
++      if (op == 0xff && (digit == 4 || digit == 6)) {
++        // JMP r/m64 y PUSH r/m64: en 64 bits el operando siempre es de 8 bytes.
++        if (word) return fail("prefijo");
++        i.kind = digit == 4 ? Ins::JmpInd : Ins::Push; i.width = 8;
++        i.src = m.rm;
++      } else {
++        if (digit > 1) return fail("grupo 5");
++        i.kind = digit ? Ins::Dec : Ins::Inc;
++        i.width = op == 0xff ? std::uint8_t(wide) : 1;
++        i.dst = m.rm; i.src = imm_operand(1);
++      }
 +      need_rip = m.rip_relative;
 +    } else if (op == 0xc0 || op == 0xc1 || op == 0xd0 || op == 0xd1) {
 +      if (!modrm(code, bytes, at, rex, m)) return false;
@@ -444,6 +526,23 @@ index 0000000..9021a56
 +      i.kind = Ins::Jmp; i.target = head + at + v;
 +    } else if (op == 0x90) {
 +      i.kind = Ins::Nop;
++    } else if (op >= 0x50 && op <= 0x5f) {
++      if (word) return fail("pila de 16 bits");
++      const unsigned r = (op & 7) | ((rex & 1) ? 8 : 0);
++      i.width = 8;
++      if (op < 0x58) { i.kind = Ins::Push; i.src = reg_operand(r); }
++      else { i.kind = Ins::Pop; i.dst = reg_operand(r); }
++    } else if (op == 0x68 || op == 0x6a) {
++      if (word) return fail("pila de 16 bits");
++      std::uint64_t v = 0;
++      if (!imm(op == 0x68 ? 4 : 1, v)) return fail("inmediato");
++      i.kind = Ins::Push; i.width = 8; i.src = imm_operand(v);
++    } else if (op == 0xc3 || op == 0xc2) {
++      i.kind = Ins::Ret; i.width = 8;
++      if (op == 0xc2) {
++        if (at + 2 > bytes) return fail("inmediato");
++        i.imm3 = le(code + at, 2); at += 2;
++      }
 +    } else if (op == 0x0f) {
 +      if (at >= bytes) return fail("0f");
 +      const std::uint8_t second = code[at++];
@@ -459,6 +558,17 @@ index 0000000..9021a56
 +        i.width = std::uint8_t(wide); i.source_width = (second & 1) ? 2 : 1;
 +        i.dst = reg_operand(m.reg); i.src = m.rm;
 +        if (i.source_width == 1) byte_reg(i.src);
++        need_rip = m.rip_relative;
++      } else if ((second & 0xf0) == 0x40) {
++        if (!modrm(code, bytes, at, rex, m)) return false;
++        if (wide == 2) return fail("cmov de 16 bits");
++        i.kind = Ins::Cmov; i.cond = second & 15; i.width = std::uint8_t(wide);
++        i.dst = reg_operand(m.reg); i.src = m.rm;
++        need_rip = m.rip_relative;
++      } else if ((second & 0xf0) == 0x90) {
++        if (!modrm(code, bytes, at, rex, m)) return false;
++        i.kind = Ins::Setcc; i.cond = second & 15; i.width = 1;
++        i.dst = m.rm;
 +        need_rip = m.rip_relative;
 +      } else if (second == 0xaf) {
 +        if (!modrm(code, bytes, at, rex, m)) return false;
@@ -479,6 +589,13 @@ index 0000000..9021a56
 +      mem.disp = std::int64_t(head + at + std::uint64_t(m.rip_disp));
 +    }
 +    if (i.dst.type == Operand::Mem && i.src.type == Operand::Mem) return fail("dos memorias");
++    if (segment) {
++      if (i.branch() || i.kind == Ins::Ret) return fail("salto con prefijo");
++      if (i.kind != Ins::Lea) {
++        if (i.dst.type == Operand::Mem) i.dst.segment = segment;
++        if (i.src.type == Operand::Mem) i.src.segment = segment;
++      }
++    }
 +    return true;
 +  }
 +};
@@ -501,8 +618,11 @@ index 0000000..9021a56
 +}
 +
 +// Condición ARM64 para una condición x86 según la clase que dejó NZCV; 16 = no se puede.
++// 32 = las banderas son las de entrada a la región: se evalúan sobre State::flags.
++constexpr unsigned kEntryCondition = 32;
 +inline unsigned arm_condition(unsigned x86, std::uint8_t classes) noexcept {
 +  enum { EQ, NE, HS, LO, MI, PL, VS, VC, HI, LS, GE, LT, GT, LE };
++  if (classes == kEntry) return kEntryCondition;
 +  if (!classes || (classes & (kEntry | kMul))) return 16;
 +  auto all = [&](std::uint8_t allowed) { return (classes & ~allowed) == 0; };
 +  switch (x86) {
@@ -529,6 +649,7 @@ index 0000000..9021a56
 +  std::array<bool, Decoder::kMaxIns> leader{}, record{};
 +  bool has_incdec = false, eager_cf = false, eager_of = false;
 +  const char* reject = "";
++  unsigned bad = 0;     // instrucción que no se pudo resolver, para cortar una trayectoria
 +  static bool arithmetic(const Ins& i) noexcept {
 +    return i.kind == Ins::Inc || i.kind == Ins::Dec || i.kind == Ins::Neg ||
 +        (i.kind == Ins::Alu && (i.op == Ins::Add || i.op == Ins::Sub || i.op == Ins::Cmp));
@@ -544,9 +665,9 @@ index 0000000..9021a56
 +      if (i.kind == Ins::Inc || i.kind == Ins::Dec) has_incdec = eager_cf = true;
 +      if (i.kind == Ins::Mul) eager_cf = eager_of = true;
 +      if (i.kind == Ins::Shift && i.src.imm > 1) eager_of = true;
++      if ((i.branch() || i.terminator()) && k + 1 < n) leader[k + 1] = true;
 +      if (!i.branch()) continue;
-+      if (k + 1 < n) leader[k + 1] = true;
-+      if (inside(d, i.target)) leader[d.index_at(unsigned(i.target - d.head))] = true;
++      if (const unsigned to = d.index_of(i.target); to < n) leader[to] = true;
 +    }
 +    // Punto fijo hacia adelante sobre el grafo de la región.
 +    classes[0] = kEntry;
@@ -559,13 +680,13 @@ index 0000000..9021a56
 +          const std::uint8_t merged = classes[to] | out;
 +          if (merged != classes[to]) { classes[to] = merged; changed = true; }
 +        };
-+        if (i.kind != Ins::Jmp && k + 1 < n) flow(k + 1);
-+        if (i.branch() && inside(d, i.target)) flow(d.index_at(unsigned(i.target - d.head)));
++        if (!i.terminator() && k + 1 < n) flow(k + 1);
++        if (i.branch()) if (const unsigned to = d.index_of(i.target); to < n) flow(to);
 +      }
 +    }
 +    for (unsigned k = 0; k < n; ++k)
-+      if (d.ins[k].kind == Ins::Jcc && arm_condition(d.ins[k].cond, classes[k]) == 16) {
-+        reject = "condición sin NZCV válido"; return false;
++      if (d.ins[k].reads_flags() && arm_condition(d.ins[k].cond, classes[k]) == 16) {
++        reject = "condición sin NZCV válido"; bad = k; return false;
 +      }
 +    // Un registro muere si otro lo tapa antes de cualquier salida posible (fin de
 +    // bloque o instrucción con memoria). A uno aritmético solo lo tapa otro
@@ -580,9 +701,6 @@ index 0000000..9021a56
 +      }
 +    }
 +    return true;
-+  }
-+  static bool inside(const Decoder& d, std::uint64_t target) noexcept {
-+    return target >= d.head && target < d.head + d.length;
 +  }
 +};
 +
@@ -609,7 +727,7 @@ index 0000000..9021a56
 +      if (!instruction(k)) return false;
 +    }
 +    const Ins& last = d.ins[d.count - 1];
-+    if (last.kind != Ins::Jmp) jump_exit(d.head + d.length, 0, Left, kAlways);
++    if (!last.terminator()) jump_exit(d.head + d.length, 0, Left, kAlways);
 +    finish();
 +    return true;
 +  }
@@ -629,6 +747,8 @@ index 0000000..9021a56
 +  std::vector<Fixup> fixups_;
 +  std::vector<ExitStub> exits_;
 +  unsigned block_begin_ = 0, block_steps_ = 0, epilogue_ = kUnbound;
++  unsigned segment_ = 0;                                  // segmento del último address()
++  static constexpr std::uint64_t kDynamic = ~0ULL;        // salida con RIP ya escrito
 +
 +  static constexpr unsigned off(std::size_t field) noexcept { return unsigned(field / 8); }
 +#define ORBITA_OFF(field) off(offsetof(State, field))
@@ -716,6 +836,7 @@ index 0000000..9021a56
 +          !(i.kind == Ins::Alu && (i.op == Ins::Cmp || i.op == Ins::Test));
 +      touch(i.dst, writes);
 +      touch(i.src, false);
++      if (i.kind == Ins::Push || i.kind == Ins::Pop || i.kind == Ins::Ret) touch(Decoder::stack_pointer(), true);
 +    }
 +    for (unsigned slot = 0; slot < kGuestRegs; ++slot) {
 +      unsigned best = 16;
@@ -770,10 +891,12 @@ index 0000000..9021a56
 +    for (auto& stub : exits_) {
 +      stub.position = here();
 +      if (stub.adjust) add_imm(kSteps, kSteps, stub.adjust, false);
-+      movimm(T0, stub.rip);
-+      str(T0, kState, ORBITA_OFF(rip));
-+      movimm(T0, stub.reason);
-+      str(T0, kState, ORBITA_OFF(exit_reason));
++      if (stub.rip != kDynamic) {
++        movimm(T0, stub.rip);
++        str(T0, kState, ORBITA_OFF(rip));
++        movimm(T0, stub.reason);
++        str(T0, kState, ORBITA_OFF(exit_reason));
++      }
 +      branch(FixB, 0, false, 0x14000000u);
 +      fixups_.back().label = kUnbound;    // al epílogo
 +    }
@@ -803,6 +926,7 @@ index 0000000..9021a56
 +
 +  // --- memoria ---
 +  void address(const Operand& m, unsigned rd) {
++    segment_ = m.segment;
 +    if (m.absolute) { movimm(rd, std::uint64_t(m.disp)); return; }
 +    if (m.base < 16 && m.index < 16) {
 +      const unsigned index = source(m.index, T4);
@@ -829,7 +953,8 @@ index 0000000..9021a56
 +    if (keep_nzcv) { mrs_nzcv(T1); str(T1, kState, ORBITA_OFF(scratch) + 3); }
 +    mov(1, T0);
 +    ldr(0, kState, ORBITA_OFF(context));
-+    movimm(2, bytes);
++    movimm(2, bytes | segment_ << 8);
++    segment_ = 0;
 +    add_imm(3, kState, unsigned(offsetof(State, scratch)), true);
 +    ldr(kCall, kState, ORBITA_OFF(read));
 +    w(0xd63f0000u | kCall << 5);
@@ -841,11 +966,55 @@ index 0000000..9021a56
 +  void write(unsigned k, unsigned bytes, bool keep_nzcv) {
 +    if (keep_nzcv) { mrs_nzcv(T1); str(T1, kState, ORBITA_OFF(scratch) + 3); }
 +    ldr(0, kState, ORBITA_OFF(context));
-+    movimm(2, bytes);
++    movimm(2, bytes | segment_ << 8);
++    segment_ = 0;
 +    ldr(kCall, kState, ORBITA_OFF(write));
 +    w(0xd63f0000u | kCall << 5);
 +    memory_exit(k);
 +    if (keep_nzcv) { ldr(T1, kState, ORBITA_OFF(scratch) + 3); msr_nzcv(T1); }
++  }
++
++  // Condición x86 leída de las banderas de entrada (State::flags). Deja NZCV
++  // listo y devuelve la condición ARM. Gasta T0, T1 y T2. NZCV no llevaba nada:
++  // en este punto ninguna instrucción de la región ha escrito banderas.
++  unsigned entry_test(unsigned x86) {
++    enum : std::uint64_t { CF = 1, PF = 4, ZF = 64, SF = 128, OF = 2048 };
++    ldr(T0, kState, ORBITA_OFF(flags));
++    auto bits = [&](std::uint64_t mask) { movimm(T2, mask); ands(ZR, T0, T2); };
++    switch (x86 >> 1) {
++      case 0: bits(OF); break;
++      case 1: bits(CF); break;
++      case 2: bits(ZF); break;
++      case 3: bits(CF | ZF); break;
++      case 4: bits(SF); break;
++      case 5: bits(PF); break;
++      default:
++        // SF != OF: OF baja cuatro bits y queda sobre SF.
++        w(0xca400000u | T0 << 16 | 4u << 10 | T0 << 5 | T1);     // eor T1, T0, T0, lsr #4
++        movimm(T2, SF); and_(T1, T1, T2);
++        if ((x86 >> 1) == 7) { movimm(T2, ZF); and_(T0, T0, T2); orr(T1, T1, T0); }
++        ands(ZR, T1, T1);
++    }
++    return (x86 & 1) ? 0u : 1u;     // cumple: NE; negada: EQ
++  }
++  unsigned condition(unsigned k) {
++    const unsigned cond = arm_condition(d_->ins[k].cond, a_->classes[k]);
++    return cond == kEntryCondition ? entry_test(d_->ins[k].cond) : cond;
++  }
++  // Salida con el RIP que está en `reg`, si es una dirección canónica; si no,
++  // el intérprete repite la instrucción y da el fallo exacto. Va antes de tocar
++  // cualquier estado del invitado.
++  void canonical_or_exit(unsigned k, unsigned reg) {
++    sbfm(T2, reg, 0, 47);
++    eor(T2, T2, reg);
++    const unsigned label = exit_label(d_->head + d_->ins[k].begin, block_begin_ + block_steps_ - k, Memory);
++    branch(FixCbnz, label, true, 0xb5000000u | T2);
++  }
++  void dynamic_exit(unsigned reg) {
++    str(reg, kState, ORBITA_OFF(rip));
++    movimm(T1, Left);
++    str(T1, kState, ORBITA_OFF(exit_reason));
++    branch(FixB, exit_label(kDynamic, 0, Left), true, 0x14000000u);
 +  }
 +
 +  // --- banderas ---
@@ -994,6 +1163,25 @@ index 0000000..9021a56
 +        record(k, 0, 0, T0, false);
 +        return true;
 +      }
++      case Ins::Cmov: {
++        // La lectura de memoria ocurre aunque la condición no se cumpla, y un
++        // destino de 32 bits siempre queda extendido con ceros.
++        unsigned value = T3;
++        if (i.src.type == Operand::Mem) { address(i.src, T0); read(k, i.width, true); mov(T3, T0); }
++        else value = source(i.src.reg, T3);
++        const unsigned cond = condition(k);
++        const unsigned old = source(i.dst.reg, T1);
++        w((x ? 0x9a800000u : 0x1a800000u) | old << 16 | cond << 12 | value << 5 | T0);   // csel
++        store(i.dst.reg, T0);
++        return true;
++      }
++      case Ins::Setcc: {
++        if (i.dst.type == Operand::Reg) { cset(T0, condition(k)); store_operand(i.dst, T0, 1); return true; }
++        address(i.dst, 1);
++        cset(3, condition(k));
++        write(k, 1, true);
++        return true;
++      }
 +      case Ins::Mul: {
 +        unsigned lhs = T1, rhs = T2;
 +        if (i.src.type == Operand::Mem) { address(i.src, T0); read(k, i.width, false); mov(i.three ? T1 : T2, T0); }
@@ -1045,6 +1233,7 @@ index 0000000..9021a56
 +            default: eor(3, T0, rhs); break;
 +          }
 +          ldr(1, kState, ORBITA_OFF(scratch) + 1);
++          segment_ = i.dst.segment;
 +          write(k, i.width, false);
 +          ldr(T0, kState, ORBITA_OFF(scratch));
 +        }
@@ -1057,9 +1246,9 @@ index 0000000..9021a56
 +      }
 +      case Ins::Jcc: case Ins::Jmp: {
 +        const bool conditional = i.kind == Ins::Jcc;
-+        const unsigned cond = conditional ? arm_condition(i.cond, a_->classes[k]) : kAlways;
-+        if (!Analysis::inside(*d_, i.target)) { jump_exit(i.target, 0, Left, cond); return true; }
-+        const unsigned target = d_->index_at(unsigned(i.target - d_->head));
++        const unsigned cond = conditional ? condition(k) : kAlways;
++        const unsigned target = d_->index_of(i.target);
++        if (target == d_->count) { jump_exit(i.target, 0, Left, cond); return true; }
 +        if (target > k) {
 +          if (conditional) branch(FixCond, target, false, 0x54000000u | cond);
 +          else branch(FixB, target, false, 0x14000000u);
@@ -1073,6 +1262,39 @@ index 0000000..9021a56
 +        branch(FixTbz, exit_label(i.target, 0, Budget), true, 0xb6f80000u | T0);
 +        branch(FixB, target, false, 0x14000000u);
 +        if (skip != kUnbound) words[skip] |= (std::uint32_t(here() - skip) & 0x7ffffu) << 5;
++        return true;
++      }
++      case Ins::Push: {
++        // Primero se escribe; RSP solo baja si la memoria aceptó.
++        if (i.src.type == Operand::Mem) { address(i.src, T0); read(k, 8, true); mov(3, T0); }
++        else if (i.src.type == Operand::Imm) movimm(3, i.src.imm);
++        else mov(3, source(i.src.reg, 3));
++        add_imm(1, source(4, T1), 8, false);
++        str(1, kState, ORBITA_OFF(scratch) + 1);
++        segment_ = 3;
++        write(k, 8, true);
++        ldr(T0, kState, ORBITA_OFF(scratch) + 1);
++        store(4, T0);
++        return true;
++      }
++      case Ins::Pop: case Ins::Ret: {
++        mov(T0, source(4, T0));
++        str(T0, kState, ORBITA_OFF(scratch) + 1);
++        segment_ = 3;
++        read(k, 8, true);
++        if (i.kind == Ins::Ret) canonical_or_exit(k, T0);
++        ldr(T1, kState, ORBITA_OFF(scratch) + 1);
++        add_imm(T1, T1, 8 + unsigned(i.imm3), true);
++        store(4, T1);
++        if (i.kind == Ins::Pop) store(i.dst.reg, T0);
++        else dynamic_exit(T0);
++        return true;
++      }
++      case Ins::JmpInd: {
++        if (i.src.type == Operand::Mem) { address(i.src, T0); read(k, 8, true); }
++        else mov(T0, source(i.src.reg, T0));
++        canonical_or_exit(k, T0);
++        dynamic_exit(T0);
 +        return true;
 +      }
 +    }
@@ -1138,13 +1360,34 @@ index 0000000..9021a56
 +  const char* reject = "";
 +  std::vector<std::uint32_t> words;
 +
++  bool standalone = true;     // con su propia memoria ejecutable; si no, quien llama instala `words`
++
 +  bool compile(const std::uint8_t* code, unsigned bytes, std::uint64_t head) {
 +    release();
 +    if (!decoder.decode(code, bytes, head)) { reject = decoder.reject; return false; }
 +    if (!analysis.run(decoder)) { reject = analysis.reject; return false; }
++    return build();
++  }
++  // Trayectoria desde head con hasta `bytes` disponibles. Devuelve cuántos bytes
++  // del invitado cubre en decoder.length.
++  bool compile_trace(const std::uint8_t* code, unsigned bytes, std::uint64_t head, unsigned minimum = 1) {
++    release();
++    if (!decoder.decode_trace(code, bytes, head)) { reject = decoder.reject; return false; }
++    // Una condición que no se puede resolver corta la trayectoria justo antes.
++    while (!analysis.run(decoder)) {
++      if (!analysis.bad) { reject = analysis.reject; return false; }
++      decoder.truncate(analysis.bad);
++    }
++    if (decoder.count < minimum) { reject = "trayectoria corta"; return false; }
++    return build();
++  }
++
++ private:
++  bool build() {
 +    Emitter emitter;
 +    if (!emitter.emit(decoder, analysis)) { reject = emitter.reject; return false; }
 +    words = std::move(emitter.words);
++    if (!standalone) return true;
 +#ifdef COSMIC_ORBITA_NATIVE
 +    size_ = (words.size() * 4 + 4095) & ~std::size_t(4095);
 +    void* memory = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1156,10 +1399,16 @@ index 0000000..9021a56
 +#endif
 +    return true;
 +  }
++
++ public:
 +  bool native() const noexcept { return entry_ != nullptr; }
++  void (*entry() const noexcept)(State*) { return entry_; }
++  static void prepare(State& state) noexcept {
++    state.steps = 0; state.flag_kind = 0; state.arith_kind = 0; state.eager = 0; state.exit_reason = Budget;
++  }
 +  // Gira hasta salir. Entra con state.rip en la cabeza.
 +  void run(State& state) const noexcept {
-+    state.steps = 0; state.flag_kind = 0; state.arith_kind = 0; state.eager = 0; state.exit_reason = Budget;
++    prepare(state);
 +    entry_(&state);
 +  }
 +  // Lo más que una vuelta puede pasarse del límite.
@@ -1180,19 +1429,87 @@ index 0000000..9021a56
 +  }
 +};
 +
++// ---------------------------------------------------------------------------
++// Almacén de código nativo de un procesador virtual. Dos vistas de la misma
++// memoria: una para escribir y otra para ejecutar, así ninguna página es a la
++// vez escribible y ejecutable. Cuando se llena se vacía entero.
++class Arena {
++ public:
++  using Entry = void (*)(State*);
++  ~Arena() { close(); }
++  Arena() = default;
++  Arena(const Arena&) = delete;
++  Arena& operator=(const Arena&) = delete;
++
++  bool open(std::size_t capacity) noexcept {
++#ifdef COSMIC_ORBITA_NATIVE
++    close();
++    const int fd = int(syscall(SYS_memfd_create, "orbita", 1u /* MFD_CLOEXEC */));
++    if (fd >= 0) {
++      if (ftruncate(fd, off_t(capacity)) == 0) {
++        void* write = mmap(nullptr, capacity, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++        void* exec = mmap(nullptr, capacity, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
++        if (write != MAP_FAILED && exec != MAP_FAILED) {
++          write_ = static_cast<std::uint8_t*>(write); exec_ = static_cast<std::uint8_t*>(exec);
++        } else {
++          if (write != MAP_FAILED) munmap(write, capacity);
++          if (exec != MAP_FAILED) munmap(exec, capacity);
++        }
++      }
++      ::close(fd);
++    }
++    if (!write_) return false;
++    capacity_ = capacity; used_ = 0;
++    return true;
++#else
++    (void)capacity;
++    return false;
++#endif
++  }
++  bool ready() const noexcept { return write_ != nullptr; }
++  std::size_t used() const noexcept { return used_; }
++  // Copia el circuito y devuelve por dónde se entra; nullptr si no cabe.
++  Entry install(const std::vector<std::uint32_t>& words) noexcept {
++    const std::size_t bytes = words.size() * 4;
++    if (!write_ || used_ + bytes > capacity_) return nullptr;
++    std::memcpy(write_ + used_, words.data(), bytes);
++    char* begin = reinterpret_cast<char*>(exec_ + used_);
++    __builtin___clear_cache(begin, begin + bytes);
++    used_ += bytes;
++    return reinterpret_cast<Entry>(begin);
++  }
++  void reset() noexcept { used_ = 0; }
++
++ private:
++  std::uint8_t* write_ = nullptr;
++  std::uint8_t* exec_ = nullptr;
++  std::size_t capacity_ = 0, used_ = 0;
++  void close() noexcept {
++#ifdef COSMIC_ORBITA_NATIVE
++    if (write_) { munmap(write_, capacity_); munmap(exec_, capacity_); }
++#endif
++    write_ = exec_ = nullptr; capacity_ = used_ = 0;
++  }
++};
++
 +}  // namespace cosmic_pc::orbita
 diff --git a/pc-android/native/x86_orbita.inc b/pc-android/native/x86_orbita.inc
 new file mode 100644
-index 0000000..f88cee8
+index 0000000..b073554
 --- /dev/null
 +++ b/pc-android/native/x86_orbita.inc
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,331 @@
 +// Órbita dentro del procesador virtual. Ver x86_orbita.hpp.
 +//
 +// Orden de las rutas en una arista hacia atrás: primero las leyes (Laplace,
 +// Salto) que calculan el destino sin ejecutar; si ninguna puede, Órbita ejecuta
-+// el bucle entero en código nativo. El traductor por bloques queda para el
-+// código que no es un bucle corto.
++// el bucle entero en código nativo.
++//
++// Fuera de los bucles, Órbita toma trayectorias: el código que va desde el RIP
++// actual hasta la primera instrucción que no conoce o hasta un salto hacia
++// atrás. Entra donde antes entraba el traductor por bloques y va delante de él.
++// Las instrucciones que las leyes reconocen al verlas pasar por el intérprete
++// (SSE, saltos hacia atrás, llamadas con sus ganchos) quedan fuera a propósito.
 +
 +#ifdef COSMIC_ORBITA_NATIVE
 +
@@ -1204,29 +1521,65 @@ index 0000000..f88cee8
 +  orbita::Region region;
 +};
 +
++// Una trayectoria compilada. El circuito vive en el almacén del procesador.
++struct Cpu::OrbitaTrace {
++  static constexpr unsigned kBytes = 128;
++  enum : std::uint8_t { Empty, Ready, Rejected };
++  std::uint64_t rip = 0, cr3 = 0, physical = 0, version = 0, epoch = 0;
++  orbita::Arena::Entry entry = nullptr;
++  std::uint16_t length = 0, count = 0;
++  std::uint8_t state = Empty, empty_runs = 0, unchecked = 0;
++  std::array<std::uint8_t, kBytes> bytes{};
++};
++
++struct Cpu::OrbitaTraces {
++  static constexpr std::size_t kSlots = 4096, kArenaBytes = 4u << 20;
++  std::vector<OrbitaTrace> slots = std::vector<OrbitaTrace>(kSlots);
++  orbita::Arena arena;
++  orbita::Region compiler;
++  bool usable = false;
++  OrbitaTraces() {
++    compiler.standalone = false;
++    usable = arena.open(kArenaBytes);
++  }
++  static std::size_t index(std::uint64_t rip) noexcept { return std::size_t((rip * 0x9e3779b97f4a7c15ULL) >> 52); }
++};
++
 +struct Cpu::OrbitaContext {
 +  Cpu* cpu;
 +  std::uint64_t code_begin, code_end;   // bytes físicos de la región: no se escriben desde dentro
-+  static int read(void* self, std::uint64_t linear, std::uint64_t bytes, std::uint64_t* value) noexcept {
++  // spec: ancho en el byte bajo; encima, el segmento (1 FS, 2 GS, 3 pila).
++  static std::optional<std::uint64_t> locate(Cpu& cpu, std::uint64_t address, std::uint64_t spec, Access access) {
++    constexpr unsigned page_bytes = MemoryFabric::kPageSize;
++    const unsigned width = unsigned(spec & 255U), segment = unsigned(spec >> 8) & 3U;
++    address = cpu.segment_linear(segment == 1 ? FS : segment == 2 ? GS : segment == 3 ? SS : DS, address, width, access);
++    if (address % page_bytes > page_bytes - width) return std::nullopt;
++    const auto physical = cpu.translate(address, access, nullptr, true);
++    if (!cpu.bulk_ram_range(physical, width)) return std::nullopt;
++    return physical;
++  }
++  static int read(void* self, std::uint64_t linear, std::uint64_t spec, std::uint64_t* value) noexcept {
 +    auto& context = *static_cast<OrbitaContext*>(self);
 +    auto& cpu = *context.cpu;
++    const unsigned bytes = unsigned(spec & 255U);
 +    try {
-+      const auto physical = cpu.ether_arm64_ram_address<false, false>(linear, unsigned(bytes), false, Access::Read);
++      const auto physical = locate(cpu, linear, spec, Access::Read);
 +      if (!physical) return 1;
-+      *value = cpu.read_ram_span(*physical, unsigned(bytes));
++      *value = cpu.read_ram_span(*physical, bytes);
 +      return 0;
 +    } catch (const std::exception&) {
 +      return 1;
 +    }
 +  }
-+  static int write(void* self, std::uint64_t linear, std::uint64_t bytes, std::uint64_t value) noexcept {
++  static int write(void* self, std::uint64_t linear, std::uint64_t spec, std::uint64_t value) noexcept {
 +    auto& context = *static_cast<OrbitaContext*>(self);
 +    auto& cpu = *context.cpu;
++    const unsigned bytes = unsigned(spec & 255U);
 +    try {
-+      const auto physical = cpu.ether_arm64_ram_address<false, false>(linear, unsigned(bytes), false, Access::Write);
-+      if (!physical || cpu.memory.may_touch_page_tables(*physical, unsigned(bytes))) return 1;
++      const auto physical = locate(cpu, linear, spec, Access::Write);
++      if (!physical || cpu.memory.may_touch_page_tables(*physical, bytes)) return 1;
 +      if (*physical < context.code_end && *physical + bytes > context.code_begin) return 1;
-+      cpu.ether_arm64_commit_word(*physical, unsigned(bytes), value);
++      cpu.ether_arm64_commit_word(*physical, bytes, value);
 +      return 0;
 +    } catch (const std::exception&) {
 +      return 1;
@@ -1249,61 +1602,36 @@ index 0000000..f88cee8
 +  return !(slot.used && !slot.ok && slot.rip == eip && slot.cr3 == cr3 && slot.length == unsigned(cursor_ - eip));
 +}
 +
-+inline unsigned Cpu::try_orbita(unsigned budget) {
-+  if (budget < 96 || !orbita_candidate() || fault || halted || transaction_ || interrupt_shadow_ ||
-+      oracle_before_step || oracle_after_step || probe_user_retirement_ || (dr7_ & 0xffU) ||
-+      (eflags & (TF | 0x30000U)) || (cpl() != 0 && cpl() != 3) || step_trace_hook || irq_trace_hook ||
-+      !is_long_mode() || wim_stop_ || codec_armed_ || on_ram_lane() || tls_ram_lane || !a20_enabled ||
-+      !can_cache_translations() || boot_scalar_timing_ || laplace_codec_stop(eip)) return 0;
-+  ++orbita_stats_.attempts;
-+  const auto length = unsigned(cursor_ - eip);
-+  std::array<std::uint8_t, orbita::Decoder::kMaxBytes> code;
-+  std::uint64_t physical = 0;
-+  try {
-+    // Los bytes de ahora, por si el invitado los cambió desde la última vez.
-+    const auto linear = segment_linear(CS, eip, length, Access::Execute);
-+    if (linear % MemoryFabric::kPageSize > MemoryFabric::kPageSize - length) return 0;
-+    physical = translate(linear, Access::Execute, nullptr, true);
-+    if (!bulk_ram_range(physical, length)) return 0;
-+    memory.read_block(bus_address(physical), code.data(), length);
-+  } catch (const std::exception&) {
-+    return 0;
-+  }
-+  if (!orbita_slots_) orbita_slots_ = std::make_unique<std::array<OrbitaSlot, 64>>();
-+  auto& slot = (*orbita_slots_)[orbita_slot_index(eip)];
-+  if (!slot.used || slot.rip != eip || slot.cr3 != cr3 || slot.length != length ||
-+      std::memcmp(slot.bytes.data(), code.data(), length) != 0) {
-+    slot.used = true; slot.rip = eip; slot.cr3 = cr3; slot.length = length; slot.empty_runs = 0;
-+    std::memcpy(slot.bytes.data(), code.data(), length);
-+    slot.ok = slot.region.compile(code.data(), length, eip) && slot.region.native();
-+    if (slot.ok) { ++orbita_stats_.compiled; orbita_stats_.native_bytes += slot.region.words.size() * 4; }
-+    else ++orbita_stats_.rejected;
-+  }
-+  if (!slot.ok) return 0;
-+  const unsigned overshoot = slot.region.overshoot();
-+  if (budget <= overshoot + 32) return 0;
++// Lo que debe cumplirse para que cualquier región de Órbita pueda correr aquí.
++inline bool Cpu::orbita_ready() const noexcept {
++  return orbita_enabled_.load(std::memory_order_relaxed) && !fault && !halted && !transaction_ && !interrupt_shadow_ &&
++      !oracle_before_step && !oracle_after_step && !probe_user_retirement_ && !(dr7_ & 0xffU) &&
++      !(eflags & (TF | 0x30000U)) && (cpl() == 0 || cpl() == 3) && !step_trace_hook && !irq_trace_hook &&
++      is_long_mode() && !wim_stop_ && !codec_armed_ && !on_ram_lane() && !tls_ram_lane && a20_enabled &&
++      can_cache_translations() && !boot_scalar_timing_ && !laplace_codec_stop(eip);
++}
 +
++// Corre un circuito desde eip y publica su resultado. Devuelve los pasos
++// retirados; 0 si no se ejecutó nada (y entonces nada cambió).
++inline unsigned Cpu::orbita_execute(void (*entry)(orbita::State*), std::uint64_t limit,
++                                    std::uint64_t code_begin, std::uint64_t code_end, std::uint64_t& reason) {
 +  materialize_ether_flags();
-+  OrbitaContext context{this, physical, physical + length};
++  OrbitaContext context{this, code_begin, code_end};
 +  orbita::State state{};
 +  std::memcpy(state.regs, regs.data(), sizeof state.regs);
 +  state.rip = eip;
-+  state.limit = budget - overshoot;
++  state.limit = limit;
 +  state.carry = (eflags & CF) ? 1 : 0;
 +  state.overflow = (eflags & OF) ? 1 : 0;
++  state.flags = eflags;
 +  state.context = &context;
 +  state.read = &OrbitaContext::read;
 +  state.write = &OrbitaContext::write;
-+  slot.region.run(state);
++  orbita::Region::prepare(state);
++  entry(&state);
++  reason = state.exit_reason;
 +  const auto retired = unsigned(state.steps);
-+  if (!retired) {
-+    // Nada se ejecutó (la primera instrucción ya pidió memoria que no se puede
-+    // dar). Si se repite, la región no sirve aquí.
-+    ++orbita_stats_.empty_runs;
-+    if (++slot.empty_runs >= 8) slot.ok = false;
-+    return 0;
-+  }
-+  slot.empty_runs = 0;
++  if (!retired) return 0;
 +  std::memcpy(regs.data(), state.regs, sizeof state.regs);
 +
 +  // Banderas: las mismas funciones del intérprete, con los registros que dejó la órbita.
@@ -1333,12 +1661,157 @@ index 0000000..f88cee8
 +  decoded_.clear();
 +  retire_guest_work(retired);
 +  batch_families_.note(RetireFamily::Control, retired);
-+  ++orbita_stats_.runs;
-+  orbita_stats_.steps += retired;
-+  if (state.exit_reason == orbita::Budget) ++orbita_stats_.budget_exits;
-+  else if (state.exit_reason == orbita::Left) ++orbita_stats_.left_exits;
++  if (reason == orbita::Budget) ++orbita_stats_.budget_exits;
++  else if (reason == orbita::Left) ++orbita_stats_.left_exits;
 +  else ++orbita_stats_.memory_exits;
 +  return retired;
++}
++
++inline unsigned Cpu::try_orbita(unsigned budget) {
++  if (budget < 96 || !orbita_candidate() || !orbita_ready()) return 0;
++  ++orbita_stats_.attempts;
++  const auto length = unsigned(cursor_ - eip);
++  std::array<std::uint8_t, orbita::Decoder::kMaxBytes> code;
++  std::uint64_t physical = 0;
++  try {
++    // Los bytes de ahora, por si el invitado los cambió desde la última vez.
++    const auto linear = segment_linear(CS, eip, length, Access::Execute);
++    if (linear % MemoryFabric::kPageSize > MemoryFabric::kPageSize - length) return 0;
++    physical = translate(linear, Access::Execute, nullptr, true);
++    if (!bulk_ram_range(physical, length)) return 0;
++    memory.read_block(bus_address(physical), code.data(), length);
++  } catch (const std::exception&) {
++    return 0;
++  }
++  if (!orbita_slots_) orbita_slots_ = std::make_unique<std::array<OrbitaSlot, 64>>();
++  auto& slot = (*orbita_slots_)[orbita_slot_index(eip)];
++  if (!slot.used || slot.rip != eip || slot.cr3 != cr3 || slot.length != length ||
++      std::memcmp(slot.bytes.data(), code.data(), length) != 0) {
++    slot.used = true; slot.rip = eip; slot.cr3 = cr3; slot.length = length; slot.empty_runs = 0;
++    std::memcpy(slot.bytes.data(), code.data(), length);
++    slot.ok = slot.region.compile(code.data(), length, eip) && slot.region.native();
++    if (slot.ok) { ++orbita_stats_.compiled; orbita_stats_.native_bytes += slot.region.words.size() * 4; }
++    else ++orbita_stats_.rejected;
++  }
++  if (!slot.ok) return 0;
++  const unsigned overshoot = slot.region.overshoot();
++  if (budget <= overshoot + 32) return 0;
++  std::uint64_t reason = 0;
++  const auto retired = orbita_execute(slot.region.entry(), budget - overshoot, physical, physical + length, reason);
++  if (!retired) {
++    // Nada se ejecutó (la primera instrucción ya pidió memoria que no se puede
++    // dar). Si se repite, la región no sirve aquí.
++    ++orbita_stats_.empty_runs;
++    if (++slot.empty_runs >= 8) slot.ok = false;
++    return 0;
++  }
++  slot.empty_runs = 0;
++  ++orbita_stats_.runs;
++  orbita_stats_.steps += retired;
++  return retired;
++}
++
++// La trayectoria que empieza en eip, compilada y con sus bytes comprobados; o
++// nullptr si Órbita no tiene nada que correr aquí.
++inline Cpu::OrbitaTrace* Cpu::orbita_trace_here() {
++  if (!orbita_traces_) orbita_traces_ = std::make_unique<OrbitaTraces>();
++  auto& store = *orbita_traces_;
++  if (!store.usable) return nullptr;
++  auto& slot = store.slots[OrbitaTraces::index(eip)];
++  const bool known = slot.state != OrbitaTrace::Empty && slot.rip == eip && slot.cr3 == cr3;
++  // Camino corto: la página de código y las tablas de páginas no cambiaron
++  // desde la última comprobación byte a byte.
++  if (known && slot.version && slot.epoch && slot.epoch == memory.page_table_epoch() &&
++      slot.version == memory.code_page_version(slot.physical))
++    return slot.state == OrbitaTrace::Ready ? &slot : nullptr;
++  // Un rechazo sin página vigilada no se vuelve a leer en cada visita.
++  if (known && slot.state == OrbitaTrace::Rejected && !slot.version && ++slot.unchecked) return nullptr;
++
++  std::array<std::uint8_t, OrbitaTrace::kBytes> code;
++  std::uint64_t physical = 0;
++  unsigned available = 0;
++  try {
++    const auto linear = segment_linear(CS, eip, 1, Access::Execute);
++    available = unsigned(std::min<std::uint64_t>(OrbitaTrace::kBytes,
++        MemoryFabric::kPageSize - linear % MemoryFabric::kPageSize));
++    physical = translate(linear, Access::Execute, nullptr, true);
++    if (!bulk_ram_range(physical, available)) return nullptr;
++    memory.read_block(bus_address(physical), code.data(), available);
++  } catch (const std::exception&) {
++    return nullptr;
++  }
++  const auto watch = [&] {
++    slot.physical = physical;
++    slot.version = memory.watch_code_page(physical);
++    slot.epoch = memory.page_table_epoch();
++    slot.unchecked = 0;
++  };
++  // Los mismos bytes en la misma página: la trayectoria (o su rechazo) sigue valiendo.
++  if (known && slot.physical == physical && slot.length <= available &&
++      std::memcmp(slot.bytes.data(), code.data(), slot.state == OrbitaTrace::Ready ? slot.length : available) == 0 &&
++      (slot.state == OrbitaTrace::Ready || slot.length == available)) {
++    watch();
++    return slot.state == OrbitaTrace::Ready ? &slot : nullptr;
++  }
++  ++orbita_stats_.trace_attempts;
++  slot = OrbitaTrace{};
++  slot.rip = eip; slot.cr3 = cr3;
++  auto& compiler = store.compiler;
++  orbita::Arena::Entry entry = nullptr;
++  if (compiler.compile_trace(code.data(), available, eip, 2)) {
++    entry = store.arena.install(compiler.words);
++    if (!entry) {
++      // Almacén lleno: se vacía y todas las trayectorias se vuelven a compilar al pasar.
++      store.arena.reset();
++      for (auto& other : store.slots) other = OrbitaTrace{};
++      ++orbita_stats_.arena_resets;
++      slot.rip = eip; slot.cr3 = cr3;
++      entry = store.arena.install(compiler.words);
++    }
++  }
++  if (!entry) {
++    slot.state = OrbitaTrace::Rejected;
++    slot.length = std::uint16_t(available);
++    std::memcpy(slot.bytes.data(), code.data(), available);
++    watch();
++    ++orbita_stats_.trace_rejected;
++    return nullptr;
++  }
++  slot.state = OrbitaTrace::Ready;
++  slot.entry = entry;
++  slot.length = std::uint16_t(compiler.decoder.length);
++  slot.count = std::uint16_t(compiler.decoder.count);
++  std::memcpy(slot.bytes.data(), code.data(), slot.length);
++  watch();
++  ++orbita_stats_.trace_compiled;
++  orbita_stats_.native_bytes += compiler.words.size() * 4;
++  return &slot;
++}
++
++// Trayectorias encadenadas: mientras la siguiente ya esté lista y quede
++// presupuesto, se sigue sin volver al despachador.
++inline unsigned Cpu::try_orbita_trace(unsigned budget) {
++  if (budget < 2 || !orbita_ready()) return 0;
++  unsigned total = 0;
++  while (total < budget) {
++    auto* trace = orbita_trace_here();
++    if (!trace || budget - total < trace->count) break;
++    std::uint64_t reason = 0;
++    const auto retired = orbita_execute(trace->entry, ~0ULL >> 1, trace->physical,
++                                        trace->physical + trace->length, reason);
++    if (!retired) {
++      ++orbita_stats_.empty_runs;
++      if (++trace->empty_runs >= 8) trace->state = OrbitaTrace::Rejected;
++      break;
++    }
++    trace->empty_runs = 0;
++    if (total) ++orbita_stats_.trace_chained;
++    total += retired;
++    ++orbita_stats_.trace_runs;
++    orbita_stats_.trace_steps += retired;
++    if (reason != orbita::Left || !orbita_ready()) break;
++  }
++  return total;
 +}
 +
 +#else
@@ -1346,6 +1819,12 @@ index 0000000..f88cee8
 +// Sin emisor para este anfitrión: Órbita queda fuera y nada cambia.
 +struct Cpu::OrbitaSlot {};
 +struct Cpu::OrbitaContext {};
++struct Cpu::OrbitaTrace {};
++struct Cpu::OrbitaTraces {};
++inline bool Cpu::orbita_ready() const noexcept { return false; }
++inline unsigned Cpu::orbita_execute(void (*)(orbita::State*), std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t&) { return 0; }
++inline Cpu::OrbitaTrace* Cpu::orbita_trace_here() { return nullptr; }
++inline unsigned Cpu::try_orbita_trace(unsigned) { return 0; }
 +inline std::size_t Cpu::orbita_slot_index(std::uint64_t) noexcept { return 0; }
 +inline bool Cpu::orbita_candidate() const noexcept { return false; }
 +inline unsigned Cpu::try_orbita(unsigned) { return 0; }

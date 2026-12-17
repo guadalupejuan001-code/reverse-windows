@@ -1,10 +1,14 @@
 #pragma once
 // Órbita: traductor propio de regiones x86-64 -> ARM64.
 //
-// Una región es un bucle entero del invitado: todos los bytes entre la cabeza y
-// el salto hacia atrás, con sus ramas internas y sus accesos a memoria. Órbita la
-// compila como un solo circuito nativo que gira sin volver al despachador. Sale
-// de órbita solo por tres motivos: el invitado abandona la región, se agota el
+// Hay dos clases de región:
+//   - Bucle: todos los bytes entre la cabeza y el salto hacia atrás, con sus
+//     ramas internas y sus accesos a memoria. Gira sin volver al despachador.
+//   - Trayectoria: código cualquiera desde un RIP hasta el primer punto que
+//     Órbita no toma (una llamada, una instrucción que no conoce, un salto hacia
+//     atrás que primero deben ver las leyes). Incluye pila, RET y saltos
+//     indirectos. No tiene aristas hacia atrás.
+// Órbita compila la región como un solo circuito nativo. Sale solo por tres motivos: el invitado abandona la región, se agota el
 // presupuesto del turno en una arista hacia atrás, o la memoria se niega (fallo
 // de página, E/S, código que se modifica). En ese último caso el estado queda
 // exactamente antes de la instrucción y el intérprete la repite.
@@ -25,6 +29,8 @@
 #if defined(__aarch64__) && defined(__linux__)
 #define COSMIC_ORBITA_NATIVE 1
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 
 namespace cosmic_pc::orbita {
@@ -50,6 +56,7 @@ struct State {
   std::uint64_t carry;        // entra: CF; sale: CF si la región lo lleva al día
   std::uint64_t overflow;     // entra: OF; sale: OF si la región lo lleva al día
   std::uint64_t eager;        // sale: bit 0 = carry vale, bit 1 = overflow vale
+  std::uint64_t flags;        // entra: EFLAGS del invitado, para condiciones que leen lo de antes de la región
   std::uint64_t scratch[4];
   void* context;
   int (*read)(void*, std::uint64_t linear, std::uint64_t bytes, std::uint64_t* value);
@@ -62,13 +69,15 @@ struct Operand {
   std::uint8_t reg = 0, base = 16, index = 16, scale = 0;   // 16 = ausente
   bool absolute = false;                                      // RIP-relativo ya resuelto
   bool high = false;                                          // AH, CH, DH o BH
+  std::uint8_t segment = 0;                                   // 0 = el normal, 1 = FS, 2 = GS, 3 = pila
   std::int64_t disp = 0;
   std::uint64_t imm = 0;
 };
 
 struct Ins {
   enum Kind : std::uint8_t {
-    Mov, Movzx, Movsx, Lea, Alu, Inc, Dec, Not, Neg, Shift, Mul, Jcc, Jmp, Nop
+    Mov, Movzx, Movsx, Lea, Alu, Inc, Dec, Not, Neg, Shift, Mul, Cmov, Setcc, Jcc, Jmp, Nop,
+    Push, Pop, Ret, JmpInd
   } kind = Nop;
   enum Op : std::uint8_t { Add, Or, And, Sub, Xor, Cmp, Test, Shl, Shr, Sar } op = Add;
   std::uint8_t width = 8, source_width = 0, cond = 0;
@@ -80,8 +89,12 @@ struct Ins {
   bool writes_flags() const noexcept {
     return kind == Alu || kind == Inc || kind == Dec || kind == Neg || kind == Shift || kind == Mul;
   }
-  bool memory() const noexcept { return dst.type == Operand::Mem || (src.type == Operand::Mem && kind != Lea); }
+  bool memory() const noexcept {
+    return dst.type == Operand::Mem || (src.type == Operand::Mem && kind != Lea) || kind == Push || kind == Pop || kind == Ret;
+  }
   bool branch() const noexcept { return kind == Jcc || kind == Jmp; }
+  bool terminator() const noexcept { return kind == Jmp || kind == Ret || kind == JmpInd; }
+  bool reads_flags() const noexcept { return kind == Jcc || kind == Cmov || kind == Setcc; }
 };
 
 // ---------------------------------------------------------------------------
@@ -118,9 +131,40 @@ class Decoder {
     }
     return true;
   }
+  // Trayectoria: decodifica desde head hasta el primer punto que Órbita no toma.
+  // Lo que no conoce no rechaza la región: la corta ahí y el intérprete sigue.
+  // Un salto directo hacia atrás tampoco entra: las leyes lo reconocen cuando lo
+  // ejecuta el intérprete, y deben verlo antes que nadie.
+  bool decode_trace(const std::uint8_t* code, unsigned bytes, std::uint64_t head_rip) noexcept {
+    count = 0; length = 0; head = head_rip; reject = "";
+    if (bytes > kMaxBytes) bytes = kMaxBytes;
+    unsigned at = 0;
+    while (at < bytes && count < kMaxIns) {
+      Ins& i = ins[count];
+      i = Ins{};
+      i.begin = std::uint16_t(at);
+      unsigned next = at;
+      if (!one(code, bytes, next, i)) break;
+      if (i.branch() && i.target <= head + at) { reject = "arista hacia atrás"; break; }
+      i.end = std::uint16_t(next);
+      at = next;
+      ++count;
+      if (i.terminator()) break;
+    }
+    length = at;
+    if (!count) return false;
+    reject = "";
+    return true;
+  }
+  void truncate(unsigned keep) noexcept { count = keep; length = ins[keep].begin; }
   unsigned index_at(unsigned offset) const noexcept {
     for (unsigned k = 0; k < count; ++k) if (ins[k].begin == offset) return k;
     return count;
+  }
+  // Índice de la instrucción que empieza en target, o count si cae fuera.
+  unsigned index_of(std::uint64_t target) const noexcept {
+    if (target < head || target >= head + length) return count;
+    return index_at(unsigned(target - head));
   }
 
  private:
@@ -178,6 +222,9 @@ class Decoder {
   static Operand reg_operand(unsigned r) noexcept {
     Operand o; o.type = Operand::Reg; o.reg = std::uint8_t(r); return o;
   }
+ public:
+  static Operand stack_pointer() noexcept { return reg_operand(4); }
+ private:
   static Operand imm_operand(std::uint64_t v) noexcept {
     Operand o; o.type = Operand::Imm; o.imm = v; return o;
   }
@@ -185,10 +232,13 @@ class Decoder {
   bool one(const std::uint8_t* code, unsigned bytes, unsigned& at, Ins& i) noexcept {
     unsigned rex = 0;
     bool has_rex = false, word = false;
+    std::uint8_t segment = 0;
     std::uint8_t op = code[at];
-    if (op == 0x66) {
-      word = true;
-      if (++at >= bytes) return fail("prefijo");
+    for (unsigned prefixes = 0;; ++prefixes) {
+      if (op == 0x66 && !word) word = true;
+      else if ((op == 0x64 || op == 0x65) && !segment) segment = op == 0x64 ? 1 : 2;
+      else break;
+      if (prefixes == 2 || ++at >= bytes) return fail("prefijo");
       op = code[at];
     }
     switch (op) {
@@ -202,7 +252,7 @@ class Decoder {
       if (++at >= bytes) return fail("rex");
       op = code[at];
     }
-    ++at;
+    if (++at > bytes) return fail("corte");
     const unsigned wide = (rex & 8) ? 8 : word ? 2 : 4;
     const unsigned wide_imm = wide == 2 ? 2 : 4;
     ModRm m;
@@ -320,10 +370,17 @@ class Decoder {
     } else if (op == 0xfe || op == 0xff) {
       if (!modrm(code, bytes, at, rex, m)) return false;
       const unsigned digit = m.reg & 7;
-      if (digit > 1) return fail("grupo 5");
-      i.kind = digit ? Ins::Dec : Ins::Inc;
-      i.width = op == 0xff ? std::uint8_t(wide) : 1;
-      i.dst = m.rm; i.src = imm_operand(1);
+      if (op == 0xff && (digit == 4 || digit == 6)) {
+        // JMP r/m64 y PUSH r/m64: en 64 bits el operando siempre es de 8 bytes.
+        if (word) return fail("prefijo");
+        i.kind = digit == 4 ? Ins::JmpInd : Ins::Push; i.width = 8;
+        i.src = m.rm;
+      } else {
+        if (digit > 1) return fail("grupo 5");
+        i.kind = digit ? Ins::Dec : Ins::Inc;
+        i.width = op == 0xff ? std::uint8_t(wide) : 1;
+        i.dst = m.rm; i.src = imm_operand(1);
+      }
       need_rip = m.rip_relative;
     } else if (op == 0xc0 || op == 0xc1 || op == 0xd0 || op == 0xd1) {
       if (!modrm(code, bytes, at, rex, m)) return false;
@@ -349,6 +406,23 @@ class Decoder {
       i.kind = Ins::Jmp; i.target = head + at + v;
     } else if (op == 0x90) {
       i.kind = Ins::Nop;
+    } else if (op >= 0x50 && op <= 0x5f) {
+      if (word) return fail("pila de 16 bits");
+      const unsigned r = (op & 7) | ((rex & 1) ? 8 : 0);
+      i.width = 8;
+      if (op < 0x58) { i.kind = Ins::Push; i.src = reg_operand(r); }
+      else { i.kind = Ins::Pop; i.dst = reg_operand(r); }
+    } else if (op == 0x68 || op == 0x6a) {
+      if (word) return fail("pila de 16 bits");
+      std::uint64_t v = 0;
+      if (!imm(op == 0x68 ? 4 : 1, v)) return fail("inmediato");
+      i.kind = Ins::Push; i.width = 8; i.src = imm_operand(v);
+    } else if (op == 0xc3 || op == 0xc2) {
+      i.kind = Ins::Ret; i.width = 8;
+      if (op == 0xc2) {
+        if (at + 2 > bytes) return fail("inmediato");
+        i.imm3 = le(code + at, 2); at += 2;
+      }
     } else if (op == 0x0f) {
       if (at >= bytes) return fail("0f");
       const std::uint8_t second = code[at++];
@@ -364,6 +438,17 @@ class Decoder {
         i.width = std::uint8_t(wide); i.source_width = (second & 1) ? 2 : 1;
         i.dst = reg_operand(m.reg); i.src = m.rm;
         if (i.source_width == 1) byte_reg(i.src);
+        need_rip = m.rip_relative;
+      } else if ((second & 0xf0) == 0x40) {
+        if (!modrm(code, bytes, at, rex, m)) return false;
+        if (wide == 2) return fail("cmov de 16 bits");
+        i.kind = Ins::Cmov; i.cond = second & 15; i.width = std::uint8_t(wide);
+        i.dst = reg_operand(m.reg); i.src = m.rm;
+        need_rip = m.rip_relative;
+      } else if ((second & 0xf0) == 0x90) {
+        if (!modrm(code, bytes, at, rex, m)) return false;
+        i.kind = Ins::Setcc; i.cond = second & 15; i.width = 1;
+        i.dst = m.rm;
         need_rip = m.rip_relative;
       } else if (second == 0xaf) {
         if (!modrm(code, bytes, at, rex, m)) return false;
@@ -384,6 +469,13 @@ class Decoder {
       mem.disp = std::int64_t(head + at + std::uint64_t(m.rip_disp));
     }
     if (i.dst.type == Operand::Mem && i.src.type == Operand::Mem) return fail("dos memorias");
+    if (segment) {
+      if (i.branch() || i.kind == Ins::Ret) return fail("salto con prefijo");
+      if (i.kind != Ins::Lea) {
+        if (i.dst.type == Operand::Mem) i.dst.segment = segment;
+        if (i.src.type == Operand::Mem) i.src.segment = segment;
+      }
+    }
     return true;
   }
 };
@@ -406,8 +498,11 @@ inline std::uint8_t flag_class(const Ins& i) noexcept {
 }
 
 // Condición ARM64 para una condición x86 según la clase que dejó NZCV; 16 = no se puede.
+// 32 = las banderas son las de entrada a la región: se evalúan sobre State::flags.
+constexpr unsigned kEntryCondition = 32;
 inline unsigned arm_condition(unsigned x86, std::uint8_t classes) noexcept {
   enum { EQ, NE, HS, LO, MI, PL, VS, VC, HI, LS, GE, LT, GT, LE };
+  if (classes == kEntry) return kEntryCondition;
   if (!classes || (classes & (kEntry | kMul))) return 16;
   auto all = [&](std::uint8_t allowed) { return (classes & ~allowed) == 0; };
   switch (x86) {
@@ -434,6 +529,7 @@ struct Analysis {
   std::array<bool, Decoder::kMaxIns> leader{}, record{};
   bool has_incdec = false, eager_cf = false, eager_of = false;
   const char* reject = "";
+  unsigned bad = 0;     // instrucción que no se pudo resolver, para cortar una trayectoria
   static bool arithmetic(const Ins& i) noexcept {
     return i.kind == Ins::Inc || i.kind == Ins::Dec || i.kind == Ins::Neg ||
         (i.kind == Ins::Alu && (i.op == Ins::Add || i.op == Ins::Sub || i.op == Ins::Cmp));
@@ -449,9 +545,9 @@ struct Analysis {
       if (i.kind == Ins::Inc || i.kind == Ins::Dec) has_incdec = eager_cf = true;
       if (i.kind == Ins::Mul) eager_cf = eager_of = true;
       if (i.kind == Ins::Shift && i.src.imm > 1) eager_of = true;
+      if ((i.branch() || i.terminator()) && k + 1 < n) leader[k + 1] = true;
       if (!i.branch()) continue;
-      if (k + 1 < n) leader[k + 1] = true;
-      if (inside(d, i.target)) leader[d.index_at(unsigned(i.target - d.head))] = true;
+      if (const unsigned to = d.index_of(i.target); to < n) leader[to] = true;
     }
     // Punto fijo hacia adelante sobre el grafo de la región.
     classes[0] = kEntry;
@@ -464,13 +560,13 @@ struct Analysis {
           const std::uint8_t merged = classes[to] | out;
           if (merged != classes[to]) { classes[to] = merged; changed = true; }
         };
-        if (i.kind != Ins::Jmp && k + 1 < n) flow(k + 1);
-        if (i.branch() && inside(d, i.target)) flow(d.index_at(unsigned(i.target - d.head)));
+        if (!i.terminator() && k + 1 < n) flow(k + 1);
+        if (i.branch()) if (const unsigned to = d.index_of(i.target); to < n) flow(to);
       }
     }
     for (unsigned k = 0; k < n; ++k)
-      if (d.ins[k].kind == Ins::Jcc && arm_condition(d.ins[k].cond, classes[k]) == 16) {
-        reject = "condición sin NZCV válido"; return false;
+      if (d.ins[k].reads_flags() && arm_condition(d.ins[k].cond, classes[k]) == 16) {
+        reject = "condición sin NZCV válido"; bad = k; return false;
       }
     // Un registro muere si otro lo tapa antes de cualquier salida posible (fin de
     // bloque o instrucción con memoria). A uno aritmético solo lo tapa otro
@@ -485,9 +581,6 @@ struct Analysis {
       }
     }
     return true;
-  }
-  static bool inside(const Decoder& d, std::uint64_t target) noexcept {
-    return target >= d.head && target < d.head + d.length;
   }
 };
 
@@ -514,7 +607,7 @@ class Emitter {
       if (!instruction(k)) return false;
     }
     const Ins& last = d.ins[d.count - 1];
-    if (last.kind != Ins::Jmp) jump_exit(d.head + d.length, 0, Left, kAlways);
+    if (!last.terminator()) jump_exit(d.head + d.length, 0, Left, kAlways);
     finish();
     return true;
   }
@@ -534,6 +627,8 @@ class Emitter {
   std::vector<Fixup> fixups_;
   std::vector<ExitStub> exits_;
   unsigned block_begin_ = 0, block_steps_ = 0, epilogue_ = kUnbound;
+  unsigned segment_ = 0;                                  // segmento del último address()
+  static constexpr std::uint64_t kDynamic = ~0ULL;        // salida con RIP ya escrito
 
   static constexpr unsigned off(std::size_t field) noexcept { return unsigned(field / 8); }
 #define ORBITA_OFF(field) off(offsetof(State, field))
@@ -621,6 +716,7 @@ class Emitter {
           !(i.kind == Ins::Alu && (i.op == Ins::Cmp || i.op == Ins::Test));
       touch(i.dst, writes);
       touch(i.src, false);
+      if (i.kind == Ins::Push || i.kind == Ins::Pop || i.kind == Ins::Ret) touch(Decoder::stack_pointer(), true);
     }
     for (unsigned slot = 0; slot < kGuestRegs; ++slot) {
       unsigned best = 16;
@@ -675,10 +771,12 @@ class Emitter {
     for (auto& stub : exits_) {
       stub.position = here();
       if (stub.adjust) add_imm(kSteps, kSteps, stub.adjust, false);
-      movimm(T0, stub.rip);
-      str(T0, kState, ORBITA_OFF(rip));
-      movimm(T0, stub.reason);
-      str(T0, kState, ORBITA_OFF(exit_reason));
+      if (stub.rip != kDynamic) {
+        movimm(T0, stub.rip);
+        str(T0, kState, ORBITA_OFF(rip));
+        movimm(T0, stub.reason);
+        str(T0, kState, ORBITA_OFF(exit_reason));
+      }
       branch(FixB, 0, false, 0x14000000u);
       fixups_.back().label = kUnbound;    // al epílogo
     }
@@ -708,6 +806,7 @@ class Emitter {
 
   // --- memoria ---
   void address(const Operand& m, unsigned rd) {
+    segment_ = m.segment;
     if (m.absolute) { movimm(rd, std::uint64_t(m.disp)); return; }
     if (m.base < 16 && m.index < 16) {
       const unsigned index = source(m.index, T4);
@@ -734,7 +833,8 @@ class Emitter {
     if (keep_nzcv) { mrs_nzcv(T1); str(T1, kState, ORBITA_OFF(scratch) + 3); }
     mov(1, T0);
     ldr(0, kState, ORBITA_OFF(context));
-    movimm(2, bytes);
+    movimm(2, bytes | segment_ << 8);
+    segment_ = 0;
     add_imm(3, kState, unsigned(offsetof(State, scratch)), true);
     ldr(kCall, kState, ORBITA_OFF(read));
     w(0xd63f0000u | kCall << 5);
@@ -746,11 +846,55 @@ class Emitter {
   void write(unsigned k, unsigned bytes, bool keep_nzcv) {
     if (keep_nzcv) { mrs_nzcv(T1); str(T1, kState, ORBITA_OFF(scratch) + 3); }
     ldr(0, kState, ORBITA_OFF(context));
-    movimm(2, bytes);
+    movimm(2, bytes | segment_ << 8);
+    segment_ = 0;
     ldr(kCall, kState, ORBITA_OFF(write));
     w(0xd63f0000u | kCall << 5);
     memory_exit(k);
     if (keep_nzcv) { ldr(T1, kState, ORBITA_OFF(scratch) + 3); msr_nzcv(T1); }
+  }
+
+  // Condición x86 leída de las banderas de entrada (State::flags). Deja NZCV
+  // listo y devuelve la condición ARM. Gasta T0, T1 y T2. NZCV no llevaba nada:
+  // en este punto ninguna instrucción de la región ha escrito banderas.
+  unsigned entry_test(unsigned x86) {
+    enum : std::uint64_t { CF = 1, PF = 4, ZF = 64, SF = 128, OF = 2048 };
+    ldr(T0, kState, ORBITA_OFF(flags));
+    auto bits = [&](std::uint64_t mask) { movimm(T2, mask); ands(ZR, T0, T2); };
+    switch (x86 >> 1) {
+      case 0: bits(OF); break;
+      case 1: bits(CF); break;
+      case 2: bits(ZF); break;
+      case 3: bits(CF | ZF); break;
+      case 4: bits(SF); break;
+      case 5: bits(PF); break;
+      default:
+        // SF != OF: OF baja cuatro bits y queda sobre SF.
+        w(0xca400000u | T0 << 16 | 4u << 10 | T0 << 5 | T1);     // eor T1, T0, T0, lsr #4
+        movimm(T2, SF); and_(T1, T1, T2);
+        if ((x86 >> 1) == 7) { movimm(T2, ZF); and_(T0, T0, T2); orr(T1, T1, T0); }
+        ands(ZR, T1, T1);
+    }
+    return (x86 & 1) ? 0u : 1u;     // cumple: NE; negada: EQ
+  }
+  unsigned condition(unsigned k) {
+    const unsigned cond = arm_condition(d_->ins[k].cond, a_->classes[k]);
+    return cond == kEntryCondition ? entry_test(d_->ins[k].cond) : cond;
+  }
+  // Salida con el RIP que está en `reg`, si es una dirección canónica; si no,
+  // el intérprete repite la instrucción y da el fallo exacto. Va antes de tocar
+  // cualquier estado del invitado.
+  void canonical_or_exit(unsigned k, unsigned reg) {
+    sbfm(T2, reg, 0, 47);
+    eor(T2, T2, reg);
+    const unsigned label = exit_label(d_->head + d_->ins[k].begin, block_begin_ + block_steps_ - k, Memory);
+    branch(FixCbnz, label, true, 0xb5000000u | T2);
+  }
+  void dynamic_exit(unsigned reg) {
+    str(reg, kState, ORBITA_OFF(rip));
+    movimm(T1, Left);
+    str(T1, kState, ORBITA_OFF(exit_reason));
+    branch(FixB, exit_label(kDynamic, 0, Left), true, 0x14000000u);
   }
 
   // --- banderas ---
@@ -899,6 +1043,25 @@ class Emitter {
         record(k, 0, 0, T0, false);
         return true;
       }
+      case Ins::Cmov: {
+        // La lectura de memoria ocurre aunque la condición no se cumpla, y un
+        // destino de 32 bits siempre queda extendido con ceros.
+        unsigned value = T3;
+        if (i.src.type == Operand::Mem) { address(i.src, T0); read(k, i.width, true); mov(T3, T0); }
+        else value = source(i.src.reg, T3);
+        const unsigned cond = condition(k);
+        const unsigned old = source(i.dst.reg, T1);
+        w((x ? 0x9a800000u : 0x1a800000u) | old << 16 | cond << 12 | value << 5 | T0);   // csel
+        store(i.dst.reg, T0);
+        return true;
+      }
+      case Ins::Setcc: {
+        if (i.dst.type == Operand::Reg) { cset(T0, condition(k)); store_operand(i.dst, T0, 1); return true; }
+        address(i.dst, 1);
+        cset(3, condition(k));
+        write(k, 1, true);
+        return true;
+      }
       case Ins::Mul: {
         unsigned lhs = T1, rhs = T2;
         if (i.src.type == Operand::Mem) { address(i.src, T0); read(k, i.width, false); mov(i.three ? T1 : T2, T0); }
@@ -950,6 +1113,7 @@ class Emitter {
             default: eor(3, T0, rhs); break;
           }
           ldr(1, kState, ORBITA_OFF(scratch) + 1);
+          segment_ = i.dst.segment;
           write(k, i.width, false);
           ldr(T0, kState, ORBITA_OFF(scratch));
         }
@@ -962,9 +1126,9 @@ class Emitter {
       }
       case Ins::Jcc: case Ins::Jmp: {
         const bool conditional = i.kind == Ins::Jcc;
-        const unsigned cond = conditional ? arm_condition(i.cond, a_->classes[k]) : kAlways;
-        if (!Analysis::inside(*d_, i.target)) { jump_exit(i.target, 0, Left, cond); return true; }
-        const unsigned target = d_->index_at(unsigned(i.target - d_->head));
+        const unsigned cond = conditional ? condition(k) : kAlways;
+        const unsigned target = d_->index_of(i.target);
+        if (target == d_->count) { jump_exit(i.target, 0, Left, cond); return true; }
         if (target > k) {
           if (conditional) branch(FixCond, target, false, 0x54000000u | cond);
           else branch(FixB, target, false, 0x14000000u);
@@ -978,6 +1142,39 @@ class Emitter {
         branch(FixTbz, exit_label(i.target, 0, Budget), true, 0xb6f80000u | T0);
         branch(FixB, target, false, 0x14000000u);
         if (skip != kUnbound) words[skip] |= (std::uint32_t(here() - skip) & 0x7ffffu) << 5;
+        return true;
+      }
+      case Ins::Push: {
+        // Primero se escribe; RSP solo baja si la memoria aceptó.
+        if (i.src.type == Operand::Mem) { address(i.src, T0); read(k, 8, true); mov(3, T0); }
+        else if (i.src.type == Operand::Imm) movimm(3, i.src.imm);
+        else mov(3, source(i.src.reg, 3));
+        add_imm(1, source(4, T1), 8, false);
+        str(1, kState, ORBITA_OFF(scratch) + 1);
+        segment_ = 3;
+        write(k, 8, true);
+        ldr(T0, kState, ORBITA_OFF(scratch) + 1);
+        store(4, T0);
+        return true;
+      }
+      case Ins::Pop: case Ins::Ret: {
+        mov(T0, source(4, T0));
+        str(T0, kState, ORBITA_OFF(scratch) + 1);
+        segment_ = 3;
+        read(k, 8, true);
+        if (i.kind == Ins::Ret) canonical_or_exit(k, T0);
+        ldr(T1, kState, ORBITA_OFF(scratch) + 1);
+        add_imm(T1, T1, 8 + unsigned(i.imm3), true);
+        store(4, T1);
+        if (i.kind == Ins::Pop) store(i.dst.reg, T0);
+        else dynamic_exit(T0);
+        return true;
+      }
+      case Ins::JmpInd: {
+        if (i.src.type == Operand::Mem) { address(i.src, T0); read(k, 8, true); }
+        else mov(T0, source(i.src.reg, T0));
+        canonical_or_exit(k, T0);
+        dynamic_exit(T0);
         return true;
       }
     }
@@ -1043,13 +1240,34 @@ class Region {
   const char* reject = "";
   std::vector<std::uint32_t> words;
 
+  bool standalone = true;     // con su propia memoria ejecutable; si no, quien llama instala `words`
+
   bool compile(const std::uint8_t* code, unsigned bytes, std::uint64_t head) {
     release();
     if (!decoder.decode(code, bytes, head)) { reject = decoder.reject; return false; }
     if (!analysis.run(decoder)) { reject = analysis.reject; return false; }
+    return build();
+  }
+  // Trayectoria desde head con hasta `bytes` disponibles. Devuelve cuántos bytes
+  // del invitado cubre en decoder.length.
+  bool compile_trace(const std::uint8_t* code, unsigned bytes, std::uint64_t head, unsigned minimum = 1) {
+    release();
+    if (!decoder.decode_trace(code, bytes, head)) { reject = decoder.reject; return false; }
+    // Una condición que no se puede resolver corta la trayectoria justo antes.
+    while (!analysis.run(decoder)) {
+      if (!analysis.bad) { reject = analysis.reject; return false; }
+      decoder.truncate(analysis.bad);
+    }
+    if (decoder.count < minimum) { reject = "trayectoria corta"; return false; }
+    return build();
+  }
+
+ private:
+  bool build() {
     Emitter emitter;
     if (!emitter.emit(decoder, analysis)) { reject = emitter.reject; return false; }
     words = std::move(emitter.words);
+    if (!standalone) return true;
 #ifdef COSMIC_ORBITA_NATIVE
     size_ = (words.size() * 4 + 4095) & ~std::size_t(4095);
     void* memory = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1061,10 +1279,16 @@ class Region {
 #endif
     return true;
   }
+
+ public:
   bool native() const noexcept { return entry_ != nullptr; }
+  void (*entry() const noexcept)(State*) { return entry_; }
+  static void prepare(State& state) noexcept {
+    state.steps = 0; state.flag_kind = 0; state.arith_kind = 0; state.eager = 0; state.exit_reason = Budget;
+  }
   // Gira hasta salir. Entra con state.rip en la cabeza.
   void run(State& state) const noexcept {
-    state.steps = 0; state.flag_kind = 0; state.arith_kind = 0; state.eager = 0; state.exit_reason = Budget;
+    prepare(state);
     entry_(&state);
   }
   // Lo más que una vuelta puede pasarse del límite.
@@ -1082,6 +1306,69 @@ class Region {
     if (entry_) munmap(reinterpret_cast<void*>(entry_), size_);
 #endif
     entry_ = nullptr; size_ = 0;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Almacén de código nativo de un procesador virtual. Dos vistas de la misma
+// memoria: una para escribir y otra para ejecutar, así ninguna página es a la
+// vez escribible y ejecutable. Cuando se llena se vacía entero.
+class Arena {
+ public:
+  using Entry = void (*)(State*);
+  ~Arena() { close(); }
+  Arena() = default;
+  Arena(const Arena&) = delete;
+  Arena& operator=(const Arena&) = delete;
+
+  bool open(std::size_t capacity) noexcept {
+#ifdef COSMIC_ORBITA_NATIVE
+    close();
+    const int fd = int(syscall(SYS_memfd_create, "orbita", 1u /* MFD_CLOEXEC */));
+    if (fd >= 0) {
+      if (ftruncate(fd, off_t(capacity)) == 0) {
+        void* write = mmap(nullptr, capacity, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        void* exec = mmap(nullptr, capacity, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+        if (write != MAP_FAILED && exec != MAP_FAILED) {
+          write_ = static_cast<std::uint8_t*>(write); exec_ = static_cast<std::uint8_t*>(exec);
+        } else {
+          if (write != MAP_FAILED) munmap(write, capacity);
+          if (exec != MAP_FAILED) munmap(exec, capacity);
+        }
+      }
+      ::close(fd);
+    }
+    if (!write_) return false;
+    capacity_ = capacity; used_ = 0;
+    return true;
+#else
+    (void)capacity;
+    return false;
+#endif
+  }
+  bool ready() const noexcept { return write_ != nullptr; }
+  std::size_t used() const noexcept { return used_; }
+  // Copia el circuito y devuelve por dónde se entra; nullptr si no cabe.
+  Entry install(const std::vector<std::uint32_t>& words) noexcept {
+    const std::size_t bytes = words.size() * 4;
+    if (!write_ || used_ + bytes > capacity_) return nullptr;
+    std::memcpy(write_ + used_, words.data(), bytes);
+    char* begin = reinterpret_cast<char*>(exec_ + used_);
+    __builtin___clear_cache(begin, begin + bytes);
+    used_ += bytes;
+    return reinterpret_cast<Entry>(begin);
+  }
+  void reset() noexcept { used_ = 0; }
+
+ private:
+  std::uint8_t* write_ = nullptr;
+  std::uint8_t* exec_ = nullptr;
+  std::size_t capacity_ = 0, used_ = 0;
+  void close() noexcept {
+#ifdef COSMIC_ORBITA_NATIVE
+    if (write_) { munmap(write_, capacity_); munmap(exec_, capacity_); }
+#endif
+    write_ = exec_ = nullptr; capacity_ = used_ = 0;
   }
 };
 

@@ -17,9 +17,18 @@ constexpr U kHead = 0x401000ULL;
 
 struct Memory {
   std::vector<std::uint8_t> bytes = std::vector<std::uint8_t>(kSize);
+  U fs = 0, gs = 0;
   bool in(U linear, U n) const { return linear >= kBase && linear + n <= kBase + kSize && linear + n >= linear; }
+  // Órbita pasa el ancho en el byte bajo y el segmento encima (1 FS, 2 GS, 3 pila).
+  U resolve(U& linear, U spec) const {
+    const U segment = (spec >> 8) & 3;
+    if (segment == 1) linear += fs;
+    if (segment == 2) linear += gs;
+    return spec & 255;
+  }
   static int read(void* self, U linear, U n, U* value) {
     auto& m = *static_cast<Memory*>(self);
+    n = m.resolve(linear, n);
     if (!m.in(linear, n)) return 1;
     U v = 0;
     std::memcpy(&v, m.bytes.data() + (linear - kBase), n);
@@ -28,6 +37,7 @@ struct Memory {
   }
   static int write(void* self, U linear, U n, U value) {
     auto& m = *static_cast<Memory*>(self);
+    n = m.resolve(linear, n);
     if (!m.in(linear, n) || linear + n > kBase + kReadOnly) return 1;
     std::memcpy(m.bytes.data() + (linear - kBase), &value, n);
     return 0;
@@ -39,11 +49,13 @@ struct Arg {
   unsigned reg = 0, base = 16, index = 16, scale = 0;
   bool rip = false;      // [rip + disp] hacia una dirección absoluta en disp
   bool high = false;     // AH, CH, DH, BH
+  unsigned segment = 0;  // 1 = FS, 2 = GS
   std::int64_t disp = 0;
   U imm = 0;
 };
 struct T {
-  enum Kind { Mov, Movzx, Movsx, Lea, Alu, Inc, Dec, Not, Neg, Shift, Mul, Jcc, Jmp, Nop } kind = Nop;
+  enum Kind { Mov, Movzx, Movsx, Lea, Alu, Inc, Dec, Not, Neg, Shift, Mul, Cmov, Setcc, Jcc, Jmp, Nop,
+              Push, Pop, Ret, JmpInd } kind = Nop;
   enum Op { Add, Or, And, Sub, Xor, Cmp, Test, Shl, Shr, Sar } op = Add;
   unsigned width = 8, source_width = 1, cond = 0;
   Arg dst, src;
@@ -74,6 +86,7 @@ struct Encoder {
     modrm_raw(opcode, reg, low, w, byte_op && !high, ins);
   }
   void modrm_raw(std::initializer_list<unsigned> opcode, unsigned reg, const Arg& rm, bool w, bool byte_op, unsigned ins) {
+    if (rm.type == Arg::Mem && rm.segment) b(rm.segment == 1 ? 0x64 : 0x65);
     if (word) b(0x66);
     unsigned rex = (w ? 8 : 0) | ((reg & 8) ? 4 : 0);
     if (rm.type == Arg::Reg) rex |= (rm.reg & 8) ? 1 : 0;
@@ -141,6 +154,8 @@ struct Encoder {
         } else modrm({byte ? 0x88u : 0x89u}, with_reg(t.src), t.dst, w, byte, ins);
         break;
       case T::Movzx: modrm({0x0fu, t.source_width == 1 ? 0xb6u : 0xb7u}, t.dst.reg, t.src, w, t.source_width == 1 && t.src.type == Arg::Reg, ins); break;
+      case T::Cmov: modrm({0x0fu, 0x40u | t.cond}, t.dst.reg, t.src, w, false, ins); break;
+      case T::Setcc: modrm({0x0fu, 0x90u | t.cond}, 0, t.dst, false, true, ins); break;
       case T::Mul:
         if (t.three) {
           const bool small = std::int64_t(t.imm3) >= -128 && std::int64_t(t.imm3) <= 127 && !t.imm32;
@@ -172,6 +187,15 @@ struct Encoder {
         if (t.rel32) { b(0xe9); fixes.push_back({unsigned(out.size()), 4, ins, t.target}); imm(0, 4); }
         else { b(0xeb); fixes.push_back({unsigned(out.size()), 1, ins, t.target}); b(0); }
         break;
+      case T::Push:
+        word = false;
+        if (t.src.type == Arg::Reg) { if (t.src.reg & 8) b(0x41); b(0x50 | (t.src.reg & 7)); }
+        else if (t.src.type == Arg::Imm) { if (t.imm32) { b(0x68); imm(t.src.imm, 4); } else { b(0x6a); imm(t.src.imm, 1); } }
+        else modrm({0xffu}, 6, t.src, false, false, ins);
+        break;
+      case T::Pop: if (t.dst.reg & 8) b(0x41); b(0x58 | (t.dst.reg & 7)); break;
+      case T::Ret: if (t.imm3) { b(0xc2); imm(t.imm3, 2); } else b(0xc3); break;
+      case T::JmpInd: word = false; modrm({0xffu}, 4, t.src, t.rel32, false, ins); break;
     }
     t.end = unsigned(out.size());
   }
@@ -208,7 +232,9 @@ struct Program {
 enum : U { CF = 1, PF = 4, AF = 16, ZF = 64, SF = 128, OF = 2048 };
 struct Machine {
   U regs[16]{}, rip = 0, steps = 0, flags = 2, exit = 0;
+  U fs = 0, gs = 0;
 };
+static bool canonical(U v) { return U(std::int64_t(v << 16) >> 16) == v; }
 
 static U mask_of(unsigned width) { return width == 8 ? ~0ULL : (1ULL << (8 * width)) - 1; }
 static U get(const Machine& m, unsigned reg, unsigned width, bool high = false) {
@@ -221,10 +247,11 @@ static void put(Machine& m, unsigned reg, unsigned width, U v, bool high = false
   else m.regs[reg] = (m.regs[reg] & ~mask_of(width)) | (v & mask_of(width));
 }
 static U linear(const Machine& m, const Arg& a) {
-  if (a.rip) return U(a.disp);
   U v = U(a.disp);
-  if (a.base < 16) v += m.regs[a.base];
-  if (a.index < 16) v += m.regs[a.index] << a.scale;
+  if (!a.rip && a.base < 16) v += m.regs[a.base];
+  if (!a.rip && a.index < 16) v += m.regs[a.index] << a.scale;
+  if (a.segment == 1) v += m.fs;
+  if (a.segment == 2) v += m.gs;
   return v;
 }
 static bool condition(unsigned cc, U f) {
@@ -277,14 +304,16 @@ static U arithmetic(Machine& m, T::Op op, T::Kind kind, U a, U b, unsigned width
 
 struct Run { Machine machine; Memory memory; };
 
-static void reference(const Program& p, Run& run, U limit) {
+// `count`: cuántas instrucciones del programa cubre la región. Lo que queda
+// detrás no se ejecuta: la región termina ahí y sale por su frontera.
+static void reference(const Program& p, Run& run, U limit, unsigned count) {
   Machine& m = run.machine;
   Memory& mem = run.memory;
   unsigned pc = 0;
   m.steps = 0;
   auto leave = [&](U rip, U why) { m.rip = rip; m.exit = why; };
   for (;;) {
-    if (pc >= p.ins.size()) return leave(kHead + p.bytes.size(), o::Left);
+    if (pc >= count) return leave(pc < p.ins.size() ? kHead + p.ins[pc].offset : kHead + p.bytes.size(), o::Left);
     const T& t = p.ins[pc];
     const U here = kHead + t.offset;
     auto load = [&](const Arg& a, unsigned width, U& v) {
@@ -345,6 +374,14 @@ static void reference(const Program& p, Run& run, U limit) {
         put(m, t.dst.reg, t.width, r, t.dst.high);
         break;
       }
+      case T::Cmov:
+        if (!load(t.src, t.width, b)) return leave(here, o::Memory);
+        put(m, t.dst.reg, t.width, condition(t.cond, m.flags) ? b : get(m, t.dst.reg, t.width));
+        break;
+      case T::Setcc:
+        if (!can_write(t.dst, 1)) return leave(here, o::Memory);
+        save(t.dst, 1, condition(t.cond, m.flags) ? 1 : 0);
+        break;
       case T::Mul: {
         if (!load(t.src, t.width, b)) return leave(here, o::Memory);
         a = t.three ? b : get(m, t.dst.reg, t.width);
@@ -368,10 +405,33 @@ static void reference(const Program& p, Run& run, U limit) {
         if (!compare) save(t.dst, t.width, r);
         break;
       }
+      case T::Push: {
+        if (!load(t.src, 8, b)) return leave(here, o::Memory);
+        if (t.src.type == Arg::Imm) b = t.src.imm;
+        const U sp = m.regs[4] - 8;
+        if (!mem.in(sp, 8) || sp + 8 > kBase + kReadOnly) return leave(here, o::Memory);
+        Memory::write(&mem, sp, 8, b);
+        m.regs[4] = sp;
+        break;
+      }
+      case T::Pop: case T::Ret: {
+        if (Memory::read(&mem, m.regs[4], 8, &b) != 0) return leave(here, o::Memory);
+        if (t.kind == T::Ret && !canonical(b)) return leave(here, o::Memory);
+        m.regs[4] += 8;
+        if (t.kind == T::Pop) { m.regs[t.dst.reg] = b; break; }
+        m.regs[4] += t.imm3;
+        ++m.steps;
+        return leave(b, o::Left);
+      }
+      case T::JmpInd:
+        if (!load(t.src, 8, b) || !canonical(b)) return leave(here, o::Memory);
+        ++m.steps;
+        return leave(b, o::Left);
       case T::Jcc: case T::Jmp: {
         ++m.steps;
         if (t.kind == T::Jcc && !condition(t.cond, m.flags)) { ++pc; continue; }
-        if (t.target == kOutBefore || t.target == kOutAfter) return leave(p.address(t.target), o::Left);
+        if (t.target == kOutBefore || t.target == kOutAfter || unsigned(t.target) >= count)
+          return leave(p.address(t.target), o::Left);
         if (unsigned(t.target) <= pc && m.steps >= limit) return leave(p.address(t.target), o::Budget);
         pc = unsigned(t.target);
         continue;
@@ -387,6 +447,7 @@ struct Generator {
   std::mt19937_64 rng;
   explicit Generator(U seed) : rng(seed) {}
   unsigned pick(unsigned n) { return unsigned(rng() % n); }
+  unsigned g_pick(unsigned n) { return pick(n); }
   bool chance(unsigned percent) { return pick(100) < percent; }
 
   static constexpr unsigned pointers[] = {3, 6, 7, 12}, indexes[] = {1, 9}, data[] = {0, 2, 8, 10, 11, 13, 14, 5};
@@ -499,6 +560,57 @@ struct Generator {
     return t;
   }
 
+  T reader() {       // algo que lee banderas, con cualquier condición
+    T c; c.cond = pick(16);
+    const unsigned r = pick(3);
+    if (r == 0) { c.kind = T::Cmov; c.width = chance(50) ? 8 : 4; c.dst = reg(data_reg()); c.src = chance(30) ? memory() : reg(data_reg()); }
+    else if (r == 1) { c.kind = T::Setcc; c.width = 1; c.dst = chance(25) ? memory() : reg(data_reg()); }
+    else { c.kind = T::Jcc; c.rel32 = chance(20); c.target = chance(70) ? -2 : kOutAfter; }
+    return c;
+  }
+  T stack() {
+    T t; t.width = 8;
+    const unsigned r = pick(10);
+    if (r < 5) {
+      t.kind = T::Push;
+      const unsigned form = pick(10);
+      if (form < 6) t.src = reg(chance(15) ? 4 : chance(70) ? data_reg() : pointers[pick(4)]);
+      else if (form < 8) { t.imm32 = chance(50); t.src = immediate(U(std::int64_t(t.imm32 ? std::int32_t(rng()) : std::int8_t(rng())))); }
+      else t.src = memory();
+    } else { t.kind = T::Pop; t.dst = reg(chance(6) ? 4 : data_reg()); }
+    return t;
+  }
+  // Trayectoria: cuerpo sin aristas hacia atrás, con pila, segmentos y lecturas
+  // de las banderas de entrada, y un final de cualquier clase.
+  Program trace() {
+    Program p;
+    const unsigned n = 1 + pick(20);
+    if (chance(30)) p.ins.push_back(reader());
+    for (unsigned k = 0; k < n; ++k) {
+      T t = chance(22) ? stack() : body();
+      if (chance(8)) {
+        Arg* m = t.dst.type == Arg::Mem ? &t.dst : t.src.type == Arg::Mem ? &t.src : nullptr;
+        if (m && t.kind != T::Lea) m->segment = 1 + pick(2);
+      }
+      p.ins.push_back(t);
+      if (chance(sets(t) ? 40 : 6)) p.ins.push_back(reader());
+    }
+    const unsigned end = pick(10);
+    T t; t.width = 8;
+    if (end < 3) { t.kind = T::Ret; if (chance(25)) t.imm3 = 8 * pick(5); }
+    else if (end < 5) { t.kind = T::JmpInd; t.src = chance(60) ? reg(data_reg()) : memory(); t.rel32 = chance(30); if (t.src.type == Arg::Mem && chance(20)) t.src.segment = 2; }
+    else if (end < 6) { t.kind = T::Jmp; t.rel32 = chance(50); t.target = kOutAfter; }
+    else if (end < 8) { t.kind = T::Jcc; t.cond = 5; t.rel32 = chance(50); t.target = kOutBefore; }   // hacia atrás: Órbita debe parar antes
+    else t.kind = T::Nop;
+    p.ins.push_back(t);
+    if (end >= 3 && chance(30)) { T more = body(); p.ins.push_back(more); }      // bytes detrás del final
+    for (unsigned k = 0; k < p.ins.size(); ++k) {
+      T& j = p.ins[k];
+      if (j.kind == T::Jcc && j.target == -2) j.target = k + 1 < p.ins.size() ? int(k + 1 + pick(unsigned(p.ins.size() - k - 1))) : kOutAfter;
+    }
+    return p;
+  }
+
   static bool sets(const T& t) { return t.kind == T::Alu || t.kind == T::Inc || t.kind == T::Dec || t.kind == T::Neg || t.kind == T::Shift || t.kind == T::Mul; }
 
   Program program(bool allow_incdec) {
@@ -508,6 +620,20 @@ struct Generator {
       T t = body();
       if (!allow_incdec && (t.kind == T::Inc || t.kind == T::Dec)) { t = T{}; t.kind = T::Nop; }
       p.ins.push_back(t);
+      // Tras una instrucción que fija banderas, a veces un CMOVcc o un SETcc.
+      if (sets(t) && chance(22)) {
+        static const unsigned conds[] = {4, 5, 8, 9, 12, 13, 14, 15, 2, 3, 6, 7, 0, 1};
+        T c; c.cond = conds[g_pick(14)];
+        if (chance(55)) {
+          c.kind = T::Cmov; c.width = chance(50) ? 8 : 4;
+          c.dst = reg(data_reg()); c.src = chance(30) ? memory() : reg(data_reg());
+        } else {
+          c.kind = T::Setcc; c.width = 1;
+          c.dst = chance(25) ? memory() : reg(data_reg());
+          if (c.dst.type == Arg::Reg && (c.dst.reg == 0 || c.dst.reg == 2) && chance(30)) c.dst.high = true;
+        }
+        p.ins.push_back(c);
+      }
       // Tras una instrucción que fija banderas, a veces una rama.
       if (sets(t) && chance(35) && k + 2 < n) {
         T j; j.kind = T::Jcc;
@@ -540,20 +666,34 @@ struct Generator {
 int main(int argc, char** argv) {
   const U seeds = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 20000;
   U compiled = 0, rejected = 0, runs = 0, differences = 0, steps = 0, exits[3] = {0, 0, 0}, flag_checks = 0;
-  U reject_flags = 0, reject_other = 0;
+  U reject_flags = 0, reject_other = 0, traces = 0, trace_ins = 0, trace_total = 0, cut_back = 0;
   for (U seed = 1; seed <= seeds; ++seed) {
     Generator g(seed * 0x9e3779b97f4a7c15ULL + 7);
-    Program p = g.program(seed % 3 != 0);
+    const bool trace = seed % 2 == 0;
+    Program p = trace ? g.trace() : g.program(seed % 3 != 0);
     if (!p.encode() || p.bytes.size() > o::Decoder::kMaxBytes) continue;
     o::Region region;
-    if (!region.compile(p.bytes.data(), unsigned(p.bytes.size()), kHead)) {
+    const bool ok = trace ? region.compile_trace(p.bytes.data(), unsigned(p.bytes.size()), kHead)
+                          : region.compile(p.bytes.data(), unsigned(p.bytes.size()), kHead);
+    if (!ok) {
       ++rejected;
-      if (std::strstr(region.reject, "NZCV") || std::strstr(region.reject, "inc/dec")) ++reject_flags;
+      if (std::strstr(region.reject, "NZCV") || std::strstr(region.reject, "inc/dec") || trace) ++reject_flags;
       else { ++reject_other; if (reject_other <= 5) std::printf("RECHAZO seed=%" PRIu64 " %s\n", seed, region.reject); }
       continue;
     }
     ++compiled;
-    if (region.decoder.count != p.ins.size()) { ++differences; std::printf("DECODE seed=%" PRIu64 " %u != %zu\n", seed, region.decoder.count, p.ins.size()); continue; }
+    const unsigned count = region.decoder.count;
+    if (trace) {
+      // La región cubre un prefijo del programa, cortado en fronteras de instrucción.
+      bool aligned = count <= p.ins.size();
+      for (unsigned k = 0; aligned && k < count; ++k) aligned = region.decoder.ins[k].begin == p.ins[k].offset;
+      // Nunca debe incluir un salto directo hacia atrás.
+      for (unsigned k = 0; aligned && k < count; ++k)
+        if ((p.ins[k].kind == T::Jcc || p.ins[k].kind == T::Jmp) && p.ins[k].target == kOutBefore) aligned = false;
+      if (!aligned) { ++differences; std::printf("PREFIJO seed=%" PRIu64 " %u de %zu\n", seed, count, p.ins.size()); continue; }
+      ++traces; trace_ins += count; trace_total += p.ins.size();
+      if (count < p.ins.size() && p.ins[count].kind == T::Jcc && p.ins[count].target == kOutBefore) ++cut_back;
+    } else if (count != p.ins.size()) { ++differences; std::printf("DECODE seed=%" PRIu64 " %u != %zu\n", seed, count, p.ins.size()); continue; }
 #ifdef COSMIC_ORBITA_NATIVE
     for (unsigned trial = 0; trial < 4; ++trial) {
       Run expected;
@@ -566,14 +706,34 @@ int main(int argc, char** argv) {
       expected.machine.regs[15] = 1 + g.pick(400);
       expected.machine.regs[4] = expected.machine.regs[Generator::pointers[g.pick(4)]] + g.pick(600);
       expected.machine.flags = 2 | (g.rng() & (CF | PF | AF | ZF | SF | OF));
-      const U limit = 1 + g.pick(g.chance(50) ? 60 : 4000);
+      if (trace) {
+        // Pila dentro de la memoria, a veces en un borde; direcciones canónicas a mano.
+        const bool tidy = g.chance(60);
+        if (tidy)
+          for (std::size_t at = 0; at + 8 <= expected.memory.bytes.size(); at += 8) {
+            const U v = g.chance(50) ? 0x00007ff000000000ULL | (g.rng() & 0xffffffffULL) : 0xffff800000000000ULL | (g.rng() & 0x7fffffffffffULL);
+            std::memcpy(expected.memory.bytes.data() + at, &v, 8);
+          }
+        U sp = kBase + 4096 + 8 * g.pick(unsigned((kSize - 16384) / 8));
+        const unsigned edge = g.pick(40);
+        if (edge == 0) sp = kBase + 8 * g.pick(3);
+        else if (edge == 1) sp = kBase + kReadOnly - 8 + 8 * g.pick(4);
+        else if (edge == 2) sp = kBase + kSize - 8 * g.pick(3);
+        else if (edge == 3) sp += 1 + g.pick(7);
+        expected.machine.regs[4] = sp;
+        if (tidy) for (unsigned r : Generator::data) if (g.chance(50)) expected.machine.regs[r] = 0x00007ff000000000ULL | (g.rng() & 0xffffffffULL);
+        expected.machine.fs = expected.memory.fs = g.chance(50) ? g.pick(4096) : 0;
+        expected.machine.gs = expected.memory.gs = g.chance(50) ? g.pick(4096) : g.rng();
+      }
+      const U limit = trace ? 100000 : 1 + g.pick(g.chance(50) ? 60 : 4000);
       Run actual = expected;
       const U before = expected.machine.flags;
-      reference(p, expected, limit);
+      reference(p, expected, limit, count);
 
       o::State state{};
       std::memcpy(state.regs, actual.machine.regs, sizeof state.regs);
       state.rip = kHead; state.limit = limit; state.carry = before & CF; state.overflow = (before & OF) ? 1 : 0;
+      state.flags = before;
       state.context = &actual.memory; state.read = &Memory::read; state.write = &Memory::write;
       region.run(state);
       const U flags = o::materialize_flags(state, before);
@@ -606,5 +766,7 @@ int main(int argc, char** argv) {
               ",%" PRIu64 ",%" PRIu64 " con_banderas=%" PRIu64 " DIFERENCIAS=%" PRIu64 "\n",
               seeds, compiled, rejected, reject_flags, reject_other, runs, steps, exits[0], exits[1], exits[2],
               flag_checks, differences);
+  std::printf("ORBITA_TRAYECTORIAS compiladas=%" PRIu64 " instrucciones_cubiertas=%" PRIu64 " de=%" PRIu64
+              " cortes_ante_arista_atras=%" PRIu64 "\n", traces, trace_ins, trace_total, cut_back);
   return differences ? 1 : 0;
 }
