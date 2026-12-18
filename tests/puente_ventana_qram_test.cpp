@@ -100,7 +100,10 @@ int main() {
       CHECK(card && card->machine_memory() && card->bar2() == base && bytes == 2 * GiB,
             "la placa reserva 2 GiB de QRAM para la tarjeta");
       CHECK(!pc.cpu.mmio_claim_hook(base + 12345), "la CPU accede a la ventana como RAM");
-      const auto aml = reverse_windows::AcpiC06::dsdt_aml(false, true, 1, false, base, bytes);
+      // El DSDT que de verdad quedó instalado en la RAM del invitado (no uno armado aparte).
+      const auto dsdt = reverse_windows::AcpiC06::dsdt_address;
+      std::vector<std::uint8_t> aml(pc.cpu.read32(dsdt + 4));
+      pc.cpu.memory.read_block(dsdt, aml.data(), aml.size());
       bool qword = false;
       for (std::size_t i = 0; i + 46 <= aml.size(); ++i)
         if (aml[i] == 0x8A && aml[i + 1] == 0x2B) {

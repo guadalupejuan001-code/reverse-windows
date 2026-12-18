@@ -240,7 +240,19 @@ class PcMotherboardC06 {
   static constexpr std::uint64_t kReverseGpuHostmem = 8ULL * 1024 * 1024;
   static constexpr std::uint64_t kLegacyLimit = cosmic_pc::PcMachine::kLegacyPhysicalLimit;
   std::unique_ptr<puente::ReverseGpu<cosmic_pc::MemoryFabric>> rgpu_;
+public:
+  // Ventana QRAM de reverseGPU para un espacio de direcciones dado: potencia de dos, alineada,
+  // en RAM alta, hasta 8 GiB. {0,0} si la máquina no tiene RAM alta suficiente.
+  static std::pair<std::uint64_t,std::uint64_t> reverse_gpu_window(std::uint64_t top) noexcept {
+    if(top<=kLegacyLimit+(256ULL<<20))return {0,0};
+    std::uint64_t bytes=8ULL<<30;
+    while(bytes>(64ULL<<20)&&(top-kLegacyLimit)/4<bytes)bytes>>=1;
+    const auto base=(top-bytes)/bytes*bytes;
+    return base>=kLegacyLimit?std::pair{base,bytes}:std::pair<std::uint64_t,std::uint64_t>{0,0};
+  }
+private:
   bool prior_pci_reservation_=false;
+  std::pair<std::uint64_t,std::uint64_t> prior_device_memory_{};
   std::array<std::uint8_t,256> ata_cfg_{};
   std::array<std::uint64_t, GuestGpuC08::pci_device + 1> pci_clock_samples_{};
   std::uint64_t ata_irq_delivered_=0;
@@ -1990,7 +2002,8 @@ class PcMotherboardC06 {
     if(!graphics_vram.empty())gpu_=std::make_unique<GuestGpuC08>(
         pc_,graphics_vram,[this](auto address,auto data){return signal_pci_msi(address,data);},workers_,
         [this]{return device_clock_cycles(RW_PRIME_COMPONENT_HZ);});
-    if(gpu_){
+    prior_device_memory_=pc_.device_memory();
+    {  // reverseGPU siempre presente: no depende de la C08.
       rgpu_=std::make_unique<puente::ReverseGpu<cosmic_pc::MemoryFabric>>(
           pc_.cpu.memory,[this](auto address,auto data){return signal_pci_msi(address,data);},
           nullptr,kReverseGpuHostmem);
@@ -2001,12 +2014,8 @@ class PcMotherboardC06 {
 #endif
       // Ventana QRAM: un tramo alto de la RAM lógica de la máquina, potencia de dos y alineado,
       // hasta 8 GiB. Con poca RAM queda la ventana MMIO de 8 MiB dentro de la ventana PCI.
-      const auto top=pc_.cpu.memory.size();
-      if(top>kLegacyLimit+(256ULL<<20)){
-        std::uint64_t bytes=8ULL<<30;
-        while(bytes>(64ULL<<20)&&(top-kLegacyLimit)/4<bytes)bytes>>=1;
-        const auto base=(top-bytes)/bytes*bytes;
-        if(base>=kLegacyLimit){
+      if(const auto [base,bytes]=reverse_gpu_window(pc_.cpu.memory.size());bytes){
+        {
           pc_.reserve_device_memory(base,bytes);
           rgpu_->use_machine_memory(base,bytes);
           const auto watch=pc_.cpu.memory.add_device_watch(base,bytes);
@@ -2039,7 +2048,7 @@ class PcMotherboardC06 {
     prior_reset_=pc_.device_reset_hook;
     reset_devices();
     prior_pci_reservation_=pc_.pci_mmio_reserved();
-    if(gpu_)pc_.reserve_pci_mmio(true);
+    if(gpu_||rgpu_)pc_.reserve_pci_mmio(true);
     pc_.cpu.in_hook=[this](std::uint16_t p,unsigned w){
       if(keyboard_&&(p==0x60||p==0x64))return io_read(p,w);
       if(owned_port(p))return io_read(p,w);
@@ -2100,7 +2109,7 @@ class PcMotherboardC06 {
     if (clock_attached_) pc_.cpu.set_shared_clock(prior_clock_);
     if (timestamp_hook_attached_) pc_.cpu.before_timestamp_read_hook=std::move(prior_timestamp_read_);
     pc_.reserve_pci_mmio(prior_pci_reservation_);
-    if(rgpu_){pc_.reserve_device_memory(0,0);pc_.cpu.memory.remove_device_watches();}
+    if(rgpu_){pc_.reserve_device_memory(prior_device_memory_.first,prior_device_memory_.second);pc_.cpu.memory.remove_device_watches();}
     pc_.cpu.set_x87_ignne(false);
     pc_.cpu.in_hook=std::move(prior_in_);
     pc_.cpu.out_hook=std::move(prior_out_);
@@ -2410,7 +2419,7 @@ class PcMotherboardC06 {
   void enable_ps2_keyboard(){keyboard_.emplace();install_firmware_input();}
   void install_firmware_input(){
     const auto [device_base,device_bytes]=pc_.device_memory();
-    AcpiC06::install(pc_.cpu,ide_present(),bool(gpu_),bool(keyboard_),device_base,device_bytes);
+    AcpiC06::install(pc_.cpu,ide_present(),bool(gpu_)||bool(rgpu_),bool(keyboard_),device_base,device_bytes);
   }
   void pointer(int dx,int dy,unsigned buttons){if(keyboard_)mouse_.input(dx,dy,buttons);}
   bool guest_uses_ps2_scancodes()const noexcept {

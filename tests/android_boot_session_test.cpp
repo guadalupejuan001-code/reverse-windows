@@ -193,7 +193,7 @@ void verify_ram_spill(const std::filesystem::path& directory) {
   {
     constexpr std::size_t resident = 8 * page;
     using Pc = cosmic_pc::PcMachine;
-    Pc pc(Pc::high_ram_address_space(Session::kPrimeRamBytes, true), resident);
+    Pc pc(Pc::high_ram_address_space(Session::kPrimeRamBytes + Session::kPrimeGpuWindowBytes, true), resident);
     pc.cpu.a20_enabled = true;
     const auto address = pc.cpu.memory.size() - 20 * page;
     auto file = std::make_unique<Backing>(cache, pc.cpu.memory.size(), 32 * page);

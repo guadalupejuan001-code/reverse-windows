@@ -50,6 +50,8 @@ class AndroidBootSession final {
   static_assert(kEngineTargetHz % 1'000'000'000 == 0);
   static constexpr unsigned kPrimeHostWorkers = 8;
   static constexpr std::uint64_t kPrimeRamBytes = 64ULL << 30;
+  // La ventana QRAM de reverseGPU se suma al espacio lógico: el invitado conserva sus 64 GiB.
+  static constexpr std::uint64_t kPrimeGpuWindowBytes = 8ULL << 30;
   static constexpr std::uint64_t kMaxResidentBytes = 1024ULL * 1024 * 1024;
   static constexpr std::uint64_t kMinResidentBytes = 16ULL * 1024 * 1024;
 
@@ -58,7 +60,7 @@ class AndroidBootSession final {
     constexpr std::uint64_t MiB = 1024 * 1024;
     const auto headroom = available_bytes > low_threshold ? available_bytes - low_threshold : 0;
     using Pc = cosmic_pc::PcMachine;
-    const auto prime_space = Pc::high_ram_address_space(kPrimeRamBytes, true);
+    const auto prime_space = Pc::high_ram_address_space(kPrimeRamBytes + kPrimeGpuWindowBytes, true);
     const auto backing = page_floor(prime_ram ? headroom - std::min(headroom, prime_reserve(headroom, low_threshold))
                                               : headroom / 2);
     if (low_memory || backing < kMinResidentBytes)
@@ -269,7 +271,11 @@ class AndroidBootSession final {
                                     const std::filesystem::path& ram_cache={},
                                     cosmic_pc::CpuTopology topology={}) {
     cosmic_pc::PcMachine pc(profile.physical_bytes, profile.backing_bytes);
-    if (profile.physical_bytes > cosmic_pc::PcMachine::kLegacyPhysicalLimit) pc.reserve_pci_mmio(true);
+    if (profile.physical_bytes > cosmic_pc::PcMachine::kLegacyPhysicalLimit) {
+      pc.reserve_pci_mmio(true);
+      const auto [gpu_base, gpu_bytes] = PcMotherboardC06::reverse_gpu_window(pc.cpu.memory.size());
+      if (gpu_bytes) pc.reserve_device_memory(gpu_base, gpu_bytes);  // igual que la placa real
+    }
     const auto spill = configure_spill(pc, ram_cache);
     pc.boot_demo();
     auto& cpu = pc.cpu;

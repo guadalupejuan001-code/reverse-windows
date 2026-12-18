@@ -496,8 +496,9 @@ void pci_acpi_cmos_guest(){
        "ACPI table pointers do not describe the actual firmware");
   need(pc.cpu.read32(AcpiC06::madt_address+36)==0xfee00000U,
        "MADT LAPIC base does not match the mapped MMIO device");
-  need((pc.cpu.read16(AcpiC06::fadt_address+109)&0x0fU)==0x0fU,
-       "FADT must keep MSI disabled when the PCI GPU is absent");
+  // reverseGPU está siempre en la placa (ranura 4, MSI-X): el FADT permite MSI aunque falte la C08.
+  need((pc.cpu.read16(AcpiC06::fadt_address+109)&0x0fU)==0x07U,
+       "FADT must allow MSI for the always-present reverseGPU");
   const auto facs=pc.cpu.read32(AcpiC06::fadt_address+36);
   need(facs==AcpiC06::facs_address && (facs&63U)==0 &&
        pc.cpu.read64(AcpiC06::fadt_address+132)==facs &&
@@ -527,9 +528,12 @@ void pci_acpi_cmos_guest(){
   const std::array<std::pair<std::uint16_t,std::uint16_t>,5> ranges{{
     {0,1},{0x170,8},{0x1f0,8},{0x376,1},{0x3f6,1}
   }};
+  // Bus + 4 rangos IDE (80 bytes) + ventana PCI de 32 bits de reverseGPU (DWordMemory, 26) + fin (2).
   need(pc.cpu.read32(crs+1)==0x5352435fU && pc.cpu.read8(crs+5)==0x11 &&
-       pc.cpu.read8(crs+9)==82 && package_end(crs+6)==resources+82 &&
-       pc.cpu.read16(resources+80)==0x0079,
+       pc.cpu.read8(crs+9)==108 && package_end(crs+6)==resources+108 &&
+       pc.cpu.read8(resources+80)==0x87 &&
+       pc.cpu.read32(resources+80+10)==std::uint32_t(cosmic_pc::PcMachine::kPciMmioBase) &&
+       pc.cpu.read16(resources+106)==0x0079,
        "PCI0 resource template has invalid AML boundaries");
   for(unsigned i=0;i<ranges.size();++i){
     const auto entry=resources+16*i;
@@ -539,7 +543,7 @@ void pci_acpi_cmos_guest(){
          pc.cpu.read16(entry+14)==count,
          "PCI0 resource template does not match the fixed bus and IDE ports");
   }
-  const auto prt=resources+82;
+  const auto prt=resources+108;
   const auto reserved=prt+8;
   need(pc.cpu.read32(prt+1)==0x5452505fU && pc.cpu.read8(prt+7)==0 &&
        pc.cpu.read16(reserved)==0x825b && pc.cpu.read32(reserved+3)==0x30534552U &&
@@ -877,8 +881,10 @@ void prime_pci_inventory() {
     need(cpu.halted&&cpu.read32(result)==0x00011b36&&cpu.read32(result+4)==0x00021b36&&
          cpu.read32(result+8)==(media?0xc0711b36U:UINT32_MAX),
          "PCI IDs must match the mounted storage profile");
+    // Ranura 4: reverseGPU (puerta virtio-gpu 1AF4:1050), siempre presente. Las demás, vacías.
+    need(cpu.read32(result+4*4)==0x10501af4U,"PCI enumeration must expose reverseGPU in slot 4");
     for(unsigned slot=3;slot<32;++slot)
-      need(cpu.read32(result+4*slot)==UINT32_MAX,"PCI enumeration exposed a phantom device");
+      need(slot==4||cpu.read32(result+4*slot)==UINT32_MAX,"PCI enumeration exposed a phantom device");
     const auto control=result+32*4;
     need(cpu.read32(control)==(media?0x01010001U:UINT32_MAX)&&
          cpu.read8(control+4)==(fixed?0x50:0xff)&&cpu.read8(control+5)==(optical?0x40:0xff)&&
@@ -890,7 +896,7 @@ void prime_pci_inventory() {
          "PCI decode disable leaked a guest command");
     const auto aml=AcpiC06::dsdt_address+36;
     const auto resource_length=aml+13+8+30+9;
-    need(cpu.read8(resource_length)==(media?82:18),
+    need(cpu.read8(resource_length)==(media?82:18)+26,  // +26: ventana PCI de reverseGPU
          "The firmware PCI root must offer IDE I/O resources only with the controller present");
   }
   std::cout<<"PRIME_C05_PCI_ENUMERATION_PASS profiles=4 slots=32 open_bus=1 decode_gate=1\n";
