@@ -30,12 +30,29 @@ class GpuQramMemory {
     std::size_t rule_pages;          // páginas descritas por regla
     std::size_t dense_pages;         // páginas con datos reales en RAM
     std::uint64_t materialized_bytes;  // entregado al Adreno
+    std::uint64_t imported_bytes;      // compartido con la CPU sin copiar
   };
 
+  // Memoria propia de la GPU (espacio lógico separado).
   GpuQramMemory(std::uint64_t logical_bytes, std::uint64_t physical_budget,
                 std::unique_ptr<Ram::PageBacking> spill = {})
-      : ram_(logical_bytes, physical_budget), logical_(logical_bytes) {
-    if (spill) ram_.attach_page_backing(std::move(spill), Ram::BackingCachePolicy::Adaptive);
+      : GpuQramMemory(std::make_shared<Ram>(logical_bytes, physical_budget), 0, logical_bytes) {
+    if (spill) ram_->attach_page_backing(std::move(spill), Ram::BackingCachePolicy::Adaptive);
+  }
+
+  // Memoria unificada: la GPU reserva dentro de la misma QRAM que la CPU,
+  // en la ventana [base, base + bytes). Una dirección vale lo mismo para las dos.
+  GpuQramMemory(std::shared_ptr<Ram> shared, std::uint64_t base, std::uint64_t bytes)
+      : owned_(std::move(shared)), ram_(owned_.get()), base_(base), logical_(base + bytes), next_(base) {
+    if (!ram_ || base % kPage || bytes % kPage || logical_ < base || logical_ > ram_->size())
+      throw std::invalid_argument("GpuQramMemory: ventana unificada inválida");
+  }
+
+  // Cero copias: una región que la CPU ya escribió pasa a ser recurso de la GPU tal cual.
+  std::uint64_t import(std::uint64_t cpu_address, std::uint64_t bytes) {
+    check(cpu_address, bytes);
+    imported_ += bytes;
+    return cpu_address;
   }
 
   // Reserva alineada a página. Las páginas nuevas valen cero: no ocupan RAM.
@@ -64,7 +81,7 @@ class GpuQramMemory {
     const auto it = live_.find(address);
     if (it == live_.end()) throw std::invalid_argument("GpuQramMemory: dirección no reservada");
     const auto size = it->second;
-    for (std::uint64_t p = address; p < address + size; p += kPage) ram_.try_fill_repeating_page(p, 0);
+    for (std::uint64_t p = address; p < address + size; p += kPage) ram_->try_fill_repeating_page(p, 0);
     allocated_ -= size;
     live_.erase(it);
     free_[address] = size;
@@ -73,13 +90,13 @@ class GpuQramMemory {
 
   void write(std::uint64_t address, const void* data, std::size_t bytes) {
     check(address, bytes);
-    ram_.write_block(address, static_cast<const std::uint8_t*>(data), bytes);
+    ram_->write_block(address, static_cast<const std::uint8_t*>(data), bytes);
     invalidate(address, bytes);
   }
 
   void read(std::uint64_t address, void* out, std::size_t bytes) const {
     check(address, bytes);
-    ram_.read_block(address, static_cast<std::uint8_t*>(out), bytes);
+    ram_->read_block(address, static_cast<std::uint8_t*>(out), bytes);
   }
 
   // Relleno por regla: un clear de textura o buffer cuesta una regla por página, no los bytes.
@@ -91,12 +108,12 @@ class GpuQramMemory {
       std::vector<std::uint8_t> chunk(static_cast<std::size_t>(to - from));
       for (std::size_t i = 0; i < chunk.size(); ++i)
         chunk[i] = static_cast<std::uint8_t>(pattern8 >> (8 * ((from + i) % 8)));
-      ram_.write_block(from, chunk.data(), chunk.size());
+      ram_->write_block(from, chunk.data(), chunk.size());
     };
     const auto first_page = (at + kPage - 1) / kPage * kPage;
     if (at < first_page) { slow(at, std::min(first_page, end)); at = std::min(first_page, end); }
     for (; at + kPage <= end; at += kPage)
-      if (!ram_.try_fill_repeating_page(at, pattern8)) slow(at, at + kPage);
+      if (!ram_->try_fill_repeating_page(at, pattern8)) slow(at, at + kPage);
     if (at < end) slow(at, end);
     invalidate(address, bytes);
   }
@@ -107,7 +124,7 @@ class GpuQramMemory {
     auto& view = cache_[address];
     if (view.size() != bytes) {
       view.resize(bytes);
-      ram_.read_block(address, view.data(), bytes);
+      ram_->read_block(address, view.data(), bytes);
       materialized_ += bytes;
     }
     return view.data();
@@ -115,18 +132,18 @@ class GpuQramMemory {
 
   // Convierte en regla las páginas que el juego llenó con datos repetidos.
   std::size_t compact(std::size_t max_pages = SIZE_MAX) {
-    return ram_.trim_zero_pages() + ram_.compact_repeating_pages(max_pages);
+    return ram_->trim_zero_pages() + ram_->compact_repeating_pages(max_pages);
   }
 
   Report report() const {
-    const auto m = ram_.metrics();
-    return {logical_, allocated_, m.allocated_bytes, std::uint64_t(m.spilled_pages) * kPage,
-            m.pattern_pages + m.sparse_word_pages, m.allocated_pages, materialized_};
+    const auto m = ram_->metrics();
+    return {ram_->size(), allocated_, m.allocated_bytes, std::uint64_t(m.spilled_pages) * kPage,
+            m.pattern_pages + m.sparse_word_pages, m.allocated_pages, materialized_, imported_};
   }
 
  private:
   void check(std::uint64_t address, std::size_t bytes) const {
-    if (address + bytes < address || address + bytes > logical_)
+    if (address + bytes < address || address + bytes > ram_->size())
       throw std::out_of_range("GpuQramMemory: acceso fuera del espacio lógico");
   }
   void invalidate(std::uint64_t address, std::size_t bytes) {
@@ -134,8 +151,9 @@ class GpuQramMemory {
       if (base < address + bytes && address < base + view.size()) view.clear();
   }
 
-  Ram ram_;
-  std::uint64_t logical_, next_ = 0, allocated_ = 0, materialized_ = 0;
+  std::shared_ptr<Ram> owned_;
+  Ram* ram_;
+  std::uint64_t base_ = 0, logical_, next_ = 0, allocated_ = 0, materialized_ = 0, imported_ = 0;
   std::map<std::uint64_t, std::uint64_t> live_, free_;
   std::map<std::uint64_t, std::vector<std::uint8_t>> cache_;
 };
