@@ -93,6 +93,11 @@ class ReverseGpu {
     reset();
   }
 
+  // Lo que hace el firmware de la placa: deja los BAR asignados y la decodificación encendida.
+  void place_bars(std::uint64_t bar0, std::uint64_t bar2) {
+    for (unsigned i = 0; i < 8; ++i) { bar_byte(0x10 + i, std::uint8_t(bar0 >> (8 * i))); bar_byte(0x18 + i, std::uint8_t(bar2 >> (8 * i))); }
+    cfg_[0x04] = 0x06;
+  }
   void set_presenter(Present present) { present_ = std::move(present); }
   void set_scanout_mode(std::uint32_t w, std::uint32_t h) { scanout_.width = w; scanout_.height = h; }
   const Stats& stats() const noexcept { return stats_; }

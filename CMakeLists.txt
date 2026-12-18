@@ -406,3 +406,13 @@ if(BUILD_TESTING)
                        reverse_windows_c09r1_stage4_sse2_cmp_shuffle
                        reverse_windows_c09r1_daz_ftz_mxcsr PROPERTIES TIMEOUT 120)
 endif()
+
+# Puente gráfico (reverseGPU, memoria GPU sobre QRAM, conexión a la placa).
+if(BUILD_TESTING)
+  foreach(puente_test IN ITEMS puente_gpu_qram puente_unificada puente_reverse_gpu puente_placa)
+    add_executable(reverse_windows_${puente_test}_test tests/${puente_test}_test.cpp)
+    target_link_libraries(reverse_windows_${puente_test}_test PRIVATE reverse_windows_component_headers)
+    target_compile_options(reverse_windows_${puente_test}_test PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/O2,-O2>)
+    add_test(NAME reverse_windows_${puente_test} COMMAND reverse_windows_${puente_test}_test)
+  endforeach()
+endif()

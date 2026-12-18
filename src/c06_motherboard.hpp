@@ -4,6 +4,7 @@
 // model / a bounded LAPIC and IOAPIC register subset. Not a chipset clone.
 #include "c06_acpi.hpp"
 #include "c08_guest_gpu.hpp"
+#include "puente/reverse_gpu.hpp"
 #include "c07_ata.hpp"
 #include "atapi_cdrom.hpp"
 #include "ether_x86_sessions.hpp"
@@ -229,6 +230,12 @@ class PcMotherboardC06 {
   std::unique_ptr<AtaC07> data_ata_;
   std::unique_ptr<AtapiCdrom> optical_;
   std::unique_ptr<GuestGpuC08> gpu_;
+  // reverseGPU (puente gráfico): ranura 4, dentro de la ventana PCI que ya reserva la placa.
+  static constexpr unsigned kReverseGpuSlot = 4;
+  static constexpr std::uint64_t kReverseGpuBar0 = cosmic_pc::PcMachine::kPciMmioBase + 0x01000000ULL;
+  static constexpr std::uint64_t kReverseGpuBar2 = cosmic_pc::PcMachine::kPciMmioBase + 0x01800000ULL;
+  static constexpr std::uint64_t kReverseGpuHostmem = 8ULL * 1024 * 1024;
+  std::unique_ptr<puente::ReverseGpu<cosmic_pc::MemoryFabric>> rgpu_;
   bool prior_pci_reservation_=false;
   std::array<std::uint8_t,256> ata_cfg_{};
   std::array<std::uint64_t, GuestGpuC08::pci_device + 1> pci_clock_samples_{};
@@ -392,6 +399,7 @@ class PcMotherboardC06 {
     if(data_ata_)data_ata_->reset();
     if(optical_)optical_->reset();
     if(gpu_)gpu_->reset(ticks_);
+    if(rgpu_){rgpu_->reset();rgpu_->place_bars(kReverseGpuBar0,kReverseGpuBar2);}
     pc_.cpu.set_apic_task_priority(0);
     bsp() = LocalApic{&pc_.cpu};
     bsp().started = true;
@@ -484,6 +492,10 @@ class PcMotherboardC06 {
         const auto value = offset < RW_PRIME_PCI_CLOCK_CYCLES ? RW_PRIME_COMPONENT_HZ : pci_clock_samples_[dev];
         return std::uint32_t(value >> ((offset & 7U) * 8)) & part_mask(width);
       }
+      if (rgpu_ && dev==kReverseGpuSlot) {
+        const auto value=rgpu_->config_word(offset&~3U);
+        return (value>>((offset&3U)*8))&part_mask(width);
+      }
       if (gpu_ && dev==GuestGpuC08::pci_device) {
         const auto value=gpu_->config_word(offset&~3U);
         return (value>>((offset&3U)*8))&part_mask(width);
@@ -502,6 +514,10 @@ class PcMotherboardC06 {
       const unsigned offset=(pci_selector_&0xfcU)+(p-0xcfc);
       if(offset+width>256)return true;
       const auto dev=selected_pci_device();
+      if(rgpu_ && dev==kReverseGpuSlot) {
+        if(rgpu_->config_write(offset,width,value))pc_.cpu.memory.invalidate_page_tables();
+        return true;
+      }
       if(gpu_ && dev==GuestGpuC08::pci_device) {
         if(gpu_->config_write(offset,width,value))pc_.cpu.memory.invalidate_page_tables();
         return true;
@@ -797,7 +813,7 @@ class PcMotherboardC06 {
       return start<base+4096U && (start>=base || length>base-start);
     };
     return length && (overlaps(kLocalApic) || overlaps(kIoApic) ||
-        (gpu_ && gpu_->claims(start,length)) ||
+        (gpu_ && gpu_->claims(start,length)) || (rgpu_ && rgpu_->claims(start,length)) ||
         (prior_mmio_claim_ && (!prior_mmio_range_claim_ || prior_mmio_range_claim_(start,length))));
   }
   static std::uint32_t vector_register(const std::bitset<256>& vectors,unsigned offset) {
@@ -1368,7 +1384,7 @@ class PcMotherboardC06 {
 
   void attach_mmio(cosmic_pc::Cpu& cpu, LocalApic& apic) {
     cpu.mmio_claim_hook = [this](std::uint64_t address) {
-      return mmio_claim(address) || (gpu_ && gpu_->claims(address)) ||
+      return mmio_claim(address) || (gpu_ && gpu_->claims(address)) || (rgpu_ && rgpu_->claims(address)) ||
              (prior_mmio_claim_ && prior_mmio_claim_(address));
     };
     cpu.mmio_range_claim_hook = [this](std::uint64_t start, std::size_t length) {
@@ -1380,6 +1396,7 @@ class PcMotherboardC06 {
         return mmio_byte(apic, address);
       }
       if (gpu_ && gpu_->claims(address)) return std::optional<std::uint8_t>(gpu_->read(address));
+      if (rgpu_ && rgpu_->claims(address)) return std::optional<std::uint8_t>(rgpu_->read(address));
       return prior_mmio_read_ ? prior_mmio_read_(address) : std::nullopt;
     };
     cpu.mmio_write_hook = [this, &apic](std::uint64_t address, std::uint8_t value) {
@@ -1388,6 +1405,7 @@ class PcMotherboardC06 {
         return mmio_write(apic, address, value);
       }
       if (gpu_ && gpu_->claims(address)) return gpu_->write(address, value);
+      if (rgpu_ && rgpu_->claims(address)) return rgpu_->write(address, value);
       return prior_mmio_write_ && prior_mmio_write_(address, value);
     };
     cpu.mmio_read32_hook = [this, &apic](std::uint64_t address) {
@@ -1396,6 +1414,7 @@ class PcMotherboardC06 {
         return mmio_register(apic, address);
       }
       if (gpu_ && gpu_->claims(address)) return std::optional<std::uint32_t>(gpu_->read32(address));
+      if (rgpu_ && rgpu_->claims(address)) return std::optional<std::uint32_t>(rgpu_->read32(address));
       return prior_mmio_read32_ ? prior_mmio_read32_(address) : std::nullopt;
     };
     cpu.mmio_write32_hook = [this, &apic](std::uint64_t address, std::uint32_t value)
@@ -1409,6 +1428,7 @@ class PcMotherboardC06 {
         if (gpu_->write32(address, value)) return true;
         return std::nullopt;
       }
+      if (rgpu_ && rgpu_->claims(address)) return rgpu_->write32(address, value);
       return prior_mmio_write32_ ? prior_mmio_write32_(address, value) : std::nullopt;
     };
   }
@@ -1966,6 +1986,12 @@ class PcMotherboardC06 {
     if(!graphics_vram.empty())gpu_=std::make_unique<GuestGpuC08>(
         pc_,graphics_vram,[this](auto address,auto data){return signal_pci_msi(address,data);},workers_,
         [this]{return device_clock_cycles(RW_PRIME_COMPONENT_HZ);});
+    if(gpu_){
+      rgpu_=std::make_unique<puente::ReverseGpu<cosmic_pc::MemoryFabric>>(
+          pc_.cpu.memory,[this](auto address,auto data){return signal_pci_msi(address,data);},
+          nullptr,kReverseGpuHostmem);
+      rgpu_->place_bars(kReverseGpuBar0,kReverseGpuBar2);
+    }
     // The machine must be booted/mounted first. ACPI goes into reserved BIOS
     // memory and is never presented by E820 as allocatable guest RAM.
     prior_in_=pc_.cpu.in_hook;prior_out_=pc_.cpu.out_hook;
@@ -2362,6 +2388,7 @@ class PcMotherboardC06 {
   }
   AtaC07* attached_ata(){return ata_.get();}
   const GuestGpuC08* attached_gpu() const noexcept {return gpu_.get();}
+  puente::ReverseGpu<cosmic_pc::MemoryFabric>* attached_reverse_gpu() noexcept {return rgpu_.get();}
   void set_gpu_cache_enabled(bool enabled) noexcept {
     if (gpu_) gpu_->set_vram_cache_enabled(enabled);
   }
