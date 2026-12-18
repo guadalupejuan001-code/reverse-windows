@@ -78,7 +78,10 @@ class AcpiC06 {
     table[at+3]=std::uint8_t(access);
     u64(table,at+4,port);
   }
-  static std::vector<std::uint8_t> dsdt_aml(bool ide, bool pci_mmio, unsigned processors, bool ps2) {
+ public:
+  // Público: las pruebas del puente leen el _CRS de PCI0.
+  static std::vector<std::uint8_t> dsdt_aml(bool ide, bool pci_mmio, unsigned processors, bool ps2,
+                                           std::uint64_t device_base = 0, std::uint64_t device_bytes = 0) {
     // Name(\_S5, Package(){5, 5}).
     std::vector<std::uint8_t> aml{0x08,0x5c,'_','S','5','_',0x12,0x06,0x02,0x0a,0x05,0x0a,0x05};
     const auto finish_large_package=[&](std::size_t length_offset){
@@ -97,7 +100,7 @@ class AcpiC06 {
       0x08,'_','B','B','N',0x00  // base bus 0
     });
     const auto crs_length=aml.size()+6;
-    aml.insert(aml.end(),{0x08,'_','C','R','S',0x11,0,0,0x0a,0});
+    aml.insert(aml.end(),{0x08,'_','C','R','S',0x11,0,0,0x0a,0}); // ByteConst: con la ventana de 64 bits mide 154 bytes
     const auto resource_start=aml.size();
     const auto word_range=[&](std::uint8_t type,std::uint8_t flags,
                               std::uint16_t first,std::uint16_t count){
@@ -126,7 +129,17 @@ class AcpiC06 {
       u32(aml, at + 14, static_cast<std::uint32_t>(base + bytes - 1));
       u32(aml, at + 22, static_cast<std::uint32_t>(bytes));
     }
+    if(device_bytes) {
+      // QWordMemory producido por PCI0: ventana de 64 bits de la memoria QRAM de reverseGPU.
+      const auto at = aml.size();
+      aml.insert(aml.end(), {0x8A, 0x2B, 0x00, 0x00, 0x0c, 0x01});
+      aml.resize(at + 46, 0);
+      u64(aml, at + 14, device_base);
+      u64(aml, at + 22, device_base + device_bytes - 1);
+      u64(aml, at + 38, device_bytes);
+    }
     aml.insert(aml.end(),{0x79,0x00}); // EndTag. IDE uses fixed IRQ14/15.
+    if(aml.size()-resource_start>0xffU)throw std::length_error("PCI0 _CRS exceeds ByteConst");
     aml[resource_start-1]=std::uint8_t(aml.size()-resource_start);
     finish_large_package(crs_length);
     // No device routes interrupts through PCI INTx in this profile.
@@ -173,7 +186,8 @@ class AcpiC06 {
   }
 
  public:
-  static void install(cosmic_pc::Cpu& cpu,bool ide,bool graphics_device=false,bool ps2=false) {
+  static void install(cosmic_pc::Cpu& cpu,bool ide,bool graphics_device=false,bool ps2=false,
+                      std::uint64_t device_base=0,std::uint64_t device_bytes=0) {
     if(cpu.memory.size()<0x100000)throw std::runtime_error("ACPI BIOS RAM unavailable");
     const auto processors = cpu.topology().logical_processors();
     const auto dsdt_pointer = processors > 1 ? smp_dsdt_address : dsdt_address;
@@ -238,7 +252,7 @@ class AcpiC06 {
     u32(madt,entry+4,sci_irq);u16(madt,entry+8,0x0f); // Active-low, level-triggered.
     publish(cpu,madt_address,std::move(madt));
 
-    const auto aml=dsdt_aml(ide,graphics_device,processors,ps2);
+    const auto aml=dsdt_aml(ide,graphics_device,processors,ps2,device_base,device_bytes);
     auto dsdt=table("DSDT",36+aml.size(),2);
     std::copy(aml.begin(),aml.end(),dsdt.begin()+36);
     publish(cpu,dsdt_pointer,std::move(dsdt));

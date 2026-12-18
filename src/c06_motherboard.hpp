@@ -235,6 +235,7 @@ class PcMotherboardC06 {
   static constexpr std::uint64_t kReverseGpuBar0 = cosmic_pc::PcMachine::kPciMmioBase + 0x01000000ULL;
   static constexpr std::uint64_t kReverseGpuBar2 = cosmic_pc::PcMachine::kPciMmioBase + 0x01800000ULL;
   static constexpr std::uint64_t kReverseGpuHostmem = 8ULL * 1024 * 1024;
+  static constexpr std::uint64_t kLegacyLimit = cosmic_pc::PcMachine::kLegacyPhysicalLimit;
   std::unique_ptr<puente::ReverseGpu<cosmic_pc::MemoryFabric>> rgpu_;
   bool prior_pci_reservation_=false;
   std::array<std::uint8_t,256> ata_cfg_{};
@@ -399,7 +400,7 @@ class PcMotherboardC06 {
     if(data_ata_)data_ata_->reset();
     if(optical_)optical_->reset();
     if(gpu_)gpu_->reset(ticks_);
-    if(rgpu_){rgpu_->reset();rgpu_->place_bars(kReverseGpuBar0,kReverseGpuBar2);}
+    if(rgpu_){rgpu_->reset();rgpu_->place_bars(kReverseGpuBar0,rgpu_->machine_memory()?rgpu_->bar2():kReverseGpuBar2);}
     pc_.cpu.set_apic_task_priority(0);
     bsp() = LocalApic{&pc_.cpu};
     bsp().started = true;
@@ -1991,6 +1992,18 @@ class PcMotherboardC06 {
           pc_.cpu.memory,[this](auto address,auto data){return signal_pci_msi(address,data);},
           nullptr,kReverseGpuHostmem);
       rgpu_->place_bars(kReverseGpuBar0,kReverseGpuBar2);
+      // Ventana QRAM: un tramo alto de la RAM lógica de la máquina, potencia de dos y alineado,
+      // hasta 8 GiB. Con poca RAM queda la ventana MMIO de 8 MiB dentro de la ventana PCI.
+      const auto top=pc_.cpu.memory.size();
+      if(top>kLegacyLimit+(256ULL<<20)){
+        std::uint64_t bytes=8ULL<<30;
+        while(bytes>(64ULL<<20)&&(top-kLegacyLimit)/4<bytes)bytes>>=1;
+        const auto base=(top-bytes)/bytes*bytes;
+        if(base>=kLegacyLimit){
+          pc_.reserve_device_memory(base,bytes);
+          rgpu_->use_machine_memory(base,bytes);
+        }
+      }
     }
     // The machine must be booted/mounted first. ACPI goes into reserved BIOS
     // memory and is never presented by E820 as allocatable guest RAM.
@@ -2071,6 +2084,7 @@ class PcMotherboardC06 {
     if (clock_attached_) pc_.cpu.set_shared_clock(prior_clock_);
     if (timestamp_hook_attached_) pc_.cpu.before_timestamp_read_hook=std::move(prior_timestamp_read_);
     pc_.reserve_pci_mmio(prior_pci_reservation_);
+    if(rgpu_)pc_.reserve_device_memory(0,0);
     pc_.cpu.set_x87_ignne(false);
     pc_.cpu.in_hook=std::move(prior_in_);
     pc_.cpu.out_hook=std::move(prior_out_);
@@ -2378,7 +2392,10 @@ class PcMotherboardC06 {
   // worker. PC's canonical run loop calls this once per guest step.
   void advance_one(){poll();}
   void enable_ps2_keyboard(){keyboard_.emplace();install_firmware_input();}
-  void install_firmware_input(){AcpiC06::install(pc_.cpu,ide_present(),bool(gpu_),bool(keyboard_));}
+  void install_firmware_input(){
+    const auto [device_base,device_bytes]=pc_.device_memory();
+    AcpiC06::install(pc_.cpu,ide_present(),bool(gpu_),bool(keyboard_),device_base,device_bytes);
+  }
   void pointer(int dx,int dy,unsigned buttons){if(keyboard_)mouse_.input(dx,dy,buttons);}
   bool guest_uses_ps2_scancodes()const noexcept {
     return keyboard_&&keyboard_->guest_uses_scancodes();

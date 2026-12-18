@@ -82,6 +82,7 @@ class ReverseGpu {
   using Msi = std::function<bool(std::uint32_t address, std::uint16_t data)>;
 
   struct Stats {
+    std::uint64_t synced_to_gpu = 0, synced_to_guest = 0, sync_pages_checked = 0;
     std::uint64_t commands = 0, fences = 0, flushed_pixels = 0, skipped_pixels = 0, copied_bytes = 0,
                   submits = 0, submit_bytes = 0, interrupts = 0, errors = 0;
     std::array<std::uint64_t, vgpu::kMaxRings> ring_fences{};
@@ -98,6 +99,20 @@ class ReverseGpu {
     for (unsigned i = 0; i < 8; ++i) { bar_byte(0x10 + i, std::uint8_t(bar0 >> (8 * i))); bar_byte(0x18 + i, std::uint8_t(bar2 >> (8 * i))); }
     cfg_[0x04] = 0x06;
   }
+  // La ventana de memoria de la tarjeta pasa a ser RAM de la máquina (QRAM): la CPU del invitado
+  // la lee y escribe a velocidad de RAM, sin pasar por MMIO, y la GPU usa esas mismas páginas.
+  void use_machine_memory(std::uint64_t base, std::uint64_t bytes) {
+    if (!bytes || (bytes & (bytes - 1)) || base % bytes) throw std::invalid_argument("reverseGPU: ventana QRAM inválida");
+    const auto bar0 = this->bar0();
+    hostmem_bytes_ = bytes;
+    machine_memory_ = true;
+    build_config();
+    place_bars(bar0, base);
+  }
+  bool machine_memory() const noexcept { return machine_memory_; }
+  // El motor 3D real (Venus sobre el Adreno) se conecta cuando el teléfono lo tiene listo.
+  void attach_motor(std::shared_ptr<Motor3D> motor) { motor_ = std::move(motor); }
+  std::uint64_t hostmem_bytes() const noexcept { return hostmem_bytes_; }
   void set_presenter(Present present) { present_ = std::move(present); }
   void set_scanout_mode(std::uint32_t w, std::uint32_t h) { scanout_.width = w; scanout_.height = h; }
   const Stats& stats() const noexcept { return stats_; }
@@ -137,7 +152,7 @@ class ReverseGpu {
     const auto in = [&](std::uint64_t base, std::uint64_t size) {
       return base && address >= base && address - base < size && bytes <= size - (address - base);
     };
-    return in(bar0(), kBar0Bytes) || in(bar2(), hostmem_bytes_);
+    return in(bar0(), kBar0Bytes) || (!machine_memory_ && in(bar2(), hostmem_bytes_));
   }
 
   // ---------- MMIO ----------
@@ -195,6 +210,7 @@ class ReverseGpu {
     std::uint64_t blob_size = 0;
     std::uint8_t* host_pointer = nullptr;                          // blob host-visible del motor
     std::optional<std::uint64_t> mapped;                           // offset en la ventana hostmem
+    std::vector<std::uint8_t> shadow;                              // último estado acordado CPU↔GPU
   };
   struct Context { std::uint32_t capset = 0; unsigned rings = 1; };
 
@@ -473,6 +489,7 @@ class ReverseGpu {
           const auto size = get<std::uint32_t>(r, B);
           if (B + 8 + std::size_t(size) > r.size()) return reply(h, vgpu::ERR_INVALID_PARAMETER);
           ++stats_.submits; stats_.submit_bytes += size;
+          sync_mapped();
           return reply(h, motor_->submit(h.ctx, r.data() + B + 8, size) ? vgpu::OK_NODATA : vgpu::ERR_INVALID_PARAMETER);
         }
         case vgpu::RESOURCE_CREATE_BLOB: return create_blob(h, r);
@@ -481,13 +498,18 @@ class ReverseGpu {
           const auto offset = get<std::uint64_t>(r, B + 8);
           if (!res || !res->host_pointer || offset % 4096 || offset + res->blob_size > hostmem_bytes_) return reply(h, vgpu::ERR_INVALID_PARAMETER);
           res->mapped = offset;
+          if (machine_memory_) {
+            ram_.write_block(bar2() + offset, res->host_pointer, std::size_t(res->blob_size));
+            res->shadow.assign(res->host_pointer, res->host_pointer + res->blob_size);
+          }
           auto o = reply(h, vgpu::OK_MAP_INFO, 8);
           put<std::uint32_t>(o, B, vgpu::MAP_CACHE_CACHED); return o;
         }
         case vgpu::RESOURCE_UNMAP_BLOB: {
           auto* res = find(get<std::uint32_t>(r, B));
           if (!res) return reply(h, vgpu::ERR_INVALID_RESOURCE_ID);
-          res->mapped.reset(); return reply(h, vgpu::OK_NODATA);
+          sync_mapped();
+          res->mapped.reset(); res->shadow.clear(); return reply(h, vgpu::OK_NODATA);
         }
         default: return reply(h, vgpu::ERR_UNSPEC);
       }
@@ -503,7 +525,32 @@ class ReverseGpu {
     ++stats_.fences;
     const unsigned ring = (h.flags & vgpu::FLAG_INFO_RING_IDX) ? std::min<unsigned>(h.ring, vgpu::kMaxRings - 1) : 0;
     ++stats_.ring_fences[ring];
-    if (motor_ && h.ctx && contexts_.count(h.ctx)) motor_->fence(h.ctx, ring, h.fence, [] {});
+    if (motor_ && h.ctx && contexts_.count(h.ctx)) motor_->fence(h.ctx, ring, h.fence, [this] { sync_mapped(); });
+  }
+
+  // Sincroniza las páginas de los blobs mapeados entre la QRAM (lo que ve el invitado) y la
+  // memoria del motor (lo que usa el Adreno). Solo viajan las páginas que cambiaron:
+  // si cambió la QRAM, escribió el invitado → va a la GPU; si cambió el motor, escribió la GPU → vuelve.
+  void sync_mapped() {
+    if (!machine_memory_) return;
+    std::vector<std::uint8_t> page(4096);
+    for (auto& [id, res] : resources_) {
+      if (!res.mapped || !res.host_pointer || res.shadow.size() != res.blob_size) continue;
+      for (std::uint64_t at = 0; at < res.blob_size; at += 4096) {
+        const auto n = std::size_t(std::min<std::uint64_t>(4096, res.blob_size - at));
+        ram_.read_block(bar2() + *res.mapped + at, page.data(), n);
+        ++stats_.sync_pages_checked;
+        auto* shadow = res.shadow.data() + at;
+        auto* host = res.host_pointer + at;
+        if (std::memcmp(page.data(), shadow, n)) {
+          std::memcpy(host, page.data(), n); std::memcpy(shadow, page.data(), n);
+          stats_.synced_to_gpu += n;
+        } else if (std::memcmp(host, shadow, n)) {
+          ram_.write_block(bar2() + *res.mapped + at, host, n); std::memcpy(shadow, host, n);
+          stats_.synced_to_guest += n;
+        }
+      }
+    }
   }
 
   // Copia del invitado al recurso solo del rectángulo pedido (el resto ni se toca).
@@ -575,6 +622,7 @@ class ReverseGpu {
   std::uint64_t driver_features_ = 0;
   std::uint16_t msix_config_ = 0xffff, queue_select_ = 0;
   std::uint8_t status_ = 0, isr_ = 0, pba_ = 0;
+  bool machine_memory_ = false;
   Scanout scanout_;
   std::map<std::uint32_t, Resource> resources_;
   std::map<std::uint32_t, Context> contexts_;

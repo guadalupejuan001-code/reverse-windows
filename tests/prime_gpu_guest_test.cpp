@@ -169,9 +169,11 @@ void check_firmware(PcMachine& pc) {
       saw_window = true;
     }
     token = cpu.regs[Cpu::EBX];
-    require(token < 9, "E820 did not finish");
+    require(token < 11, "E820 did not finish");
   } while (token);
-  require(saw_window && usable == (64ULL << 30), "E820 did not separate PCI from 64 GiB of RAM");
+  // reverseGPU toma su ventana QRAM de la RAM alta; el E820 la marca reservada.
+  require(saw_window && usable + pc.device_memory().second == (64ULL << 30),
+          "E820 did not separate PCI and the reverseGPU window from 64 GiB of RAM");
   const auto fadt = reverse_windows::AcpiC06::fadt_address;
   require((cpu.read16(fadt + 109) & 0x0fU) == 0x07U,
           "FADT must allow MSI with the PCI GPU attached");
