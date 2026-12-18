@@ -1,0 +1,1154 @@
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+index cbacecb5f57db69b7747790cf605aea38d3c56c4..2b6f06917f9a35719036da19665b06745de4695d 100644
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -29,6 +29,12 @@
+             android:name="com.reversewindows.android.TerminalActivity"
+             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode"
+             android:windowSoftInputMode="adjustResize|stateAlwaysVisible"
++            android:exported="false" />
++        <activity
++            android:name="com.reversewindows.android.FrankyActivity"
++            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode"
++            android:windowSoftInputMode="adjustResize"
++            android:launchMode="singleTask"
+             android:exported="true">
+             <intent-filter>
+                 <action android:name="android.intent.action.MAIN" />
+diff --git a/android/app/src/main/java/com/reversewindows/android/FrankyActivity.java b/android/app/src/main/java/com/reversewindows/android/FrankyActivity.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..43313555fe50bb0791b6e101eea0d3af73c0c072
+--- /dev/null
++++ b/android/app/src/main/java/com/reversewindows/android/FrankyActivity.java
+@@ -0,0 +1,540 @@
++package com.reversewindows.android;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.content.Intent;
++import android.database.Cursor;
++import android.graphics.Typeface;
++import android.graphics.drawable.GradientDrawable;
++import android.net.Uri;
++import android.os.Build;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.Looper;
++import android.provider.OpenableColumns;
++import android.text.InputType;
++import android.text.TextUtils;
++import android.util.TypedValue;
++import android.view.Gravity;
++import android.view.View;
++import android.view.ViewGroup;
++import android.view.WindowInsets;
++import android.view.inputmethod.EditorInfo;
++import android.widget.Button;
++import android.widget.EditText;
++import android.widget.FrameLayout;
++import android.widget.LinearLayout;
++import android.widget.PopupMenu;
++import android.widget.ScrollView;
++import android.widget.TextView;
++import android.widget.Toast;
++
++import java.util.List;
++
++/**
++ * franky · la app. Por fuera, una IA: carga con la calavera, bienvenida con los chats y lo que FRANKY encontró,
++ * Franky y Franky ingeniero, darle de comer documentos y su memoria. Por dentro, la máquina con Reverse Linux,
++ * donde FRANKY vive y trabaja. El botón secreto «open workspace» (mantén apretada la calavera) abre ese sistema:
++ * lo ves mientras FRANKY lo usa y lo usas tú cuando él no.
++ */
++public final class FrankyActivity extends Activity implements FrankyGate.Escucha {
++    // Colores del diseño «Workspace de X y de Franky».
++    static final int FONDO = 0xff0e1116, TARJETA = 0xff161b22, BORDE = 0xff2a313c, TEXTO = 0xffe6edf3,
++            TENUE = 0xff9aa7b4, VERDE = 0xff00e000, AMBAR = 0xfff5a524, ROJO = 0xfff87171, AMBAR_OSCURO = 0xff1a1204;
++    private static final int PICK_DOC = 51;
++
++    private final Handler main = new Handler(Looper.getMainLooper());
++    private FrankyGate puerta;
++    private FrankyStore memoria;
++    private FrameLayout raiz;
++    private LinearLayout cuerpo, lista, barraModo;
++    private ScrollView scroll;
++    private TextView estadoTexto, maquinaTexto, titulo;
++    private View estadoPunto;
++    private Button abrirWorkspace;
++    private EditText entrada;
++    private FrankySkull logo;
++    private FrankyStore.Chat actual;
++    private boolean ingeniero;
++    private String contextoPendiente;
++    private final Runnable latido = this::latir;
++
++    @Override protected void onCreate(Bundle state) {
++        super.onCreate(state);
++        puerta = FrankyGate.get(this);
++        memoria = FrankyStore.get(this);
++        puerta.abrir();
++        puerta.escuchar(this);
++        memoria.alCambiar(() -> main.post(this::pintarChat));
++        // Turnos que quedaron colgados cuando se cerró la app: se avisan, no se pierden en silencio.
++        for (FrankyStore.Mensaje m : memoria.pendientes())
++            memoria.respuesta(m.id, "La app se cerró antes de que FRANKY contestara. Vuelve a mandarlo.", false);
++
++        raiz = new FrameLayout(this);
++        raiz.setBackgroundColor(FONDO);
++        raiz.setOnApplyWindowInsetsListener((v, insets) -> {
++            if (Build.VERSION.SDK_INT >= 30) {
++                android.graphics.Insets b = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime() | WindowInsets.Type.displayCutout());
++                v.setPadding(b.left, b.top, b.right, b.bottom);
++                return WindowInsets.CONSUMED;
++            }
++            v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(), insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
++            return insets.consumeSystemWindowInsets();
++        });
++        setContentView(raiz);
++        raiz.requestApplyInsets();
++        if (state == null) carga(); else bienvenida();
++        encenderMaquina();
++    }
++
++    @Override protected void onResume() { super.onResume(); main.post(latido); pintarChat(); }
++    @Override protected void onPause() { super.onPause(); main.removeCallbacks(latido); }
++
++    // ── Carga: la calavera parpadea y se abre ─────────────────────────────────
++    private void carga() {
++        LinearLayout c = new LinearLayout(this);
++        c.setOrientation(LinearLayout.VERTICAL);
++        c.setGravity(Gravity.CENTER);
++        TextView marca = texto("REVERSE", 13, TENUE, true);
++        marca.setLetterSpacing(0.3f);
++        FrankySkull s = new FrankySkull(this);
++        TextView dice = texto("Despertando a Franky…", 14, TENUE, true);
++        c.addView(marca);
++        c.addView(s, new LinearLayout.LayoutParams(dp(200), dp(190)));
++        c.addView(dice);
++        raiz.addView(c, new FrameLayout.LayoutParams(-1, -1));
++        main.postDelayed(() -> s.abrir(520), 2400);
++        main.postDelayed(() -> { raiz.removeView(c); bienvenida(); }, 2950);
++        c.setOnClickListener(v -> { main.removeCallbacksAndMessages(null); raiz.removeView(c); bienvenida(); main.post(latido); });
++    }
++
++    // ── Bienvenida: chats, estados, sugerencias y la máquina debajo ───────────
++    private void bienvenida() {
++        raiz.removeAllViews();
++        LinearLayout col = new LinearLayout(this);
++        col.setOrientation(LinearLayout.VERTICAL);
++        raiz.addView(col, new FrameLayout.LayoutParams(-1, -1));
++
++        // Cabecera: calavera (botón secreto), «franky» y su estado.
++        LinearLayout cab = new LinearLayout(this);
++        cab.setGravity(Gravity.CENTER_VERTICAL);
++        cab.setPadding(dp(16), dp(10), dp(12), dp(6));
++        logo = new FrankySkull(this);
++        cab.addView(logo, new LinearLayout.LayoutParams(dp(40), dp(40)));
++        LinearLayout nombres = new LinearLayout(this);
++        nombres.setOrientation(LinearLayout.VERTICAL);
++        nombres.setPadding(dp(10), 0, 0, 0);
++        titulo = texto("franky", 22, TEXTO, false);
++        titulo.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
++        LinearLayout est = new LinearLayout(this);
++        est.setGravity(Gravity.CENTER_VERTICAL);
++        estadoPunto = new View(this);
++        est.addView(estadoPunto, new LinearLayout.LayoutParams(dp(8), dp(8)));
++        estadoTexto = texto("durmiendo", 13, TENUE, true);
++        estadoTexto.setPadding(dp(6), 0, 0, 0);
++        est.addView(estadoTexto);
++        nombres.addView(titulo);
++        nombres.addView(est);
++        cab.addView(nombres, new LinearLayout.LayoutParams(0, -2, 1f));
++        Button chats = boton("Chats", TARJETA, TEXTO);
++        chats.setOnClickListener(v -> verChats());
++        cab.addView(chats);
++        Button menu = boton("⋮", TARJETA, TEXTO);
++        menu.setOnClickListener(this::menu);
++        cab.addView(menu, new LinearLayout.LayoutParams(dp(44), dp(40)));
++        col.addView(cab);
++
++        // El botón secreto: mantener apretada la calavera muestra «open workspace» unos segundos.
++        abrirWorkspace = boton("open workspace", AMBAR, AMBAR_OSCURO);
++        abrirWorkspace.setVisibility(View.GONE);
++        abrirWorkspace.setOnClickListener(v -> abrirSistema(false));
++        logo.setOnLongClickListener(v -> {
++            abrirWorkspace.setVisibility(View.VISIBLE);
++            main.postDelayed(() -> abrirWorkspace.setVisibility(View.GONE), 6000);
++            return true;
++        });
++        LinearLayout.LayoutParams lw = new LinearLayout.LayoutParams(-1, dp(46));
++        lw.setMargins(dp(16), 0, dp(16), dp(6));
++        col.addView(abrirWorkspace, lw);
++
++        // Franky | Franky ingeniero
++        barraModo = new LinearLayout(this);
++        barraModo.setPadding(dp(16), dp(4), dp(16), dp(8));
++        col.addView(barraModo);
++        pintarModo();
++
++        scroll = new ScrollView(this);
++        lista = new LinearLayout(this);
++        lista.setOrientation(LinearLayout.VERTICAL);
++        lista.setPadding(dp(16), dp(4), dp(16), dp(12));
++        scroll.addView(lista);
++        col.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
++
++        // Entrada
++        LinearLayout fila = new LinearLayout(this);
++        fila.setGravity(Gravity.CENTER_VERTICAL);
++        fila.setPadding(dp(12), dp(6), dp(12), dp(6));
++        Button comer = boton("+", TARJETA, VERDE);
++        comer.setOnClickListener(v -> alimentar());
++        fila.addView(comer, new LinearLayout.LayoutParams(dp(48), dp(48)));
++        entrada = new EditText(this);
++        entrada.setHint("Mensaje para franky");
++        entrada.setHintTextColor(TENUE);
++        entrada.setTextColor(TEXTO);
++        entrada.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
++        entrada.setBackground(caja(TARJETA, BORDE, 24));
++        entrada.setPadding(dp(16), dp(10), dp(16), dp(10));
++        entrada.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
++        entrada.setMaxLines(5);
++        entrada.setImeOptions(EditorInfo.IME_ACTION_SEND);
++        LinearLayout.LayoutParams le = new LinearLayout.LayoutParams(0, -2, 1f);
++        le.setMargins(dp(8), 0, dp(8), 0);
++        fila.addView(entrada, le);
++        Button enviar = boton("→", AMBAR, AMBAR_OSCURO);
++        enviar.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
++        enviar.setOnClickListener(v -> enviar());
++        fila.addView(enviar, new LinearLayout.LayoutParams(dp(52), dp(52)));
++        col.addView(fila);
++
++        // Debajo: la máquina con Reverse Linux, donde FRANKY trabaja.
++        maquinaTexto = texto("", 12, TENUE, true);
++        maquinaTexto.setPadding(dp(16), dp(8), dp(16), dp(10));
++        maquinaTexto.setBackgroundColor(0xff0b0e12);
++        maquinaTexto.setOnClickListener(v -> {
++            if (!TerminalMachine.hasIso(this)) abrirSistema(false);
++        });
++        col.addView(maquinaTexto, new LinearLayout.LayoutParams(-1, -2));
++        pintarChat();
++        latir();
++    }
++
++    private void pintarModo() {
++        barraModo.removeAllViews();
++        LinearLayout seg = new LinearLayout(this);
++        seg.setBackground(caja(TARJETA, TARJETA, 14));
++        seg.setPadding(dp(4), dp(4), dp(4), dp(4));
++        for (int i = 0; i < 2; i++) {
++            boolean ing = i == 1, activo = ing == ingeniero;
++            Button b = boton(ing ? "Franky ingeniero" : "Franky", activo ? AMBAR : TARJETA, activo ? AMBAR_OSCURO : TEXTO);
++            b.setOnClickListener(v -> { ingeniero = ing; actual = null; pintarModo(); pintarChat(); });
++            seg.addView(b, new LinearLayout.LayoutParams(0, dp(44), 1f));
++        }
++        barraModo.addView(seg, new LinearLayout.LayoutParams(-1, -2));
++    }
++
++    // ── Chat ──────────────────────────────────────────────────────────────────
++    private void pintarChat() {
++        if (lista == null) return;
++        lista.removeAllViews();
++        if (actual == null) { pintarInicio(); return; }
++        TextView t = texto(actual.titulo, 15, TENUE, false);
++        t.setPadding(0, dp(4), 0, dp(10));
++        lista.addView(t);
++        if (actual.ingeniero) {
++            Button visor = boton("Ver cómo lo hace en el visor", TARJETA, AMBAR);
++            visor.setOnClickListener(v -> abrirSistema(true));
++            lista.addView(visor, new LinearLayout.LayoutParams(-1, dp(44)));
++        }
++        for (FrankyStore.Mensaje m : actual.mensajes) burbuja(m);
++        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
++    }
++
++    private void burbuja(FrankyStore.Mensaje m) {
++        TextView b = texto(m.espera ? "franky · " + puerta.estado() + "…" : m.texto, 15, m.deX ? AMBAR_OSCURO : (m.fallo ? ROJO : TEXTO), false);
++        b.setTextIsSelectable(!m.espera);
++        b.setPadding(dp(14), dp(10), dp(14), dp(10));
++        b.setBackground(caja(m.deX ? AMBAR : TARJETA, m.deX ? AMBAR : BORDE, 16));
++        if (!m.deX && !m.espera && m.texto.contains("\n")) b.setTypeface(Typeface.MONOSPACE);
++        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
++        lp.gravity = m.deX ? Gravity.END : Gravity.START;
++        lp.setMargins(m.deX ? dp(48) : 0, dp(4), m.deX ? 0 : dp(32), dp(4));
++        lista.addView(b, lp);
++    }
++
++    /** Sin chat abierto: «franky» grande, lo que encontró y los chats fijados. */
++    private void pintarInicio() {
++        TextView hola = texto(ingeniero ? "¿Qué trabajo le encargas?" : "Hola, X.", 26, TEXTO, false);
++        hola.setPadding(0, dp(18), 0, dp(4));
++        lista.addView(hola);
++        lista.addView(texto(ingeniero ? "Franky lo hace en su mesa de trabajo, dentro de tu sistema."
++                : "Franky vive en tu sistema. Cuéntale una idea o retomen un chat.", 15, TENUE, false));
++        if (!TerminalMachine.hasIso(this)) {
++            View c = tarjeta("Falta tu sistema", "Elige la ISO de Reverse Linux para que Franky tenga dónde vivir.", "Elegir ISO",
++                    () -> abrirSistema(false));
++            lista.addView(c);
++        }
++        if (!memoria.sugerencias.isEmpty()) {
++            TextView s = texto("Oye X, encontré esto que te puede interesar", 13, VERDE, true);
++            s.setPadding(0, dp(18), 0, dp(6));
++            lista.addView(s);
++            for (String g : memoria.sugerencias) {
++                View c = tarjeta(null, g, "Hablar de esto", () -> {
++                    actual = memoria.nuevo(ingeniero);
++                    actual.titulo = g.length() > 42 ? g.substring(0, 42) + "…" : g;
++                    pintarChat();
++                    entrada.setText("Sobre esto: " + g);
++                });
++                lista.addView(c);
++            }
++        }
++        List<FrankyStore.Chat> cs = memoria.ordenados();
++        if (!cs.isEmpty()) {
++            TextView r = texto("Tus chats", 13, TENUE, true);
++            r.setPadding(0, dp(18), 0, dp(6));
++            lista.addView(r);
++            int n = 0;
++            for (FrankyStore.Chat c : cs) {
++                if (n++ >= 6) break;
++                lista.addView(filaChat(c));
++            }
++        }
++    }
++
++    private View filaChat(FrankyStore.Chat c) {
++        LinearLayout f = new LinearLayout(this);
++        f.setOrientation(LinearLayout.VERTICAL);
++        f.setPadding(dp(14), dp(10), dp(14), dp(10));
++        f.setBackground(caja(TARJETA, BORDE, 14));
++        f.addView(texto((c.fijado ? "📌 " : "") + c.titulo, 16, TEXTO, false));
++        TextView s = texto(c.resumen(), 13, TENUE, false);
++        s.setMaxLines(1);
++        s.setEllipsize(TextUtils.TruncateAt.END);
++        f.addView(s);
++        f.setOnClickListener(v -> { actual = c; ingeniero = c.ingeniero; pintarModo(); pintarChat(); });
++        f.setOnLongClickListener(v -> {
++            new AlertDialog.Builder(this).setTitle(c.titulo)
++                    .setItems(new String[]{c.fijado ? "Quitar el pin" : "Fijar", "Borrar este chat"}, (d, w) -> {
++                        if (w == 0) memoria.fijar(c, !c.fijado);
++                        else { memoria.borrar(c); if (actual == c) actual = null; }
++                        pintarChat();
++                    }).show();
++            return true;
++        });
++        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
++        lp.setMargins(0, dp(4), 0, dp(4));
++        f.setLayoutParams(lp);
++        return f;
++    }
++
++    private void verChats() {
++        ScrollView sv = new ScrollView(this);
++        LinearLayout l = new LinearLayout(this);
++        l.setOrientation(LinearLayout.VERTICAL);
++        l.setPadding(dp(16), dp(8), dp(16), dp(8));
++        sv.addView(l);
++        AlertDialog[] d = new AlertDialog[1];
++        Button nuevo = boton("Nuevo chat", AMBAR, AMBAR_OSCURO);
++        nuevo.setOnClickListener(v -> { actual = memoria.nuevo(ingeniero); pintarChat(); d[0].dismiss(); });
++        l.addView(nuevo, new LinearLayout.LayoutParams(-1, dp(46)));
++        boolean fijados = false, recientes = false;
++        for (FrankyStore.Chat c : memoria.ordenados()) {
++            if (c.fijado && !fijados) { fijados = true; l.addView(seccion("Fijados")); }
++            if (!c.fijado && !recientes) { recientes = true; l.addView(seccion("Recientes")); }
++            View f = filaChat(c);
++            f.setOnClickListener(v -> { actual = c; ingeniero = c.ingeniero; pintarModo(); pintarChat(); d[0].dismiss(); });
++            l.addView(f);
++        }
++        d[0] = new AlertDialog.Builder(this).setView(sv).create();
++        d[0].show();
++    }
++
++    private void enviar() {
++        String t = entrada.getText().toString().trim();
++        if (t.isEmpty()) return;
++        if (!TerminalMachine.hasIso(this)) { Toast.makeText(this, "Primero elige la ISO de Reverse Linux.", Toast.LENGTH_LONG).show(); return; }
++        if (actual == null) actual = memoria.nuevo(ingeniero);
++        String id = puerta.enviar(t.startsWith("/") ? "orden" : "mensaje", actual.id, t);
++        memoria.decir(actual, t, id);
++        entrada.setText("");
++        encenderMaquina();
++        pintarChat();
++    }
++
++    // ── Darle de comer: PDF, texto, apuntes o código ──────────────────────────
++    private void alimentar() {
++        EditText ctx = new EditText(this);
++        ctx.setHint("¿Qué debe aprender de esto? (opcional)");
++        ctx.setTextColor(TEXTO);
++        ctx.setHintTextColor(TENUE);
++        new AlertDialog.Builder(this).setTitle("Aprender de tus datos")
++                .setMessage("Elige un PDF, texto, apuntes o código. Franky lo lee en su mesa y te dice qué sacó y con qué trabajo lo conecta.")
++                .setView(ctx)
++                .setPositiveButton("Elegir archivo", (d, w) -> {
++                    contextoPendiente = ctx.getText().toString().trim();
++                    Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
++                    pick.addCategory(Intent.CATEGORY_OPENABLE);
++                    pick.setType("*/*");
++                    pick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/pdf", "text/*", "application/json", "application/octet-stream"});
++                    try { startActivityForResult(pick, PICK_DOC); }
++                    catch (RuntimeException e) { Toast.makeText(this, "No hay selector de archivos", Toast.LENGTH_LONG).show(); }
++                })
++                .setNeutralButton("Lo que ya le di", (d, w) -> memoriaLocal())
++                .setNegativeButton("Cancelar", null).show();
++    }
++
++    @Override protected void onActivityResult(int request, int result, Intent data) {
++        super.onActivityResult(request, result, data);
++        if (request != PICK_DOC || result != RESULT_OK || data == null || data.getData() == null) return;
++        Uri uri = data.getData();
++        String nombre = "documento";
++        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
++            if (c != null && c.moveToFirst() && !c.isNull(0)) nombre = c.getString(0);
++        } catch (RuntimeException ignored) { }
++        try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (RuntimeException ignored) { }
++        if (actual == null) actual = memoria.nuevo(ingeniero);
++        final android.content.ContentResolver r = getApplicationContext().getContentResolver();
++        String id = puerta.estudiar(actual.id, nombre, contextoPendiente, () -> r.openInputStream(uri));
++        memoria.decir(actual, "Te doy de comer: " + nombre + (TextUtils.isEmpty(contextoPendiente) ? "" : " · " + contextoPendiente), id);
++        memoria.alimentar(nombre, contextoPendiente, id);
++        encenderMaquina();
++        pintarChat();
++    }
++
++    // ── Memoria local: repasar, lecciones, extraer a Franky ───────────────────
++    private void memoriaLocal() {
++        StringBuilder b = new StringBuilder();
++        b.append(memoria.chats.size()).append(" chats · ").append(memoria.documentos.size()).append(" documentos · ")
++                .append(memoria.sugerencias.size()).append(" sugerencias. Todo se guarda en este teléfono y en el disco de tu sistema.\n\n");
++        int n = 0;
++        for (FrankyStore.Documento d : memoria.documentos) {
++            if (n++ >= 8) break;
++            b.append("• ").append(d.nombre).append(" · ").append(d.estado).append('\n');
++        }
++        new AlertDialog.Builder(this).setTitle("Memoria local").setMessage(b.toString())
++                .setPositiveButton("Repasar ahora", (d, w) -> orden("r", "/repasar"))
++                .setNeutralButton("Extraer a Franky", (d, w) -> orden("t", "/exportar-modelo"))
++                .setNegativeButton("Lecciones", (d, w) -> orden("t", "/lecciones")).show();
++    }
++
++    private void orden(String prefijo, String texto) {
++        if (actual == null) actual = memoria.nuevo(true);
++        String id = puerta.enviar(prefijo, "orden", actual.id, texto);
++        memoria.decir(actual, texto, id);
++        encenderMaquina();
++        pintarChat();
++    }
++
++    // ── Menú ─────────────────────────────────────────────────────────────────
++    private void menu(View ancla) {
++        PopupMenu p = new PopupMenu(this, ancla);
++        p.getMenu().add(0, 1, 0, "Nuevo chat");
++        p.getMenu().add(0, 2, 0, "Aprender de tus datos");
++        p.getMenu().add(0, 3, 0, "Memoria local");
++        p.getMenu().add(0, 4, 0, "Mandos y teclados (Bluetooth)");
++        p.getMenu().add(0, 5, 0, "Elegir ISO de Reverse Linux");
++        p.setOnMenuItemClickListener(i -> {
++            switch (i.getItemId()) {
++                case 1: actual = memoria.nuevo(ingeniero); pintarChat(); break;
++                case 2: alimentar(); break;
++                case 3: memoriaLocal(); break;
++                case 4: startActivity(new Intent(this, TerminalActivity.class).putExtra(TerminalActivity.EXTRA_MANDOS, true)); break;
++                case 5: startActivity(new Intent(this, TerminalActivity.class).putExtra(TerminalActivity.EXTRA_ISO, true)); break;
++                default: return false;
++            }
++            return true;
++        });
++        p.show();
++    }
++
++    // ── La máquina debajo ─────────────────────────────────────────────────────
++    private void encenderMaquina() {
++        TerminalMachine m = TerminalMachine.get();
++        if (m.running() || !TerminalMachine.hasIso(this)) return;
++        try {
++            Intent service = new Intent(this, TerminalService.class);
++            if (Build.VERSION.SDK_INT >= 26) startForegroundService(service);
++            else startService(service);
++        } catch (RuntimeException e) {
++            android.util.Log.w("franky", "sin servicio en primer plano", e);
++        }
++        m.start(getApplicationContext());
++    }
++
++    /** open workspace / visor: el sistema operativo de verdad, en la pestaña Pantalla. */
++    private void abrirSistema(boolean visor) {
++        startActivity(new Intent(this, TerminalActivity.class).putExtra(TerminalActivity.EXTRA_PANTALLA, true)
++                .putExtra(TerminalActivity.EXTRA_VISOR, visor));
++    }
++
++    /** Estado de FRANKY y de la máquina, cada segundo. */
++    private void latir() {
++        main.removeCallbacks(latido);
++        if (estadoTexto == null) return;
++        TerminalMachine m = TerminalMachine.get();
++        String e = !TerminalMachine.hasIso(this) ? "sin sistema" : !m.running() ? "durmiendo"
++                : !puerta.conectado() ? (m.linuxReady() ? puerta.estado() : "despertando") : puerta.estado();
++        if ("esperando".equals(e) || "despierto".equals(e)) e = puerta.enCola() > 0 ? "pensando" : "despierto";
++        int color = e.startsWith("pensando") || e.startsWith("despierto") ? VERDE : e.startsWith("trabajando") || e.startsWith("estudiando")
++                || e.startsWith("instal") ? AMBAR : e.startsWith("arreglando") || e.startsWith("sin") ? ROJO : TENUE;
++        estadoTexto.setText(e);
++        estadoTexto.setTextColor(color);
++        estadoPunto.setBackground(caja(color, color, 8));
++        maquinaTexto.setText(!TerminalMachine.hasIso(this) ? "Reverse Linux · sin ISO · toca para elegirla"
++                : !m.running() ? "Reverse Linux · apagado" : m.linuxReady()
++                ? "Reverse Linux · encendido · " + (puerta.conectado() ? "franky en su mesa" : "franky preparándose") : "Reverse Linux · arrancando…");
++        main.postDelayed(latido, 1000);
++    }
++
++    @Override public void respuesta(String id, String texto, boolean ok) { pintarChat(); }
++    @Override public void estado(String estado, String detalle) { latir(); }
++
++    @Override protected void onDestroy() {
++        if (isFinishing()) puerta.escuchar(null);
++        super.onDestroy();
++    }
++
++    // ── Piezas ───────────────────────────────────────────────────────────────
++    private View tarjeta(String tituloT, String cuerpoT, String accion, Runnable r) {
++        LinearLayout c = new LinearLayout(this);
++        c.setOrientation(LinearLayout.VERTICAL);
++        c.setPadding(dp(14), dp(12), dp(14), dp(12));
++        c.setBackground(caja(TARJETA, BORDE, 16));
++        if (tituloT != null) c.addView(texto(tituloT, 16, TEXTO, false));
++        c.addView(texto(cuerpoT, 14, TENUE, false));
++        Button b = boton(accion, TARJETA, VERDE);
++        b.setOnClickListener(v -> r.run());
++        c.addView(b, new LinearLayout.LayoutParams(-2, dp(40)));
++        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
++        lp.setMargins(0, dp(6), 0, dp(6));
++        c.setLayoutParams(lp);
++        return c;
++    }
++
++    private TextView seccion(String t) {
++        TextView s = texto(t, 13, TENUE, true);
++        s.setPadding(0, dp(14), 0, dp(4));
++        return s;
++    }
++
++    private TextView texto(String t, float sp, int color, boolean mono) {
++        TextView v = new TextView(this);
++        v.setText(t);
++        v.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
++        v.setTextColor(color);
++        if (mono) v.setTypeface(Typeface.MONOSPACE);
++        return v;
++    }
++
++    private Button boton(String t, int fondo, int color) {
++        Button b = new Button(this);
++        b.setText(t);
++        b.setAllCaps(false);
++        b.setTextColor(color);
++        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
++        b.setBackground(caja(fondo, fondo, 14));
++        b.setPadding(dp(14), 0, dp(14), 0);
++        b.setMinWidth(0);
++        b.setMinimumWidth(0);
++        return b;
++    }
++
++    private GradientDrawable caja(int fondo, int borde, int radioDp) {
++        GradientDrawable g = new GradientDrawable();
++        g.setColor(fondo);
++        g.setCornerRadius(dp(radioDp));
++        if (borde != fondo) g.setStroke(dp(1), borde);
++        return g;
++    }
++
++    private int dp(float v) { return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics())); }
++}
+diff --git a/android/app/src/main/java/com/reversewindows/android/FrankyGate.java b/android/app/src/main/java/com/reversewindows/android/FrankyGate.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..476384ce683a46d43fafb1e28d6265adb2ef14f7
+--- /dev/null
++++ b/android/app/src/main/java/com/reversewindows/android/FrankyGate.java
+@@ -0,0 +1,257 @@
++package com.reversewindows.android;
++
++import android.content.Context;
++import android.os.Handler;
++import android.os.Looper;
++
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.ServerSocket;
++import java.net.Socket;
++import java.nio.charset.StandardCharsets;
++import java.util.Locale;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.LinkedBlockingQueue;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicLong;
++
++/**
++ * La puerta de FRANKY: la app habla con FRANKY, que vive dentro de Reverse Linux. Escucha en 127.0.0.1:5152 del
++ * teléfono, que dentro de Linux es 10.0.2.2:5152 (el NAT de la máquina lleva la puerta al loopback).
++ *
++ *   GET  /franky/siguiente     el puente pide trabajo (espera hasta 20 s; 204 = nada)
++ *   POST /franky/respuesta     {id, texto, ok}: lo que dijo FRANKY
++ *   POST /franky/estado        {estado, detalle}: despierto, esperando, pensando, estudiando, trabajando
++ *   GET  /franky/archivo/ID    un documento que X le dio de comer
++ *   GET  /franky/instalar      el instalador (lo teclea la app en COM1 la primera vez)
++ *   GET  /franky/puente.py, /franky/FRANKY-53.sh   lo que instala, desde los assets de la APK
++ *
++ * Si el puente no aparece, la app teclea una sola línea en COM1 (consola de root de Reverse Linux) para
++ * instalarlo; queda en el disco de la máquina y arranca solo después.
++ */
++final class FrankyGate {
++    static final int PORT = 5152;
++    private static final String ASSETS = "franky/";
++
++    interface Escucha {
++        void respuesta(String id, String texto, boolean ok);
++        void estado(String estado, String detalle);
++    }
++
++    interface Fuente { InputStream abrir() throws IOException; }
++
++    private static FrankyGate instancia;
++
++    static synchronized FrankyGate get(Context app) {
++        if (instancia == null) instancia = new FrankyGate(app.getApplicationContext());
++        return instancia;
++    }
++
++    private final Context app;
++    private final Handler main = new Handler(Looper.getMainLooper());
++    private final LinkedBlockingQueue<JSONObject> tareas = new LinkedBlockingQueue<>();
++    private final Map<String, Fuente> archivos = new ConcurrentHashMap<>();
++    private final AtomicLong ultimaVisita = new AtomicLong();
++    private volatile Escucha escucha;
++    private volatile String estado = "durmiendo", detalle = "";
++    private volatile long instaladoEn;
++    private ServerSocket server;
++    private int secuencia;
++
++    private FrankyGate(Context app) { this.app = app; }
++
++    void escuchar(Escucha e) { escucha = e; }
++
++    String estado() { return estado; }
++    String detalle() { return detalle; }
++
++    /** ¿El puente de FRANKY habló hace poco? */
++    boolean conectado() { return System.currentTimeMillis() - ultimaVisita.get() < 60_000; }
++
++    synchronized void abrir() {
++        if (server != null) return;
++        try {
++            server = new ServerSocket();
++            server.setReuseAddress(true);
++            server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), PORT));
++        } catch (IOException e) {
++            server = null;
++            android.util.Log.w("franky", "sin puerta", e);
++            return;
++        }
++        Thread t = new Thread(this::aceptar, "franky-puerta");
++        t.setDaemon(true);
++        t.start();
++        Thread vig = new Thread(this::vigilar, "franky-instalar");
++        vig.setDaemon(true);
++        vig.start();
++    }
++
++    /** Un turno para FRANKY. Devuelve el id con el que llegará la respuesta. */
++    synchronized String enviar(String tipo, String chat, String texto) { return enviar("t", tipo, chat, texto); }
++
++    /** El prefijo del id dice a dónde va la respuesta: «r» = sugerencias para el inicio (de /repasar). */
++    synchronized String enviar(String prefijo, String tipo, String chat, String texto) {
++        String id = prefijo + (++secuencia) + "-" + System.currentTimeMillis();
++        try {
++            JSONObject t = new JSONObject().put("id", id).put("tipo", tipo).put("chat", chat).put("texto", texto);
++            tareas.add(t);
++        } catch (JSONException ignored) { }
++        return id;
++    }
++
++    /** Un documento para que FRANKY lo estudie (/estudiar), con lo que X quiere que aprenda. */
++    synchronized String estudiar(String chat, String nombre, String contexto, Fuente fuente) {
++        String id = "e" + (++secuencia) + "-" + System.currentTimeMillis();
++        archivos.put(id, fuente);
++        try {
++            tareas.add(new JSONObject().put("id", id).put("tipo", "estudiar").put("chat", chat)
++                    .put("archivo", id).put("nombre", nombre).put("contexto", contexto == null ? "" : contexto));
++        } catch (JSONException ignored) { }
++        return id;
++    }
++
++    int enCola() { return tareas.size(); }
++
++    // ── La puerta ─────────────────────────────────────────────────────────────
++    private void aceptar() {
++        while (true) {
++            final Socket s;
++            try { s = server.accept(); } catch (IOException e) { return; }
++            Thread t = new Thread(() -> atender(s), "franky-turno");
++            t.setDaemon(true);
++            t.start();
++        }
++    }
++
++    private void atender(Socket s) {
++        try (Socket sock = s; InputStream in = sock.getInputStream(); OutputStream out = sock.getOutputStream()) {
++            sock.setSoTimeout(60_000);
++            String linea = leerLinea(in);
++            if (linea == null) return;
++            String[] p = linea.split(" ");
++            if (p.length < 2) return;
++            String metodo = p[0], ruta = p[1];
++            long largo = 0;
++            for (String h; (h = leerLinea(in)) != null && !h.isEmpty(); ) {
++                int c = h.indexOf(':');
++                if (c > 0 && h.substring(0, c).trim().equalsIgnoreCase("content-length"))
++                    largo = Long.parseLong(h.substring(c + 1).trim());
++            }
++            ultimaVisita.set(System.currentTimeMillis());
++            if (metodo.equals("GET") && ruta.equals("/franky/siguiente")) {
++                JSONObject t = tareas.poll(20, TimeUnit.SECONDS);
++                if (t == null) responder(out, 204, "text/plain", new byte[0]);
++                else responder(out, 200, "application/json", t.toString().getBytes(StandardCharsets.UTF_8));
++            } else if (metodo.equals("POST") && (ruta.equals("/franky/respuesta") || ruta.equals("/franky/estado"))) {
++                if (largo > 4 << 20) { responder(out, 413, "text/plain", new byte[0]); return; }
++                byte[] cuerpo = leer(in, (int) largo);
++                JSONObject j = new JSONObject(new String(cuerpo, StandardCharsets.UTF_8));
++                if (ruta.endsWith("respuesta")) {
++                    String id = j.optString("id"), texto = j.optString("texto");
++                    boolean ok = j.optBoolean("ok", true);
++                    archivos.remove(id);
++                    Escucha e = escucha;
++                    if (e != null) main.post(() -> e.respuesta(id, texto, ok));
++                    FrankyStore.get(app).respuesta(id, texto, ok);
++                } else {
++                    estado = j.optString("estado", estado);
++                    detalle = j.optString("detalle", "");
++                    Escucha e = escucha;
++                    if (e != null) main.post(() -> e.estado(estado, detalle));
++                }
++                responder(out, 200, "application/json", "{}".getBytes(StandardCharsets.UTF_8));
++            } else if (metodo.equals("GET") && ruta.startsWith("/franky/archivo/")) {
++                Fuente f = archivos.get(ruta.substring("/franky/archivo/".length()));
++                if (f == null) { responder(out, 404, "text/plain", new byte[0]); return; }
++                try (InputStream doc = f.abrir()) { enviarFlujo(out, doc); }
++            } else if (metodo.equals("GET") && ruta.equals("/franky/instalar")) {
++                enviarAsset(out, "instalar.sh");
++            } else if (metodo.equals("GET") && ruta.equals("/franky/puente.py")) {
++                enviarAsset(out, "franky-puente.py");
++            } else if (metodo.equals("GET") && ruta.equals("/franky/poppler-utils.deb")) {
++                enviarAsset(out, "poppler-utils.deb");
++            } else if (metodo.equals("GET") && ruta.equals("/franky/FRANKY-53.sh")) {
++                enviarAsset(out, "FRANKY-53.sh");
++            } else {
++                responder(out, 404, "text/plain", new byte[0]);
++            }
++        } catch (IOException | JSONException | InterruptedException | NumberFormatException e) {
++            android.util.Log.w("franky", "turno", e);
++        }
++    }
++
++    private void enviarAsset(OutputStream out, String nombre) throws IOException {
++        try (InputStream in = app.getAssets().open(ASSETS + nombre)) { enviarFlujo(out, in); }
++    }
++
++    private static void enviarFlujo(OutputStream out, InputStream in) throws IOException {
++        out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n")
++                .getBytes(StandardCharsets.US_ASCII));
++        byte[] b = new byte[1 << 16];
++        for (int n; (n = in.read(b)) > 0; ) out.write(b, 0, n);
++        out.flush();
++    }
++
++    private static void responder(OutputStream out, int codigo, String tipo, byte[] cuerpo) throws IOException {
++        String razon = codigo == 200 ? "OK" : codigo == 204 ? "No Content" : codigo == 404 ? "Not Found" : "Error";
++        out.write(String.format(Locale.ROOT, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
++                codigo, razon, tipo, cuerpo.length).getBytes(StandardCharsets.US_ASCII));
++        out.write(cuerpo);
++        out.flush();
++    }
++
++    private static String leerLinea(InputStream in) throws IOException {
++        ByteArrayOutputStream b = new ByteArrayOutputStream();
++        int c;
++        while ((c = in.read()) != -1) {
++            if (c == '\n') break;
++            if (c != '\r') b.write(c);
++            if (b.size() > 8192) throw new IOException("línea demasiado larga");
++        }
++        if (c == -1 && b.size() == 0) return null;
++        return b.toString("UTF-8");
++    }
++
++    private static byte[] leer(InputStream in, int n) throws IOException {
++        byte[] b = new byte[n];
++        for (int at = 0; at < n; ) {
++            int r = in.read(b, at, n - at);
++            if (r < 0) throw new IOException("cuerpo incompleto");
++            at += r;
++        }
++        return b;
++    }
++
++    // ── Primera vez: instalar FRANKY en Reverse Linux ─────────────────────────
++    /** Cuando Linux ya arrancó y el puente no aparece en 40 s, teclea el instalador en COM1 (como root). */
++    private void vigilar() {
++        long listoDesde = 0;
++        while (true) {
++            try { Thread.sleep(5000); } catch (InterruptedException e) { return; }
++            TerminalMachine m = TerminalMachine.get();
++            if (!m.running()) { estado = "durmiendo"; listoDesde = 0; continue; }
++            if (!m.linuxReady()) { if (!conectado()) estado = "despertando"; listoDesde = 0; continue; }
++            if (conectado()) continue;
++            long ahora = System.currentTimeMillis();
++            if (listoDesde == 0) listoDesde = ahora;
++            // Una vez por arranque, y de nuevo a los 5 min si algo falló (sin red, apagón a medias).
++            if (ahora - listoDesde > 40_000 && ahora - instaladoEn > 300_000) {
++                instaladoEn = ahora;
++                estado = "instalándose";
++                m.serial(("\n# franky: instalo a FRANKY y su puente (solo la primera vez)\n"
++                        + "wget -qO- http://10.0.2.2:" + PORT + "/franky/instalar | sh\n").getBytes(StandardCharsets.UTF_8));
++                Escucha e = escucha;
++                if (e != null) main.post(() -> e.estado(estado, "primera vez"));
++            }
++        }
++    }
++}
+diff --git a/android/app/src/main/java/com/reversewindows/android/FrankySkull.java b/android/app/src/main/java/com/reversewindows/android/FrankySkull.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3840d3eac768a2e382e6c4c148750d8983c335fe
+--- /dev/null
++++ b/android/app/src/main/java/com/reversewindows/android/FrankySkull.java
+@@ -0,0 +1,85 @@
++package com.reversewindows.android;
++
++import android.content.Context;
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.graphics.RectF;
++import android.os.SystemClock;
++import android.view.View;
++
++/**
++ * La calavera de píxeles verde de FRANKY (el logo de X), con tibias cruzadas. Parpadea los dos ojos y, al terminar
++ * la carga, se abre: los píxeles se separan y se desvanecen (el efecto con el que entra la interfaz).
++ */
++final class FrankySkull extends View {
++    static final int VERDE = 0xff00e000, FONDO = 0xff0e1116;
++    // 12 × 8: «#» hueso, «o» ojo (hueco que se cierra al parpadear).
++    private static final String[] CALAVERA = {
++        "...######...",
++        "..########..",
++        ".##########.",
++        ".##oo##oo##.",
++        ".##oo##oo##.",
++        ".##########.",
++        "..########..",
++        "...######...",
++    };
++    private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
++    private final RectF r = new RectF();
++    private long inicio = SystemClock.uptimeMillis();
++    private long abreEn = -1;
++    private boolean animar = true;
++    private int color = VERDE;
++
++    FrankySkull(Context c) { super(c); }
++
++    void quieto() { animar = false; invalidate(); }
++    void color(int c) { color = c; invalidate(); }
++
++    /** Efecto de apertura: dura `ms` y luego queda vacío. */
++    void abrir(long ms) { abreEn = SystemClock.uptimeMillis(); duracion = ms; invalidate(); }
++    private long duracion = 600;
++
++    /** Dos parpadeos seguidos cada 2,4 s (o siempre abierto si está quieta). */
++    private boolean ojosCerrados(long t) {
++        if (!animar) return false;
++        long c = (t - inicio) % 2400;
++        return (c > 1300 && c < 1420) || (c > 1560 && c < 1680);
++    }
++
++    @Override protected void onDraw(Canvas c) {
++        long t = SystemClock.uptimeMillis();
++        float w = getWidth(), h = getHeight();
++        float lado = Math.min(w / 14f, h / 13f);
++        float x0 = (w - 12 * lado) / 2f, y0 = (h - 12.5f * lado) / 2f;
++        float abierto = abreEn < 0 ? 0f : Math.min(1f, (t - abreEn) / (float) duracion);
++        int alfa = (int) (255 * (1f - abierto));
++        p.setColor(color);
++        p.setAlpha(alfa);
++        boolean cerrado = ojosCerrados(t);
++        for (int y = 0; y < CALAVERA.length; y++) for (int x = 0; x < 12; x++) {
++            char ch = CALAVERA[y].charAt(x);
++            if (ch == '#' || (ch == 'o' && cerrado)) {
++                float dx = (x - 5.5f) * abierto * lado * 2.2f, dy = (y - 3.5f) * abierto * lado * 2.2f;
++                r.set(x0 + x * lado + dx, y0 + y * lado + dy, x0 + (x + 1) * lado + dx + 0.6f, y0 + (y + 1) * lado + dy + 0.6f);
++                c.drawRect(r, p);
++            }
++        }
++        // Tibias cruzadas, gruesas y de píxel, bajo la calavera.
++        float cy = y0 + 10.4f * lado, cx = w / 2f, l = 5.2f * lado, g = 1.5f * lado;
++        p.setStrokeWidth(g);
++        p.setStyle(Paint.Style.STROKE);
++        p.setStrokeCap(Paint.Cap.SQUARE);
++        float sep = abierto * lado * 4f;
++        c.drawLine(cx - l - sep, cy - 1.4f * lado, cx + l + sep, cy + 1.4f * lado + sep, p);
++        c.drawLine(cx - l - sep, cy + 1.4f * lado + sep, cx + l + sep, cy - 1.4f * lado, p);
++        p.setStyle(Paint.Style.FILL);
++        float k = 0.9f * lado;
++        for (float[] e : new float[][]{{cx - l - sep, cy - 1.4f * lado}, {cx + l + sep, cy - 1.4f * lado},
++                {cx - l - sep, cy + 1.4f * lado + sep}, {cx + l + sep, cy + 1.4f * lado + sep}}) {
++            c.drawRect(e[0] - k, e[1] - k * 1.6f, e[0] + k * 0.2f, e[1] - k * 0.2f, p);
++            c.drawRect(e[0] - k * 0.2f, e[1] + k * 0.2f, e[0] + k, e[1] + k * 1.6f, p);
++        }
++        if (animar || (abreEn >= 0 && abierto < 1f)) postInvalidateOnAnimation();
++    }
++}
+diff --git a/android/app/src/main/java/com/reversewindows/android/FrankyStore.java b/android/app/src/main/java/com/reversewindows/android/FrankyStore.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c125a88a11c78ccc245807523027317ecf8fef2
+--- /dev/null
++++ b/android/app/src/main/java/com/reversewindows/android/FrankyStore.java
+@@ -0,0 +1,203 @@
++package com.reversewindows.android;
++
++import android.content.Context;
++
++import org.json.JSONArray;
++import org.json.JSONException;
++import org.json.JSONObject;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++
++/**
++ * Memoria local de la app: los chats con FRANKY (fijados y recientes), los turnos que esperan respuesta, las
++ * sugerencias que FRANKY dejó al repasar y lo que X le dio de comer. Todo vive en el teléfono
++ * (files/franky/memoria.json); nada sale de aquí.
++ */
++final class FrankyStore {
++    static final class Mensaje {
++        final boolean deX; final String texto; final long hora; String id; boolean espera, fallo;
++        Mensaje(boolean deX, String texto, long hora) { this.deX = deX; this.texto = texto; this.hora = hora; }
++    }
++
++    static final class Chat {
++        final String id; String titulo; boolean fijado, ingeniero; long hora;
++        final List<Mensaje> mensajes = new ArrayList<>();
++        Chat(String id, String titulo) { this.id = id; this.titulo = titulo; this.hora = System.currentTimeMillis(); }
++        String resumen() {
++            for (int i = mensajes.size() - 1; i >= 0; i--) if (!mensajes.get(i).espera) return mensajes.get(i).texto.replace('\n', ' ');
++            return ingeniero ? "Franky ingeniero" : "Charla libre";
++        }
++    }
++
++    static final class Documento {
++        final String nombre, contexto; String estado, resultado; final long hora; String id;
++        Documento(String nombre, String contexto, long hora) { this.nombre = nombre; this.contexto = contexto; this.hora = hora; }
++    }
++
++    interface Cambio { void cambio(); }
++
++    private static FrankyStore instancia;
++
++    static synchronized FrankyStore get(Context c) {
++        if (instancia == null) instancia = new FrankyStore(c.getApplicationContext());
++        return instancia;
++    }
++
++    private final File archivo;
++    final List<Chat> chats = new ArrayList<>();
++    final List<String> sugerencias = new ArrayList<>();
++    final List<Documento> documentos = new ArrayList<>();
++    private volatile Cambio cambio;
++
++    private FrankyStore(Context c) {
++        File d = new File(c.getFilesDir(), "franky");
++        d.mkdirs();
++        archivo = new File(d, "memoria.json");
++        cargar();
++    }
++
++    void alCambiar(Cambio c) { cambio = c; }
++
++    synchronized Chat nuevo(boolean ingeniero) {
++        Chat c = new Chat("c" + System.currentTimeMillis(), ingeniero ? "Trabajo para Franky ingeniero" : "Chat nuevo");
++        c.ingeniero = ingeniero;
++        chats.add(0, c);
++        guardar();
++        return c;
++    }
++
++    synchronized Chat chat(String id) {
++        for (Chat c : chats) if (c.id.equals(id)) return c;
++        return null;
++    }
++
++    /** Fijados primero, luego los más recientes. */
++    synchronized List<Chat> ordenados() {
++        List<Chat> l = new ArrayList<>(chats);
++        Collections.sort(l, (a, b) -> a.fijado != b.fijado ? (a.fijado ? -1 : 1) : Long.compare(b.hora, a.hora));
++        return l;
++    }
++
++    synchronized void decir(Chat c, String texto, String id) {
++        if (c.mensajes.isEmpty() && c.titulo.startsWith("Chat nuevo")) c.titulo = texto.length() > 42 ? texto.substring(0, 42) + "…" : texto;
++        c.mensajes.add(new Mensaje(true, texto, System.currentTimeMillis()));
++        Mensaje m = new Mensaje(false, "", System.currentTimeMillis());
++        m.id = id; m.espera = true;
++        c.mensajes.add(m);
++        c.hora = System.currentTimeMillis();
++        guardar();
++    }
++
++    synchronized void fijar(Chat c, boolean si) { c.fijado = si; guardar(); }
++
++    synchronized void borrar(Chat c) { chats.remove(c); guardar(); }
++
++    synchronized Documento alimentar(String nombre, String contexto, String id) {
++        Documento d = new Documento(nombre, contexto, System.currentTimeMillis());
++        d.id = id; d.estado = "en cola";
++        documentos.add(0, d);
++        if (documentos.size() > 64) documentos.remove(documentos.size() - 1);
++        guardar();
++        return d;
++    }
++
++    /** Llega lo que dijo FRANKY: va al chat que lo pidió, al documento estudiado o a las sugerencias. */
++    synchronized void respuesta(String id, String texto, boolean ok) {
++        boolean hallado = false;
++        for (Chat c : chats) for (int i = 0; i < c.mensajes.size(); i++) {
++            Mensaje m = c.mensajes.get(i);
++            if (id.equals(m.id) && m.espera) {
++                Mensaje r = new Mensaje(false, texto, System.currentTimeMillis());
++                r.fallo = !ok;
++                c.mensajes.set(i, r);
++                c.hora = r.hora;
++                hallado = true;
++            }
++        }
++        for (Documento d : documentos) if (id.equals(d.id)) { d.estado = ok ? "terminé" : "no pude"; d.resultado = texto; hallado = true; }
++        if (id.startsWith("r") && ok) {   // /repasar: sus sugerencias van al inicio («Oye X, encontré esto…»)
++            for (String l : texto.split("\n")) {
++                String s = l.trim();
++                if (s.length() > 12 && !sugerencias.contains(s)) sugerencias.add(0, s);
++            }
++            while (sugerencias.size() > 6) sugerencias.remove(sugerencias.size() - 1);
++            hallado = true;
++        }
++        if (hallado) guardar();
++    }
++
++    synchronized void guardar() {
++        try {
++            JSONObject raiz = new JSONObject();
++            JSONArray cs = new JSONArray();
++            for (Chat c : chats) {
++                JSONArray ms = new JSONArray();
++                for (Mensaje m : c.mensajes)
++                    ms.put(new JSONObject().put("x", m.deX).put("t", m.texto).put("h", m.hora).put("id", m.id == null ? "" : m.id)
++                            .put("e", m.espera).put("f", m.fallo));
++                cs.put(new JSONObject().put("id", c.id).put("titulo", c.titulo).put("fijado", c.fijado).put("ing", c.ingeniero)
++                        .put("hora", c.hora).put("m", ms));
++            }
++            raiz.put("chats", cs);
++            raiz.put("sugerencias", new JSONArray(sugerencias));
++            JSONArray ds = new JSONArray();
++            for (Documento d : documentos)
++                ds.put(new JSONObject().put("n", d.nombre).put("c", d.contexto == null ? "" : d.contexto).put("e", d.estado)
++                        .put("r", d.resultado == null ? "" : d.resultado).put("h", d.hora).put("id", d.id == null ? "" : d.id));
++            raiz.put("documentos", ds);
++            File tmp = new File(archivo.getPath() + ".tmp");
++            try (FileOutputStream o = new FileOutputStream(tmp)) { o.write(raiz.toString().getBytes(StandardCharsets.UTF_8)); o.getFD().sync(); }
++            if (!tmp.renameTo(archivo)) throw new IOException("no se pudo guardar");
++        } catch (JSONException | IOException e) {
++            android.util.Log.w("franky", "memoria", e);
++        }
++        Cambio c = cambio;
++        if (c != null) c.cambio();
++    }
++
++    private void cargar() {
++        if (!archivo.isFile()) return;
++        try {
++            JSONObject raiz = new JSONObject(new String(Files.readAllBytes(archivo.toPath()), StandardCharsets.UTF_8));
++            JSONArray cs = raiz.optJSONArray("chats");
++            for (int i = 0; cs != null && i < cs.length(); i++) {
++                JSONObject o = cs.getJSONObject(i);
++                Chat c = new Chat(o.getString("id"), o.optString("titulo", "Chat"));
++                c.fijado = o.optBoolean("fijado"); c.ingeniero = o.optBoolean("ing"); c.hora = o.optLong("hora");
++                JSONArray ms = o.optJSONArray("m");
++                for (int j = 0; ms != null && j < ms.length(); j++) {
++                    JSONObject x = ms.getJSONObject(j);
++                    Mensaje m = new Mensaje(x.optBoolean("x"), x.optString("t"), x.optLong("h"));
++                    m.id = x.optString("id"); m.espera = x.optBoolean("e"); m.fallo = x.optBoolean("f");
++                    c.mensajes.add(m);
++                }
++                chats.add(c);
++            }
++            JSONArray ss = raiz.optJSONArray("sugerencias");
++            for (int i = 0; ss != null && i < ss.length(); i++) sugerencias.add(ss.getString(i));
++            JSONArray ds = raiz.optJSONArray("documentos");
++            for (int i = 0; ds != null && i < ds.length(); i++) {
++                JSONObject o = ds.getJSONObject(i);
++                Documento d = new Documento(o.optString("n"), o.optString("c"), o.optLong("h"));
++                d.estado = o.optString("e"); d.resultado = o.optString("r"); d.id = o.optString("id");
++                documentos.add(d);
++            }
++        } catch (JSONException | IOException e) {
++            android.util.Log.w("franky", "memoria", e);
++        }
++    }
++
++    /** Turnos que quedaron esperando cuando la app se cerró: se vuelven a pedir. */
++    synchronized List<Mensaje> pendientes() {
++        List<Mensaje> l = new ArrayList<>();
++        for (Chat c : chats) for (Mensaje m : c.mensajes) if (m.espera) l.add(m);
++        return l;
++    }
++}
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
+index 62ade35a4f0f4a9e583641c2e3d5ba314e255128..48fa4760191d9057eac707b20660a60c045705d0 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
+@@ -51,6 +51,8 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+     private static final int BG = 0xff000000, BAR = 0xff11161c, KEY = 0xff1b232c, AMBER = 0xffffb000,
+             DIM = 0xff8fa3ad, WHITE = 0xffffffff;
+     private static final int PICK_FILES = 41, PICK_ISO = 42;
++    /** Desde la app de franky: abrir en la pestaña Pantalla (open workspace / visor), elegir ISO o ver mandos. */
++    static final String EXTRA_PANTALLA = "pantalla", EXTRA_VISOR = "visor", EXTRA_ISO = "elegir-iso", EXTRA_MANDOS = "mandos";
+     private static final String TEXT_SP = "letra";
+ 
+     private final Handler main = new Handler(Looper.getMainLooper());
+@@ -132,6 +134,14 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+         if (inputDevices != null) inputDevices.registerInputDeviceListener(hostInput, main);
+ 
+         machine.attach(this);
++        Intent pedido = getIntent();
++        if (pedido.getBooleanExtra(EXTRA_PANTALLA, false)) main.post(() -> {
++            setScreenMode(true);
++            if (pedido.getBooleanExtra(EXTRA_VISOR, false))
++                Toast.makeText(this, "Visor: miras a franky trabajar. Toca y teclea cuando quieras usarlo tú.", Toast.LENGTH_LONG).show();
++        });
++        if (pedido.getBooleanExtra(EXTRA_MANDOS, false)) main.post(this::devicesPanel);
++        if (pedido.getBooleanExtra(EXTRA_ISO, false) && !machine.running()) { main.post(this::pickIso); return; }
+         if (!machine.running() && !TerminalMachine.hasIso(this)) {
+             // Sin ISO no hay sistema: X elige la de Reverse Linux (el .iso o el .zip tal como lo bajó).
+             main.post(this::askIso);

@@ -2,7 +2,8 @@
 # Reverse Linux · la máquina virtual (APK) con todas las capas:
 #   Prime + Terminal-X + Mundo X (como CI) → ubuntu-real/prime.patch (Laplace: gzip, SHA, AES, ChaCha20,
 #   GHASH, Poly1305, RSA/DH, curvas NIST, X25519, Ed25519) → maquina.patch (ratón PS/2, teclado, ratón y
-#   mando Bluetooth, elegir la ISO de Reverse Linux sin traerla dentro, contadores de Laplace).
+#   mando Bluetooth, elegir la ISO de Reverse Linux sin traerla dentro, contadores de Laplace) →
+#   franky.patch (la app de IA de X: FRANKY vive dentro de Reverse Linux; «open workspace» abre el sistema).
 # La APK no trae sistema: X elige la ISO de Reverse Linux (.iso o .zip) la primera vez.
 set -euo pipefail
 TX_HEADERS_ONLY=1 bash etapa1/terminalx/ubuntu-real/restaurar.sh
@@ -32,6 +33,22 @@ PY
 for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do cp "$r/iconos/mipmap-$d/"*.png "android/app/src/main/res/mipmap-$d/"; done
 git add -A
 git -c commit.gpgsign=false commit -qm "Reverse Linux: máquina con Bluetooth, ratón y ISO elegida"
+# franky: la app de IA encima de la máquina (carga, bienvenida, chats, Franky ingeniero, darle de comer,
+# memoria, open workspace). FRANKY 53 y su puente viajan en la APK y se instalan solos en Reverse Linux.
+git apply --index "$r/franky.patch"
+mkdir -p android/app/src/main/assets/franky
+cp "$r/franky/"{franky-puente.py,instalar.sh,FRANKY-53.sh,poppler-utils.deb} android/app/src/main/assets/franky/
+# El empaquetador copia assets/linux; también assets/franky.
+python3 - scripts/construir-apk.sh <<'PY'
+import sys
+from pathlib import Path
+p=Path(sys.argv[1]); s=p.read_text()
+a='    if [[ -d "$app/assets/linux" ]]; then cp -r "$app/assets/linux" "$package/assets/"; fi\n'
+assert s.count(a)==1
+s=s.replace(a,a+'    if [[ -d "$app/assets/franky" ]]; then cp -r "$app/assets/franky" "$package/assets/"; fi\n'); p.write_text(s)
+PY
+git add -A
+git -c commit.gpgsign=false commit -qm "franky: la app de IA con Reverse Linux debajo"
 test -z "$(git status --porcelain)"
-git log --oneline -4
+git log --oneline -5
 python3 scripts/verify_deps.py

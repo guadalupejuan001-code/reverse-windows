@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compila la APK de la máquina de Reverse Linux (arm64), con los mismos ajustes que Terminal-X.
+# Compila la APK «franky» (arm64): la IA por fuera y la máquina con Reverse Linux por dentro.
 set -euo pipefail
 export ANDROID_SDK_ROOT="$ANDROID_HOME" ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
 export QRAM_CMAKE="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
@@ -11,7 +11,7 @@ export QRAM_QSSD_DIGEST8=ON QRAM_GPU_READ_VIEW=ON QRAM_GPU_WRITE_VIEW=ON
 export QRAM_WORK_CLOCK_STEPS_PER_SECOND=128000000 QRAM_CI_MULSUB32_HOOK=ON QRAM_JIT_CACHE_BUDGET_MIB=512
 export QRAM_ZERO_FILL_BURST_PAGES=64 QRAM_WORK_CLOCK_TURN_STEPS=512
 export QRAM_BUILD_DIR="$RUNNER_TEMP/android-reverse-linux"
-export QRAM_APK_LABEL="Reverse Linux" QRAM_APK_PACKAGE_SUFFIX=".reverse.linux"
+export QRAM_APK_LABEL="franky" QRAM_APK_PACKAGE_SUFFIX=".franky"
 # Paquete propio (convive con Terminal-X): firma propia. La llave vive solo en el runner y en la caché de
 # Actions del repo (para que cada versión nueva se instale encima de la anterior); nunca en el repositorio.
 llave="$HOME/.reverse-linux/firma.p12"
@@ -23,7 +23,7 @@ if [[ ! -f "$llave" ]]; then
 fi
 export QRAM_KEYSTORE="$llave"
 mkdir -p entrega
-export QRAM_APK_OUTPUT="$PWD/entrega/Reverse-Linux-maquina-arm64.apk"
+export QRAM_APK_OUTPUT="$PWD/entrega/franky-arm64.apk"
 prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
 bash "$prime/scripts/construir-apk.sh" "$prime"
 tools="$ANDROID_HOME/build-tools/35.0.0"
@@ -31,9 +31,10 @@ apk="$QRAM_APK_OUTPUT"
 "$tools/apksigner" verify --verbose --print-certs "$apk" > entrega/firma-publica.txt
 "$tools/zipalign" -c -P 16 4 "$apk"
 "$tools/aapt" dump badging "$apk" > entrega/manifest.txt
-grep -F "package: name='com.reversewindows.android.eter.reverse.linux'" entrega/manifest.txt
-grep -F "application-label:'Reverse Linux'" entrega/manifest.txt
-grep -F 'TerminalActivity' entrega/manifest.txt
+grep -F "package: name='com.reversewindows.android.eter.franky'" entrega/manifest.txt
+grep -F "application-label:'franky'" entrega/manifest.txt
+grep -F "launchable-activity: name='com.reversewindows.android.FrankyActivity'" entrega/manifest.txt
+for f in franky-puente.py instalar.sh FRANKY-53.sh poppler-utils.deb; do unzip -l "$apk" "assets/franky/$f" | grep -q "assets/franky/$f"; done
 ! unzip -l "$apk" | grep -q 'assets/linux/terminal-x.iso'
 unzip -p "$apk" assets/integration-manifest.json > entrega/integration-manifest.json
 (cd entrega && sha256sum *.apk | tee SHA256SUMS)
