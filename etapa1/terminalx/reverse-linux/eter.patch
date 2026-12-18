@@ -1,0 +1,561 @@
+diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
+index 6215bbcc45ecca5979d5cb78c640eb69114cfb0d..bd98431db377706cb493d6a368b2d68a60103ada 100644
+--- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
++++ b/pc-android/native/tests/x86_ether_fuzz_test.cpp
+@@ -13,6 +13,7 @@
+ //
+ // On a host without ARM64 blocks the same programs still check the portable
+ // batches. A mismatch is reduced to a minimal program and printed as bytes.
++#include "x86_ether_hot_loops.hpp"
+ #include <pc_machine.hpp>
+ 
+ #include <algorithm>
+@@ -801,6 +802,30 @@ int main(int argc, char** argv) {
+     std::uint64_t compared = 0, mismatches = 0, steps = 0, translated = 0, prefix = 0, chain_links = 0;
+     std::uint64_t reference_ns = 0, candidate_ns = 0;
+     constexpr std::uint64_t cap = 3'000'000;
++    // The hot loops of a real Reverse Linux boot first, each from many random states.
++    for (const auto& loop : hot_loops()) {
++      std::uint64_t loop_native = 0;
++      for (unsigned n = 0; n < 150; ++n) {
++        Rng state_rng{rng.next()};
++        const auto initial = random_initial(state_rng);
++        const auto expected = reference.run(loop.code, initial, cap);
++        if (!expected.halted || expected.faulted) {
++          std::cerr << "hot loop " << loop.name << " did not finish in the reference: " << expected.fault << '\n';
++          return 1;
++        }
++        for (auto* candidate : candidates) {
++          const auto got = candidate->run(loop.code, initial, cap);
++          loop_native += got.translated_steps;
++          ++compared;
++          const auto diff = difference(expected, got);
++          if (diff.empty()) continue;
++          ++mismatches;
++          if (mismatches <= show)
++            std::cout << "MISMATCH hot_loop=" << loop.name << " mode=" << kModeNames[int(candidate->mode)] << diff << '\n';
++        }
++      }
++      std::cout << "hot loop " << loop.name << ": native_steps=" << loop_native << '\n';
++    }
+     for (std::uint64_t n = 0; n < programs; ++n) {
+       Rng program_rng{rng.next()};
+       Generator generator(program_rng);
+diff --git a/pc-android/native/tests/x86_ether_hot_loops.hpp b/pc-android/native/tests/x86_ether_hot_loops.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..89094cd4422e67cdd7278ff8084aa0465dd12727
+--- /dev/null
++++ b/pc-android/native/tests/x86_ether_hot_loops.hpp
+@@ -0,0 +1,21 @@
++// Bucles calientes medidos al arrancar Reverse Linux hasta el escritorio (perfil de QEMU por
++// instrucción): el bit del codificador de rango de LZMA (xz del kernel), crc32c por rebanadas
++// de 8, cada productor de banderas seguido de desplazamientos de 16, 32 y 64 bits, y NOT, NEG,
++// SETcc, BSF/BSR y SBB, y el intercambio en tiempo constante de OpenSSL (XOR/OR/AND a RAM). Se ejecutan en Éter contra el intérprete con estados iniciales al azar.
++#pragma once
++#include <array>
++#include <cstdint>
++#include <vector>
++
++struct HotLoop { const char* name; std::vector<std::uint8_t> code; };
++
++inline const std::array<HotLoop, 5>& hot_loops() {
++  static const std::array<HotLoop, 5> loops{{
++    {"lzma", {0x48, 0x81, 0xe3, 0xfe, 0x07, 0x00, 0x00, 0x48, 0x81, 0xc3, 0x00, 0x00, 0x10, 0x00, 0x41, 0xbd, 0x30, 0x00, 0x00, 0x00, 0x0f, 0xb7, 0x0b, 0x81, 0xe1, 0xff, 0x07, 0x00, 0x00, 0x44, 0x89, 0xd2, 0xc1, 0xea, 0x0b, 0x0f, 0xaf, 0xd1, 0x39, 0xd0, 0x72, 0x12, 0x41, 0x29, 0xd2, 0x29, 0xd0, 0x89, 0xca, 0x66, 0xc1, 0xea, 0x05, 0x29, 0xd1, 0x66, 0x89, 0x0b, 0xeb, 0x12, 0x41, 0x89, 0xd2, 0xba, 0x00, 0x08, 0x00, 0x00, 0x29, 0xca, 0xc1, 0xfa, 0x05, 0x01, 0xd1, 0x66, 0x89, 0x0b, 0x44, 0x31, 0xc8, 0x66, 0xc1, 0xf8, 0x03, 0x41, 0xc1, 0xe2, 0x03, 0x9c, 0x5e, 0x49, 0x01, 0xf7, 0x48, 0x83, 0xc3, 0x02, 0x48, 0x81, 0xe3, 0xfe, 0x07, 0x10, 0x00, 0x49, 0xff, 0xcd, 0x75, 0xa6, 0xf4}},
++    {"crc", {0x48, 0xc7, 0xc1, 0x00, 0x00, 0x10, 0x00, 0x48, 0xc7, 0xc2, 0x00, 0x1e, 0x10, 0x00, 0x41, 0xbd, 0x18, 0x00, 0x00, 0x00, 0x8b, 0x5a, 0x04, 0x8b, 0x42, 0x08, 0x48, 0x83, 0xc2, 0x08, 0x31, 0xfb, 0x41, 0x89, 0xd9, 0x0f, 0xb6, 0xfb, 0x0f, 0xb6, 0xf7, 0xc1, 0xeb, 0x10, 0x41, 0xc1, 0xe9, 0x18, 0x8b, 0xbc, 0xb9, 0x00, 0x1c, 0x00, 0x00, 0x0f, 0xb6, 0xdb, 0x42, 0x33, 0xbc, 0x89, 0x00, 0x10, 0x00, 0x00, 0x41, 0x89, 0xc1, 0x41, 0xc1, 0xe9, 0x18, 0x42, 0x33, 0x3c, 0x89, 0x44, 0x0f, 0xb6, 0xc8, 0x42, 0x33, 0xbc, 0x89, 0x00, 0x0c, 0x00, 0x00, 0x33, 0xbc, 0xb1, 0x00, 0x18, 0x00, 0x00, 0x33, 0xbc, 0x99, 0x00, 0x14, 0x00, 0x00, 0x0f, 0xb6, 0xdc, 0xc1, 0xe8, 0x10, 0x0f, 0xb6, 0xc0, 0x33, 0xbc, 0x99, 0x00, 0x08, 0x00, 0x00, 0x33, 0xbc, 0x81, 0x00, 0x04, 0x00, 0x00, 0x9c, 0x5e, 0x49, 0x01, 0xf7, 0x48, 0x81, 0xe2, 0xf0, 0x1f, 0x10, 0x00, 0x49, 0xff, 0xcd, 0x75, 0x85, 0xf4}},
++    {"formas", {0x41, 0xbd, 0x14, 0x00, 0x00, 0x00, 0x01, 0xc8, 0xc1, 0xe8, 0x03, 0x9c, 0x5e, 0x49, 0x01, 0xf7, 0x4c, 0x29, 0xc2, 0x48, 0xd1, 0xfa, 0x48, 0xc1, 0xe2, 0x07, 0x9c, 0x5e, 0x49, 0x01, 0xf7, 0x45, 0x39, 0xd1, 0x41, 0xc1, 0xe1, 0x0d, 0x66, 0x41, 0xc1, 0xf9, 0x02, 0x9c, 0x5e, 0x49, 0x01, 0xf7, 0x41, 0xff, 0xc3, 0x49, 0xc1, 0xeb, 0x21, 0x9c, 0x5e, 0x49, 0x01, 0xf7, 0x41, 0xff, 0xcc, 0x41, 0xc1, 0xfc, 0x09, 0x9c, 0x5e, 0x49, 0x01, 0xf7, 0x85, 0xf7, 0xd1, 0xe7, 0x9c, 0x5e, 0x49, 0x01, 0xf7, 0x49, 0x09, 0xc6, 0x49, 0xc1, 0xee, 0x11, 0x66, 0x41, 0xd1, 0xee, 0x9c, 0x5e, 0x49, 0x01, 0xf7, 0x21, 0xd5, 0x66, 0xc1, 0xfd, 0x0f, 0x9c, 0x5e, 0x49, 0x01, 0xf7, 0x44, 0x31, 0xc1, 0x66, 0xc1, 0xe1, 0x04, 0x70, 0x03, 0x83, 0xc1, 0x03, 0x2d, 0x34, 0x12, 0x00, 0x00, 0xc1, 0xe8, 0x02, 0x72, 0x04, 0x49, 0x83, 0xc2, 0x01, 0x48, 0xc1, 0xc0, 0x05, 0x48, 0x01, 0xc8, 0x48, 0xc1, 0xe8, 0x04, 0x9c, 0x5e, 0x49, 0x01, 0xf7, 0x49, 0xff, 0xcd, 0x0f, 0x85, 0x67, 0xff, 0xff, 0xff, 0xf4}},
++    {"bits", {0x41, 0xbd, 0x1e, 0x00, 0x00, 0x00, 0x41, 0x89, 0xc1, 0x41, 0xf7, 0xd1, 0x41, 0x21, 0xc9, 0x48, 0xf7, 0xda, 0x19, 0xc0, 0x49, 0x01, 0xd2, 0x49, 0xc1, 0xea, 0x07, 0x49, 0x39, 0xd3, 0x0f, 0x94, 0xc1, 0x44, 0x31, 0xc9, 0x41, 0x0f, 0x95, 0xc0, 0x49, 0x01, 0xce, 0x0f, 0xbc, 0xf9, 0x9c, 0x5e, 0x49, 0x01, 0xf7, 0x41, 0xf7, 0xdb, 0x41, 0xc1, 0xe3, 0x03, 0x48, 0x0f, 0xbd, 0xea, 0x49, 0x01, 0xef, 0x49, 0xf7, 0xd4, 0x4d, 0x29, 0xf4, 0x0f, 0x92, 0xc3, 0x49, 0x01, 0xdf, 0x49, 0xff, 0xcd, 0x75, 0xb4, 0xf4}},
++    {"swap", {0x48, 0xc7, 0xc0, 0x00, 0x08, 0x10, 0x00, 0x48, 0xc7, 0xc2, 0x00, 0x10, 0x10, 0x00, 0x49, 0xc7, 0xc0, 0x00, 0x09, 0x10, 0x00, 0x48, 0x83, 0xe7, 0x01, 0x48, 0xf7, 0xdf, 0x48, 0x8b, 0x30, 0x48, 0x8b, 0x0a, 0x48, 0x83, 0xc0, 0x08, 0x48, 0x31, 0xf1, 0x48, 0x21, 0xf9, 0x48, 0x31, 0xce, 0x48, 0x89, 0x70, 0xf8, 0x48, 0x31, 0x0a, 0x09, 0x8a, 0x00, 0x01, 0x00, 0x00, 0x48, 0x21, 0xb2, 0x00, 0x02, 0x00, 0x00, 0x48, 0x83, 0xc2, 0x08, 0x49, 0x39, 0xc0, 0x75, 0xd0, 0x9c, 0x5e, 0x49, 0x01, 0xf7, 0xf4}},
++  }};
++  return loops;
++}
+diff --git a/pc-android/native/x86_ether_arm64.hpp b/pc-android/native/x86_ether_arm64.hpp
+index 221af644b0a3f401c73dacb25b8a6921466b0b50..179c18568d64c2c933f8d065bed658dbf166b44a 100644
+--- a/pc-android/native/x86_ether_arm64.hpp
++++ b/pc-android/native/x86_ether_arm64.hpp
+@@ -84,6 +84,13 @@ inline constexpr std::size_t translation_cache_set_index(
+ inline constexpr unsigned kStackAccess = 16; // Packed alongside the RAM callback's width.
+ inline constexpr unsigned kMemoryAluAccess = 32;
+ inline constexpr unsigned kSubtractAccess = 64;
++// XOR/OR/AND r to RAM (with kMemoryAluAccess): the guarded write combines the
++// old value with the register, like the ADD/SUB forms. 128 is the RAM view's own write bit.
++inline constexpr unsigned kXorAccess = 256, kOrAccess = 512, kAndAccess = 1024;
++inline constexpr std::uint64_t memory_alu(unsigned spec, std::uint64_t left, std::uint64_t right) noexcept {
++  return (spec & kXorAccess) ? left ^ right : (spec & kOrAccess) ? left | right
++      : (spec & kAndAccess) ? left & right : (spec & kSubtractAccess) ? left - right : left + right;
++}
+ 
+ // Decode only the register and ordinary-memory forms the ARM64 backend
+ // implements. The interpreter owns all other prefixes, operands and opcodes.
+@@ -111,7 +118,12 @@ struct Instruction {
+     Add, Subtract, And, Or, Xor, ShiftLeft, ShiftRight, ShiftArithmetic,
+     RotateLeft, RotateRight, SignedMultiply, ConditionalMove, Conditional, Jump,
+     // Near CALL rel32 (stores the return address at [RSP-8]) and RET (loads it).
+-    Call, Return
++    Call, Return,
++    // Translator-only forms (decode_jit), taken from Salto 1.0: NOT r and NEG r (F7 /2, /3,
++    // 32/64-bit registers), SETcc r8 (0F 90-9F) and BSF/BSR (0F BC/BD). SETcc and BSF/BSR
++    // end their block and are completed after the x86 flags are committed, like CMOVcc.
++    // NEG's flags are those of SUB 0,r, recorded through the Subtract machinery.
++    Not, Negate, SetCondition, BitScan
+   };
+   Kind kind = Move;
+   Operand lhs, rhs;
+@@ -132,7 +144,7 @@ struct Instruction {
+   }
+   static bool sets_auxiliary(Kind kind) noexcept {
+     return kind == Add || kind == Subtract || kind == Compare ||
+-        kind == Increment || kind == Decrement;
++        kind == Increment || kind == Decrement || kind == Negate;
+   }
+   bool definitely_writes_flags() const noexcept {
+     if (sets_auxiliary(kind) || logical(kind) || kind == SignedMultiply) return true;
+@@ -140,7 +152,8 @@ struct Instruction {
+     return rhs.immediate && (rhs.immediate_value & (width == 8 ? 63u : 31u));
+   }
+   bool writes_ram() const noexcept {
+-    return lhs.memory && (kind == Move || kind == MoveByte || kind == Add || kind == Subtract || kind == Call);
++    return lhs.memory && (kind == Move || kind == MoveByte || kind == Add || kind == Subtract || kind == Call ||
++                          kind == Xor || kind == Or || kind == And);
+   }
+   bool writes_esp_dword() const noexcept {
+     return opcode == 0x89 && width == 4 && lhs.memory && lhs.stack &&
+@@ -167,8 +180,11 @@ inline constexpr retirement::Family instruction_family(Instruction::Kind kind, u
+     case I::Compare: case I::SignedMultiply: return F::Arithmetic;
+     case I::Test: case I::And: case I::Or: case I::Xor: return F::Logic;
+     case I::ShiftLeft: case I::ShiftRight: case I::ShiftArithmetic:
+-    case I::RotateLeft: case I::RotateRight: return F::Bits;
++    case I::RotateLeft: case I::RotateRight: case I::BitScan: return F::Bits;
+     case I::ConditionalMove: case I::Conditional: case I::Jump: case I::Call: case I::Return: return F::Control;
++    case I::Negate: return F::Arithmetic;
++    case I::Not: return F::Logic;
++    case I::SetCondition: return F::Control;
+     case I::Unsupported: return F::Unknown;
+   }
+   return F::Unknown;
+@@ -189,6 +205,17 @@ struct Block {
+   std::uint64_t target = 0;
+   bool long_mode = true, repeats = false, register_only = true, reads_segment = false;
+   bool rejected = false;
++  // A shift by a literal count greater than one keeps OF (and every shift keeps AF)
++  // from whatever produced the flags before it. When that producer is earlier in
++  // the same block, the commit rebuilds OF from it: a logical operation left
++  // zero, an arithmetic one is the block's auxiliary producer. Incoming: the
++  // flags the block started with, as before.
++  enum class ShiftOverflow : unsigned char { Incoming, Zero, Auxiliary };
++  ShiftOverflow shift_overflow = ShiftOverflow::Incoming;
++  // IMUL changes only CF and OF. When another producer in the block came just
++  // before it, the commit rebuilds that producer's SF, ZF and PF from its saved
++  // operands (AF follows the auxiliary producer as always).
++  unsigned multiply_prior = kNoFlagSource;
+   // Ends before an instruction outside the translated subset. See decode_jit().
+   bool prefix = false;
+ 
+@@ -224,7 +251,8 @@ struct Block {
+     // A limit on the translator can cut straight-line code without a guest
+     // control transfer. Keep explicit exits on their existing paths.
+     return (count == kMaxInstructions || size == kMaxBytes) &&
+-        kind != Instruction::ConditionalMove && kind != Instruction::SignedMultiply;
++        kind != Instruction::ConditionalMove && kind != Instruction::SignedMultiply &&
++        kind != Instruction::SetCondition && kind != Instruction::BitScan;
+   }
+ 
+   // A long-mode block with memory operands that may also link into a native
+@@ -238,7 +266,8 @@ struct Block {
+     if (kind == Instruction::Conditional || kind == Instruction::Jump ||
+         kind == Instruction::Call || kind == Instruction::Return) return true;
+     return (count == kMaxInstructions || size == kMaxBytes || writes == kMaxWrites) &&
+-        kind != Instruction::ConditionalMove && kind != Instruction::SignedMultiply;
++        kind != Instruction::ConditionalMove && kind != Instruction::SignedMultiply &&
++        kind != Instruction::SetCondition && kind != Instruction::BitScan;
+   }
+   // Either kind of chain link; see chainable() and memory_chainable().
+   bool links() const noexcept { return chainable() || memory_chainable(); }
+@@ -368,7 +397,9 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+     if (opcode == 0xf0 || (opcode == 0x0f && pos < size && bytes[pos] == 0xae)) break;
+     if (opcode == 0x0f && pos < size &&
+         ((bytes[pos] & 0xfeU) == 0xb6U || (bytes[pos] & 0xfeU) == 0xbeU ||
+-         (bytes[pos] & 0xf0U) == 0x40U || bytes[pos] == 0xaf || bytes[pos] == 0x18 || bytes[pos] == 0x1f))
++         (bytes[pos] & 0xf0U) == 0x40U || bytes[pos] == 0xaf || bytes[pos] == 0x18 || bytes[pos] == 0x1f ||
++         (allow_segment_loads && long_mode && (bytes[pos] & 0xfeU) == 0xbc) ||
++         (allow_segment_loads && (bytes[pos] & 0xf0U) == 0x90U)))
+       opcode = 0x0f00U | bytes[pos++];
+     const auto form = opcode & 7;
+     const auto direct_alu = opcode <= 0x3d && form <= 5
+@@ -385,6 +416,8 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+     const bool multiply_immediate = opcode == 0x69 || opcode == 0x6b;
+     const bool multiply = opcode == 0x0faf || multiply_immediate;
+     const bool shift = opcode == 0xc1 || opcode == 0xd0 || opcode == 0xd1 || opcode == 0xd3;
++    const bool bit_scan = (opcode & 0xfffeU) == 0x0fbcU;
++    const bool set_condition = (opcode & 0xfff0U) == 0x0f90U;  // only reached through decode_jit
+     const bool carry_preserved = block.rotate_carry_index == Block::kNoFlagSource &&
+         (!block.flag_width || block.flag_op == Instruction::Increment || block.flag_op == Instruction::Decrement);
+     const auto immediate = [&](unsigned width, bool sign) {
+@@ -440,7 +473,8 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+       op.kind = Instruction::Nop;
+     } else if (opcode == 0x8b || opcode == 0x89 || opcode == 0x8d || opcode == 0x84 ||
+         opcode == 0x85 || opcode == 0xff || zero_extend || sign_extend_move || move_byte || binary_alu ||
+-        group_immediate || move_immediate || test_immediate || shift || multiply || conditional_move) {
++        group_immediate || move_immediate || test_immediate || shift || multiply || conditional_move ||
++        set_condition || bit_scan) {
+       if (pos == size) break;
+       const auto modrm = bytes[pos++];
+       const auto mod = modrm >> 6;
+@@ -473,7 +507,7 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+         other.displacement = sign_extend(other.displacement, disp_bytes);
+       }
+       const bool reg_first = opcode == 0x8b || opcode == 0x8d ||
+-          zero_extend || sign_extend_move || opcode == 0x8a || multiply || conditional_move ||
++          zero_extend || sign_extend_move || opcode == 0x8a || multiply || conditional_move || bit_scan ||
+           (binary_alu && (opcode & 2));
+       op.lhs = reg_first ? reg : other;
+       op.rhs = reg_first ? other : reg;
+@@ -481,7 +515,11 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+         if (word && zero_extend) break;
+         op.width = opcode == 0x0fb7 ? 2 : 1;
+         // Without REX, byte register encodings 4 through 7 use the high byte.
+-        if (op.width == 1 && !rex && ((move_byte && reg.reg >= 4) ||
++        // MOVZX r,AH/CH/DH/BH reads it directly (crc32c's slice-by-8 table walk).
++        if (allow_segment_loads && zero_extend && op.width == 1 && !rex && !other.memory && other.reg >= 4) {
++          op.rhs.reg -= 4;
++          op.rhs.high_byte = true;
++        } else if (op.width == 1 && !rex && ((move_byte && reg.reg >= 4) ||
+             (!other.memory && other.reg >= 4))) break;
+         op.kind = move_byte ? Instruction::MoveByte : Instruction::MoveZeroExtend;
+       } else if (sign_extend_move) {
+@@ -495,6 +533,23 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+         // Memory sources must be evaluated even when the condition is false.
+         if (other.memory || op.width < 4) break;
+         op.kind = Instruction::ConditionalMove;
++      } else if (bit_scan) {
++        if (word || op.width < 4) break;
++        op.kind = Instruction::BitScan;  // partial flags, committed at block end
++      } else if (set_condition) {
++        // SETcc r8 in a low byte register (AH-BH stay with the interpreter).
++        if (other.memory || word || (!rex && other.reg >= 4)) break;
++        op.lhs = other;
++        op.rhs = {};
++        op.width = 1;
++        op.condition = opcode & 15U;
++        op.kind = Instruction::SetCondition;
++      } else if (test_immediate && allow_segment_loads && opcode == 0xf7 && (group == 2 || group == 3)) {
++        // NOT r32/r64 changes no flag; NEG sets them as SUB 0,r.
++        if (other.memory || op.width < 4) break;
++        op.lhs = other;
++        op.rhs = {};
++        op.kind = group == 2 ? Instruction::Not : Instruction::Negate;
+       } else if (opcode == 0x8d) {
+         if (!other.memory) break;
+         op.kind = Instruction::Lea;
+@@ -519,7 +574,19 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+         op.rhs = immediate(literal_width, opcode == 0x83 || op.width == 8);
+       } else if (multiply) {
+         // IMUL changes CF and OF while preserving the other arithmetic flags.
+-        if (op.width < 4 || block.flag_width) break;
++        if (op.width < 4) break;
++        if (block.flag_width) {
++          // After a register producer in this block (LZMA: SHR r,11 then IMUL r,r).
++          if (!allow_segment_loads || block.rotate_carry_index != Block::kNoFlagSource ||
++              block.decrement_carry_index != Block::kNoFlagSource) break;
++          const auto& producer = block.instructions[block.flag_index];
++          if (producer.writes_ram() || producer.lhs.memory || producer.kind == Instruction::SignedMultiply) break;
++          if (Instruction::shift(producer.kind) && (!producer.rhs.immediate ||
++              !(producer.rhs.immediate_value & (producer.width == 8 ? 63U : 31U)))) break;
++          if (!Instruction::logical(producer.kind) && !Instruction::sets_auxiliary(producer.kind) &&
++              !Instruction::shift(producer.kind)) break;
++          block.multiply_prior = block.flag_index;
++        }
+         op.kind = Instruction::SignedMultiply;
+         if (multiply_immediate) {
+           const unsigned literal_width = opcode == 0x6b ? 1 : 4;
+@@ -534,8 +601,15 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+           if (!long_mode || group != 5 || (!rex && other.reg >= 4)) break;
+           op.width = 1;
+         }
+-        if (other.memory || (!byte_shr && op.width < 4)) break;
++        // 16-bit SHL/SHR/SAR by a literal (LZMA's range coder: SHR r16,5). The result
++        // merges into the low word; counts of 16 and more stay with the interpreter.
++        // Like the other translator-only forms, only for the ARM64 translator
++        // (decode_jit): the interpreter's own batches keep their older subset.
++        const bool word_shift = allow_segment_loads && word && !byte_shr && opcode != 0xd3 &&
++            group >= 4 && group != 6;
++        if (other.memory || (!byte_shr && op.width < 4 && !word_shift)) break;
+         if (opcode == 0xc1 && pos == size) break;
++        if (word_shift && opcode == 0xc1 && (bytes[pos] & 31U) >= 16) break;
+         if (group <= 1) {
+           // A runtime zero count inherits CF and OF. Keep any earlier
+           // outstanding rotate flags in the preceding block.
+@@ -548,10 +622,29 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+           }
+         } else {
+           // Shifts can keep incoming OF, and variable zero counts can keep all flags.
+-          if (group < 4 || block.flag_width || block.rotate_carry_index != Block::kNoFlagSource) break;
++          if (group < 4 || block.rotate_carry_index != Block::kNoFlagSource) break;
++          auto overflow = Block::ShiftOverflow::Incoming;
++          if (block.flag_width) {
++            if (!allow_segment_loads) break;
++            // After an earlier producer in this block: only a literal, nonzero count
++            // (it rewrites CF/ZF/SF/PF) whose kept OF the commit can rebuild.
++            if (opcode == 0xd3) break;
++            const unsigned literal_count = opcode == 0xd1 || byte_shr ? 1U : unsigned(bytes[pos]);
++            if (!(literal_count & (op.width == 8 ? 63U : 31U))) break;
++            const auto& producer = block.instructions[block.flag_index];
++            if (producer.writes_ram() || producer.lhs.memory) break;
++            if (Instruction::logical(producer.kind)) overflow = Block::ShiftOverflow::Zero;
++            else if (Instruction::sets_auxiliary(producer.kind) && block.auxiliary_index == block.flag_index)
++              overflow = Block::ShiftOverflow::Auxiliary;
++            else if (Instruction::shift(producer.kind) && producer.rhs.immediate &&
++                     (producer.rhs.immediate_value & (producer.width == 8 ? 63U : 31U)) > 1)
++              overflow = block.shift_overflow;  // it kept OF from the same place
++            else break;
++          }
+           op.kind = group == 5 ? Instruction::ShiftRight
+               : group == 7 ? Instruction::ShiftArithmetic : Instruction::ShiftLeft;
+           op.rhs = opcode == 0xd3 ? Operand{1} : Operand::literal(opcode == 0xd1 || byte_shr ? 1 : bytes[pos++]);
++          block.shift_overflow = overflow;
+         }
+       } else if (opcode == 0x84 || opcode == 0x85) {
+         if (opcode == 0x84) {
+@@ -564,7 +657,11 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+         // Read-modify-write uses the guarded RAM callback, never LOCK forms.
+         const bool subtract_memory = opcode == 0x29 && op.width == 8;
+         const bool add_memory = long_mode && opcode == 0x01 && op.width >= 4;
+-        if (op.lhs.memory && direct_alu != Instruction::Compare && !subtract_memory && !add_memory) break;
++        // XOR/OR/AND r32/r64 into RAM (OpenSSL's constant-time swap: XOR [m],r).
++        const bool logic_memory = allow_segment_loads && long_mode && op.width >= 4 &&
++            (opcode == 0x31 || opcode == 0x09 || opcode == 0x21);
++        if (op.lhs.memory && direct_alu != Instruction::Compare && !subtract_memory && !add_memory &&
++            !logic_memory) break;
+         if (!(opcode & 1)) {
+           op.width = 1;
+           if (!rex && (reg.reg >= 4 || (!other.memory && other.reg >= 4))) break;
+@@ -653,7 +750,7 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+       block.target = long_mode ? target : std::uint32_t(target);
+     }
+     if (long_mode && word && opcode != 0x89 && opcode != 0x8b && op.kind != Instruction::Nop &&
+-        op.kind != Instruction::Compare && op.kind != Instruction::Test) break;
++        op.kind != Instruction::Compare && op.kind != Instruction::Test && !Instruction::shift(op.kind)) break;
+     // Keep legacy stores terminal except for ordinary DWORD MOVs to a fixed
+     // ESP offset. Never extend their staged chain through a stack-base change
+     // or another kind of write.
+@@ -669,7 +766,7 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+     const bool inc_dec = op.kind == Instruction::Increment || op.kind == Instruction::Decrement;
+     if (op.kind == Instruction::Compare || Instruction::logical(op.kind) || Instruction::shift(op.kind) || inc_dec ||
+         op.kind == Instruction::Add || op.kind == Instruction::Subtract ||
+-        op.kind == Instruction::SignedMultiply) {
++        op.kind == Instruction::SignedMultiply || op.kind == Instruction::Negate) {
+       // INC/DEC can stay with an earlier carry producer if a later
+       // operation in this block replaces the carry before it is observed.
+       if (!inc_dec) carry_boundary = 0;
+@@ -697,7 +794,7 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+         }
+       }
+       block.flag_width = op.width;
+-      block.flag_op = op.kind;
++      block.flag_op = op.kind == Instruction::Negate ? Instruction::Subtract : op.kind;
+       block.flag_index = block.count;
+       block.rotate_carry_index = block.rotate_overflow_index = Block::kNoFlagSource;
+       if (Instruction::sets_auxiliary(op.kind)) block.auxiliary_index = block.count;
+@@ -729,7 +826,8 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+       block.ram_adds += op.kind == Instruction::Add;
+       if (++block.writes == Block::kMaxWrites || (legacy_store && !chain_stack_store)) break;
+     }
+-    if (op.transfers() || op.kind == Instruction::SignedMultiply || op.kind == Instruction::ConditionalMove) break;
++    if (op.transfers() || op.kind == Instruction::SignedMultiply || op.kind == Instruction::ConditionalMove ||
++        op.kind == Instruction::SetCondition || op.kind == Instruction::BitScan) break;
+   }
+   if (carry_boundary) return decode(bytes, carry_boundary, rip, long_mode, allow_segment_loads);
+   // A read-only round can validate a new address with the guarded loader.
+@@ -737,6 +835,11 @@ inline Block decode(const std::uint8_t* bytes, unsigned size, std::uint64_t rip,
+   // Legacy execution can repeat only when no segment or memory is accessed.
+   block.repeats = (long_mode || block.register_only) && block.target == rip && block.uses_arm_condition() &&
+       (!block.writes || fixed_loop_addresses(block));
++  // The loop projections and composed laws know the older forms only: a loop
++  // that uses NOT or NEG runs round by round in native code instead.
++  for (unsigned i = 0; i < block.count && block.repeats; ++i)
++    if (block.instructions[i].kind == Instruction::Not || block.instructions[i].kind == Instruction::Negate)
++      block.repeats = false;
+   return block;
+ }
+ 
+@@ -759,6 +862,7 @@ inline Block decode_jit(const std::uint8_t* bytes, unsigned size, std::uint64_t
+     const auto& last = block.instructions[block.count - 1];
+     if (last.transfers() ||
+         last.kind == Instruction::ConditionalMove || last.kind == Instruction::SignedMultiply ||
++        last.kind == Instruction::SetCondition || last.kind == Instruction::BitScan ||
+         block.writes == Block::kMaxWrites ||
+         (!long_mode && last.writes_ram() && !last.writes_esp_dword())) return block;
+   }
+@@ -1365,6 +1469,8 @@ struct Frame {
+   std::uint64_t carry_left, carry_right;
+   std::uint64_t auxiliary_left, auxiliary_right, rotate_carry_result, rotate_overflow_result;
+   std::uint64_t conditional_source;
++  // The operands of the producer just before an IMUL (see Block::multiply_prior).
++  std::uint64_t prior_left, prior_right;
+   Read read;
+   Write write;
+   void* cpu;
+@@ -1454,10 +1560,14 @@ class Emitter {
+       const bool capture_flags = block.flag_width && i == block.flag_index;
+       const unsigned flag_slot = capture_flags ? offsetof(Frame, left)
+           : i == block.auxiliary_index ? offsetof(Frame, auxiliary_left)
++          : i == block.multiply_prior ? offsetof(Frame, prior_left)
+           : i == block.decrement_carry_index && !Instruction::logical(op.kind) ? offsetof(Frame, carry_left) : 0;
+       if (op.writes_ram()) {
+         const auto access = op.kind == Instruction::Subtract ? kMemoryAluAccess | kSubtractAccess
+-            : op.kind == Instruction::Add ? kMemoryAluAccess : 0;
++            : op.kind == Instruction::Add ? kMemoryAluAccess
++            : op.kind == Instruction::Xor ? kMemoryAluAccess | kXorAccess
++            : op.kind == Instruction::Or ? kMemoryAluAccess | kOrAccess
++            : op.kind == Instruction::And ? kMemoryAluAccess | kAndAccess : 0;
+         prepare_access(op.lhs, op.width, access);
+         if (op.rhs.immediate) literal(3, op.rhs.immediate_value, op.width);
+         else load(3, op.rhs.reg * 8, op.width);
+@@ -1485,6 +1595,25 @@ class Emitter {
+         // The condition is evaluated after the x86 flags have been committed.
+         read(op.rhs, op.width);
+         store(9, offsetof(Frame, conditional_source));
++      } else if (op.kind == Instruction::Not) {
++        read(op.lhs, op.width);
++        emit(op.width == 8 ? 0xaa2903e9U : 0x2a2903e9U); // MVN X/W9,X/W9
++        store(9, op.lhs.reg * 8);
++      } else if (op.kind == Instruction::Negate) {
++        read(op.lhs, op.width);
++        if (flag_slot) store_flag_operands(31, 9, flag_slot); // the operands of SUB 0,r
++        emit(op.width == 8 ? 0xcb0903e9U : 0x4b0903e9U); // NEG X/W9,X/W9
++        store(9, op.lhs.reg * 8);
++      } else if (op.kind == Instruction::BitScan) {
++        // BSF = CLZ(RBIT(src)), BSR counts from the opposite end.
++        // CLZ(0) is the operand width, an unambiguous zero sentinel.
++        read(op.rhs, op.width);
++        const auto sf = op.width == 8 ? 0x80000000U : 0U;
++        if (op.opcode == 0x0fbc) emit(sf | 0x5ac00129U);  // RBIT W/X9,W/X9
++        emit(sf | 0x5ac01129U);                           // CLZ W/X9,W/X9
++        store(9, offsetof(Frame, conditional_source));
++      } else if (op.kind == Instruction::SetCondition) {
++        // Completed after the x86 flags have been committed, like CMOVcc.
+       } else if (op.kind == Instruction::SignedMultiply) {
+         // The last operation commits through the CPU's exact signed
+         // multiplication, including its partial flag update.
+@@ -1729,6 +1858,7 @@ class Emitter {
+       case Instruction::ShiftArithmetic: alu = 0x1ac02800U; break;
+       default: alu = 0x0b000000U; break; // ADD
+     }
++    if (op.kind == Instruction::ShiftArithmetic && op.width == 2) emit(0x13003d29U); // SXTH W9,W9
+     emit(alu | wide | (right << 16) | (left << 5) | 9U);
+     store_result(op, dest_width, next);
+   }
+@@ -1758,6 +1888,8 @@ class Emitter {
+     static_assert(offsetof(Frame, carry_right) == offsetof(Frame, carry_left) + 8);
+     static_assert(offsetof(Frame, auxiliary_right) == offsetof(Frame, auxiliary_left) + 8);
+     static_assert(offsetof(Frame, auxiliary_left) % 8 == 0 && offsetof(Frame, auxiliary_left) / 8 <= 63);
++    static_assert(offsetof(Frame, prior_right) == offsetof(Frame, prior_left) + 8);
++    static_assert(offsetof(Frame, prior_left) % 8 == 0 && offsetof(Frame, prior_left) / 8 <= 63);
+     emit(0xa9000000U | ((offset / 8) << 15) | (right << 10) | (base_register(offset) << 5) | left);
+   }
+   void address(const Operand& operand, unsigned reg) {
+diff --git a/pc-android/native/x86_ether_arm64.inc b/pc-android/native/x86_ether_arm64.inc
+index 2e131cce37faf0a2de36deed48f0e444edf25be1..cca7b4e648eee75f2760767b26299b13f82ce800 100644
+--- a/pc-android/native/x86_ether_arm64.inc
++++ b/pc-android/native/x86_ether_arm64.inc
+@@ -334,7 +334,8 @@ inline Cpu::EtherSuperposedPaths Cpu::try_ether_superposed_paths(unsigned budget
+     const auto& block = work[i].entry_->block();
+     const auto last = block.instructions[block.count - 1].kind;
+     if (block.repeats || last == ether_arm64::Instruction::ConditionalMove ||
+-        last == ether_arm64::Instruction::SignedMultiply) return {};
++        last == ether_arm64::Instruction::SignedMultiply || last == ether_arm64::Instruction::SetCondition ||
++        last == ether_arm64::Instruction::BitScan) return {};
+     for (unsigned j = 0; j < block.count; ++j) {
+       const auto& instruction = block.instructions[j];
+       if (instruction.writes_register()) {
+@@ -712,7 +713,7 @@ struct Cpu::EtherRamView {
+       if (spec & ether_arm64::kMemoryAluAccess) {
+         frame->left = frame->pending->load(word->physical, word->width, [&] { return word->original; });
+         frame->right = value;
+-        value = spec & ether_arm64::kSubtractAccess ? frame->left - value : frame->left + value;
++        value = ether_arm64::memory_alu(spec, frame->left, value);
+       }
+       return frame->pending->stage(word->physical, word->width, value);
+     } catch (const std::exception&) { return 0; }
+@@ -1174,6 +1175,36 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+   switch (block.flag_op) {
+     case ether_arm64::Instruction::SignedMultiply:
+       materialize_ether_flags();
++      if (block.multiply_prior != ether_arm64::Block::kNoFlagSource) {
++        // SF, ZF and PF of the producer before the IMUL. Its CF and OF are
++        // replaced by the IMUL; its AF is the auxiliary producer's, below.
++        using I = ether_arm64::Instruction;
++        const auto& prior = block.instructions[block.multiply_prior];
++        const bool saved_as_auxiliary = block.multiply_prior == block.auxiliary_index;
++        const auto left = saved_as_auxiliary ? frame.auxiliary_left : frame.prior_left;
++        const auto right = saved_as_auxiliary ? frame.auxiliary_right : frame.prior_right;
++        const auto bytes = prior.width;
++        const auto value_mask = mask(bytes);
++        std::uint64_t value = 0;
++        switch (prior.kind) {
++          case I::And: case I::Test: value = left & right; break;
++          case I::Or: value = left | right; break;
++          case I::Xor: value = left ^ right; break;
++          case I::Add: value = left + right; break;
++          case I::Increment: value = left + 1; break;
++          case I::Decrement: value = left - 1; break;
++          case I::ShiftLeft: case I::ShiftRight: case I::ShiftArithmetic: {
++            const auto count = unsigned(right) & (bytes == 8 ? 63U : 31U);
++            const auto original = left & value_mask;
++            value = prior.kind == I::ShiftLeft ? original << count : original >> count;
++            if (prior.kind == I::ShiftArithmetic && (original & sign_bit(bytes)))
++              value |= value_mask ^ (value_mask >> count);
++            break;
++          }
++          default: value = left - right; break;  // SUB, CMP and NEG (0 - r)
++        }
++        szp(value & value_mask, bytes);
++      }
+       multiply_signed(last.lhs.reg, frame.left, frame.right, block.flag_width);
+       break;
+     case ether_arm64::Instruction::Add:
+@@ -1196,7 +1227,18 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+     case ether_arm64::Instruction::ShiftLeft:
+     case ether_arm64::Instruction::ShiftRight:
+     case ether_arm64::Instruction::ShiftArithmetic:
++      // A shift after another producer in the block keeps that producer's OF.
++      if (block.shift_overflow == ether_arm64::Block::ShiftOverflow::Auxiliary) {
++        const auto& source = block.instructions[block.auxiliary_index];
++        const bool add = source.kind == ether_arm64::Instruction::Add ||
++            source.kind == ether_arm64::Instruction::Increment;
++        const bool one = source.kind == ether_arm64::Instruction::Increment ||
++            source.kind == ether_arm64::Instruction::Decrement;
++        record_ether_alu_flags(add ? FlagOperation::Add : FlagOperation::Subtract,
++            frame.auxiliary_left, one ? 1 : frame.auxiliary_right, source.width, OF);
++      }
+       materialize_ether_flags();
++      if (block.shift_overflow == ether_arm64::Block::ShiftOverflow::Zero) set_flag(OF, false);
+       shift_register_result(block.flag_op == ether_arm64::Instruction::ShiftLeft ? 4
+           : block.flag_op == ether_arm64::Instruction::ShiftRight ? 5 : 7,
+           block.flag_width, unsigned(frame.right), frame.left);
+@@ -1257,6 +1299,17 @@ inline unsigned Cpu::commit_ether_arm64_result(const ether_arm64::Cache::Entry&
+     else if (last.width == 4 && (efer & 0x400U))
+       put_reg(last.lhs.reg, last.width, get_reg(last.lhs.reg, last.width));
+   }
++  if (last.kind == ether_arm64::Instruction::BitScan) {
++    const auto count = frame.conditional_source;
++    const unsigned bits = last.width * 8;
++    // Match this processor's zero-input convention, including the upper
++    // half of the 32-bit destination. Only ZF replaces an inherited flag.
++    set_flag(ZF, count == bits);
++    if (count < bits)
++      put_reg(last.lhs.reg, last.width, last.opcode == 0x0fbc ? count : bits - 1 - count);
++  }
++  if (last.kind == ether_arm64::Instruction::SetCondition)  // a low byte register (decode refuses AH-BH)
++    regs[last.lhs.reg] = (regs[last.lhs.reg] & ~std::uint64_t{0xff}) | std::uint64_t(condition(last.opcode & 15));
+   // Parity and conditions with inherited flags use the x86 condition.
+   const bool taken = last.kind == ether_arm64::Instruction::Conditional && !block.uses_arm_condition()
+       ? condition(last.opcode & 15) : outcome == 2;
+@@ -1495,7 +1548,7 @@ inline unsigned Cpu::ether_arm64_write(ether_arm64::Frame* frame, std::uint64_t
+       // This x64 RAM operand has no separate read permission from its validated write.
+       frame->left = cpu.ether_arm64_load_ram(*frame, *physical, width);
+       frame->right = value;
+-      value = spec & ether_arm64::kSubtractAccess ? frame->left - value : frame->left + value;
++      value = ether_arm64::memory_alu(spec, frame->left, value);
+     }
+     if (frame->pending) return frame->pending->stage(*physical, width, value);
+     cpu.ether_arm64_commit_word(*physical, width, value);

@@ -8,6 +8,18 @@
 set -euo pipefail
 TX_HEADERS_ONLY=1 bash etapa1/terminalx/ubuntu-real/restaurar.sh
 cd "$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+# Éter (traductor x86 → ARM64 de Mundo X): lo que el arranque de Reverse Linux ejecuta y antes se
+# quedaba en el intérprete, medido instrucción por instrucción hasta el escritorio: desplazamientos tras
+# otro productor de banderas y de 16 bits, IMUL tras otro productor, MOVZX desde AH-BH, XOR/OR/AND a RAM,
+# y NOT/NEG/SETcc/BSF/BSR de Salto 1.0. Probado en ARM64 contra el intérprete (fuzz + bucles reales).
+git -C deps/mundo-X apply --index "$GITHUB_WORKSPACE/etapa1/terminalx/reverse-linux/eter.patch"
+GIT_AUTHOR_NAME="Reverse Linux" GIT_AUTHOR_EMAIL="reverse-linux@example.invalid" \
+GIT_COMMITTER_NAME="Reverse Linux" GIT_COMMITTER_EMAIL="reverse-linux@example.invalid" \
+GIT_AUTHOR_DATE=2026-12-18T12:00:00Z GIT_COMMITTER_DATE=2026-12-18T12:00:00Z \
+  git -C deps/mundo-X -c commit.gpgsign=false commit -qm 'Mundo X: Éter traduce lo que el arranque de Reverse Linux usa (perfil medido)'
+test "$(git -C deps/mundo-X rev-parse HEAD)" = 755011c9c568500074002cb31a8e918fe6f2f4ae
+sed -i 's/284711885d23123805b140b153c4508157db22c9/755011c9c568500074002cb31a8e918fe6f2f4ae/' config/dependencies.lock.json
+git add config/dependencies.lock.json
 export GIT_AUTHOR_NAME="Reverse Linux" GIT_AUTHOR_EMAIL="reverse-linux@example.invalid"
 export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 git -c commit.gpgsign=false commit -qm "Laplace: fases 1 a 3 (resúmenes, cifrados, AEAD y clave pública)"
