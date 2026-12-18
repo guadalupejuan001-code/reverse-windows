@@ -5,6 +5,9 @@
 #include "c06_acpi.hpp"
 #include "c08_guest_gpu.hpp"
 #include "puente/reverse_gpu.hpp"
+#ifdef REVERSE_WINDOWS_VENUS
+#include "puente/motor_venus.hpp"
+#endif
 #include "c07_ata.hpp"
 #include "atapi_cdrom.hpp"
 #include "ether_x86_sessions.hpp"
@@ -1992,6 +1995,10 @@ class PcMotherboardC06 {
           pc_.cpu.memory,[this](auto address,auto data){return signal_pci_msi(address,data);},
           nullptr,kReverseGpuHostmem);
       rgpu_->place_bars(kReverseGpuBar0,kReverseGpuBar2);
+#ifdef REVERSE_WINDOWS_VENUS
+      // Motor 3D real: Venus sobre el Vulkan del anfitrión (Turnip/Adreno en el teléfono).
+      if(auto venus=std::make_shared<puente::MotorVenus>();venus->ready())rgpu_->attach_motor(std::move(venus));
+#endif
       // Ventana QRAM: un tramo alto de la RAM lógica de la máquina, potencia de dos y alineado,
       // hasta 8 GiB. Con poca RAM queda la ventana MMIO de 8 MiB dentro de la ventana PCI.
       const auto top=pc_.cpu.memory.size();
@@ -2002,6 +2009,15 @@ class PcMotherboardC06 {
         if(base>=kLegacyLimit){
           pc_.reserve_device_memory(base,bytes);
           rgpu_->use_machine_memory(base,bytes);
+          const auto watch=pc_.cpu.memory.add_device_watch(base,bytes);
+          rgpu_->set_write_watch(
+              [this,watch](std::vector<std::uint32_t>& pages){
+                const auto& w=pc_.cpu.memory.device_watch(watch);
+                if(w.full())return false;
+                pages=w.pages();
+                return true;
+              },
+              [this,watch]{pc_.cpu.memory.acknowledge_device_watch(watch);});
         }
       }
     }
@@ -2084,7 +2100,7 @@ class PcMotherboardC06 {
     if (clock_attached_) pc_.cpu.set_shared_clock(prior_clock_);
     if (timestamp_hook_attached_) pc_.cpu.before_timestamp_read_hook=std::move(prior_timestamp_read_);
     pc_.reserve_pci_mmio(prior_pci_reservation_);
-    if(rgpu_)pc_.reserve_device_memory(0,0);
+    if(rgpu_){pc_.reserve_device_memory(0,0);pc_.cpu.memory.remove_device_watches();}
     pc_.cpu.set_x87_ignne(false);
     pc_.cpu.in_hook=std::move(prior_in_);
     pc_.cpu.out_hook=std::move(prior_out_);

@@ -61,6 +61,8 @@ class Motor3D {
   virtual void destroy_resource(std::uint32_t resource) = 0;
   // Fence en un carril (ring). El motor llama a `done` cuando la GPU real lo termina.
   virtual void fence(std::uint32_t ctx, unsigned ring, std::uint64_t id, std::function<void()> done) = 0;
+  // ¿Puede la GPU escribir este recurso? Si no, nunca se revisa de vuelta hacia el invitado.
+  virtual bool gpu_writable(std::uint32_t /*resource*/) { return true; }
 };
 
 // Memory: cualquier tipo con read_block(addr, uint8_t*, n) y write_block(addr, const uint8_t*, n)
@@ -110,6 +112,13 @@ class ReverseGpu {
     place_bars(bar0, base);
   }
   bool machine_memory() const noexcept { return machine_memory_; }
+  // Vigilante de escrituras de la ventana (WriteWatch de la máquina): entrega las páginas que el
+  // invitado tocó desde el último acuse, relativas al inicio de la ventana. Devuelve false si el
+  // vigilante perdió la cuenta (entonces se revisa la ventana mapeada completa).
+  using DirtyPages = std::function<bool(std::vector<std::uint32_t>&)>;
+  void set_write_watch(DirtyPages dirty, std::function<void()> acknowledge) {
+    dirty_ = std::move(dirty); acknowledge_ = std::move(acknowledge);
+  }
   // El motor 3D real (Venus sobre el Adreno) se conecta cuando el teléfono lo tiene listo.
   void attach_motor(std::shared_ptr<Motor3D> motor) { motor_ = std::move(motor); }
   std::uint64_t hostmem_bytes() const noexcept { return hostmem_bytes_; }
@@ -497,11 +506,13 @@ class ReverseGpu {
           auto* res = find(get<std::uint32_t>(r, B));
           const auto offset = get<std::uint64_t>(r, B + 8);
           if (!res || !res->host_pointer || offset % 4096 || offset + res->blob_size > hostmem_bytes_) return reply(h, vgpu::ERR_INVALID_PARAMETER);
-          res->mapped = offset;
           if (machine_memory_) {
+            sync_mapped();  // primero se entrega lo pendiente de los demás blobs
             ram_.write_block(bar2() + offset, res->host_pointer, std::size_t(res->blob_size));
             res->shadow.assign(res->host_pointer, res->host_pointer + res->blob_size);
+            if (acknowledge_) acknowledge_();  // esta copia la hizo la tarjeta, no el invitado
           }
+          res->mapped = offset;
           auto o = reply(h, vgpu::OK_MAP_INFO, 8);
           put<std::uint32_t>(o, B, vgpu::MAP_CACHE_CACHED); return o;
         }
@@ -534,24 +545,49 @@ class ReverseGpu {
   void sync_mapped() {
     if (!machine_memory_) return;
     std::vector<std::uint8_t> page(4096);
+    const auto guest_to_gpu = [&](Resource& res, std::uint64_t at) {
+      const auto n = std::size_t(std::min<std::uint64_t>(4096, res.blob_size - at));
+      ram_.read_block(bar2() + *res.mapped + at, page.data(), n);
+      ++stats_.sync_pages_checked;
+      if (std::memcmp(page.data(), res.shadow.data() + at, n)) {
+        std::memcpy(res.host_pointer + at, page.data(), n);
+        std::memcpy(res.shadow.data() + at, page.data(), n);
+        stats_.synced_to_gpu += n;
+      }
+    };
+    // 1. Invitado → GPU: solo las páginas que anotó el vigilante.
+    std::vector<std::uint32_t> touched;
+    const bool watched = dirty_ && dirty_(touched);
+    if (watched) {
+      for (const auto p : touched) {
+        const std::uint64_t off = std::uint64_t(p) * 4096;
+        for (auto& [id, res] : resources_)
+          if (res.mapped && res.host_pointer && res.shadow.size() == res.blob_size &&
+              off >= *res.mapped && off - *res.mapped < res.blob_size)
+            guest_to_gpu(res, (off - *res.mapped) / 4096 * 4096);
+      }
+    } else {
+      for (auto& [id, res] : resources_)
+        if (res.mapped && res.host_pointer && res.shadow.size() == res.blob_size)
+          for (std::uint64_t at = 0; at < res.blob_size; at += 4096) guest_to_gpu(res, at);
+    }
+    if (acknowledge_) acknowledge_();
+    // 2. GPU → invitado: se compara la memoria del motor con la sombra (memoria del teléfono,
+    //    sin leer QRAM) y solo se escriben de vuelta las páginas que la GPU cambió.
     for (auto& [id, res] : resources_) {
       if (!res.mapped || !res.host_pointer || res.shadow.size() != res.blob_size) continue;
+      if (motor_ && !motor_->gpu_writable(id)) continue;
       for (std::uint64_t at = 0; at < res.blob_size; at += 4096) {
         const auto n = std::size_t(std::min<std::uint64_t>(4096, res.blob_size - at));
-        ram_.read_block(bar2() + *res.mapped + at, page.data(), n);
-        ++stats_.sync_pages_checked;
-        auto* shadow = res.shadow.data() + at;
-        auto* host = res.host_pointer + at;
-        if (std::memcmp(page.data(), shadow, n)) {
-          std::memcpy(host, page.data(), n); std::memcpy(shadow, page.data(), n);
-          stats_.synced_to_gpu += n;
-        } else if (std::memcmp(host, shadow, n)) {
-          ram_.write_block(bar2() + *res.mapped + at, host, n); std::memcpy(shadow, host, n);
-          stats_.synced_to_guest += n;
-        }
+        if (!std::memcmp(res.host_pointer + at, res.shadow.data() + at, n)) continue;
+        ram_.write_block(bar2() + *res.mapped + at, res.host_pointer + at, n);
+        std::memcpy(res.shadow.data() + at, res.host_pointer + at, n);
+        stats_.synced_to_guest += n;
       }
     }
+    if (acknowledge_) acknowledge_();  // lo que escribimos nosotros no es escritura del invitado
   }
+
 
   // Copia del invitado al recurso solo del rectángulo pedido (el resto ni se toca).
   std::vector<std::uint8_t> transfer_2d(const Hdr& h, const std::vector<std::uint8_t>& r) {
@@ -623,6 +659,8 @@ class ReverseGpu {
   std::uint16_t msix_config_ = 0xffff, queue_select_ = 0;
   std::uint8_t status_ = 0, isr_ = 0, pba_ = 0;
   bool machine_memory_ = false;
+  DirtyPages dirty_;
+  std::function<void()> acknowledge_;
   Scanout scanout_;
   std::map<std::uint32_t, Resource> resources_;
   std::map<std::uint32_t, Context> contexts_;

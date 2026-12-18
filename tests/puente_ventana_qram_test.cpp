@@ -43,14 +43,19 @@ struct Motor : Motor3D {
 int main() {
   // A. Tarjeta con la ventana en QRAM: 8 GiB alineados al final de 64 GiB lógicos.
   {
-    Ram ram(64 * GiB, 1 * GiB);
+    using Fabric = cosmic_pc::MemoryFabric;
+    Fabric ram(64 * GiB);  // la RAM de la máquina: QRAM con vigilantes
     auto motor = std::make_shared<Motor>();
-    ReverseGpu<Ram> gpu(ram, [](std::uint32_t, std::uint16_t) { return true; }, motor);
+    ReverseGpu<Fabric> gpu(ram, [](std::uint32_t, std::uint16_t) { return true; }, motor);
     gpu.place_bars(0xE1000000u, 0);
     gpu.use_machine_memory(56 * GiB, 8 * GiB);
+    const auto watch = ram.add_device_watch(56 * GiB, 8 * GiB);
+    gpu.set_write_watch([&](std::vector<std::uint32_t>& p) {
+      const auto& w = ram.device_watch(watch); if (w.full()) return false; p = w.pages(); return true;
+    }, [&] { ram.acknowledge_device_watch(watch); });
     CHECK(gpu.bar2() == 56 * GiB && gpu.hostmem_bytes() == 8 * GiB, "ventana de 8 GiB en QRAM");
     CHECK(!gpu.claims(gpu.bar2() + 4096), "la ventana no es MMIO: la CPU entra por RAM");
-    Conductor<ReverseGpu<Ram>, Ram> d{gpu, ram, 2 * GiB, 3 * GiB};
+    Conductor<ReverseGpu<Fabric>, Fabric> d{gpu, ram, 2 * GiB, 3 * GiB};
     d.bring_up(gpu.bar0());
     auto c = d.cmd(vgpu::CTX_CREATE, 7); d.add(c, 0u); d.add(c, std::uint32_t(vgpu::CAPSET_VENUS)); c.resize(24 + 8 + 64);
     CHECK(d.type(d.send(c, 24)) == vgpu::OK_NODATA, "contexto");
@@ -73,6 +78,7 @@ int main() {
     CHECK(got == expected, "el invitado lee el resultado que escribió la GPU");
     const auto& s = gpu.stats();
     CHECK(s.synced_to_gpu == 4096 && s.synced_to_guest == 4096, "solo viajaron las 2 páginas que cambiaron");
+    CHECK(s.sync_pages_checked <= 2, "el vigilante señala la página: no se revisa la ventana");
     std::printf("Ventana QRAM 8 GiB: blobs 2x64 MiB mapeados; páginas revisadas %llu, hacia GPU %llu B, hacia invitado %llu B "
                 "(de %llu MiB mapeados); resultado GPU %llu == %llu\n",
                 (unsigned long long)s.sync_pages_checked, (unsigned long long)s.synced_to_gpu,

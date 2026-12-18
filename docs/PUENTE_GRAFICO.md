@@ -46,3 +46,17 @@ y lavapipe por Turnip/Adreno.
 2. **A** – virglrenderer ≥1.1 + Turnip para Android arm64 en el APK; presentación Vulkan directa.
 3. **C** – ISO: virtio_gpu en el kernel, Venus + Zink activos por defecto.
 4. **D** – Proton + DXVK + VKD3D-Proton; medir FPS reales en el S22.
+
+## Estado (2026-12-18)
+
+| Pieza | Estado | Prueba |
+|---|---|---|
+| Memoria GPU sobre QRAM (SparseRam), derrame a QSSD | hecho | `puente_gpu_qram`: 16 GiB lógicos sobre 512 MiB reales, 0 errores |
+| Memoria unificada CPU/GPU | hecho | `puente_unificada`: subida de 512 MiB sin copia |
+| reverseGPU (puerta virtio-gpu, MSI-X, 2D, Venus, blobs, carriles) | hecho | `puente_reverse_gpu` |
+| Conectada a la placa C06, ranura 4 | hecho | `puente_placa` |
+| Ventana de la tarjeta = QRAM de la máquina (E820 + ACPI 64 bits) | hecho (mundo-X `fd795c8`) | `puente_ventana_qram` |
+| Vigilante de escrituras por dispositivo | hecho (mundo-X `e675de1`) | 1 página revisada en vez de 32.768 |
+| Motor Venus real (virglrenderer) | hecho en el banco (lavapipe) | `puente_motor_venus`: capset Venus, contexto, fences |
+| virglrenderer + Turnip compilados para Android arm64 en el APK | pendiente | — |
+| Reverse Linux: virtio_gpu + Venus + Zink + DXVK/VKD3D-Proton activos | pendiente | — |
