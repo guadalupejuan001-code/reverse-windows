@@ -1125,7 +1125,7 @@ index 0000000000000000000000000000000000000000..3c125a88a11c78ccc245807523027317
 +    }
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
-index 62ade35a4f0f4a9e583641c2e3d5ba314e255128..2c2b2dba2c499c8e9476e41b7ff2e2dd9e7c994c 100644
+index 62ade35a4f0f4a9e583641c2e3d5ba314e255128..3ae5fc31a1f369ae79f8e14c38d87af77dd336e6 100644
 --- a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
 @@ -51,6 +51,8 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
@@ -1168,7 +1168,54 @@ index 62ade35a4f0f4a9e583641c2e3d5ba314e255128..2c2b2dba2c499c8e9476e41b7ff2e2dd
      private void startMachine() {
          if (machine.running()) return;
          try {
-@@ -381,19 +400,20 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+@@ -306,6 +325,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+             org.json.JSONObject gpu = d.getJSONObject("guest_gpu");
+             org.json.JSONObject stream = d.optJSONObject("laplace_stream");
+             org.json.JSONObject nvme = d.getJSONObject("qssd_nvme");
++            org.json.JSONObject jit = d.optJSONObject("ether_jit_totals");
+             String summary = String.format(java.util.Locale.ROOT,
+                     "QRAM %d GiB · %s · bus %d bits\nCarga residente de QRAM  %,d MiB\n"
+                     + "vCPU iniciadas  %d de %d · hilos anfitriones  %d\n"
+@@ -318,6 +338,9 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+                     + "GPU C08 · %,d cuadros DMA · %,d reutilizados\n"
+                     + "Puerto Laplace  %,d entregas · GPU  %,d errores\n"
+                     + "Motor  %s\n\n"
++                    + "Éter (x86 → ARM64)  %.1f %% de los pasos en código nativo\n"
++                    + "Bloques  %,d traducidos · %,d ejecutados · %,d enlaces · compilar %,d ms\n"
++                    + "Linux listo en  %s\n\n"
+                     + "El JSON incluye registros y datos de la sesión. Revísalo antes de compartirlo.",
+                     ram.getLong("usable_bytes") >>> 30, ram.getString("memory_backend"), ram.getInt("ram_bus_width_bits"),
+                     ram.getLong("resident_bytes") >>> 20, cpu.getInt("started"), cpu.getInt("logical_processors"),
+@@ -337,7 +360,12 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+                     stream == null ? 0L : stream.optLong("x25519_calls"), stream == null ? 0L : stream.optLong("ed25519_calls"),
+                     gpu.optLong("frame_dma_completions"), gpu.optLong("replayed_frames"),
+                     gpu.optLong("laplace_frame_ok"), gpu.optLong("renderer_failures"),
+-                    gpu.optString("renderer").isEmpty() ? "pendiente" : gpu.optString("renderer"));
++                    gpu.optString("renderer").isEmpty() ? "pendiente" : gpu.optString("renderer"),
++                    eterNativo(d, lp), jit == null ? 0L : jit.optLong("translated_blocks"),
++                    jit == null ? 0L : jit.optLong("executed_blocks"), jit == null ? 0L : jit.optLong("chain_links"),
++                    jit == null ? 0L : jit.optLong("native_compile_ns") / 1_000_000,
++                    machine.bootSeconds() < 0 ? "todavía no" : String.format(java.util.Locale.ROOT, "%d:%02d",
++                            machine.bootSeconds() / 60, machine.bootSeconds() % 60));
+             main.post(() -> {
+                 if (isFinishing() || isDestroyed()) return;
+                 new AlertDialog.Builder(this).setTitle("Máquina y Laplace").setMessage(summary)
+@@ -347,6 +375,14 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+         } catch (org.json.JSONException e) { notice("Faltan datos del motor en el diagnóstico"); }
+     }
+ 
++    /** Pasos del invitado que corrieron en bloques ARM64 de Éter, sobre los pasos totales. */
++    private static double eterNativo(org.json.JSONObject d, org.json.JSONObject lp) {
++        org.json.JSONObject jit = d.optJSONObject("ether_jit_totals");
++        long total = lp.optJSONObject("steps") == null ? 0 : lp.optJSONObject("steps").optLong("phase");
++        long nativo = jit == null ? 0 : jit.optLong("guest_steps");
++        return total <= 0 ? 0 : Math.min(100.0, 100.0 * nativo / total);
++    }
++
+     private void saveSnapshot(String json) {
+         TerminalDownloads downloads = new TerminalDownloads(getApplicationContext());
+         new Thread(() -> {
+@@ -381,19 +417,20 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
          status.setPadding(dp(8), 0, dp(4), 0);
          bar.addView(status, new LinearLayout.LayoutParams(0, -1, 1f));
          Button ia = new Button(this);
@@ -1192,3 +1239,59 @@ index 62ade35a4f0f4a9e583641c2e3d5ba314e255128..2c2b2dba2c499c8e9476e41b7ff2e2dd
          LinearLayout.LayoutParams iaLp = new LinearLayout.LayoutParams(-2, dp(32));
          iaLp.setMargins(dp(4), 0, dp(4), 0);
          bar.addView(ia, iaLp);
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
+index 1d9fbab6f9c1eb9a2b8e048a57ae9e6c57e875c1..21b7250c387e4b469da6ef7ddb4fd7bcb18ae435 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
+@@ -24,6 +24,8 @@ import java.util.concurrent.locks.LockSupport;
+ final class TerminalMachine {
+     static final String ISO_ASSET = "linux/terminal-x.iso";
+     static final String READY = "root@mundo-x:";
++    // Reverse Linux abre su consola de root en COM1 como root@reverse.
++    static final String READY_REVERSE = "root@reverse:";
+     // GOP modes of Prime's UEFI; the Linux EFI stub picks one with video=efifb:WxH.
+     static final String[] RESOLUTIONS = {"1024x768", "1280x720", "1920x1080", "2340x1080"};
+     static final String PREFS = "terminal-x", RESOLUTION = "resolucion";
+@@ -92,6 +94,9 @@ final class TerminalMachine {
+     boolean running() { return running; }
+     /** Linux terminó de arrancar (ya hay consola para teclear comandos). */
+     boolean linuxReady() { return linuxReady; }
++    /** Segundos desde que se encendió la máquina hasta que Linux quedó listo; -1 si aún no. */
++    long bootSeconds() { return bootSeconds; }
++    private volatile long bootSeconds = -1;
+     /** La puerta de archivos con Linux (null hasta que arranca la máquina). */
+     TerminalFiles files() { return files; }
+     String lastStatus() { return lastStatus; }
+@@ -328,6 +333,7 @@ final class TerminalMachine {
+             if (iso != null) try { iso.close(); } catch (IOException ignored) { }
+             running = false;
+             linuxReady = false;
++            bootSeconds = -1;
+             snapshotRequested.set(false);
+             worker = null;
+             // Without Linux there is nothing to keep alive in the background.
+@@ -403,7 +409,11 @@ final class TerminalMachine {
+                 wrote = true;
+                 if (!ready) {
+                     tail = tail + new String(buffer, 0, n, StandardCharsets.ISO_8859_1);
+-                    if (tail.contains(READY)) { ready = true; linuxReady = true; }
++                    if (tail.contains(READY) || tail.contains(READY_REVERSE)) {
++                        ready = true;
++                        linuxReady = true;
++                        bootSeconds = (SystemClock.elapsedRealtime() - start) / 1000;
++                    }
+                     if (tail.length() > 256) tail = tail.substring(tail.length() - 64);
+                 }
+             }
+@@ -415,8 +425,10 @@ final class TerminalMachine {
+                 lastSteps = steps;
+                 long secs = (tick - start) / 1000;
+                 // Dos renglones para la barra de arriba: qué hace y qué tan rápido va.
++                long boot = bootSeconds;
+                 say(String.format(java.util.Locale.ROOT, "%s · %d:%02d\n%.1f M/s · %,d M pasos",
+-                        ready ? "Terminal lista" : "Arrancando Ubuntu", secs / 60, secs % 60, rate / 1e6,
++                        ready ? String.format(java.util.Locale.ROOT, "Linux listo en %d:%02d", boot / 60, boot % 60)
++                              : "Arrancando Reverse Linux", secs / 60, secs % 60, rate / 1e6,
+                         steps / 1_000_000));
+             }
+             if (result == TerminalNative.FAULT || result == TerminalNative.HALTED) {
