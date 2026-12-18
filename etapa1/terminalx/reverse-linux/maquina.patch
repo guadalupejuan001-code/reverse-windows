@@ -1,0 +1,400 @@
+diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
+index d76c3722fb6f1786735dd9d0fc3fa9e55ce2219c..c508cc74c54a59daa76428a29873963690c537e0 100644
+--- a/android/app/src/main/cpp/terminal_native.cpp
++++ b/android/app/src/main/cpp/terminal_native.cpp
+@@ -272,6 +272,17 @@ JNIEXPORT jboolean JNICALL Java_com_reversewindows_android_TerminalNative_key(
+   });
+ }
+ 
++// The guest's PS/2 mouse: relative motion and buttons (bit 0 left, bit 1 right).
++JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_pointer(
++    JNIEnv* env, jclass, jlong handle, jint dx, jint dy, jint buttons) {
++  guarded<jboolean>(env, JNI_FALSE, [&] {
++    return with_terminal(handle, [&](Session& machine) {
++      machine.pointer(int(dx), int(dy), unsigned(buttons) & 3U);
++      return JNI_TRUE;
++    });
++  });
++}
++
+ // Sound format the guest chose: {rate, channels, bits, generation}.
+ JNIEXPORT jintArray JNICALL Java_com_reversewindows_android_TerminalNative_audioFormat(
+     JNIEnv* env, jclass, jlong handle) {
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
+index 5533fe1b0b1815d61f9a8a1fbf371076d8a12aff..62ade35a4f0f4a9e583641c2e3d5ba314e255128 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
+@@ -19,6 +19,9 @@ import android.provider.OpenableColumns;
+ import android.text.TextUtils;
+ import android.util.TypedValue;
+ import android.view.Gravity;
++import android.view.InputDevice;
++import android.view.KeyEvent;
++import android.hardware.input.InputManager;
+ import android.view.Menu;
+ import android.view.MotionEvent;
+ import android.view.View;
+@@ -47,7 +50,7 @@ import java.util.ArrayList;
+ public final class TerminalActivity extends Activity implements TerminalMachine.Listener {
+     private static final int BG = 0xff000000, BAR = 0xff11161c, KEY = 0xff1b232c, AMBER = 0xffffb000,
+             DIM = 0xff8fa3ad, WHITE = 0xffffffff;
+-    private static final int PICK_FILES = 41;
++    private static final int PICK_FILES = 41, PICK_ISO = 42;
+     private static final String TEXT_SP = "letra";
+ 
+     private final Handler main = new Handler(Looper.getMainLooper());
+@@ -59,6 +62,9 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+     private boolean screenMode;
+     private volatile boolean redrawQueued;
+     private SharedPreferences prefs;
++    /** Teclado, ratón y mando físicos (Bluetooth o USB) hacia el PS/2 del invitado en modo pantalla. */
++    private HostGuestInput hostInput;
++    private InputManager inputDevices;
+ 
+     @Override protected void onCreate(Bundle state) {
+         super.onCreate(state);
+@@ -117,7 +123,20 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+         // The service keeps the process (and Linux) alive outside the app. If
+         // the system refuses it, Linux still starts here and runs while the
+         // app is open.
++        hostInput = new HostGuestInput(new HostGuestInput.Output() {
++            @Override public void key(int ascii, int scan, boolean down) { machine.key(ascii, scan, down); }
++            @Override public void pointer(int dx, int dy, int buttons) { machine.pointer(dx, dy, buttons); }
++            @Override public void reset() { machine.pointer(0, 0, 0); }
++        });
++        inputDevices = getSystemService(InputManager.class);
++        if (inputDevices != null) inputDevices.registerInputDeviceListener(hostInput, main);
++
+         machine.attach(this);
++        if (!machine.running() && !TerminalMachine.hasIso(this)) {
++            // Sin ISO no hay sistema: X elige la de Reverse Linux (el .iso o el .zip tal como lo bajó).
++            main.post(this::askIso);
++            return;
++        }
+         if (!machine.running()) {
+             try {
+                 Intent service = new Intent(this, TerminalService.class);
+@@ -130,7 +149,132 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+         }
+     }
+ 
++    private void startMachine() {
++        if (machine.running()) return;
++        try {
++            Intent service = new Intent(this, TerminalService.class);
++            if (Build.VERSION.SDK_INT >= 26) startForegroundService(service);
++            else startService(service);
++        } catch (RuntimeException e) {
++            android.util.Log.w("TerminalX", "sin servicio en primer plano", e);
++        }
++        machine.start(getApplicationContext());
++    }
++
++    private void askIso() {
++        new AlertDialog.Builder(this)
++                .setTitle("Elige tu sistema operativo")
++                .setMessage("Busca la ISO de Reverse Linux en tu teléfono: el archivo .iso, o el .zip tal como lo "
++                        + "bajaste (no hace falta descomprimirlo, salvo que venga en partes .z01).\n\n"
++                        + "Se copia una vez dentro de la app; después la máquina arranca sola.")
++                .setPositiveButton("Elegir archivo", (d, w) -> pickIso())
++                .setNegativeButton("Después", null)
++                .show();
++    }
++
++    private void pickIso() {
++        Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
++        pick.addCategory(Intent.CATEGORY_OPENABLE);
++        pick.setType("*/*");
++        pick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/x-iso9660-image", "application/zip",
++                "application/x-cd-image", "application/octet-stream"});
++        try {
++            startActivityForResult(pick, PICK_ISO);
++        } catch (RuntimeException e) {
++            Toast.makeText(this, "No hay selector de archivos: " + e.getMessage(), Toast.LENGTH_LONG).show();
++        }
++    }
++
++    private void importIso(Uri uri) {
++        if (machine.running()) {
++            Toast.makeText(this, "Primero ⋮ → Apagar Linux; luego elige la ISO nueva.", Toast.LENGTH_LONG).show();
++            return;
++        }
++        TextView msg = new TextView(this);
++        msg.setPadding(dp(24), dp(16), dp(24), dp(8));
++        msg.setText("Copiando la ISO…");
++        AlertDialog d = new AlertDialog.Builder(this).setTitle("Reverse Linux").setView(msg).setCancelable(false).show();
++        final Context app = getApplicationContext();
++        new Thread(() -> {
++            try {
++                String nombre = TerminalMachine.importIso(app, uri, b -> main.post(() ->
++                        msg.setText("Copiando " + TerminalMachine.kb(b) + "…")));
++                main.post(() -> {
++                    d.dismiss();
++                    Toast.makeText(this, nombre + " lista. Arrancando…", Toast.LENGTH_LONG).show();
++                    startMachine();
++                });
++            } catch (Exception e) {
++                main.post(() -> { d.dismiss(); new AlertDialog.Builder(this).setTitle("No se pudo usar ese archivo")
++                        .setMessage(String.valueOf(e.getMessage())).setPositiveButton("Elegir otro", (x, y) -> pickIso())
++                        .setNegativeButton("Cerrar", null).show(); });
++            }
++        }, "Reverse-ISO").start();
++    }
++
++    /** Mandos y teclados: Android los empareja por Bluetooth; aquí se ven y van directo a la máquina. */
++    private void devicesPanel() {
++        StringBuilder b = new StringBuilder();
++        for (int id : InputDevice.getDeviceIds()) {
++            InputDevice d = InputDevice.getDevice(id);
++            if (d == null || d.isVirtual()) continue;
++            int s = d.getSources();
++            String tipo = (s & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
++                    || (s & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ? "mando"
++                    : (s & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ? "ratón"
++                    : d.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC ? "teclado" : null;
++            if (tipo == null) continue;
++            b.append("• ").append(d.getName()).append(" · ").append(tipo).append('\n');
++        }
++        new AlertDialog.Builder(this)
++                .setTitle("Mandos y teclados")
++                .setMessage((b.length() == 0 ? "No hay ninguno conectado.\n" : b.toString())
++                        + "\nEn la pestaña Pantalla:\n"
++                        + "• Teclado: cada tecla va directo a Reverse Linux (Ctrl, Alt, flechas, F1–F12).\n"
++                        + "• Ratón: mueve el puntero y hace clic.\n"
++                        + "• Mando: la palanca mueve el puntero, A = clic, B = clic derecho, la cruceta son flechas.\n\n"
++                        + "Para conectar uno nuevo, emparéjalo en Bluetooth y vuelve aquí.")
++                .setPositiveButton("Abrir Bluetooth", (d, w) -> {
++                    try { startActivity(new Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)); }
++                    catch (RuntimeException e) { Toast.makeText(this, "No se pudo abrir Bluetooth", Toast.LENGTH_SHORT).show(); }
++                })
++                .setNegativeButton("Cerrar", null)
++                .show();
++    }
++
++    /** ¿Esta tecla viene de un teclado físico (Bluetooth o USB)? */
++    private static boolean physicalKeyboard(KeyEvent e) {
++        InputDevice d = e.getDevice();
++        return d != null && !d.isVirtual() && e.getDeviceId() != android.view.KeyCharacterMap.VIRTUAL_KEYBOARD
++                && (d.getSources() & InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD
++                && d.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC;
++    }
++
++    @Override public boolean dispatchKeyEvent(KeyEvent event) {
++        if (screenMode) {
++            if (hostInput.gamepadKey(event)) return true;
++            int code = event.getKeyCode();
++            if (physicalKeyboard(event) && code != KeyEvent.KEYCODE_BACK
++                    && (event.getAction() == KeyEvent.ACTION_DOWN || event.getAction() == KeyEvent.ACTION_UP)) {
++                int ascii = GuestKeys.ascii(event);
++                int scan = GuestKeys.scan(code, ascii);
++                if (scan != 0) {
++                    if (event.getRepeatCount() == 0 || event.getAction() == KeyEvent.ACTION_DOWN)
++                        machine.key(ascii, scan, event.getAction() == KeyEvent.ACTION_DOWN);
++                    return true;
++                }
++            }
++        }
++        return super.dispatchKeyEvent(event);
++    }
++
++    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
++        if (screenMode && (hostInput.joystick(event) || hostInput.mouse(event, false))) return true;
++        return super.dispatchGenericMotionEvent(event);
++    }
++
+     @Override protected void onDestroy() {
++        if (inputDevices != null && hostInput != null) inputDevices.unregisterInputDeviceListener(hostInput);
+         machine.detach(this);
+         super.onDestroy();
+     }
+@@ -169,7 +313,8 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+                     + "Pasos por ciclos cerrados  %,d\nCopias periódicas  %,d bytes\n"
+                     + "Gzip  %,d compresiones · %,d descompresiones\n"
+                     + "Hashes  %,d SHA-256 · %,d SHA-512 · %,d SHA-1 · %,d MiB\n"
+-                    + "OpenSSL  SHA %,d MiB · AES-CTR %,d MiB · ChaCha20 %,d MiB · GHASH %,d MiB · Poly1305 %,d MiB\n\n"
++                    + "OpenSSL  SHA %,d MiB · AES-CTR %,d MiB · ChaCha20 %,d MiB · GHASH %,d MiB · Poly1305 %,d MiB\n"
++                    + "Clave pública  %,d RSA/DH · %,d curvas NIST · %,d X25519 · %,d Ed25519\n\n"
+                     + "GPU C08 · %,d cuadros DMA · %,d reutilizados\n"
+                     + "Puerto Laplace  %,d entregas · GPU  %,d errores\n"
+                     + "Motor  %s\n\n"
+@@ -188,6 +333,8 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+                     stream == null ? 0L : stream.optLong("chacha20_bytes") >>> 20,
+                     stream == null ? 0L : stream.optLong("ghash_bytes") >>> 20,
+                     stream == null ? 0L : stream.optLong("poly1305_bytes") >>> 20,
++                    stream == null ? 0L : stream.optLong("modexp_calls"), stream == null ? 0L : stream.optLong("ec_calls"),
++                    stream == null ? 0L : stream.optLong("x25519_calls"), stream == null ? 0L : stream.optLong("ed25519_calls"),
+                     gpu.optLong("frame_dma_completions"), gpu.optLong("replayed_frames"),
+                     gpu.optLong("laplace_frame_ok"), gpu.optLong("renderer_failures"),
+                     gpu.optString("renderer").isEmpty() ? "pendiente" : gpu.optString("renderer"));
+@@ -318,6 +465,8 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+         if (screenMode) m.add(0, 6, 0, "Pantalla: ver completa");
+         m.add(0, 7, 0, "Resolución de Pantalla: " + TerminalMachine.resolution(this));
+         m.add(0, 10, 0, "Máquina y Laplace");
++        m.add(0, 11, 0, "Mandos y teclados (Bluetooth)…");
++        m.add(0, 12, 0, "Elegir ISO de Reverse Linux…");
+         m.add(0, 8, 0, "Ayuda");
+         m.add(0, 9, 0, "Apagar Linux");
+         p.setOnMenuItemClickListener(item -> {
+@@ -335,6 +484,9 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+                     break;
+                 }
+                 case 10: machine.requestSnapshot(); break;
++                case 11: devicesPanel(); break;
++                case 12: if (machine.running()) Toast.makeText(this, "Primero ⋮ → Apagar Linux; luego elige la ISO nueva.",
++                        Toast.LENGTH_LONG).show(); else pickIso(); break;
+                 case 8: help(); break;
+                 case 9: confirmPowerOff(); break;
+                 default: return false;
+@@ -406,6 +558,10 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+ 
+     @Override protected void onActivityResult(int request, int result, Intent data) {
+         super.onActivityResult(request, result, data);
++        if (request == PICK_ISO) {
++            if (result == RESULT_OK && data != null && data.getData() != null) importIso(data.getData());
++            return;
++        }
+         if (request != PICK_FILES || result != RESULT_OK || data == null) return;
+         TerminalFiles gate = machine.files();
+         if (gate == null) return;
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
+index eced40ba1fd76b36551f6b7aa0a5b4849b5ad777..1d9fbab6f9c1eb9a2b8e048a57ae9e6c57e875c1 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
+@@ -69,6 +69,7 @@ final class TerminalMachine {
+     final TerminalEmulator emulator = new TerminalEmulator(80, 24);
+     private final ConcurrentLinkedQueue<byte[]> input = new ConcurrentLinkedQueue<>();
+     private final ConcurrentLinkedQueue<TerminalKeys.Event> keys = new ConcurrentLinkedQueue<>();
++    private final ConcurrentLinkedQueue<int[]> pointers = new ConcurrentLinkedQueue<>();
+     private volatile Listener listener;
+     private volatile Thread worker;
+     private volatile boolean running, screenMode, screenFull = true;
+@@ -140,6 +141,18 @@ final class TerminalMachine {
+         }
+     }
+ 
++    /** Una tecla física (teclado Bluetooth o USB, o un botón del mando) directo al PS/2. */
++    void key(int ascii, int scan, boolean down) {
++        keys.add(new TerminalKeys.Event(ascii, scan, down));
++        wake();
++    }
++
++    /** Ratón o palanca del mando: movimiento relativo y botones, al ratón PS/2. */
++    void pointer(int dx, int dy, int buttons) {
++        pointers.add(new int[]{dx, dy, buttons});
++        wake();
++    }
++
+     void serial(byte[] bytes) {
+         input.add(bytes);
+         wake();
+@@ -163,9 +176,69 @@ final class TerminalMachine {
+         if (l != null) l.status(text);
+     }
+ 
++    static final String ISO_ELEGIDA = "reverse-linux.iso";
++
++    /** ¿Hay sistema que arrancar? La ISO que trae la APK o la que X eligió. */
++    static boolean hasIso(Context app) {
++        if (new File(new File(app.getFilesDir(), "linux"), ISO_ELEGIDA).isFile()) return true;
++        try (InputStream in = app.getAssets().open(ISO_ASSET)) { return true; } catch (IOException e) { return false; }
++    }
++
++    interface Progreso { void bytes(long hechos); }
++
++    /** Guarda la ISO que X eligió: un .iso tal cual, o el primer .iso dentro de un .zip (sin descomprimir antes). */
++    static String importIso(Context app, android.net.Uri uri, Progreso progreso) throws IOException {
++        File dir = new File(app.getFilesDir(), "linux");
++        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("No se pudo crear " + dir);
++        File part = new File(dir, ISO_ELEGIDA + ".part");
++        String nombre = null;
++        android.content.ContentResolver r = app.getContentResolver();
++        boolean zip;
++        try (InputStream probe = r.openInputStream(uri)) {
++            if (probe == null) throw new IOException("No se pudo abrir el archivo elegido.");
++            zip = probe.read() == 'P' && probe.read() == 'K';
++        }
++        try (InputStream raw = new java.io.BufferedInputStream(r.openInputStream(uri), 1 << 20)) {
++            InputStream in = raw;
++            java.util.zip.ZipInputStream z = null;
++            if (zip) {
++                z = new java.util.zip.ZipInputStream(raw);
++                for (java.util.zip.ZipEntry e; (e = z.getNextEntry()) != null; ) {
++                    if (!e.isDirectory() && e.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".iso")) { nombre = e.getName(); break; }
++                }
++                if (nombre == null) throw new IOException("El .zip no trae ningún .iso. Si viene en partes (.z01), únelo primero con un descompresor.");
++                in = z;
++            }
++            long hechos = 0, aviso = 0;
++            try (OutputStream out = new FileOutputStream(part)) {
++                byte[] buffer = new byte[1 << 20];
++                for (int n; (n = in.read(buffer)) > 0; ) {
++                    out.write(buffer, 0, n);
++                    hechos += n;
++                    if (hechos - aviso >= (16 << 20)) { aviso = hechos; progreso.bytes(hechos); }
++                }
++            }
++            // Una ISO de arranque tiene "CD001" en el sector 16.
++            try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(part, "r")) {
++                byte[] id = new byte[5];
++                f.seek(16 * 2048 + 1); f.readFully(id);
++                if (!"CD001".equals(new String(id, StandardCharsets.US_ASCII))) throw new IOException("Eso no es una imagen ISO.");
++            }
++            progreso.bytes(hechos);
++        } catch (IOException e) {
++            part.delete();
++            throw e;
++        }
++        File iso = new File(dir, ISO_ELEGIDA);
++        if (!part.renameTo(iso)) throw new IOException("No se pudo guardar la ISO.");
++        return nombre != null ? nombre : iso.getName();
++    }
++
+     /** Copia la ISO de la APK a los archivos de la app (una vez por versión instalada). */
+     private static File installIso(Context app) throws IOException {
+         File dir = new File(app.getFilesDir(), "linux");
++        File elegida = new File(dir, ISO_ELEGIDA);
++        if (elegida.isFile()) return elegida;
+         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("No se pudo crear " + dir);
+         File iso = new File(dir, "terminal-x.iso");
+         File stamp = new File(dir, "terminal-x.version");
+@@ -221,7 +294,7 @@ final class TerminalMachine {
+         long handle = 0;
+         TerminalAudio audio = null;
+         try {
+-            show("\u001b[38;5;214mTerminal-X\u001b[0m · Ubuntu 24.04 LTS x86-64 · Mundo X\n"
++            show("\u001b[38;5;214mReverse Linux\u001b[0m · Edición Linux D Reverse · x86-64 · Mundo X\n"
+                     + "Prime UEFI · C08 3D · Laplace activo · Disco independiente\n"
+                     + "Para guardar tus cambios, ejecuta sync antes de ⋮ → Apagar Linux.\n\n");
+             File file = installIso(app);
+@@ -288,6 +361,17 @@ final class TerminalMachine {
+                 if (k == null) break;
+                 TerminalNative.key(handle, k.ascii, k.scan, k.down);
+             }
++            // Mouse: consecutive moves with the same buttons go out as one.
++            for (int[] p; (p = pointers.poll()) != null; ) {
++                int dx = p[0], dy = p[1];
++                for (int[] q; (q = pointers.peek()) != null && q[2] == p[2]; pointers.poll()) { dx += q[0]; dy += q[1]; }
++                while (dx != 0 || dy != 0 || p[2] >= 0) {
++                    int sx = Math.max(-255, Math.min(255, dx)), sy = Math.max(-255, Math.min(255, dy));
++                    TerminalNative.pointer(handle, sx, sy, p[2]);
++                    dx -= sx; dy -= sy;
++                    if (dx == 0 && dy == 0) break;
++                }
++            }
+             // The terminal's size goes to Linux (tamano applies it to ttyS0), also after rotating.
+             int cols = emulator.cols(), rows = emulator.rows();
+             if (cols != sentCols || rows != sentRows) {
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
+index acc31934dfa0b3018836c423e2c8445474914566..1df840512b8a7bb8c1811bb2a986a951fc516946 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
+@@ -46,6 +46,9 @@ final class TerminalNative {
+     /** Tecla PS/2 (scancode del conjunto 1; 0xE0xx para las extendidas). */
+     static native boolean key(long handle, int ascii, int scancode, boolean down);
+ 
++    /** Ratón PS/2 del invitado: movimiento relativo y botones (bit 0 izquierdo, bit 1 derecho). */
++    static native void pointer(long handle, int dx, int dy, int buttons);
++
+     /** Formato del sonido que eligió Linux: {hercios, canales, bits, generación}. */
+     static native int[] audioFormat(long handle);
+ 
