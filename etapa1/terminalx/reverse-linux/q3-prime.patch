@@ -1,7 +1,16 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 499a76d..3a258f2 100644
+index 499a76d..dd2874e 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
+@@ -184,7 +184,7 @@ if(BUILD_TESTING)
+   add_test(NAME reverse_windows_qram_firmware
+     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/qram-lab/tests/qram_firmware_test.py"
+       "$<TARGET_FILE:reverse_windows_boot_probe>")
+-  foreach(ram_test IN ITEMS quantum_ram_authority ether_state_ram_integration)
++  foreach(ram_test IN ITEMS quantum_ram_authority ether_state_ram_integration seeded_ram_backing)
+     add_executable(reverse_windows_${ram_test}_test tests/${ram_test}_test.cpp)
+     target_link_libraries(reverse_windows_${ram_test}_test PRIVATE reverse_windows_component_headers)
+     add_test(NAME reverse_windows_${ram_test} COMMAND reverse_windows_${ram_test}_test)
 @@ -230,6 +230,15 @@ if(BUILD_TESTING)
      set_tests_properties(reverse_windows_riso_probe PROPERTIES
        PASS_REGULAR_EXPRESSION "\"compressed_media_mounted\":true.*\"machine\":\\{\"status\":\"halted\",\"instructions\":3,.*\"cpuid_vendor\":\"GenuineIntel\"")
@@ -176455,10 +176464,10 @@ index 0000000..f1dec56
 +}  // namespace lab
 diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
 new file mode 100644
-index 0000000..64e6ef6
+index 0000000..91d3c5e
 --- /dev/null
 +++ b/android/app/src/main/cpp/terminal_native.cpp
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,392 @@
 +// JNI de Terminal-X. Arranca la ISO de Linux incluida en la APK sobre la placa
 +// completa de Prime (UEFI propio, APIC, HPET, PCI, NVMe) con COM1 encendido, y
 +// mueve bytes entre la terminal de Android y el puerto serie del invitado.
@@ -176558,6 +176567,8 @@ index 0000000..64e6ef6
 +    if (iso_fd < 0 || iso_bytes <= 0) throw std::invalid_argument("La ISO de Linux no se pudo abrir.");
 +    if (available < 0 || threshold < 0) throw std::invalid_argument("Android devolvió un perfil de RAM inválido.");
 +    const std::filesystem::path dir(utf8(env, folder));
++    // RAM pages Android cannot keep resident go to this folder (a phone with little free RAM).
++    std::filesystem::create_directories(dir / "ram");
 +    auto profile = Session::terminal_ram_profile(std::uint64_t(available), std::uint64_t(threshold),
 +                                                 low_memory == JNI_TRUE);
 +    // El disco NVMe de Linux se conserva entre arranques: solo se crea la primera vez.
@@ -176579,7 +176590,7 @@ index 0000000..64e6ef6
 +    const auto optical = (e & 0x80U) ? Session::OpticalAccess::EtherConnectors : Session::OpticalAccess::Direct;
 +    auto machine = std::make_unique<Session>(
 +        disk, 0, Session::BootSource::UefiUsbInstaller, iso_fd, std::uint64_t(iso_bytes),
-+        profile, std::filesystem::path{}, dir / "linux-vram.rqvd", std::filesystem::path{},
++        profile, dir / "ram", dir / "linux-vram.rqvd", std::filesystem::path{},
 +        Session::kPrimeCpuTopology, true, Session::kPrimeCpuClock, create,
 +        optical, false, std::vector<std::uint8_t>{}, (e & 0x200U) == 0,
 +        reverse_windows::PcMotherboardC06::RtcClock::Standard, branches, laplace, identity);
@@ -176851,10 +176862,10 @@ index 0000000..64e6ef6
 +}  // extern "C"
 diff --git a/android/app/src/main/java/com/reversewindows/android/FrankyActivity.java b/android/app/src/main/java/com/reversewindows/android/FrankyActivity.java
 new file mode 100644
-index 0000000..4331355
+index 0000000..fbbda86
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/FrankyActivity.java
-@@ -0,0 +1,540 @@
+@@ -0,0 +1,552 @@
 +package com.reversewindows.android;
 +
 +import android.app.Activity;
@@ -177058,7 +177069,12 @@ index 0000000..4331355
 +        maquinaTexto.setPadding(dp(16), dp(8), dp(16), dp(10));
 +        maquinaTexto.setBackgroundColor(0xff0b0e12);
 +        maquinaTexto.setOnClickListener(v -> {
++            TerminalMachine m = TerminalMachine.get();
 +            if (!TerminalMachine.hasIso(this)) abrirSistema(false);
++            else if (!m.running() && m.lastError() != null)
++                new AlertDialog.Builder(this).setTitle("Reverse D Linux se detuvo").setMessage(m.lastError())
++                        .setPositiveButton("Encender de nuevo", (d, w) -> encenderMaquina())
++                        .setNegativeButton("Cerrar", null).show();
 +        });
 +        col.addView(maquinaTexto, new LinearLayout.LayoutParams(-1, -2));
 +        pintarChat();
@@ -177116,7 +177132,7 @@ index 0000000..4331355
 +        lista.addView(texto(ingeniero ? "Franky lo hace en su mesa de trabajo, dentro de tu sistema."
 +                : "Franky vive en tu sistema. Cuéntale una idea o retomen un chat.", 15, TENUE, false));
 +        if (!TerminalMachine.hasIso(this)) {
-+            View c = tarjeta("Falta tu sistema", "Elige la ISO de Reverse Linux para que Franky tenga dónde vivir.", "Elegir ISO",
++            View c = tarjeta("Falta tu sistema", "Elige la ISO de Reverse D Linux para que Franky tenga dónde vivir.", "Elegir ISO",
 +                    () -> abrirSistema(false));
 +            lista.addView(c);
 +        }
@@ -177198,7 +177214,7 @@ index 0000000..4331355
 +    private void enviar() {
 +        String t = entrada.getText().toString().trim();
 +        if (t.isEmpty()) return;
-+        if (!TerminalMachine.hasIso(this)) { Toast.makeText(this, "Primero elige la ISO de Reverse Linux.", Toast.LENGTH_LONG).show(); return; }
++        if (!TerminalMachine.hasIso(this)) { Toast.makeText(this, "Primero elige la ISO de Reverse D Linux.", Toast.LENGTH_LONG).show(); return; }
 +        if (actual == null) actual = memoria.nuevo(ingeniero);
 +        String id = puerta.enviar(t.startsWith("/") ? "orden" : "mensaje", actual.id, t);
 +        memoria.decir(actual, t, id);
@@ -177278,7 +177294,7 @@ index 0000000..4331355
 +        p.getMenu().add(0, 2, 0, "Aprender de tus datos");
 +        p.getMenu().add(0, 3, 0, "Memoria local");
 +        p.getMenu().add(0, 4, 0, "Mandos y teclados (Bluetooth)");
-+        p.getMenu().add(0, 5, 0, "Elegir ISO de Reverse Linux");
++        p.getMenu().add(0, 5, 0, "Elegir ISO de Reverse D Linux");
 +        p.setOnMenuItemClickListener(i -> {
 +            switch (i.getItemId()) {
 +                case 1: actual = memoria.nuevo(ingeniero); pintarChat(); break;
@@ -177326,9 +177342,13 @@ index 0000000..4331355
 +        estadoTexto.setText(e);
 +        estadoTexto.setTextColor(color);
 +        estadoPunto.setBackground(caja(color, color, 8));
-+        maquinaTexto.setText(!TerminalMachine.hasIso(this) ? "Reverse Linux · sin ISO · toca para elegirla"
-+                : !m.running() ? "Reverse Linux · apagado" : m.linuxReady()
-+                ? "Reverse Linux · encendido · " + (puerta.conectado() ? "franky en su mesa" : "franky preparándose") : "Reverse Linux · arrancando…");
++        boolean detenida = !m.running() && m.lastError() != null;
++        maquinaTexto.setText(!TerminalMachine.hasIso(this) ? "Reverse D Linux · sin ISO · toca para elegirla"
++                : detenida ? "Reverse D Linux · se detuvo · toca para ver por qué"
++                : !m.running() ? "Reverse D Linux · apagado" : m.linuxReady()
++                ? "Reverse D Linux · encendido · " + (puerta.conectado() ? "franky en su mesa" : "franky preparándose")
++                : "Reverse D Linux · arrancando…");
++        maquinaTexto.setTextColor(detenida ? ROJO : TENUE);
 +        main.postDelayed(latido, 1000);
 +    }
 +
@@ -177382,6 +177402,9 @@ index 0000000..4331355
 +        b.setPadding(dp(14), 0, dp(14), 0);
 +        b.setMinWidth(0);
 +        b.setMinimumWidth(0);
++        // Planos, como el resto del diseño: sin la sombra ni el relieve del botón de Android.
++        b.setStateListAnimator(null);
++        b.setElevation(0);
 +        return b;
 +    }
 +
@@ -178197,10 +178220,10 @@ index 0000000..4e5d116
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
 new file mode 100644
-index 0000000..3ae5fc3
+index 0000000..ecf8baa
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
-@@ -0,0 +1,770 @@
+@@ -0,0 +1,790 @@
 +package com.reversewindows.android;
 +
 +import android.app.Activity;
@@ -178346,7 +178369,7 @@ index 0000000..3ae5fc3
 +        if (pedido.getBooleanExtra(EXTRA_MANDOS, false)) main.post(this::devicesPanel);
 +        if (pedido.getBooleanExtra(EXTRA_ISO, false) && !machine.running()) { main.post(this::pickIso); return; }
 +        if (!machine.running() && !TerminalMachine.hasIso(this)) {
-+            // Sin ISO no hay sistema: X elige la de Reverse Linux (el .iso o el .zip tal como lo bajó).
++            // Sin ISO no hay sistema: X elige la de Reverse D Linux (el .iso o el .zip tal como lo bajó).
 +            main.post(this::askIso);
 +            return;
 +        }
@@ -178386,7 +178409,7 @@ index 0000000..3ae5fc3
 +    private void askIso() {
 +        new AlertDialog.Builder(this)
 +                .setTitle("Elige tu sistema operativo")
-+                .setMessage("Busca la ISO de Reverse Linux en tu teléfono: el archivo .iso, o el .zip tal como lo "
++                .setMessage("Busca la ISO de Reverse D Linux en tu teléfono: el archivo .iso, o el .zip tal como lo "
 +                        + "bajaste (no hace falta descomprimirlo, salvo que venga en partes .z01).\n\n"
 +                        + "Se copia una vez dentro de la app; después la máquina arranca sola.")
 +                .setPositiveButton("Elegir archivo", (d, w) -> pickIso())
@@ -178415,7 +178438,7 @@ index 0000000..3ae5fc3
 +        TextView msg = new TextView(this);
 +        msg.setPadding(dp(24), dp(16), dp(24), dp(8));
 +        msg.setText("Copiando la ISO…");
-+        AlertDialog d = new AlertDialog.Builder(this).setTitle("Reverse Linux").setView(msg).setCancelable(false).show();
++        AlertDialog d = new AlertDialog.Builder(this).setTitle("Reverse D Linux").setView(msg).setCancelable(false).show();
 +        final Context app = getApplicationContext();
 +        new Thread(() -> {
 +            try {
@@ -178452,7 +178475,7 @@ index 0000000..3ae5fc3
 +                .setTitle("Mandos y teclados")
 +                .setMessage((b.length() == 0 ? "No hay ninguno conectado.\n" : b.toString())
 +                        + "\nEn la pestaña Pantalla:\n"
-+                        + "• Teclado: cada tecla va directo a Reverse Linux (Ctrl, Alt, flechas, F1–F12).\n"
++                        + "• Teclado: cada tecla va directo a Reverse D Linux (Ctrl, Alt, flechas, F1–F12).\n"
 +                        + "• Ratón: mueve el puntero y hace clic.\n"
 +                        + "• Mando: la palanca mueve el puntero, A = clic, B = clic derecho, la cruceta son flechas.\n\n"
 +                        + "Para conectar uno nuevo, emparéjalo en Bluetooth y vuelve aquí.")
@@ -178508,7 +178531,22 @@ index 0000000..3ae5fc3
 +        main.postDelayed(() -> { redrawQueued = false; view.invalidate(); }, 16);
 +    }
 +
-+    @Override public void status(String text) { main.post(() -> status.setText(text)); }
++    @Override public void status(String text) {
++        main.post(() -> {
++            status.setText(text);
++            status.setTextColor(machine.lastError() != null ? 0xfff87171 : DIM);
++        });
++    }
++
++    /** Toca el estado: si la máquina se detuvo, el motivo completo y qué hacer. */
++    private void statusDetail(View v) {
++        String error = machine.lastError();
++        if (error == null) return;
++        new AlertDialog.Builder(this).setTitle("La máquina se detuvo")
++                .setMessage(error)
++                .setPositiveButton("Abrir de nuevo", (d, w) -> startMachine())
++                .setNegativeButton("Cerrar", null).show();
++    }
 +
 +    @Override public void video(int[] frame) { main.post(() -> screen.apply(frame)); }
 +
@@ -178616,18 +178654,21 @@ index 0000000..3ae5fc3
 +        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
 +        status.setMaxLines(2);
 +        status.setEllipsize(TextUtils.TruncateAt.END);
++        status.setOnClickListener(this::statusDetail);
 +        status.setGravity(Gravity.CENTER_VERTICAL);
 +        status.setPadding(dp(8), 0, dp(4), 0);
 +        bar.addView(status, new LinearLayout.LayoutParams(0, -1, 1f));
 +        Button ia = new Button(this);
 +        // De vuelta a la interfaz de IA (franky): el sistema sigue encendido debajo.
-+        ia.setText("← franky");
++        ia.setText("‹ franky");
 +        ia.setAllCaps(false);
-+        ia.setTextColor(0xff000000);
++        ia.setTextColor(0xff00e000);
 +        ia.setTypeface(Typeface.DEFAULT_BOLD);
 +        ia.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
++        ia.setStateListAnimator(null);
 +        GradientDrawable pill = new GradientDrawable();
-+        pill.setColor(0xff00e000);
++        pill.setColor(KEY);
++        pill.setStroke(dp(1), 0xff1f6f2a);
 +        pill.setCornerRadius(dp(16));
 +        ia.setBackground(pill);
 +        ia.setPadding(dp(12), 0, dp(12), 0);
@@ -178706,7 +178747,7 @@ index 0000000..3ae5fc3
 +        m.add(0, 7, 0, "Resolución de Pantalla: " + TerminalMachine.resolution(this));
 +        m.add(0, 10, 0, "Máquina y Laplace");
 +        m.add(0, 11, 0, "Mandos y teclados (Bluetooth)…");
-+        m.add(0, 12, 0, "Elegir ISO de Reverse Linux…");
++        m.add(0, 12, 0, "Elegir ISO de Reverse D Linux…");
 +        m.add(0, 8, 0, "Ayuda");
 +        m.add(0, 9, 0, "Apagar Linux");
 +        p.setOnMenuItemClickListener(item -> {
@@ -178753,8 +178794,8 @@ index 0000000..3ae5fc3
 +
 +    private void help() {
 +        new AlertDialog.Builder(this)
-+                .setTitle("Terminal-X Ubuntu C08")
-+                .setMessage("Ubuntu 24.04 LTS x86-64 · kernel de Ubuntu y systemd.\n\n"
++                .setTitle("Reverse D Linux")
++                .setMessage("Reverse D Linux x86-64 (base Ubuntu 24.04) · kernel y systemd.\n\n"
 +                        + "Escribe maquina para ver los dispositivos. Usa prime3d para dibujar un cubo en la terminal y prime3d --prueba para comprobar los píxeles. En ⋮ → Máquina y Laplace puedes guardar el diagnóstico de Prime.\n\n"
 +                        + "OpenCode (botón de arriba o ia) lee y cambia tu código. "
 +                        + "Trabaja en ~/proyectos; la primera vez se instala sola.\n\n"
@@ -178765,15 +178806,17 @@ index 0000000..3ae5fc3
 +                        + "Terminal: dos dedos cambian la letra; arrastrar muestra lo anterior; "
 +                        + "mantener el dedo pega o copia.\n"
 +                        + "Pantalla: dos dedos amplían, un dedo mueve, doble toque ajusta.\n\n"
-+                        + "Ubuntu usa un disco propio. Escribe sync antes de cerrar para guardar los últimos cambios. "
-+                        + "Linux sigue corriendo aunque cierres la app, hasta ⋮ → Apagar Linux.")
++                        + "Reverse D Linux vive en su propio disco (QSSD). Linux sigue corriendo aunque cierres la app; "
++                        + "⋮ → Apagar Linux guarda tu sesión y al volver sigue donde la dejaste.")
 +                .setPositiveButton("Listo", null)
 +                .show();
 +    }
 +
 +    private void confirmPowerOff() {
 +        new AlertDialog.Builder(this)
-+                .setMessage("¿Detener Ubuntu? Se cerrarán los procesos. Si tienes cambios recientes, vuelve a la consola y ejecuta sync antes de detenerlo.")
++                .setTitle("¿Apagar Reverse D Linux?")
++                .setMessage("Se guarda tu sesión tal como está (programas abiertos incluidos) y al volver a abrir "
++                        + "sigue donde la dejaste. Tarda unos segundos.")
 +                .setPositiveButton("Apagar", (d, w) -> powerOff())
 +                .setNegativeButton("Cancelar", null)
 +                .show();
@@ -180415,10 +180458,10 @@ index 0000000..c640e17
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 new file mode 100644
-index 0000000..ee0a524
+index 0000000..d5a5b52
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-@@ -0,0 +1,593 @@
+@@ -0,0 +1,608 @@
 +package com.reversewindows.android;
 +
 +import android.app.ActivityManager;
@@ -180502,6 +180545,8 @@ index 0000000..ee0a524
 +    private static final long SLEEP_WAIT_MS = 20_000;
 +    private volatile boolean running, screenMode, screenFull = true;
 +    private volatile String lastStatus = "Preparando Linux";
++    /** Por qué se detuvo la última vez, en palabras de persona (null si no hubo error). */
++    private volatile String lastError;
 +    private volatile TerminalFiles files;
 +    private volatile boolean linuxReady;
 +    private final java.util.concurrent.atomic.AtomicBoolean snapshotRequested =
@@ -180526,6 +180571,18 @@ index 0000000..ee0a524
 +    /** La puerta de archivos con Linux (null hasta que arranca la máquina). */
 +    TerminalFiles files() { return files; }
 +    String lastStatus() { return lastStatus; }
++    String lastError() { return lastError; }
++
++    /** Una excepción en palabras de persona: sin nombres de clases de Java. */
++    static String explain(Throwable error) {
++        String m = error.getMessage();
++        if (m == null || m.isEmpty()) m = error.getClass().getSimpleName();
++        if (m.contains("payload budget exceeded") || error instanceof OutOfMemoryError)
++            return "el teléfono se quedó sin RAM libre para la máquina. Cierra otras apps y vuelve a abrirla.";
++        if (m.contains("No space left") || m.contains("ENOSPC"))
++            return "no queda espacio en el teléfono. Libera espacio y vuelve a abrirla.";
++        return m;
++    }
 +
 +    void attach(Listener l) {
 +        listener = l;
@@ -180793,9 +180850,9 @@ index 0000000..ee0a524
 +        long handle = 0;
 +        TerminalAudio audio = null;
 +        try {
-+            show("\u001b[38;5;214mReverse Linux\u001b[0m · Edición Linux D Reverse · x86-64 · Mundo X\n"
-+                    + "Prime UEFI · C08 3D · Laplace activo · Disco independiente\n"
-+                    + "Para guardar tus cambios, ejecuta sync antes de ⋮ → Apagar Linux.\n\n");
++            lastError = null;
++            show("\u001b[38;5;214mReverse D Linux\u001b[0m · x86-64 · Mundo X · Laplace · QSSD\n"
++                    + "⋮ → Apagar guarda tu sesión: al volver, sigue donde la dejaste.\n\n");
 +            appContext = app;
 +            File file = installIso(app);
 +            isoFile = file;
@@ -180818,13 +180875,14 @@ index 0000000..ee0a524
 +                linuxReady = true;
 +                bootSeconds = 0;
 +                show("Linux despertó donde lo dejaste (estado guardado). Pulsa Enter si no ves el prompt.\n\n");
-+            } else show("Máquina abierta · QRAM de 64 GiB · 16 vCPU x86-64 (8 × 2) · pantalla " + screen
-+                    + ", red virtio-net con NAT (IPv4 e IPv6, " + dns.length + " DNS del teléfono), sonido virtio-snd."
-+                    + " Arrancando la ISO por UEFI...\n\n");
++            } else show("Máquina lista: 64 GiB de QRAM · 16 vCPU · pantalla " + screen + " · red y sonido.\n"
++                    + "Arrancando Reverse D Linux…\n\n");
 +            loop(handle, am, memory);
 +        } catch (Throwable error) {
-+            show("\n\u001b[31m[Terminal-X] " + error + "\u001b[0m\n");
-+            say("Error: " + error.getMessage());
++            android.util.Log.e("TerminalX", "la máquina se detuvo", error);
++            lastError = explain(error);
++            show("\n\u001b[31m[Terminal-X] La máquina se detuvo: " + lastError + "\u001b[0m\n");
++            say("Error · toca para ver");
 +        } finally {
 +            TerminalFiles gate = files;
 +            files = null;
@@ -181667,7 +181725,7 @@ index 0000000..406d488
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index 2f4be28..a13bc04 100644
+index 2f4be28..ad14267 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -181675,7 +181733,7 @@ index 2f4be28..a13bc04 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "02692f62ba16732fba5cd92fca43cb33e5b9a2d4",
-+      "commit": "92046a786181be0a2de811b90f9e4e561a0498c3",
++      "commit": "21cb2c491fb6f5520e0deb6d270c480faab7b9ea",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-local-132.15-q3-salto-1",
@@ -181722,7 +181780,7 @@ index ce2ecb8..5e4fde6 100755
      mkdir -p "$package/jni-headers"
      "$jdk/bin/javac" --release 17 -encoding UTF-8 -cp "$android_jar" -d "$package/classes" \
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index adae8ea..1a187b1 100644
+index adae8ea..dbbee05 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
 @@ -43,7 +43,9 @@
@@ -182011,7 +182069,39 @@ index adae8ea..1a187b1 100644
        if (black_box_.enabled()) {
          const auto start=bugcheck_detail::monotonic_ns();
          black_box_.trace(start,BootBlackBox::Kind::Uefi,"uefi",event.runtime?"runtime":"boot",
-@@ -4059,6 +4286,8 @@ class AndroidBootSession final {
+@@ -3264,8 +3491,13 @@ class AndroidBootSession final {
+     SpillInfo info;
+     auto& memory = pc.cpu.memory;
+     // Runtime seed selection has already initialized a fresh fabric before
+-    // firmware loading. Never reset it here or create a RAM backing file.
+-    if (memory.seeded_field()) return info;
++    // firmware loading: never reset it here. With a folder it still gets a
++    // backing file, or a phone with little free RAM stops the machine
++    // ("additional backing capacity is required").
++    if (memory.seeded_field()) {
++      if (directory.empty()) return info;
++      return attach_spill(memory, directory, defer_pressure_packing);
++    }
+     if constexpr (kSeededEtherBuild && !kQramPackedBuild) {
+       initialize_ether_boot_field(memory);
+       return info;
+@@ -3274,8 +3506,14 @@ class AndroidBootSession final {
+       memory.enable_compact_writes();
+       return info;
+     }
++    if (!high_ram_profile(memory.size()) && memory.budget_bytes() >= memory.size()) return info;
++    return attach_spill(memory, directory, defer_pressure_packing);
++  }
++
++  static SpillInfo attach_spill(cosmic_pc::MemoryFabric& memory, const std::filesystem::path& directory,
++                                bool defer_pressure_packing) {
++    SpillInfo info;
+     const auto packed = high_ram_profile(memory.size());
+-    if (!packed && memory.budget_bytes() >= memory.size()) return info;
+     info.limit = std::min(AndroidRamBacking::spill_budget(directory), memory.size());
+     if (!info.limit) {
+       info.state = "unavailable";
+@@ -4059,6 +4297,8 @@ class AndroidBootSession final {
    std::uint64_t initial_disk_commits_ = 0;
    bool guest_step_started_=false;
    std::uint64_t restarts_ = 0;
@@ -182060,7 +182150,7 @@ index 1109102..bd07fba 100644
        fadt[128]=reset_value;
      } else u32(fadt,112,0x30);
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 7b4b18b..231078c 100644
+index 7b4b18b..5381018 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -284,6 +284,7 @@ class PcMotherboardC06 {
@@ -182143,7 +182233,18 @@ index 7b4b18b..231078c 100644
        const auto result = cpu.step();
        if (result == cosmic_pc::StepResult::Faulted) faulted_processor_ = id;
        if (result != cosmic_pc::StepResult::Executed) return;
-@@ -3714,6 +3737,18 @@ class PcMotherboardC06 {
+@@ -3627,6 +3650,10 @@ class PcMotherboardC06 {
+     const auto& apic = apics_[id];
+     const auto& cpu = *apic.cpu;
+     if (!ram_lanes_ || !cpu.ram_lane_capable() || !pc_.boot_acceleration_enabled()) return false;
++    // While RAM pages live in the disk backing (a phone short of free RAM), every
++    // processor takes the bus: measured, lanes beside the backing corrupted guest
++    // memory (systemd crashed); on the bus path the same load ran clean.
++    if (pc_.cpu.memory.spilled_pages()) return false;
+     if (id && (!apic.started || apic.init_pending || apic.startup_vector)) return false;
+     if (parked_processors_[id] || wake_pending_.any() || deliverable_nmi(apic)) return false;
+     if (cpu.flag(cosmic_pc::Cpu::IF) && deliverable_lapic_vector(apic)) return false;
+@@ -3714,6 +3741,18 @@ class PcMotherboardC06 {
            if (!ran && accelerate && !codec && budget-done>1 && cpu.series_candidate() &&
                !(off & (Machine::kOffSeries|Machine::kOffMulx|Machine::kOffPacked|Machine::kOffSha256|Machine::kOffMovntdq)))
              ran=cpu.try_laplace_series(D::Lane,budget-done,deadline);
@@ -182162,7 +182263,7 @@ index 7b4b18b..231078c 100644
            if (!ran) {
              const auto result = cpu.step();
              stop = result != cosmic_pc::StepResult::Executed;
-@@ -4318,6 +4353,20 @@ class PcMotherboardC06 {
+@@ -4318,6 +4357,20 @@ class PcMotherboardC06 {
      pc_details_=enabled;
      install_firmware_input();
    }
@@ -182183,7 +182284,7 @@ index 7b4b18b..231078c 100644
    void press_power_button() {
      if (!pc_details_ || powered_off_) return;
      ++power_presses_;
-@@ -4953,7 +5002,8 @@ class PcMotherboardC06 {
+@@ -4953,7 +5006,8 @@ class PcMotherboardC06 {
      const auto& c = ram_lane_counters_;
      return {c.runs.load(), c.steps.load(), c.escalations.load(), c.bus_requests.load(),
              c.state_stops.load(), c.refusals.load(), ram_lane_bus_waits_, c.promotions.load(),
@@ -184244,7 +184345,7 @@ index 0000000..14bef51
 +  return 1;
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
-index 3b5e86a..756c85c 100644
+index 3b5e86a..f97dbcf 100644
 --- a/tests/linux_boot_probe.cpp
 +++ b/tests/linux_boot_probe.cpp
 @@ -14,6 +14,8 @@
@@ -184265,7 +184366,28 @@ index 3b5e86a..756c85c 100644
        if (std::filesystem::exists(std::filesystem::path(disk) / name))
          std::filesystem::copy_file(std::filesystem::path(disk) / name, folder / name);
      std::cerr << "[probe] disco de " << disk << "\n";
-@@ -239,14 +241,54 @@ int main(int argc, char** argv) try {
+@@ -96,7 +98,8 @@ int main(int argc, char** argv) try {
+   std::size_t ps2_next = 0;
+ #if defined(REVERSE_WINDOWS_QRAM_PACKED)
+   // Match TerminalNative.open. Simulated Android headroom limits resident pages only.
+-  const auto ram = Session::terminal_ram_profile(4096ULL << 20, 512ULL << 20, false);
++  const std::uint64_t available_mib = std::getenv("PROBE_DISPONIBLE_MIB") ? std::strtoull(std::getenv("PROBE_DISPONIBLE_MIB"), nullptr, 10) : 4096;
++  const auto ram = Session::terminal_ram_profile(available_mib << 20, 512ULL << 20, false);
+ #else
+   const Session::RamProfile ram{Session::kDefaultRamProfile.physical_bytes, 2560ULL << 20, Session::kPrimeRamBytes,
+                                 Session::RamRuleMode::Packed, 0};
+@@ -138,8 +141,9 @@ int main(int argc, char** argv) try {
+                                                                   : Session::OpticalAccess::Direct;
+   std::cerr << "[probe] motor: laplace=" << laplace_name << " ramas=" << branch_name << " identidad=" << identity
+             << " optico=" << env("PROBE_OPTICAL", "direct") << "\n";
++  std::filesystem::create_directories(folder / "ram");  // RAM spill, as in the app
+   Session session(folder / "qssd.rqvd", 0, Session::BootSource::UefiUsbInstaller, iso, std::uint64_t(st.st_size), ram,
+-                  {}, folder / "vram.rqvd", {}, topology, true, Session::kPrimeCpuClock,
++                  folder / "ram", folder / "vram.rqvd", {}, topology, true, Session::kPrimeCpuClock,
+                   // An existing disk (PROBE_DISK) is opened, not created, as in the app.
+                   std::filesystem::exists(folder / "qssd.rqvd") ? 0 : Session::kPrimeQssdBytes, optical, false, {},
+                   env("PROBE_THREADS", "on") != "off",
+@@ -239,14 +243,58 @@ int main(int argc, char** argv) try {
          efi.flush();
        },
        {});
@@ -184306,10 +184428,14 @@ index 3b5e86a..756c85c 100644
    std::uint8_t buffer[4096];
 +  bool slept = false;
 +  const bool sampling = std::getenv("PROBE_MUESTRAS") != nullptr;
-+  std::uint64_t sample_tick = 0;
++  std::uint64_t sample_tick = 0, pressure_tick = 0;
 +  std::map<std::pair<unsigned, std::uint64_t>, std::uint64_t> samples;
    while (std::chrono::steady_clock::now() - start < std::chrono::seconds(seconds)) {
      const auto status = session.step_engine_window(std::chrono::milliseconds(5));
++    if (++pressure_tick % 400 == 0) {
++      session.sample_ram_pressure(available_mib << 20, 512ULL << 20, false);
++      session.maintain_ram_budget();
++    }
 +    if (sampling && found && ++sample_tick % 4 == 0) {
 +      unsigned id = 0;
 +      session.diagnostic_for_each_cpu([&](const cosmic_pc::Cpu& cpu) {
@@ -184320,7 +184446,7 @@ index 3b5e86a..756c85c 100644
      for (std::size_t n; (n = audio->take(buffer, sizeof buffer)) != 0;)
        sound.write(reinterpret_cast<const char*>(buffer), std::streamsize(n));
      for (std::size_t n; (n = com1.drain(buffer, sizeof buffer)) != 0;) {
-@@ -258,12 +300,21 @@ int main(int argc, char** argv) try {
+@@ -258,12 +306,21 @@ int main(int argc, char** argv) try {
      }
      if (seen.find("TX_ERROR ") != std::string::npos ||
          seen.find("Kernel panic - not syncing") != std::string::npos) break;
@@ -184344,7 +184470,7 @@ index 3b5e86a..756c85c 100644
        for (auto& c : input) if (c == '|') c = '\r';
        com1.offer(reinterpret_cast<const std::uint8_t*>(input.data()), input.size());
        answer_from = seen.size();
-@@ -276,12 +327,15 @@ int main(int argc, char** argv) try {
+@@ -276,12 +333,15 @@ int main(int argc, char** argv) try {
      // Two PS/2 events per window: the guest drains its keyboard queue meanwhile.
      for (int n = 0; n < 2 && ps2_next < ps2.size(); ++n, ++ps2_next)
        session.key(0, ps2[ps2_next].first, ps2[ps2_next].second);
@@ -184362,7 +184488,7 @@ index 3b5e86a..756c85c 100644
      }
      const auto now = std::chrono::steady_clock::now();
      if (now - last_report > std::chrono::seconds(30)) {
-@@ -289,7 +343,16 @@ int main(int argc, char** argv) try {
+@@ -289,7 +349,16 @@ int main(int argc, char** argv) try {
        std::cerr << "\n[probe] " << std::chrono::duration_cast<std::chrono::seconds>(now - start).count() << " s, "
                  << session.session_steps() << " pasos\n";
      }
@@ -184380,7 +184506,7 @@ index 3b5e86a..756c85c 100644
        std::cerr << "\n[probe] la sesion se detuvo (estado " << int(status) << ")\n";
        break;
      }
-@@ -298,6 +361,22 @@ int main(int argc, char** argv) try {
+@@ -298,6 +367,22 @@ int main(int argc, char** argv) try {
    if (oracle) oracle->summary(std::cerr);
  #endif
    std::ofstream(folder / "diagnostic.json") << session.diagnostic(false, true) << '\n';
@@ -184403,7 +184529,7 @@ index 3b5e86a..756c85c 100644
    // The guest screen (UEFI GOP framebuffer, efifb and fbcon under Linux): the
    // video path Windows uses too. Rectangles are composed into one PPM image.
    {
-@@ -329,7 +408,16 @@ int main(int argc, char** argv) try {
+@@ -329,7 +414,16 @@ int main(int argc, char** argv) try {
        std::cerr << "[probe] pantalla: sin cuadro grafico (texto " << frame.text_bytes << " bytes)\n";
      }
    }
@@ -184421,3 +184547,164 @@ index 3b5e86a..756c85c 100644
    std::cerr << "[probe] pasos " << session.session_steps() << (pass ? " LINUX_PROBE_FOUND\n" : " LINUX_PROBE_NOT_FOUND\n");
    return pass ? 0 : 1;
  } catch (const std::exception& error) {
+diff --git a/tests/seeded_ram_backing_test.cpp b/tests/seeded_ram_backing_test.cpp
+new file mode 100644
+index 0000000..6762a99
+--- /dev/null
++++ b/tests/seeded_ram_backing_test.cpp
+@@ -0,0 +1,155 @@
++// Seeded RAM (field writes, as Terminal-X runs it) with a disk backing under a
++// tiny resident budget, checked byte for byte against an unbacked twin that
++// receives the same operations. Pages go to the backing and come back all the
++// time: any mismatch is a corrupted guest byte.
++#include "x86_cpu.hpp"
++
++#include <array>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <optional>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++using cosmic_pc::Cpu;
++using cosmic_pc::MemoryFabric;
++using cosmic_pc::SparseRam;
++
++namespace {
++constexpr std::size_t kPage = MemoryFabric::kPageSize;
++constexpr std::uint64_t kLogical = 64ULL << 20;   // 16384 pages
++constexpr std::uint64_t kSpan = 8ULL << 20;      // pages the test touches: 2048
++constexpr std::uint64_t kPrefix = 1ULL << 20;    // zero boot prefix, as the session uses
++
++struct MemoryBacking final : SparseRam::PageBacking {
++  std::unordered_map<std::uint64_t, std::array<std::uint8_t, kPage>> pages;
++  std::uint64_t reads = 0, writes = 0, discards = 0;
++  void read(std::uint64_t page, std::uint8_t* bytes) override {
++    const auto it = pages.find(page);
++    if (it == pages.end()) throw std::runtime_error("backing read of a page it never got: " + std::to_string(page));
++    std::memcpy(bytes, it->second.data(), kPage);
++    ++reads;
++  }
++  void write(std::uint64_t page, const std::uint8_t* bytes) override {
++    std::memcpy(pages[page].data(), bytes, kPage);
++    ++writes;
++  }
++  void discard(std::uint64_t page) noexcept override { pages.erase(page); ++discards; }
++  void reset() noexcept override { pages.clear(); }
++  // Clean copies of still-resident pages (the session keeps a reserve of them).
++  std::size_t prepare_pages(const PageWrite* list, std::size_t count, SparseRam::ReclaimClock::time_point) override {
++    for (std::size_t i = 0; i < count; ++i) write(list[i].page, list[i].bytes);
++    return count;
++  }
++};
++
++void fail(const std::string& what) { throw std::runtime_error(what); }
++}  // namespace
++
++int main(int argc, char** argv) {
++  const std::uint64_t seed = argc > 1 ? std::stoull(argv[1]) : 1;
++  const std::uint64_t operations = argc > 2 ? std::stoull(argv[2]) : 200000;
++  try {
++    Cpu small(kLogical, 256 * kPage), twin(kLogical, kLogical);
++    small.memory.configure_seeded_field(0, kPrefix, true);
++    twin.memory.configure_seeded_field(0, kPrefix, true);
++    auto backing = std::make_unique<MemoryBacking>();
++    auto* store = backing.get();
++    small.memory.attach_page_backing(std::move(backing), SparseRam::BackingCachePolicy::Fixed, 64);
++    if (!small.memory.field_writes()) fail("field writes are off");
++
++    std::mt19937_64 random(seed);
++    std::vector<std::uint8_t> a(4 * kPage), b(4 * kPage), data(4 * kPage);
++    std::uint64_t compared = 0, last_style = 9;
++    bool in_backing = false;
++    // Like an x86 instruction: a few stores inside one write-pin scope (rollback window).
++    std::optional<decltype(std::declval<MemoryFabric&>().pin_writes())> pin_small, pin_twin;
++    std::uint64_t pinned_left = 0;
++    for (std::uint64_t op = 0; op < operations; ++op) {
++      if (!pinned_left && random() % 8 == 0) {
++        pin_small.emplace(small.memory.pin_writes());
++        pin_twin.emplace(twin.memory.pin_writes());
++        pinned_left = 1 + random() % 6;
++      }
++      const auto address = random() % (kSpan - 4 * kPage);
++      const auto kind = random() % 100;
++      std::size_t count = 1 + random() % 64;
++      if (kind < 10) count = kPage;                       // whole page, aligned below
++      else if (kind < 20) count = 1 + random() % (3 * kPage);  // across pages
++      const auto where = kind < 10 ? address / kPage * kPage : address;
++      if (kind < 55) {
++        // Writes: random bytes, a repeated byte (fills), or a few changed words.
++        const auto style = random() % 3;
++        last_style = style;
++        in_backing = store->pages.count(where / kPage) != 0;
++        if (style == 0) for (std::size_t i = 0; i < count; ++i) data[i] = std::uint8_t(random());
++        else if (style == 1) std::memset(data.data(), int(random() & 0xff), count);
++        else {
++          twin.memory.read_block(where, data.data(), count);
++          for (int i = 0; i < 4; ++i) data[random() % count] ^= std::uint8_t(1 + random() % 255);
++        }
++        if (count == 1 && random() % 2) {
++          small.memory.write_byte(where, data[0]);
++          twin.memory.write_byte(where, data[0]);
++        } else {
++          small.memory.write_block(where, data.data(), count);
++          twin.memory.write_block(where, data.data(), count);
++        }
++      } else {
++        if (count == 1 && random() % 2) {
++          a[0] = small.memory.read_byte(where);
++          b[0] = twin.memory.read_byte(where);
++        } else {
++          small.memory.read_block(where, a.data(), count);
++          twin.memory.read_block(where, b.data(), count);
++        }
++        if (std::memcmp(a.data(), b.data(), count)) {
++          std::size_t i = 0;
++          while (a[i] == b[i]) ++i;
++          fail("op " + std::to_string(op) + ": byte " + std::to_string(where + i) + " is " +
++               std::to_string(a[i]) + ", expected " + std::to_string(b[i]));
++        }
++        compared += count;
++      }
++      if (pinned_left && --pinned_left == 0) { pin_small.reset(); pin_twin.reset(); }
++      if (std::getenv("CHECK_ALL")) {
++        for (std::uint64_t at = 0; at < kSpan; at += kPage) {
++          small.memory.read_block(at, a.data(), kPage);
++          twin.memory.read_block(at, b.data(), kPage);
++          if (std::memcmp(a.data(), b.data(), kPage)) {
++            std::size_t i = 0;
++            while (a[i] == b[i]) ++i;
++            fail("after op " + std::to_string(op) + " (style " + std::to_string(last_style) + (in_backing ? ", page was in the backing" : "") + ", kind " + std::to_string(kind) + " at " +
++                 std::to_string(where) + " count " + std::to_string(count) + "): page " +
++                 std::to_string(at / kPage) + " byte " + std::to_string(i) + " is " + std::to_string(a[i]) +
++                 ", expected " + std::to_string(b[i]));
++          }
++        }
++      }
++      if (op % 997 == 0 && !pinned_left) {
++        using Clock = SparseRam::ReclaimClock;
++        // As the session does between windows: prepare clean copies, then reclaim.
++        small.memory.prepare_reclaim(48, Clock::now() + std::chrono::milliseconds(5));
++        small.memory.adjust_payload_budget(192 * kPage, 128, Clock::now() + std::chrono::milliseconds(5), 16);
++      }
++    }
++    // Every touched byte, once more.
++    for (std::uint64_t at = 0; at < kSpan; at += 4 * kPage) {
++      small.memory.read_block(at, a.data(), a.size());
++      twin.memory.read_block(at, b.data(), b.size());
++      if (a != b) fail("final sweep differs in the 16 KiB at " + std::to_string(at));
++    }
++    std::cout << "SEEDED_RAM_BACKING_PASS seed=" << seed << " ops=" << operations << " compared=" << compared
++              << " backing_writes=" << store->writes << " backing_reads=" << store->reads
++              << " stored_pages=" << store->pages.size() << '\n';
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "SEEDED_RAM_BACKING_FAIL seed=" << seed << ": " << error.what() << '\n';
++    return 1;
++  }
++}

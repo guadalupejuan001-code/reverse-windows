@@ -65,7 +65,7 @@ index c95152a..0c69553 100644
    std::size_t range_bytes() const noexcept {
      return overrides_.size() * kBoundaryBytes + repetitions_.size() * kRepetitionBytes;
 diff --git a/pc-android/native/ether_state_ram.hpp b/pc-android/native/ether_state_ram.hpp
-index 2361d74..dd9d2d0 100644
+index 2361d74..b6880ae 100644
 --- a/pc-android/native/ether_state_ram.hpp
 +++ b/pc-android/native/ether_state_ram.hpp
 @@ -461,6 +461,30 @@ class EtherStateRam {
@@ -99,11 +99,145 @@ index 2361d74..dd9d2d0 100644
    const std::atomic<std::uint64_t>* quantum_revision_counter() const noexcept {
      return state().quantum_revision_counter;
    }
+@@ -503,7 +527,10 @@ class EtherStateRam {
+   void attach_page_backing(std::unique_ptr<PageBacking> backing,
+                            BackingCachePolicy policy = BackingCachePolicy::Fixed,
+                            std::size_t clean_history_pages = 512) {
+-    if (!backing || state().backing || seeded_field() || field_writes() || !clean_history_pages || has_pinned_writes())
++    // A seeded field takes a backing too: the backing always holds a page's guest bytes,
++    // while packed pages under field writes hold XOR coefficients (see spill_page and the
++    // promotion in prepare_write). Without it a phone with little free RAM cannot run.
++    if (!backing || state().backing || !clean_history_pages || has_pinned_writes())
+       throw std::invalid_argument("EtherStateRam expects one backing and a clean page history");
+     auto cache_pages = cache_capacity(state().payload_cap, policy);
+     if (policy == BackingCachePolicy::Adaptive)
+@@ -536,7 +563,11 @@ class EtherStateRam {
+   }
+   void set_backing_read_timing_enabled(bool enabled) noexcept { state().backing_timing = enabled; }
+   void enable_compact_writes() noexcept { state().compact_writes = true; }
+-  bool compact_writes_enabled() const noexcept { return state().compact_writes && !state().backing; }
++  // QRAM keeps small stores in the page's rule. A seeded field keeps doing so with a backing:
++  // the backing then holds only what no rule can, and fewer pages ever reach it.
++  bool compact_writes_enabled() const noexcept {
++    return state().compact_writes && (!state().backing || seeded_field());
++  }
+   void configure_qram_packed() {
+     auto& s = state();
+     if (has_pinned_writes() || s.backing || s.media || seeded_field())
+@@ -1081,6 +1112,8 @@ class EtherStateRam {
+         ++state().pressure.write_promotion_attempts;
+         const auto start = ReclaimClock::now();
+         read_backing<true>(index, 0, bytes->data(), kPageSize);
++        // The backing holds guest bytes; under field writes a packed page holds coefficients.
++        if (field_writes()) transfer_basis(0, bytes->data(), bytes->data(), kPageSize);
+         state().pressure.write_promotion_ns += elapsed(start);
+       } else {
+         copy_rule(index, page, 0, bytes->data(), kPageSize);
+@@ -1702,6 +1735,7 @@ class EtherStateRam {
+     if (!state().backing || has_pinned_writes() || state().dense_pages == clean_backing_pages() ||
+         clean_backing_pages() >= ready_limit || ReclaimClock::now() >= deadline) return result;
+     std::array<PageBacking::PageWrite, PageBacking::kMaxWritePages> writes{};
++    std::vector<Bytes> decoded;
+     const auto selection_limit = std::min(writes.size(), ready_limit - clean_backing_pages());
+     const auto visit_limit = std::min(state().pages.size(), 4 * kPagesPerTable);
+     std::size_t count = 0, candidates = 0;
+@@ -1723,7 +1757,13 @@ class EtherStateRam {
+         else ++result.compact_up_to_3k;
+       } else {
+         ++result.dense_pages;
+-        writes[count++] = {index, page.packed->data()};
++        // The backing holds guest bytes: field-write coefficients are decoded first.
++        if (field_writes()) {
++          if (decoded.empty()) decoded.resize(writes.size());
++          transfer_basis(0, page.packed->data(), decoded[count].data(), kPageSize);
++          writes[count] = {index, decoded[count].data()};
++          ++count;
++        } else writes[count++] = {index, page.packed->data()};
+       }
+     }
+     if (!count) return result;
+@@ -1963,8 +2003,10 @@ class EtherStateRam {
+     ++state().write_field_stats.compacted_pages;
+     state().write_field_stats.saved_bytes += kPageSize - bytes;
+   }
+-  void install_field_connector(BasisPage& page, std::unique_ptr<const EtherPageConnector> connector) noexcept {
++  void install_field_connector(std::uint64_t index, BasisPage& page,
++                               std::unique_ptr<const EtherPageConnector> connector) noexcept {
+     remove_accounting(page);
++    release_backing_copy(index, page);
+     page.packed.reset();
+     page.connector = std::move(connector);
+     page.projection.reset();
+@@ -1987,7 +2029,7 @@ class EtherStateRam {
+       } else if (field_writes()) {
+         if (auto connector = field_recipe(index, input)) {
+           record_compaction(connector->retained_bytes());
+-          install_field_connector(*find_page(index), std::move(connector));
++          install_field_connector(index, *find_page(index), std::move(connector));
+         }
+       }
+     } catch (const std::bad_alloc&) {
+@@ -2077,7 +2119,7 @@ class EtherStateRam {
+         mark_write(index, page);
+         if (update.connector) {
+           record_compaction(update.connector->retained_bytes());
+-          install_field_connector(page, std::move(update.connector));
++          install_field_connector(index, page, std::move(update.connector));
+           continue;
+         }
+         if (field_writes()) ++state().write_field_stats.coefficient_pages;
+@@ -2088,6 +2130,7 @@ class EtherStateRam {
+         }
+ #endif
+         remove_accounting(page);
++        release_backing_copy(index, page);
+         page.packed = std::move(update.dense);
+         page.connector.reset();
+         page.projection.reset();
+@@ -2099,6 +2142,14 @@ class EtherStateRam {
+     }
+     return true;
+   }
++  // A whole page replaced in RAM: the backing's copy of the old bytes is stale.
++  // Called between remove_accounting and add_accounting (spilled pages are counted).
++  void release_backing_copy(std::uint64_t index, BasisPage& page) noexcept {
++    if (!page.spilled) return;
++    if (state().backing) state().backing->discard(index);
++    invalidate_cache(index);
++    page.spilled = false;
++  }
+   static constexpr std::size_t kMaxZeroFillPrefix = 256;
+   bool has_zero_fill_prefix(std::uint64_t index, std::size_t count) const {
+     const auto* page = find_page(index);
+@@ -3284,7 +3335,8 @@ class EtherStateRam {
+       if (page.clean()) mark_spilled(candidate, page);
+       else if (!compact_page(candidate)) {
+         if (!state().backing) break;
+-        if (grouped && page.packed) {
++        // Packed bytes are guest bytes only without field writes (coefficients otherwise).
++        if (grouped && page.packed && !field_writes()) {
+           writes[count++] = {candidate, page.packed->data()};
+           continue;
+         }
+@@ -3337,8 +3389,11 @@ class EtherStateRam {
+     const bool clean = page.clean();
+     if (!clean) {
+       Bytes expanded;
+-      const auto* bytes = page.packed ? page.packed->data() : expanded.data();
+-      if (!page.packed) copy_rule(index, &page, 0, expanded.data(), expanded.size());
++      // The backing holds guest bytes: field-write coefficients are decoded first.
++      const bool raw_packed = page.packed && !field_writes();
++      const auto* bytes = raw_packed ? page.packed->data() : expanded.data();
++      if (page.packed && !raw_packed) transfer_basis(0, page.packed->data(), expanded.data(), kPageSize);
++      else if (!page.packed) copy_rule(index, &page, 0, expanded.data(), expanded.size());
+       const auto start = ReclaimClock::now();
+       if (state().backing->supports_grouped_writes()) {
+         const PageBacking::PageWrite write{index, bytes};
 diff --git a/pc-android/native/memory_fabric.hpp b/pc-android/native/memory_fabric.hpp
-index f62496e..f96dfcd 100644
+index f62496e..3877ad4 100644
 --- a/pc-android/native/memory_fabric.hpp
 +++ b/pc-android/native/memory_fabric.hpp
-@@ -467,6 +467,15 @@ class MemoryFabric {
+@@ -467,6 +467,17 @@ class MemoryFabric {
      if (code_page_versions_) code_page_versions_->clear();
    }
    [[nodiscard]] RamAuthority::WritePins pin_writes() noexcept { return ram_.pin_writes(); }
@@ -111,6 +245,8 @@ index f62496e..f96dfcd 100644
 +  bool lane_can_write(std::uint64_t offset, std::size_t count) const noexcept { return lane_writable(offset, count); }
 +  // Page indices (address / kPageSize) of every page the RAM holds; see EtherStateRam.
 +  template <class Visit> void for_each_mapped_page(Visit&& visit) const { ram_.for_each_mapped_page(visit); }
++  // Pages whose bytes live only in the disk backing right now.
++  std::size_t spilled_pages() const noexcept { return ram_.spilled_pages(); }
 +#if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
 +  template <class Visit> void for_each_quantum_page(Visit&& visit) const { ram_.for_each_quantum_page(visit); }
 +  std::vector<std::uint64_t> field_ranges() const { return ram_.field_ranges(); }
