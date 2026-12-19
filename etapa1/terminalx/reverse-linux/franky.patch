@@ -16,18 +16,20 @@ index cbacecb5f57db69b7747790cf605aea38d3c56c4..2b6f06917f9a35719036da19665b0674
              <intent-filter>
                  <action android:name="android.intent.action.MAIN" />
 diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
-index c508cc74c54a59daa76428a29873963690c537e0..1653fe06f1ca3d8355296ed2e85f694a33c2e014 100644
+index c508cc74c54a59daa76428a29873963690c537e0..92e24c65268fb1ec9e93fbc20d18515071d78f5e 100644
 --- a/android/app/src/main/cpp/terminal_native.cpp
 +++ b/android/app/src/main/cpp/terminal_native.cpp
-@@ -128,7 +128,10 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
+@@ -126,9 +126,11 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
+     machine->enable_open_bus();
+     machine->declare_sse41();
      machine->enable_pc_details();  // no ACPI or keylock warnings at boot
-     if ((e & 0x200U) != 0) machine->enable_laplace_stream();
+-    if ((e & 0x200U) != 0) machine->enable_laplace_stream();
++    machine->enable_laplace_stream();  // with worker lanes too: the stream service has its own lock
      // Direct EFI entry. Keep the longest command line within the firmware's 79 UTF-16 units.
 -    std::string options = "initrd=\\initrd quiet console=ttyS0,115200";
-+    // nr_cpus=1: the 16 guest processors share ONE host thread, and with all of them up the
-+    // kernel's stop_machine waits (migration/N) never finish: soft lockups, no boot. One
-+    // processor runs the whole thread. The baud rate goes: COM1 is emulated (79 units max).
-+    std::string options = "initrd=\\initrd quiet console=ttyS0 nr_cpus=1";
++    // The 16 processors run on worker lanes (on one host thread the kernel's stop_machine
++    // waits never finished: soft lockups). COM1 is emulated: no baud rate (79 units max).
++    std::string options = "initrd=\\initrd quiet console=ttyS0";
      if (boot_options) options += " " + utf8(env, boot_options);
      // A brand-new QSSD can be left at its pristine header if Android stopped
      // the VM before Linux started. Never infer freshness from a mount error.
@@ -1256,10 +1258,10 @@ index 62ade35a4f0f4a9e583641c2e3d5ba314e255128..3ae5fc31a1f369ae79f8e14c38d87af7
          iaLp.setMargins(dp(4), 0, dp(4), 0);
          bar.addView(ia, iaLp);
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-index 1d9fbab6f9c1eb9a2b8e048a57ae9e6c57e875c1..21b7250c387e4b469da6ef7ddb4fd7bcb18ae435 100644
+index 1d9fbab6f9c1eb9a2b8e048a57ae9e6c57e875c1..7e52d3f643fa054949799102412a8b3ede8a4859 100644
 --- a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-@@ -24,6 +24,8 @@ import java.util.concurrent.locks.LockSupport;
+@@ -24,15 +24,17 @@ import java.util.concurrent.locks.LockSupport;
  final class TerminalMachine {
      static final String ISO_ASSET = "linux/terminal-x.iso";
      static final String READY = "root@mundo-x:";
@@ -1268,6 +1270,17 @@ index 1d9fbab6f9c1eb9a2b8e048a57ae9e6c57e875c1..21b7250c387e4b469da6ef7ddb4fd7bc
      // GOP modes of Prime's UEFI; the Linux EFI stub picks one with video=efifb:WxH.
      static final String[] RESOLUTIONS = {"1024x768", "1280x720", "1920x1080", "2340x1080"};
      static final String PREFS = "terminal-x", RESOLUTION = "resolucion";
+     // The engine Windows gets: Laplace acts (closed cycles retire at once), Éter
+     // prepares both sides of branches, the processor born today (invariant TSC,
+     // fast REP MOVSB) and the ISO read through Éter's connectors. The 16 guest
+-    // processors share a single execution thread and the stream service.
++    // processors run in parallel on worker lanes; Laplace's stream service serves them all.
+     static final int ENGINE = 2 /* Laplace act */ | 1 << 2 /* branches prepare */ | 4 << 4 /* identity */
+-            | 0x80 /* optical through Éter */ | 0x200 /* one thread */;
++            | 0x80 /* optical through Éter */;
+ 
+     static String resolution(Context context) {
+         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(RESOLUTION, "1280x720");
 @@ -92,6 +94,9 @@ final class TerminalMachine {
      boolean running() { return running; }
      /** Linux terminó de arrancar (ya hay consola para teclear comandos). */
@@ -1311,3 +1324,56 @@ index 1d9fbab6f9c1eb9a2b8e048a57ae9e6c57e875c1..21b7250c387e4b469da6ef7ddb4fd7bc
                          steps / 1_000_000));
              }
              if (result == TerminalNative.FAULT || result == TerminalNative.HALTED) {
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index f81bd58dbab1fc3a740c9f31ed683918955ad9dc..479363249a2846ec97279b55b585e8ddd941116a 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -621,6 +621,7 @@ class PcMotherboardC06 {
+   cosmic_pc::Cpu::LaplaceCycleMode prior_laplace_mode_ = cosmic_pc::Cpu::LaplaceCycleMode::Off;
+   bool laplace_mode_attached_ = false;
+   std::unique_ptr<LaplaceStream> laplace_stream_;
++  mutable std::mutex laplace_stream_lock_;
+   unsigned worker_limit_ = kMaxProcessors;
+   unsigned next_serial_cpu_ = 0, next_native_job_ = 0, next_threaded_job_ = 0;
+   std::array<std::uint64_t, kMaxProcessors> paused_at_steps_{};
+@@ -4758,12 +4759,14 @@ class PcMotherboardC06 {
+   // virtio-net (PCI 00:07) with a user-mode NAT: 10.0.2.15 behind 10.0.2.2.
+   // Its frames, sockets and interrupts move only in service_network(), which
+   // the owner calls between engine windows.
+-  // The Terminal-X profile executes all vCPUs on the owner thread.
++  // Laplace also with worker lanes: the 16 vCPUs run in parallel and the stream
++  // service answers one request at a time (its handles and counters are shared).
+   void enable_laplace_stream(){
+     if (laplace_stream_ || laplace_cycle_mode_!=cosmic_pc::Cpu::LaplaceCycleMode::Act) return;
+     laplace_stream_=std::make_unique<LaplaceStream>();
+     for(unsigned i=0;i<processor_count_;++i)
+       apics_[i].cpu->laplace_request=[this](cosmic_pc::Cpu& c,std::uint32_t op){
++        std::lock_guard<std::mutex> guard(laplace_stream_lock_);
+         return laplace_stream_->request(c,op);
+       };
+   }
+@@ -4774,7 +4777,10 @@ class PcMotherboardC06 {
+       blocks+=apics_[i].cpu->laplace_periodic_blocks;
+     }
+     out << ",\"laplace_periodic\":{\"blocks\":" << blocks << ",\"bytes\":" << bytes << '}';
+-    if (laplace_stream_) laplace_stream_->diagnostic(out);
++    if (laplace_stream_) {
++      std::lock_guard<std::mutex> guard(laplace_stream_lock_);
++      laplace_stream_->diagnostic(out);
++    }
+   }
+   void enable_network(std::unique_ptr<UserNet> net){
+     if(nic_) return;
+diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
+index 70c542d2f977bc2d58a4c2594842a2ff921b2ca3..7fef5c7188fb5bff42a3f9f50bb5d76fa4660321 100644
+--- a/tests/linux_boot_probe.cpp
++++ b/tests/linux_boot_probe.cpp
+@@ -144,7 +144,7 @@ int main(int argc, char** argv) try {
+                   std::filesystem::exists(folder / "qssd.rqvd") ? 0 : Session::kPrimeQssdBytes, optical, false, {},
+                   env("PROBE_THREADS", "on") != "off",
+                   reverse_windows::PcMotherboardC06::RtcClock::Standard, branches, laplace, identity);
+-  if (env("PROBE_THREADS","on")=="off" && env("PROBE_STREAM","on")=="on") session.enable_laplace_stream();
++  if (env("PROBE_STREAM","on")=="on") session.enable_laplace_stream();  // también con carriles
+   session.enable_com1();
+   session.enable_open_bus();
+   session.declare_sse41();
