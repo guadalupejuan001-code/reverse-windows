@@ -183069,6 +183069,270 @@ index 9362efe..c099db2 100644
    }
  };
  } // namespace reverse_windows
+diff --git a/src/qssd_disk.hpp b/src/qssd_disk.hpp
+index 2abbefd..eecf6d5 100644
+--- a/src/qssd_disk.hpp
++++ b/src/qssd_disk.hpp
+@@ -205,6 +205,12 @@ class QssdDisk final : public BlockDisk {
+   static constexpr std::size_t kHeader=64, kRecHeader=40, kRecFooter=16;
+   static constexpr std::size_t kRawRecordBytes=kRecHeader+kBlockSize+kRecFooter;
+   static constexpr std::size_t kLegacyIndexHeader=112, kSeedIndexHeader=128, kIndexEntry=16;
++  // RQIX0003: the index carries each live block's complete reference (offset, XOR word, kind)
++  // and the dedup window, so opening needs no record read. Every record is still verified,
++  // both checksums and its block address, when the guest reads it (read_raw_run, decode).
++  static constexpr std::size_t kIndexHeaderV3=160, kIndexEntryV3=32, kDedupEntryV3=16;
++  // Save the index again once the journal grew this much past it (Android may kill the app).
++  static constexpr std::uint64_t kIndexRefreshBytes=64ULL<<20;
+   static constexpr std::uint64_t kFNVStart=14695981039346656037ULL;
+   static constexpr std::uint64_t kFNVPrime=1099511628211ULL;
+   static constexpr std::size_t kDigestLanes=REVERSE_WINDOWS_QSSD_DIGEST8 ? 8 : 4;
+@@ -234,6 +240,7 @@ class QssdDisk final : public BlockDisk {
+   mutable std::shared_ptr<JournalSource> journal_source_;
+   mutable DescribeStats describe_stats_;
+   std::deque<std::pair<std::uint64_t,std::uint64_t>> dedup_fifo_;
++  std::uint64_t index_end_=0;  // journal end covered by the index on disk (.rqix)
+   std::unordered_map<std::uint64_t,std::vector<std::uint64_t>> dedup_;
+   using BlockData=std::array<std::uint8_t,kBlockSize>;
+   mutable std::mutex cache_mutex_;
+@@ -551,6 +558,20 @@ class QssdDisk final : public BlockDisk {
+                   prefix|(std::uint64_t(index)<<shift),visit);
+     }
+   }
++  template<class Visitor>
++  static void each_live_ref(NodePtr node,unsigned level,std::uint64_t prefix,Visitor& visit) {
++    if(!node)return;
++    if(node->ref.offset) {
++      const auto count=std::uint64_t{1}<<(level*4);
++      for(std::uint64_t i=0;i<count;++i)visit(prefix+i,node->ref);
++      return;
++    }
++    if(!level)return;
++    const auto shift=(level-1U)*4U;
++    for(unsigned index=0;index<16;++index)
++      if(node->children[index])
++        each_live_ref(node->children[index],level-1,prefix|(std::uint64_t(index)<<shift),visit);
++  }
+   static NodePtr uniform_node(Ref ref,std::uint64_t blocks) {
+     auto node=std::make_shared<Node>();
+     node->ref=ref;
+@@ -885,6 +906,13 @@ class QssdDisk final : public BlockDisk {
+         throw std::runtime_error("QSSD index unavailable/incomplete");
+       std::array<std::uint8_t,kSeedIndexHeader> head{};
+       read_all(index,0,head.data(),kLegacyIndexHeader);
++      if(std::memcmp(head.data(),"RQIX0003",8)==0) {
++        loaded=read_checkpoint_v3(index,std::uint64_t(stat.st_size),volume_size);
++        if(!loaded){dedup_.clear();dedup_fifo_.clear();recovery_.used_checkpoint=false;recovery_.checkpoint_blocks=0;}
++        else index_end_=loaded->end;
++        ::close(index);
++        return loaded;
++      }
+       const auto version=u64(head.data()+8);
+       const bool seeded=version==2&&std::memcmp(head.data(),"RQIX0002",8)==0;
+       const auto header_bytes=seeded?kSeedIndexHeader:kLegacyIndexHeader;
+@@ -964,6 +992,7 @@ class QssdDisk final : public BlockDisk {
+       recovery_.checkpoint_blocks=count;
+       recovery_.used_checkpoint=true;
+       loaded=std::move(state);
++      index_end_=loaded->end;
+     }catch(const std::exception&){
+       dedup_.clear();dedup_fifo_.clear();
+       recovery_.used_checkpoint=false;
+@@ -983,43 +1012,46 @@ class QssdDisk final : public BlockDisk {
+     if(out<0)return false;
+     bool published=false;
+     try {
+-      const bool seeded=state.seeds.records!=0;
+-      const auto header_bytes=seeded?kSeedIndexHeader:kLegacyIndexHeader;
+-      std::array<std::uint8_t,kSeedIndexHeader> header{};
+-      std::memcpy(header.data(),seeded?"RQIX0002":"RQIX0001",8);
+-      put64(header.data()+8,seeded?2:1);
+-      put64(header.data()+16,capacity_);
+-      put64(header.data()+24,generation_);
+-      put64(header.data()+32,state.end);
+-      put64(header.data()+40,state.commits);
+-      put64(header.data()+48,state.raw);
+-      put64(header.data()+56,state.zeros);
+-      put64(header.data()+64,state.patterns);
+-      put64(header.data()+72,state.refs);
+-      put64(header.data()+88,fd_digest(fd_,state.end,&physical_reads_));
+-      if(seeded) {
+-        put64(header.data()+104,state.seeds.records);
+-        put64(header.data()+112,state.seeds.blocks);
+-        put64(header.data()+120,state.seeds.payload_bytes);
+-      }
+-      write_all(out,0,header.data(),header_bytes);
++      // One buffer, one write: header, every live block's reference, the dedup window.
++      std::vector<std::uint8_t> bytes(kIndexHeaderV3);
+       std::uint64_t count=0;
+-      auto append_entry=[&](std::uint64_t block,std::uint64_t offset){
+-        if(count>capacity_/kBlockSize)
+-          throw std::runtime_error("QSSD checkpoint block count invalid");
+-        std::array<std::uint8_t,kIndexEntry> entry{};
+-        put64(entry.data(),block);
+-        put64(entry.data()+8,offset);
+-        write_all(out,header_bytes+count*kIndexEntry,entry.data(),entry.size());
++      auto append_entry=[&](std::uint64_t block,const Ref& ref){
++        if(count>capacity_/kBlockSize)throw std::runtime_error("QSSD checkpoint block count invalid");
++        const auto at=bytes.size();
++        bytes.resize(at+kIndexEntryV3);
++        put64(bytes.data()+at,block);
++        put64(bytes.data()+at+8,ref.offset);
++        put64(bytes.data()+at+16,ref.word_xor);
++        put32(bytes.data()+at+24,std::uint32_t(ref.kind));
+         ++count;
+       };
+-      each_live(state.root,index_levels_,0,append_entry);
+-      put64(header.data()+80,count);
+-      // checksum over header with index_hash=0 and all ordered entries
+-      write_all(out,0,header.data(),header_bytes);
+-      const auto hash=fd_digest(out,header_bytes+count*kIndexEntry);
+-      put64(header.data()+96,hash);
+-      write_all(out,0,header.data(),header_bytes);
++      bytes.reserve(kIndexHeaderV3+std::size_t(state.refs+16)*kIndexEntryV3+dedup_fifo_.size()*kDedupEntryV3);
++      each_live_ref(state.root,index_levels_,0,append_entry);
++      for(const auto& [hash,offset]:dedup_fifo_) {
++        const auto at=bytes.size();
++        bytes.resize(at+kDedupEntryV3);
++        put64(bytes.data()+at,hash);
++        put64(bytes.data()+at+8,offset);
++      }
++      auto* header=bytes.data();
++      std::memcpy(header,"RQIX0003",8);
++      put64(header+8,3);
++      put64(header+16,capacity_);
++      put64(header+24,generation_);
++      put64(header+32,state.end);
++      put64(header+40,state.commits);
++      put64(header+48,state.raw);
++      put64(header+56,state.zeros);
++      put64(header+64,state.patterns);
++      put64(header+72,state.refs);
++      put64(header+80,count);
++      put64(header+88,dedup_fifo_.size());
++      put64(header+104,state.seeds.records);
++      put64(header+112,state.seeds.blocks);
++      put64(header+120,state.seeds.payload_bytes);
++      put64(header+96,0);
++      put64(header+96,digest(bytes.data(),bytes.size()));
++      write_all(out,0,bytes.data(),bytes.size());
+       if(::fsync(out)!=0)
+         throw std::system_error(errno,std::generic_category(),"QSSD index fsync");
+       ::close(out);out=-1;
+@@ -1027,6 +1059,7 @@ class QssdDisk final : public BlockDisk {
+         throw std::system_error(errno,std::generic_category(),"QSSD index atomic publish");
+       published=true;
+       fsync_parent(target);
++      index_end_=state.end;
+       return true;
+     }catch(const std::exception&){
+       if(out>=0)::close(out);
+@@ -1034,6 +1067,67 @@ class QssdDisk final : public BlockDisk {
+       return false; // a failed index is a performance miss, never data loss
+     }
+   }
++  // RQIX0003: the whole index in one read, no journal reads. A mismatch of any kind -> nullopt,
++  // and the caller replays the full journal as before.
++  std::optional<Epoch> read_checkpoint_v3(int index,std::uint64_t index_bytes,std::uint64_t volume_size) {
++    if(index_bytes<kIndexHeaderV3)return {};
++    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(index_bytes));
++    read_all(index,0,bytes.data(),bytes.size());
++    auto* header=bytes.data();
++    const auto expected=u64(header+96);
++    put64(header+96,0);
++    if(digest(bytes.data(),bytes.size())!=expected)return {};
++    put64(header+96,expected);
++    const auto cutoff=u64(header+32),count=u64(header+80),dedups=u64(header+88);
++    if(u64(header+8)!=3||u64(header+16)!=capacity_||u64(header+24)!=generation_||
++       cutoff<kHeader||cutoff>volume_size||count>capacity_/kBlockSize||dedups>kDedupWindow||
++       index_bytes!=kIndexHeaderV3+count*kIndexEntryV3+dedups*kDedupEntryV3)return {};
++    // Anchored at a valid commit of this journal, as the older indexes.
++    if(cutoff>kHeader) {
++      if(cutoff<kHeader+kRecHeader+kRecFooter)return {};
++      const auto end_record=record_at(cutoff-kRecHeader-kRecFooter,cutoff);
++      if(!end_record||end_record->kind!=Commit||end_record->next!=cutoff||end_record->block!=u64(header+40))
++        return {};
++    }else if(u64(header+40)!=0||count!=0)return {};
++    Epoch state{};
++    state.end=cutoff;
++    state.commits=u64(header+40);
++    state.raw=u64(header+48);
++    state.zeros=u64(header+56);
++    state.patterns=u64(header+64);
++    state.refs=u64(header+72);
++    state.seeds={u64(header+104),u64(header+112),u64(header+120)};
++    std::vector<Ref> refs;
++    refs.reserve(kMaxBulkTransactionBlocks);
++    std::uint64_t first=0,previous=0;
++    const auto publish_run=[&](){
++      if(refs.empty())return;
++      state.root=replace_contiguous(state.root,first,index_levels_,refs.data(),refs.size());
++      refs.clear();
++    };
++    for(std::uint64_t i=0;i<count;++i) {
++      const auto* entry=bytes.data()+kIndexHeaderV3+i*kIndexEntryV3;
++      const auto block=u64(entry),off=u64(entry+8);
++      const auto kind=Kind(u32(entry+24));
++      if(block>=capacity_/kBlockSize||(i&&block<=previous)||off<kHeader||off>=cutoff||
++         (kind!=Raw&&kind!=Zero&&kind!=Pattern&&kind!=Reference&&kind!=Seeded))return {};
++      if(i&&(block!=previous+1||refs.size()==kMaxBulkTransactionBlocks))publish_run();
++      if(refs.empty())first=block;
++      refs.push_back({off,u64(entry+16),kind});
++      previous=block;
++    }
++    publish_run();
++    dedup_.clear();dedup_fifo_.clear();
++    for(std::uint64_t i=0;i<dedups;++i) {
++      const auto* entry=bytes.data()+kIndexHeaderV3+count*kIndexEntryV3+i*kDedupEntryV3;
++      if(u64(entry+8)<kHeader||u64(entry+8)>=cutoff)return {};
++      remember(u64(entry),u64(entry+8));
++    }
++    recovery_.checkpoint_blocks=count;
++    recovery_.used_checkpoint=true;
++    recovery_.verified_prefix_bytes=0;  // records are verified when read
++    return state;
++  }
+ 
+   void replay() {
+     const auto sz=file_size();
+@@ -1338,7 +1432,18 @@ class QssdDisk final : public BlockDisk {
+       replay();
+     }catch(...){::close(fd_);fd_=-1;throw;}
+   }
+-  ~QssdDisk() override {if(journal_source_)journal_source_->close();if(fd_>=0)::close(fd_);}
++  ~QssdDisk() override {
++    // Clean close: the index covers the whole journal, so the next open reads no record.
++    if(fd_>=0&&access_==Access::ReadWrite) {
++      try {
++        std::lock_guard<std::mutex> hold(writer_);
++        if(discard_uncommitted_tail()&&(journal_synced_||sync_volume()==0)&&
++           states_.snapshot()->value->end!=index_end_)(void)save_checkpoint_locked();
++      }catch(...){}
++    }
++    if(journal_source_)journal_source_->close();
++    if(fd_>=0)::close(fd_);
++  }
+   QssdDisk(const QssdDisk&)=delete;
+   QssdDisk& operator=(const QssdDisk&)=delete;
+   std::uint64_t bytes() const noexcept override {return capacity_;}
+@@ -1583,7 +1688,17 @@ class QssdDisk final : public BlockDisk {
+     std::lock_guard<std::mutex> hold(writer_);
+     // The first barrier on an existing image may still need to sync it.
+     // Successful writes and replay truncations already sync the journal.
+-    return fd_ >= 0 && discard_uncommitted_tail() && (journal_synced_ || sync_volume()==0);
++    const bool ok=fd_ >= 0 && discard_uncommitted_tail() && (journal_synced_ || sync_volume()==0);
++    if(ok)refresh_index_locked();
++    return ok;
++  }
++  // After a durable flush: save the index again when the journal grew past it. The next open
++  // then replays only what was written after this point.
++  void refresh_index_locked() noexcept {
++    try {
++      const auto end=states_.snapshot()->value->end;
++      if(end>index_end_&&end-index_end_>=kIndexRefreshBytes)(void)save_checkpoint_locked();
++    }catch(...){}
+   }
+ 
+   bool write(std::uint64_t lba,std::uint16_t count,const std::uint8_t* source) override {
 diff --git a/src/qssd_uefi_entry.hpp b/src/qssd_uefi_entry.hpp
 index 70a9667..f4a4342 100644
 --- a/src/qssd_uefi_entry.hpp
@@ -183618,7 +183882,7 @@ index 0000000..14bef51
 +  return 1;
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
-index 3b5e86a..ae8c3e3 100644
+index 3b5e86a..d6b3445 100644
 --- a/tests/linux_boot_probe.cpp
 +++ b/tests/linux_boot_probe.cpp
 @@ -14,6 +14,7 @@
@@ -183629,6 +183893,15 @@ index 3b5e86a..ae8c3e3 100644
  #include <array>
  #include <chrono>
  #include <cstdio>
+@@ -78,7 +79,7 @@ int main(int argc, char** argv) try {
+   // PROBE_DISK=FOLDER: start from that folder's disk (qssd.rqvd), as a second boot of the same
+   // phone would. The copy keeps the original untouched.
+   if (const char* disk = std::getenv("PROBE_DISK")) {
+-    for (const char* name : {"qssd.rqvd", "qssd.rqvd.uefi.rqvd"})
++    for (const char* name : {"qssd.rqvd", "qssd.rqvd.uefi.rqvd", "qssd.rqvd.rqix"})
+       if (std::filesystem::exists(std::filesystem::path(disk) / name))
+         std::filesystem::copy_file(std::filesystem::path(disk) / name, folder / name);
+     std::cerr << "[probe] disco de " << disk << "\n";
 @@ -239,12 +240,32 @@ int main(int argc, char** argv) try {
          efi.flush();
        },
