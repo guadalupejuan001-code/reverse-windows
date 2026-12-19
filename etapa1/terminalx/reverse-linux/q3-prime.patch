@@ -176455,10 +176455,10 @@ index 0000000..f1dec56
 +}  // namespace lab
 diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
 new file mode 100644
-index 0000000..506425b
+index 0000000..64e6ef6
 --- /dev/null
 +++ b/android/app/src/main/cpp/terminal_native.cpp
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,390 @@
 +// JNI de Terminal-X. Arranca la ISO de Linux incluida en la APK sobre la placa
 +// completa de Prime (UEFI propio, APIC, HPET, PCI, NVMe) con COM1 encendido, y
 +// mueve bytes entre la terminal de Android y el puerto serie del invitado.
@@ -176624,8 +176624,14 @@ index 0000000..506425b
 +    machine->kd_serial().connected(true);
 +    // Saved state (S3) from the last "Apagar": Linux wakes where it was. An image
 +    // from another ISO, disk or RAM is deleted and the machine boots normally.
++    // medio.libre: the app has just swapped the full ISO for the small boot one, which
++    // the guest does not use once it runs from the QSSD; allowed for this one wake only.
 +    const auto saved = dir / "estado.s3";
-+    if (std::filesystem::exists(saved)) machine->resume_sleep_image(saved);
++    const auto free_medium = dir / "medio.libre";
++    std::error_code ignored;
++    const bool any_medium = std::filesystem::exists(free_medium, ignored);
++    if (std::filesystem::exists(saved, ignored)) machine->resume_sleep_image(saved, any_medium);
++    std::filesystem::remove(free_medium, ignored);
 +    terminal->machine = std::move(machine);
 +    std::lock_guard<std::mutex> lock(registry_mutex);
 +    if (next_handle == std::numeric_limits<jlong>::max()) throw std::overflow_error("Sin identificadores.");
@@ -180203,6 +180209,86 @@ index 0000000..05004d5
 +        return out;
 +    }
 +}
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalIso.java b/android/app/src/main/java/com/reversewindows/android/TerminalIso.java
+new file mode 100644
+index 0000000..d3da147
+--- /dev/null
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalIso.java
+@@ -0,0 +1,74 @@
++package com.reversewindows.android;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.io.RandomAccessFile;
++import java.nio.charset.StandardCharsets;
++
++/** Lo justo de ISO 9660 para sacar un archivo de la raíz de una ISO (ARRANQUE.ISO). */
++final class TerminalIso {
++    private static final int SECTOR = 2048;
++
++    private TerminalIso() { }
++
++    static boolean isIso(File f) throws IOException {
++        try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
++            if (r.length() < 17L * SECTOR) return false;
++            byte[] id = new byte[5];
++            r.seek(16L * SECTOR + 1);
++            r.readFully(id);
++            return "CD001".equals(new String(id, StandardCharsets.US_ASCII));
++        }
++    }
++
++    /** {offset, bytes} de NAME en el directorio raíz (sin distinguir mayúsculas), o null. */
++    static long[] find(File iso, String name) throws IOException {
++        try (RandomAccessFile r = new RandomAccessFile(iso, "r")) {
++            byte[] pvd = new byte[SECTOR];
++            r.seek(16L * SECTOR);
++            r.readFully(pvd);
++            if (pvd[0] != 1 || !"CD001".equals(new String(pvd, 1, 5, StandardCharsets.US_ASCII))) return null;
++            long extent = le32(pvd, 156 + 2), length = le32(pvd, 156 + 10);
++            if (length <= 0 || length > (1 << 20)) return null;
++            byte[] dir = new byte[(int) length];
++            r.seek(extent * SECTOR);
++            r.readFully(dir);
++            for (int at = 0; at < dir.length; ) {
++                int n = dir[at] & 0xff;
++                if (n == 0) { at = (at / SECTOR + 1) * SECTOR; continue; }
++                if (at + 33 > dir.length || at + n > dir.length) break;
++                int nameLength = dir[at + 32] & 0xff;
++                if (at + 33 + nameLength > dir.length) break;
++                String id = new String(dir, at + 33, nameLength, StandardCharsets.US_ASCII);
++                int version = id.indexOf(';');
++                if (version >= 0) id = id.substring(0, version);
++                if (id.endsWith(".")) id = id.substring(0, id.length() - 1);
++                boolean directory = (dir[at + 25] & 2) != 0;
++                if (!directory && id.equalsIgnoreCase(name))
++                    return new long[]{le32(dir, at + 2) * SECTOR, le32(dir, at + 10)};
++                at += n;
++            }
++            return null;
++        }
++    }
++
++    static void copy(File iso, long offset, long bytes, File to) throws IOException {
++        try (RandomAccessFile r = new RandomAccessFile(iso, "r"); OutputStream out = new FileOutputStream(to)) {
++            if (offset + bytes > r.length()) throw new IOException("ARRANQUE.ISO se sale de la ISO");
++            r.seek(offset);
++            byte[] buffer = new byte[1 << 20];
++            for (long left = bytes; left > 0; ) {
++                int n = r.read(buffer, 0, (int) Math.min(buffer.length, left));
++                if (n <= 0) throw new IOException("ISO incompleta");
++                out.write(buffer, 0, n);
++                left -= n;
++            }
++        }
++    }
++
++    private static long le32(byte[] b, int at) {
++        return (b[at] & 0xffL) | (b[at + 1] & 0xffL) << 8 | (b[at + 2] & 0xffL) << 16 | (b[at + 3] & 0xffL) << 24;
++    }
++}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalKeys.java b/android/app/src/main/java/com/reversewindows/android/TerminalKeys.java
 new file mode 100644
 index 0000000..c640e17
@@ -180329,10 +180415,10 @@ index 0000000..c640e17
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 new file mode 100644
-index 0000000..f0a1d4d
+index 0000000..ee0a524
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-@@ -0,0 +1,533 @@
+@@ -0,0 +1,593 @@
 +package com.reversewindows.android;
 +
 +import android.app.ActivityManager;
@@ -180533,10 +180619,20 @@ index 0000000..f0a1d4d
 +    }
 +
 +    static final String ISO_ELEGIDA = "reverse-linux.iso";
++    /**
++     * Reverse D Linux v8+: una vez instalado en el QSSD, Linux arranca sólo con el arranque
++     * pequeño (kernel + initrd, ARRANQUE.ISO dentro de la ISO completa). La ISO completa
++     * (la copia en la app) se borra; vuelve a hacer falta sólo para actualizar.
++     */
++    static final String ARRANQUE = "arranque.iso", ARRANQUE_LISTO = "arranque.listo", MEDIO_LIBRE = "medio.libre";
++    private volatile File isoFile;
++    private volatile Context appContext;
 +
 +    /** ¿Hay sistema que arrancar? La ISO que trae la APK o la que X eligió. */
 +    static boolean hasIso(Context app) {
-+        if (new File(new File(app.getFilesDir(), "linux"), ISO_ELEGIDA).isFile()) return true;
++        File dir = new File(app.getFilesDir(), "linux");
++        if (new File(dir, ISO_ELEGIDA).isFile()) return true;
++        if (new File(dir, ARRANQUE).isFile() && new File(dir, ARRANQUE_LISTO).isFile()) return true;
 +        try (InputStream in = app.getAssets().open(ISO_ASSET)) { return true; } catch (IOException e) { return false; }
 +    }
 +
@@ -180587,23 +180683,30 @@ index 0000000..f0a1d4d
 +        }
 +        File iso = new File(dir, ISO_ELEGIDA);
 +        if (!part.renameTo(iso)) throw new IOException("No se pudo guardar la ISO.");
++        // ISO nueva: la próxima vez arranca con ella (instala o actualiza), no con el arranque pequeño.
++        new File(dir, ARRANQUE).delete();
++        new File(dir, ARRANQUE_LISTO).delete();
++        new File(dir, MEDIO_LIBRE).delete();
 +        return nombre != null ? nombre : iso.getName();
 +    }
 +
 +    /** Copia la ISO de la APK a los archivos de la app (una vez por versión instalada). */
 +    private static File installIso(Context app) throws IOException {
 +        File dir = new File(app.getFilesDir(), "linux");
++        File arranque = new File(dir, ARRANQUE), listo = new File(dir, ARRANQUE_LISTO);
++        if (arranque.isFile() && listo.isFile()) {
++            String origen = read(listo).trim();
++            if (origen.equals("elegida") || origen.equals("apk:" + apkVersion(app))) return arranque;
++            // La APK trae otra ISO: se instala (o actualiza) con ella.
++            arranque.delete();
++            listo.delete();
++        }
 +        File elegida = new File(dir, ISO_ELEGIDA);
 +        if (elegida.isFile()) return elegida;
 +        if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("No se pudo crear " + dir);
 +        File iso = new File(dir, "terminal-x.iso");
 +        File stamp = new File(dir, "terminal-x.version");
-+        String version;
-+        try {
-+            version = String.valueOf(app.getPackageManager().getPackageInfo(app.getPackageName(), 0).lastUpdateTime);
-+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
-+            version = "0";
-+        }
++        String version = apkVersion(app);
 +        if (iso.isFile() && stamp.isFile() && version.equals(read(stamp))) return iso;
 +        File part = new File(dir, "terminal-x.iso.part");
 +        try (InputStream in = app.getAssets().open(ISO_ASSET); OutputStream out = new FileOutputStream(part)) {
@@ -180613,6 +180716,46 @@ index 0000000..f0a1d4d
 +        if (!part.renameTo(iso)) throw new IOException("No se pudo guardar la ISO de Linux.");
 +        try (OutputStream out = new FileOutputStream(stamp)) { out.write(version.getBytes(StandardCharsets.UTF_8)); }
 +        return iso;
++    }
++
++    private static String apkVersion(Context app) {
++        try {
++            return String.valueOf(app.getPackageManager().getPackageInfo(app.getPackageName(), 0).lastUpdateTime);
++        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
++            return "0";
++        }
++    }
++
++    /**
++     * Linux llegó al prompt desde la ISO completa: ya está instalado en el QSSD. Si la ISO
++     * trae ARRANQUE.ISO (v8+), se queda sólo ese arranque y la copia completa se borra.
++     * Una ISO anterior no lo trae y todo sigue como antes.
++     */
++    private void keepBootOnly(Context app) {
++        File src = isoFile, dir = workDir;
++        if (src == null || dir == null || src.getName().equals(ARRANQUE)) return;
++        try {
++            long[] at = TerminalIso.find(src, ARRANQUE);
++            if (at == null) return;
++            File part = new File(dir, ARRANQUE + ".part");
++            TerminalIso.copy(src, at[0], at[1], part);
++            if (!TerminalIso.isIso(part)) { part.delete(); return; }
++            File arranque = new File(dir, ARRANQUE);
++            if (!part.renameTo(arranque)) { part.delete(); return; }
++            String origen = src.getName().equals(ISO_ELEGIDA) ? "elegida" : "apk:" + apkVersion(app);
++            try (OutputStream out = new FileOutputStream(new File(dir, ARRANQUE_LISTO))) {
++                out.write(origen.getBytes(StandardCharsets.UTF_8));
++            }
++            // Un estado guardado en esta sesión puede despertar con el arranque pequeño:
++            // Linux v8 ya soltó la ISO al arrancar desde el QSSD.
++            new FileOutputStream(new File(dir, MEDIO_LIBRE)).close();
++            long libres = src.length() - arranque.length();
++            if (src.delete())
++                show("\n[Terminal-X] Reverse D Linux quedó instalado en el QSSD: la ISO completa ya no hace falta ("
++                        + (libres >> 20) + " MiB libres). Para actualizar, elige una ISO nueva.\n");
++        } catch (IOException e) {
++            show("\n[Terminal-X] no se pudo dejar sólo el arranque (" + e.getMessage() + "); la ISO completa sigue.\n");
++        }
 +    }
 +
 +    private static String read(File f) throws IOException {
@@ -180653,7 +180796,9 @@ index 0000000..f0a1d4d
 +            show("\u001b[38;5;214mReverse Linux\u001b[0m · Edición Linux D Reverse · x86-64 · Mundo X\n"
 +                    + "Prime UEFI · C08 3D · Laplace activo · Disco independiente\n"
 +                    + "Para guardar tus cambios, ejecuta sync antes de ⋮ → Apagar Linux.\n\n");
++            appContext = app;
 +            File file = installIso(app);
++            isoFile = file;
 +            iso = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
 +            File work = new File(app.getFilesDir(), "linux");
 +            workDir = work;
@@ -180777,6 +180922,7 @@ index 0000000..f0a1d4d
 +                        ready = true;
 +                        linuxReady = true;
 +                        bootSeconds = (SystemClock.elapsedRealtime() - start) / 1000;
++                        keepBootOnly(appContext);
 +                    }
 +                    if (tail.length() > 256) tail = tail.substring(tail.length() - 64);
 +                }
@@ -181576,7 +181722,7 @@ index ce2ecb8..5e4fde6 100755
      mkdir -p "$package/jni-headers"
      "$jdk/bin/javac" --release 17 -encoding UTF-8 -cp "$android_jar" -d "$package/classes" \
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index adae8ea..02adbf4 100644
+index adae8ea..1a187b1 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
 @@ -43,7 +43,9 @@
@@ -181589,7 +181735,7 @@ index adae8ea..02adbf4 100644
  #include <filesystem>
  #include <limits>
  #include <map>
-@@ -1711,6 +1713,224 @@ class AndroidBootSession final {
+@@ -1711,6 +1713,227 @@ class AndroidBootSession final {
    void enable_laplace_circuit(bool on){ board_->enable_laplace_circuit(on); }
    void enable_adaptive_bus(bool on){ board_->enable_adaptive_bus(on); }
    void enable_pc_details(){ board_->set_pc_details(true); }
@@ -181735,8 +181881,10 @@ index adae8ea..02adbf4 100644
 +
 +  // Wakes from an image written by save_sleep_image(). Call once, right after the
 +  // session is built and before it runs. A stale or foreign image is deleted and
-+  // the machine boots normally (returns false).
-+  bool resume_sleep_image(const std::filesystem::path& file) {
++  // the machine boots normally (returns false). any_medium: the guest no longer uses
++  // its boot medium (Reverse D Linux v8 lets go of the ISO once it runs from the QSSD),
++  // so the app may wake it with the small boot ISO instead of the full one.
++  bool resume_sleep_image(const std::filesystem::path& file, bool any_medium = false) {
 +    std::error_code ignored;
 +    if (!std::filesystem::exists(file, ignored)) return false;
 +    std::FILE* in = std::fopen(file.c_str(), "rb");
@@ -181746,7 +181894,8 @@ index adae8ea..02adbf4 100644
 +    SleepImageHeader h;
 +    const auto want = sleep_identity();
 +    const bool valid = std::fread(&h, sizeof h, 1, in) == 1 && h.magic == want.magic && h.version == want.version &&
-+        h.ram_bytes == want.ram_bytes && h.iso_bytes == want.iso_bytes && h.iso_digest == want.iso_digest &&
++        h.ram_bytes == want.ram_bytes &&
++        (any_medium || (h.iso_bytes == want.iso_bytes && h.iso_digest == want.iso_digest)) &&
 +        h.disk_word == want.disk_word && h.disk_nonzero == want.disk_nonzero && h.wake_vector &&
 +        uefi_firmware_ && board_;
 +    if (!valid) {
@@ -181814,7 +181963,7 @@ index adae8ea..02adbf4 100644
    // Diagnostics: no Éter ARM64 blocks on any processor (see where a fault comes from).
    void disable_ether_blocks(){
      if(guest_step_started_)throw std::invalid_argument("Éter se apaga antes del primer turno.");
-@@ -2063,6 +2283,7 @@ class AndroidBootSession final {
+@@ -2063,6 +2286,7 @@ class AndroidBootSession final {
          << ",\"runs\":" << board_->ram_lane_stats().runs
          << ",\"steps\":" << board_->ram_lane_stats().steps
          << ",\"escalations\":" << board_->ram_lane_stats().escalations
@@ -181822,7 +181971,7 @@ index adae8ea..02adbf4 100644
          << ",\"bus_requests\":" << board_->ram_lane_stats().bus_requests
          << ",\"state_stops\":" << board_->ram_lane_stats().state_stops
          << ",\"refusals\":" << board_->ram_lane_stats().refusals
-@@ -2711,23 +2932,26 @@ class AndroidBootSession final {
+@@ -2711,23 +2935,26 @@ class AndroidBootSession final {
      std::uint64_t pci_write_attempts;
    };
  
@@ -181862,7 +182011,7 @@ index adae8ea..02adbf4 100644
        if (black_box_.enabled()) {
          const auto start=bugcheck_detail::monotonic_ns();
          black_box_.trace(start,BootBlackBox::Kind::Uefi,"uefi",event.runtime?"runtime":"boot",
-@@ -4059,6 +4283,8 @@ class AndroidBootSession final {
+@@ -4059,6 +4286,8 @@ class AndroidBootSession final {
    std::uint64_t initial_disk_commits_ = 0;
    bool guest_step_started_=false;
    std::uint64_t restarts_ = 0;
@@ -184095,7 +184244,7 @@ index 0000000..14bef51
 +  return 1;
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
-index 3b5e86a..9dd2ea0 100644
+index 3b5e86a..756c85c 100644
 --- a/tests/linux_boot_probe.cpp
 +++ b/tests/linux_boot_probe.cpp
 @@ -14,6 +14,8 @@
@@ -184129,7 +184278,7 @@ index 3b5e86a..9dd2ea0 100644
 +  bool resumed = false;
 +  if (const char* wake = std::getenv("PROBE_DESPERTAR")) {
 +    const auto t0 = std::chrono::steady_clock::now();
-+    resumed = session.resume_sleep_image(wake);
++    resumed = session.resume_sleep_image(wake, std::getenv("PROBE_MEDIO_LIBRE") != nullptr);
 +    std::cerr << "[probe] despertar de " << wake << ": " << (resumed ? "si" : "no ") << session.last_sleep_error()
 +              << " en " << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s\n";
 +    if (!resumed) return 3;
@@ -184171,7 +184320,17 @@ index 3b5e86a..9dd2ea0 100644
      for (std::size_t n; (n = audio->take(buffer, sizeof buffer)) != 0;)
        sound.write(reinterpret_cast<const char*>(buffer), std::streamsize(n));
      for (std::size_t n; (n = com1.drain(buffer, sizeof buffer)) != 0;) {
-@@ -263,7 +305,12 @@ int main(int argc, char** argv) try {
+@@ -258,12 +300,21 @@ int main(int argc, char** argv) try {
+     }
+     if (seen.find("TX_ERROR ") != std::string::npos ||
+         seen.find("Kernel panic - not syncing") != std::string::npos) break;
+-    if (!found && !expected.empty() && seen.find(expected) != std::string::npos) {
++    // PROBE_ESPERA_DESPERTAR=S: after a wake nothing new may print; S seconds count as the prompt.
++    static const char* wake_wait = std::getenv("PROBE_ESPERA_DESPERTAR");
++    const bool woke_long_enough = resumed && wake_wait &&
++        std::chrono::steady_clock::now() - start > std::chrono::seconds(std::atoi(wake_wait));
++    if (!found && !expected.empty() && (woke_long_enough || seen.find(expected) != std::string::npos)) {
+       found = true;
        found_at = std::chrono::steady_clock::now();
        std::cerr << "\n[probe] encontrado \"" << expected << "\" en " << session.session_steps() << " pasos, "
                  << std::chrono::duration<double>(found_at - start).count() << " s\n";
@@ -184185,7 +184344,7 @@ index 3b5e86a..9dd2ea0 100644
        for (auto& c : input) if (c == '|') c = '\r';
        com1.offer(reinterpret_cast<const std::uint8_t*>(input.data()), input.size());
        answer_from = seen.size();
-@@ -276,12 +323,15 @@ int main(int argc, char** argv) try {
+@@ -276,12 +327,15 @@ int main(int argc, char** argv) try {
      // Two PS/2 events per window: the guest drains its keyboard queue meanwhile.
      for (int n = 0; n < 2 && ps2_next < ps2.size(); ++n, ++ps2_next)
        session.key(0, ps2[ps2_next].first, ps2[ps2_next].second);
@@ -184203,7 +184362,7 @@ index 3b5e86a..9dd2ea0 100644
      }
      const auto now = std::chrono::steady_clock::now();
      if (now - last_report > std::chrono::seconds(30)) {
-@@ -289,7 +339,16 @@ int main(int argc, char** argv) try {
+@@ -289,7 +343,16 @@ int main(int argc, char** argv) try {
        std::cerr << "\n[probe] " << std::chrono::duration_cast<std::chrono::seconds>(now - start).count() << " s, "
                  << session.session_steps() << " pasos\n";
      }
@@ -184221,7 +184380,7 @@ index 3b5e86a..9dd2ea0 100644
        std::cerr << "\n[probe] la sesion se detuvo (estado " << int(status) << ")\n";
        break;
      }
-@@ -298,6 +357,22 @@ int main(int argc, char** argv) try {
+@@ -298,6 +361,22 @@ int main(int argc, char** argv) try {
    if (oracle) oracle->summary(std::cerr);
  #endif
    std::ofstream(folder / "diagnostic.json") << session.diagnostic(false, true) << '\n';
@@ -184244,7 +184403,7 @@ index 3b5e86a..9dd2ea0 100644
    // The guest screen (UEFI GOP framebuffer, efifb and fbcon under Linux): the
    // video path Windows uses too. Rectangles are composed into one PPM image.
    {
-@@ -329,7 +404,16 @@ int main(int argc, char** argv) try {
+@@ -329,7 +408,16 @@ int main(int argc, char** argv) try {
        std::cerr << "[probe] pantalla: sin cuadro grafico (texto " << frame.text_bytes << " bytes)\n";
      }
    }
