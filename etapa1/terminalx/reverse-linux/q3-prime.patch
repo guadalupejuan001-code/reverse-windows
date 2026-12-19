@@ -176455,10 +176455,10 @@ index 0000000..f1dec56
 +}  // namespace lab
 diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
 new file mode 100644
-index 0000000..06d6bd9
+index 0000000..506425b
 --- /dev/null
 +++ b/android/app/src/main/cpp/terminal_native.cpp
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,384 @@
 +// JNI de Terminal-X. Arranca la ISO de Linux incluida en la APK sobre la placa
 +// completa de Prime (UEFI propio, APIC, HPET, PCI, NVMe) con COM1 encendido, y
 +// mueve bytes entre la terminal de Android y el puerto serie del invitado.
@@ -176622,6 +176622,10 @@ index 0000000..06d6bd9
 +    auto terminal = std::make_shared<Terminal>();
 +    machine->enable_sound(terminal->audio);  // virtio-snd at PCI 00:08
 +    machine->kd_serial().connected(true);
++    // Saved state (S3) from the last "Apagar": Linux wakes where it was. An image
++    // from another ISO, disk or RAM is deleted and the machine boots normally.
++    const auto saved = dir / "estado.s3";
++    if (std::filesystem::exists(saved)) machine->resume_sleep_image(saved);
 +    terminal->machine = std::move(machine);
 +    std::lock_guard<std::mutex> lock(registry_mutex);
 +    if (next_handle == std::numeric_limits<jlong>::max()) throw std::overflow_error("Sin identificadores.");
@@ -176787,6 +176791,37 @@ index 0000000..06d6bd9
 +    return with_terminal(handle, [&](Session& machine) {
 +      machine.set_terminal_size(unsigned(columns), unsigned(rows));
 +      return true;
++    });
++  });
++}
++
++// S3: whether this open woke from a saved state.
++JNIEXPORT jboolean JNICALL Java_com_reversewindows_android_TerminalNative_resumed(JNIEnv* env, jclass, jlong handle) {
++  return guarded<jboolean>(env, JNI_FALSE, [&] {
++    return with_terminal(handle, [&](Session& machine) { return machine.sleep_resumes() ? JNI_TRUE : JNI_FALSE; });
++  });
++}
++
++// S3: the ACPI sleep button; Linux decides whether to sleep.
++JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_sleepButton(JNIEnv* env, jclass, jlong handle) {
++  guarded<bool>(env, false, [&] {
++    return with_terminal(handle, [&](Session& machine) { machine.press_sleep_button(); return true; });
++  });
++}
++
++JNIEXPORT jboolean JNICALL Java_com_reversewindows_android_TerminalNative_sleeping(JNIEnv* env, jclass, jlong handle) {
++  return guarded<jboolean>(env, JNI_FALSE, [&] {
++    return with_terminal(handle, [&](Session& machine) { return machine.sleeping() ? JNI_TRUE : JNI_FALSE; });
++  });
++}
++
++// S3: RAM to FOLDER/estado.s3 once Linux sleeps; bytes written.
++JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_saveSleep(
++    JNIEnv* env, jclass, jlong handle, jstring folder) {
++  return guarded<jlong>(env, -1, [&] {
++    const std::filesystem::path dir(utf8(env, folder));
++    return with_terminal(handle, [&](Session& machine) {
++      return static_cast<jlong>(machine.save_sleep_image(dir / "estado.s3"));
 +    });
 +  });
 +}
@@ -180294,10 +180329,10 @@ index 0000000..c640e17
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 new file mode 100644
-index 0000000..7e52d3f
+index 0000000..f0a1d4d
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,533 @@
 +package com.reversewindows.android;
 +
 +import android.app.ActivityManager;
@@ -180374,6 +180409,11 @@ index 0000000..7e52d3f
 +    private final ConcurrentLinkedQueue<int[]> pointers = new ConcurrentLinkedQueue<>();
 +    private volatile Listener listener;
 +    private volatile Thread worker;
++    /** "Apagar": Linux se duerme (S3) y su RAM se guarda; la próxima apertura despierta ahí. */
++    private volatile boolean sleepRequested;
++    private volatile File workDir;
++    /** Tiempo que Linux tiene para dormirse tras el botón; si no, apagado normal como antes. */
++    private static final long SLEEP_WAIT_MS = 20_000;
 +    private volatile boolean running, screenMode, screenFull = true;
 +    private volatile String lastStatus = "Preparando Linux";
 +    private volatile TerminalFiles files;
@@ -180424,6 +180464,17 @@ index 0000000..7e52d3f
 +        Thread t = new Thread(() -> run(app), "Terminal-X");
 +        worker = t;
 +        t.start();
++    }
++
++    /**
++     * "Apagar": pide a Linux dormirse (botón de dormir de ACPI) y guarda su estado; la
++     * próxima apertura despierta donde quedó. Sin respuesta en SLEEP_WAIT_MS se apaga como stop().
++     * No bloquea: al terminar, run() libera la máquina y detiene el servicio.
++     */
++    void suspend() {
++        if (!running) return;
++        sleepRequested = true;
++        wake();
 +    }
 +
 +    /** Apaga Linux y libera la máquina; la próxima apertura arranca de nuevo. */
@@ -180605,6 +180656,7 @@ index 0000000..7e52d3f
 +            File file = installIso(app);
 +            iso = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
 +            File work = new File(app.getFilesDir(), "linux");
++            workDir = work;
 +            new File(work, "linux-vram.rqvd").delete();
 +            ActivityManager am = (ActivityManager) app.getSystemService(Context.ACTIVITY_SERVICE);
 +            ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
@@ -180617,7 +180669,11 @@ index 0000000..7e52d3f
 +            audio = new TerminalAudio(handle);
 +            audio.start();
 +            openFiles(app);
-+            show("Máquina abierta · QRAM de 64 GiB · 16 vCPU x86-64 (8 × 2) · pantalla " + screen
++            if (TerminalNative.resumed(handle)) {
++                linuxReady = true;
++                bootSeconds = 0;
++                show("Linux despertó donde lo dejaste (estado guardado). Pulsa Enter si no ves el prompt.\n\n");
++            } else show("Máquina abierta · QRAM de 64 GiB · 16 vCPU x86-64 (8 × 2) · pantalla " + screen
 +                    + ", red virtio-net con NAT (IPv4 e IPv6, " + dns.length + " DNS del teléfono), sonido virtio-snd."
 +                    + " Arrancando la ISO por UEFI...\n\n");
 +            loop(handle, am, memory);
@@ -180635,6 +180691,7 @@ index 0000000..7e52d3f
 +            linuxReady = false;
 +            bootSeconds = -1;
 +            snapshotRequested.set(false);
++            sleepRequested = false;
 +            worker = null;
 +            // Without Linux there is nothing to keep alive in the background.
 +            try { app.stopService(new android.content.Intent(app, TerminalService.class)); }
@@ -180650,9 +180707,16 @@ index 0000000..7e52d3f
 +        final long start = SystemClock.elapsedRealtime();
 +        long lastStatusAt = 0, lastScreen = 0, lastSteps = 0;
 +        int sentCols = 0, sentRows = 0;
-+        boolean ready = false;
++        boolean ready = linuxReady;
 +        String tail = "";
++        long sleepDeadline = 0;
 +        while (running) {
++            if (sleepRequested && sleepDeadline == 0) {
++                sleepDeadline = SystemClock.elapsedRealtime() + SLEEP_WAIT_MS;
++                TerminalNative.sleepButton(handle);
++                show("\n[Terminal-X] guardando el estado de Linux...\n");
++                say("Guardando estado");
++            }
 +            for (byte[] b; (b = input.peek()) != null; ) {
 +                int taken = TerminalNative.offer(handle, b, 0, b.length);
 +                if (taken >= b.length) input.poll();
@@ -180731,6 +180795,18 @@ index 0000000..7e52d3f
 +                              : "Arrancando Reverse Linux", secs / 60, secs % 60, rate / 1e6,
 +                        steps / 1_000_000));
 +            }
++            // Asleep by "Apagar", or because Linux itself suspended (systemctl suspend): save it too.
++            if ((sleepDeadline != 0 || result == TerminalNative.POWERED_OFF) && TerminalNative.sleeping(handle)) {
++                long bytes = TerminalNative.saveSleep(handle, workDir.getAbsolutePath());
++                show("\n[Terminal-X] estado guardado (" + (bytes >> 20) + " MiB): la próxima vez despierta aquí.\n");
++                say("Estado guardado");
++                return;
++            }
++            if (sleepDeadline != 0 && SystemClock.elapsedRealtime() > sleepDeadline) {
++                show("\n[Terminal-X] Linux no se durmió a tiempo: apagado sin guardar el estado.\n");
++                say("Apagada");
++                return;
++            }
 +            if (result == TerminalNative.FAULT || result == TerminalNative.HALTED) {
 +                String why = TerminalNative.diagnostic(handle);
 +                show("\n\u001b[31m[Terminal-X] la máquina se detuvo (estado " + result + ")\u001b[0m\n"
@@ -180792,10 +180868,10 @@ index 0000000..7e52d3f
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
 new file mode 100644
-index 0000000..1df8405
+index 0000000..4272837
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,69 @@
 +package com.reversewindows.android;
 +
 +/** Puente a terminal_native.cpp: Linux en la placa de Prime con COM1 como terminal. */
@@ -180856,6 +180932,13 @@ index 0000000..1df8405
 +    /** Columnas y filas de la terminal; Linux las recibe por UDP 10.0.2.2:5. */
 +    static native void size(long handle, int columns, int rows);
 +
++    /** S3: esta apertura despertó de un estado guardado. */
++    static native boolean resumed(long handle);
++    /** S3: el botón de dormir de ACPI; Linux decide si se duerme. */
++    static native void sleepButton(long handle);
++    static native boolean sleeping(long handle);
++    /** S3: guarda la RAM en CARPETA/estado.s3 cuando Linux ya duerme; bytes escritos. */
++    static native long saveSleep(long handle, String folder);
 +    static native void close(long handle);
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalScreen.java b/android/app/src/main/java/com/reversewindows/android/TerminalScreen.java
@@ -181007,10 +181090,10 @@ index 0000000..ba84461
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalService.java b/android/app/src/main/java/com/reversewindows/android/TerminalService.java
 new file mode 100644
-index 0000000..038eb6d
+index 0000000..cbf5d66
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalService.java
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,85 @@
 +package com.reversewindows.android;
 +
 +import android.app.Notification;
@@ -181049,8 +181132,10 @@ index 0000000..038eb6d
 +
 +    @Override public int onStartCommand(Intent intent, int flags, int startId) {
 +        if (intent != null && STOP.equals(intent.getAction())) {
-+            TerminalMachine.get().stop();
-+            stopSelf();
++            // Sleep and save: the machine's thread stops this service when it is done.
++            TerminalMachine machine = TerminalMachine.get();
++            if (machine.running()) machine.suspend();
++            else stopSelf();
 +            return START_NOT_STICKY;
 +        }
 +        try {
@@ -181436,7 +181521,7 @@ index 0000000..406d488
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index 2f4be28..5068818 100644
+index 2f4be28..a13bc04 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -181444,7 +181529,7 @@ index 2f4be28..5068818 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "02692f62ba16732fba5cd92fca43cb33e5b9a2d4",
-+      "commit": "bfcd0411947724c7707261cc8241645576111a5a",
++      "commit": "92046a786181be0a2de811b90f9e4e561a0498c3",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-local-132.15-q3-salto-1",
@@ -181491,7 +181576,7 @@ index ce2ecb8..5e4fde6 100755
      mkdir -p "$package/jni-headers"
      "$jdk/bin/javac" --release 17 -encoding UTF-8 -cp "$android_jar" -d "$package/classes" \
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index adae8ea..8fc7118 100644
+index adae8ea..02adbf4 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
 @@ -43,7 +43,9 @@
@@ -181504,7 +181589,7 @@ index adae8ea..8fc7118 100644
  #include <filesystem>
  #include <limits>
  #include <map>
-@@ -1711,6 +1713,176 @@ class AndroidBootSession final {
+@@ -1711,6 +1713,224 @@ class AndroidBootSession final {
    void enable_laplace_circuit(bool on){ board_->enable_laplace_circuit(on); }
    void enable_adaptive_bus(bool on){ board_->enable_adaptive_bus(on); }
    void enable_pc_details(){ board_->set_pc_details(true); }
@@ -181538,7 +181623,7 @@ index adae8ea..8fc7118 100644
 +    std::uint64_t pages = 0;
 +  };
 +  static constexpr std::array<char,8> kSleepMagic{'R','V','D','S','3','\0','\0','\0'};
-+  static constexpr std::uint32_t kSleepVersion = 1;
++  static constexpr std::uint32_t kSleepVersion = 2;
 +  static constexpr std::size_t kSleepPage = 4096;
 +  static constexpr std::uint64_t kSleepFill = std::uint64_t(1) << 63;
 +  void press_sleep_button() { if (board_) board_->press_sleep_button(); }
@@ -181582,8 +181667,14 @@ index adae8ea..8fc7118 100644
 +    h.wake_vector = vector;
 +    const auto video = pc_.video_info();
 +    if (video.graphics) { h.fb_width = video.width; h.fb_height = video.height; }
++    // Absent pages are the seeded field: its ranges go with the image, and so do
++    // pages whose quantum-bound cells the page map alone would not list.
 +    std::vector<std::uint64_t> pages;
 +    pc_.cpu.memory.for_each_mapped_page([&](std::uint64_t index) { pages.push_back(index); });
++    pc_.cpu.memory.for_each_quantum_page([&](std::uint64_t index) { pages.push_back(index); });
++    std::sort(pages.begin(), pages.end());
++    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
++    const auto field = pc_.cpu.memory.field_ranges();
 +    h.pages = pages.size();
 +    const auto temporary = std::filesystem::path(file).concat(".nuevo");
 +    std::FILE* out = std::fopen(temporary.c_str(), "wb");
@@ -181600,6 +181691,9 @@ index adae8ea..8fc7118 100644
 +      written += bytes;
 +    };
 +    put(&h, sizeof h);
++    const std::uint64_t field_words = field.size();
++    put(&field_words, sizeof field_words);
++    put(field.data(), field.size() * sizeof(std::uint64_t));
 +    std::array<std::uint8_t,kSleepPage> page{};
 +    for (const auto index : pages) {
 +      pc_.cpu.memory.read_block(index * kSleepPage, page.data(), page.size());
@@ -181614,6 +181708,29 @@ index adae8ea..8fc7118 100644
 +    std::fclose(out);
 +    std::filesystem::rename(temporary, file);
 +    return written;
++  }
++
++  // Diagnostics only: visit every started processor between windows.
++  template <class Visit> void diagnostic_for_each_cpu(Visit&& visit) const {
++    if (board_) board_->for_each_processor(visit);
++    else visit(pc_.cpu);
++  }
++  // Diagnostics only: every mapped RAM page, in the sleep-image page format, after a zero header.
++  void diagnostic_dump_ram(const std::filesystem::path& file) {
++    std::FILE* out = std::fopen(file.c_str(), "wb");
++    if (!out) throw std::runtime_error("No se pudo crear el volcado.");
++    SleepImageHeader h{};
++    std::vector<std::uint64_t> pages;
++    pc_.cpu.memory.for_each_mapped_page([&](std::uint64_t index) { pages.push_back(index); });
++    h.pages = pages.size();
++    std::fwrite(&h, sizeof h, 1, out);
++    std::array<std::uint8_t,kSleepPage> page{};
++    for (const auto index : pages) {
++      pc_.cpu.memory.read_block(index * kSleepPage, page.data(), page.size());
++      std::fwrite(&index, sizeof index, 1, out);
++      std::fwrite(page.data(), 1, page.size(), out);
++    }
++    std::fclose(out);
 +  }
 +
 +  // Wakes from an image written by save_sleep_image(). Call once, right after the
@@ -181638,12 +181755,23 @@ index adae8ea..8fc7118 100644
 +      last_sleep_error_ = "estado guardado de otra ISO, otro disco u otra RAM: arranque normal";
 +      return false;
 +    }
++    std::uint64_t field_words = 0;
++    std::vector<std::uint64_t> field;
++    if (std::fread(&field_words, sizeof field_words, 1, in) != 1 || field_words > (std::uint64_t(1) << 32)) {
++      std::fclose(in); throw std::runtime_error("Estado guardado incompleto.");
++    }
++    field.resize(field_words);
++    if (std::fread(field.data(), sizeof(std::uint64_t), field.size(), in) != field.size()) {
++      std::fclose(in); throw std::runtime_error("Estado guardado incompleto.");
++    }
++    // Everything the fresh firmware wrote goes back to the field, which becomes the saved one.
++    if (!pc_.cpu.memory.restore_field_ranges(field)) {
++      std::fclose(in);
++      std::filesystem::remove(file, ignored);
++      last_sleep_error_ = "el campo de RAM guardado no coincide: arranque normal";
++      return false;
++    }
 +    if (h.fb_width && h.fb_height) pc_.set_firmware_framebuffer(h.fb_width, h.fb_height);
-+    // Pages the fresh firmware wrote that the image does not hold go back to the field.
-+    std::vector<std::uint64_t> fresh;
-+    pc_.cpu.memory.for_each_mapped_page([&](std::uint64_t index) { fresh.push_back(index); });
-+    std::vector<std::uint64_t> restored;
-+    restored.reserve(h.pages);
 +    std::array<std::uint8_t,kSleepPage> page{};
 +    for (std::uint64_t i = 0; i < h.pages; ++i) {
 +      std::uint64_t tag = 0;
@@ -181657,17 +181785,22 @@ index adae8ea..8fc7118 100644
 +        std::fclose(in);
 +        throw std::runtime_error("Estado guardado incompleto.");
 +      }
-+      pc_.cpu.memory.write_block(index * kSleepPage, page.data(), page.size());
-+      restored.push_back(index);
++      if (tag & kSleepFill) {
++        pc_.cpu.memory.write_block(index * kSleepPage, page.data(), page.size());
++      } else {
++        // Dense, as the guest's own stores leave a page: a whole-page write would
++        // become a compact recipe, and code and data read from those far slower.
++        pc_.cpu.memory.write_block(index * kSleepPage, page.data(), page.size() - 1);
++        pc_.cpu.memory.write_block(index * kSleepPage + page.size() - 1, page.data() + page.size() - 1, 1);
++      }
 +    }
 +    std::fclose(in);
-+    std::sort(restored.begin(), restored.end());
-+    page.fill(0);
-+    for (const auto index : fresh)
-+      if (!std::binary_search(restored.begin(), restored.end(), index))
-+        pc_.cpu.memory.write_block(index * kSleepPage, page.data(), page.size());
 +    uefi_firmware_->resume_runtime();
++    // The waking kernel gets the same clock and devices as one that left boot services.
++    platform_handoff();
 +    pc_.cpu.reset(std::uint16_t(h.wake_vector >> 4), h.wake_vector & 0xfU);
++    // A20 stays enabled across S3 on the chipset; reset() alone would mask bit 20.
++    pc_.cpu.a20_enabled = true;
 +    pc_.cpu.halted = false;
 +    pc_.cpu.memory.invalidate_page_tables();
 +    board_->mark_woken();
@@ -181681,7 +181814,7 @@ index adae8ea..8fc7118 100644
    // Diagnostics: no Éter ARM64 blocks on any processor (see where a fault comes from).
    void disable_ether_blocks(){
      if(guest_step_started_)throw std::invalid_argument("Éter se apaga antes del primer turno.");
-@@ -2063,6 +2235,7 @@ class AndroidBootSession final {
+@@ -2063,6 +2283,7 @@ class AndroidBootSession final {
          << ",\"runs\":" << board_->ram_lane_stats().runs
          << ",\"steps\":" << board_->ram_lane_stats().steps
          << ",\"escalations\":" << board_->ram_lane_stats().escalations
@@ -181689,7 +181822,47 @@ index adae8ea..8fc7118 100644
          << ",\"bus_requests\":" << board_->ram_lane_stats().bus_requests
          << ",\"state_stops\":" << board_->ram_lane_stats().state_stops
          << ",\"refusals\":" << board_->ram_lane_stats().refusals
-@@ -4059,6 +4232,8 @@ class AndroidBootSession final {
+@@ -2711,23 +2932,26 @@ class AndroidBootSession final {
+     std::uint64_t pci_write_attempts;
+   };
+ 
++  // The kernel owns the machine from here: after ExitBootServices, or on a wake from S3.
++  void platform_handoff() {
++    if (platform_handoff_counters_) return;
++    if (boot_profile_) boot_profile_->note_firmware_handoff(pc_.cpu.instructions);
++    board_->enable_windows_userspace_probe();
++    board_->enable_post_firmware_clock_pacing();
++    // Firmware and the boot manager keep host time: their menu and media
++    // waits are short in host terms. From here the kernel owns the clock.
++    board_->enable_work_clock(kPrimeWorkClockStepsPerSecond);
++    board_->enable_cooperative_nvme_io();
++    const auto& pci = board_->pci_config_evidence();
++    platform_handoff_counters_ = PlatformHandoffCounters{
++        board_->hal_evidence().acpi_pm_timer_reads, board_->hpet_mmio_reads(),
++        pci.bus_scan_attempts, pci.write_attempts};
++  }
+   void install_black_box_trace_sinks() {
+     if(uefi_firmware_)uefi_firmware_->set_trace([this](const PrimeUefiTraceEvent& event) {
+       // Sample on the successful ExitBootServices transition, before the
+       // next guest instruction can mix Windows activity with UEFI probes.
+-      if (!event.runtime && uefi_firmware_->evidence().exited && !platform_handoff_counters_) {
+-        if (boot_profile_) boot_profile_->note_firmware_handoff(pc_.cpu.instructions);
+-        board_->enable_windows_userspace_probe();
+-        board_->enable_post_firmware_clock_pacing();
+-        // Firmware and the boot manager keep host time: their menu and media
+-        // waits are short in host terms. From here the kernel owns the clock.
+-        board_->enable_work_clock(kPrimeWorkClockStepsPerSecond);
+-        board_->enable_cooperative_nvme_io();
+-        const auto& pci = board_->pci_config_evidence();
+-        platform_handoff_counters_ = PlatformHandoffCounters{
+-            board_->hal_evidence().acpi_pm_timer_reads, board_->hpet_mmio_reads(),
+-            pci.bus_scan_attempts, pci.write_attempts};
+-      }
++      if (!event.runtime && uefi_firmware_->evidence().exited) platform_handoff();
+       if (black_box_.enabled()) {
+         const auto start=bugcheck_detail::monotonic_ns();
+         black_box_.trace(start,BootBlackBox::Kind::Uefi,"uefi",event.runtime?"runtime":"boot",
+@@ -4059,6 +4283,8 @@ class AndroidBootSession final {
    std::uint64_t initial_disk_commits_ = 0;
    bool guest_step_started_=false;
    std::uint64_t restarts_ = 0;
@@ -181699,7 +181872,7 @@ index adae8ea..8fc7118 100644
    std::uint64_t engine_requested_ = 0, engine_retired_ = 0, engine_elapsed_ns_ = 0;
    EtherExecutionClock engine_clock_;
 diff --git a/src/c06_acpi.hpp b/src/c06_acpi.hpp
-index 1109102..f74f1a2 100644
+index 1109102..bd07fba 100644
 --- a/src/c06_acpi.hpp
 +++ b/src/c06_acpi.hpp
 @@ -45,7 +45,9 @@ class AcpiC06 {
@@ -181713,24 +181886,32 @@ index 1109102..f74f1a2 100644
    // PcMachine decodes the system-control port. Bit 0 requests the platform
    // reset while bit 1 keeps A20 enabled up to the reset boundary.
    static constexpr std::uint16_t reset_port=0x92;
-@@ -135,6 +137,7 @@ class AcpiC06 {
+@@ -135,6 +137,10 @@ class AcpiC06 {
      if(pc) {
        aml[7]=8; aml[8]=4;
        aml.insert(aml.end(),{0x00,0x00});
-+      // \_S3 (suspend to RAM) is parked until the app can wake the guest: not announced.
++      // Name(\_S3, Package(){1, 1, 0, 0}): suspend to RAM. The board saves RAM and
++      // the FACS waking vector; on wake the devices start powered off, as after a real S3.
++      aml.insert(aml.end(),{0x08,0x5c,'_','S','3','_',0x12,0x08,0x04,0x0a,std::uint8_t(s3_sleep_type),
++                            0x0a,std::uint8_t(s3_sleep_type),0x00,0x00});
      }
      const auto finish_large_package=[&](std::size_t length_offset){
        const auto size=aml.size()-length_offset;
-@@ -403,6 +406,7 @@ class AcpiC06 {
+@@ -401,9 +407,9 @@ class AcpiC06 {
+     constexpr std::uint16_t legacy_boot_flags=0x07, msi_not_supported=0x08;
+     u16(fadt,109,legacy_boot_flags | (pci_msi_device ? 0 : msi_not_supported));
      if (pc) {
-       // Prime PC wires a fixed power button, S5 and the existing cold-reset
-       // circuit. There is no fixed sleep button, no S1-S4 and no 32-bit timer.
-+      // (S3 and the sleep button are parked: the app cannot wake the guest yet.)
-       u32(fadt,112,0x20U | reset_supported);
+-      // Prime PC wires a fixed power button, S5 and the existing cold-reset
+-      // circuit. There is no fixed sleep button, no S1-S4 and no 32-bit timer.
+-      u32(fadt,112,0x20U | reset_supported);
++      // Prime PC wires a fixed power button, a fixed sleep button, S3, S5 and the
++      // existing cold-reset circuit. There is no S1, S2, S4 and no 32-bit timer.
++      u32(fadt,112,reset_supported);
        gas(fadt,116,8,1,reset_port);
        fadt[128]=reset_value;
+     } else u32(fadt,112,0x30);
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 7b4b18b..55b6571 100644
+index 7b4b18b..231078c 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -284,6 +284,7 @@ class PcMotherboardC06 {
@@ -181787,7 +181968,16 @@ index 7b4b18b..55b6571 100644
        if (pm_status_ & clear & AcpiC06::power_event) ++power_acks_;
        pm_status_ &= ~clear;
        if(width==4)pm_enable_=std::uint16_t((value>>16)&pm_enable_mask());
-@@ -3200,6 +3211,16 @@ class PcMotherboardC06 {
+@@ -1521,6 +1532,8 @@ class PcMotherboardC06 {
+         return true;
+       }
+       switch(r){
++        // S3 resume writes the saved ID back; only the unchanged ID is accepted.
++        case 0x20:return (v >> 24) == apic.cpu->apic_id();
+         case 0x80:apic.cpu->set_apic_task_priority(std::uint8_t(v));return true;
+         case 0xb0:complete_lapic_irq(apic);return true;
+         case 0xd0:apic.ldr=v&0xff000000U;resample_inputs();return true;
+@@ -3200,6 +3213,16 @@ class PcMotherboardC06 {
            continue;
          }
        }
@@ -181804,7 +181994,7 @@ index 7b4b18b..55b6571 100644
        const auto result = cpu.step();
        if (result == cosmic_pc::StepResult::Faulted) faulted_processor_ = id;
        if (result != cosmic_pc::StepResult::Executed) return;
-@@ -3714,6 +3735,18 @@ class PcMotherboardC06 {
+@@ -3714,6 +3737,18 @@ class PcMotherboardC06 {
            if (!ran && accelerate && !codec && budget-done>1 && cpu.series_candidate() &&
                !(off & (Machine::kOffSeries|Machine::kOffMulx|Machine::kOffPacked|Machine::kOffSha256|Machine::kOffMovntdq)))
              ran=cpu.try_laplace_series(D::Lane,budget-done,deadline);
@@ -181823,7 +182013,7 @@ index 7b4b18b..55b6571 100644
            if (!ran) {
              const auto result = cpu.step();
              stop = result != cosmic_pc::StepResult::Executed;
-@@ -4318,6 +4351,20 @@ class PcMotherboardC06 {
+@@ -4318,6 +4353,20 @@ class PcMotherboardC06 {
      pc_details_=enabled;
      install_firmware_input();
    }
@@ -181844,7 +182034,7 @@ index 7b4b18b..55b6571 100644
    void press_power_button() {
      if (!pc_details_ || powered_off_) return;
      ++power_presses_;
-@@ -4953,7 +5000,8 @@ class PcMotherboardC06 {
+@@ -4953,7 +5002,8 @@ class PcMotherboardC06 {
      const auto& c = ram_lane_counters_;
      return {c.runs.load(), c.steps.load(), c.escalations.load(), c.bus_requests.load(),
              c.state_stops.load(), c.refusals.load(), ram_lane_bus_waits_, c.promotions.load(),
@@ -183360,6 +183550,29 @@ index ca95442..757351a 100644
  
      void key(unsigned ascii,unsigned scan,bool pressed=true) {
          if (!has_console_input()) return;
+diff --git a/src/qssd_usb3_installer.hpp b/src/qssd_usb3_installer.hpp
+index 715b796..b4b57cc 100644
+--- a/src/qssd_usb3_installer.hpp
++++ b/src/qssd_usb3_installer.hpp
+@@ -150,6 +150,9 @@ public:
+         case 0x40:
+             if (word & 2) reset_controller();
+             else {
++                // CRS: this controller keeps no saved state across S3, so a restore
++                // reports a Save/Restore Error and the driver reinitializes it.
++                if (word & (1U << 9)) status_ |= 1U << 10;
+                 if (!(word & 1)) {
+                     command_ring_.active = false;
+                     command_stop_pending_ = false;
+@@ -158,7 +161,7 @@ public:
+                 service();
+             }
+             return;
+-        case 0x44: status_ &= ~(word & ((1U << 2) | (1U << 3) | (1U << 4))); return;
++        case 0x44: status_ &= ~(word & ((1U << 2) | (1U << 3) | (1U << 4) | (1U << 10))); return;
+         case 0x78: slots_ = std::min(word & 255U,1U); return;
+         case 0x440: write_port(word); return;
+         case 0x2020:
 diff --git a/tests/laplace_stream_hash_test.cpp b/tests/laplace_stream_hash_test.cpp
 new file mode 100644
 index 0000000..14bef51
@@ -183882,18 +184095,19 @@ index 0000000..14bef51
 +  return 1;
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
-index 3b5e86a..d6b3445 100644
+index 3b5e86a..9dd2ea0 100644
 --- a/tests/linux_boot_probe.cpp
 +++ b/tests/linux_boot_probe.cpp
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,8 @@
  #include <arpa/inet.h>
  #include <cstdlib>
  
 +#include <algorithm>
++#include <map>
  #include <array>
  #include <chrono>
  #include <cstdio>
-@@ -78,7 +79,7 @@ int main(int argc, char** argv) try {
+@@ -78,7 +80,7 @@ int main(int argc, char** argv) try {
    // PROBE_DISK=FOLDER: start from that folder's disk (qssd.rqvd), as a second boot of the same
    // phone would. The copy keeps the original untouched.
    if (const char* disk = std::getenv("PROBE_DISK")) {
@@ -183902,13 +184116,13 @@ index 3b5e86a..d6b3445 100644
        if (std::filesystem::exists(std::filesystem::path(disk) / name))
          std::filesystem::copy_file(std::filesystem::path(disk) / name, folder / name);
      std::cerr << "[probe] disco de " << disk << "\n";
-@@ -239,12 +240,32 @@ int main(int argc, char** argv) try {
+@@ -239,14 +241,54 @@ int main(int argc, char** argv) try {
          efi.flush();
        },
        {});
-+  // PROBE_S3=boton|orden: once the expected text appears, the guest sleeps (S3) through the
++  // PROBE_S3=boton|orden|tras: once the expected text appears, the guest sleeps (S3) through the
 +  // sleep button or the typed ENTRADA; the probe then saves RAM to DIRECTORIO/estado.s3.
-+  // PROBE_DESPERTAR=FILE: wake from that image before running, then type ENTRADA at once.
++  // PROBE_DESPERTAR=FILE: wake from that image before running; ENTRADA goes once the prompt shows again.
 +  if (env("PROBE_MUNDO_X", "on") == "off") cosmic_pc::Cpu::set_mundo_x_everywhere(false);
 +  std::cerr << "[probe] interprete Mundo X: " << env("PROBE_MUNDO_X", "on") << "\n";
 +  const auto s3_mode = env("PROBE_S3", "");
@@ -183919,6 +184133,21 @@ index 3b5e86a..d6b3445 100644
 +    std::cerr << "[probe] despertar de " << wake << ": " << (resumed ? "si" : "no ") << session.last_sleep_error()
 +              << " en " << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s\n";
 +    if (!resumed) return 3;
++    if (const char* peek = std::getenv("PROBE_PEEK")) {
++      std::string list = peek;
++      std::size_t at = 0;
++      while (at < list.size()) {
++        auto comma = list.find(',', at);
++        if (comma == std::string::npos) comma = list.size();
++        const auto address = std::stoull(list.substr(at, comma - at), nullptr, 16);
++        std::uint8_t bytes[8]{};
++        session.diagnostic_boot_cpu().memory.read_block(address, bytes, 8);
++        std::cerr << "[probe] memoria " << std::hex << address << ":";
++        for (auto b : bytes) std::cerr << ' ' << int(b);
++        std::cerr << std::dec << "\n";
++        at = comma + 1;
++      }
++    }
 +  }
    std::string seen;
    bool found = false;
@@ -183926,16 +184155,23 @@ index 3b5e86a..d6b3445 100644
    auto found_at = start;
    auto last_report = start;
    std::uint8_t buffer[4096];
-+  if (resumed && !input.empty()) {
-+    found = true;
-+    for (auto& c : input) if (c == '|') c = '\r';
-+    com1.offer(reinterpret_cast<const std::uint8_t*>(input.data()), input.size());
-+  }
 +  bool slept = false;
++  const bool sampling = std::getenv("PROBE_MUESTRAS") != nullptr;
++  std::uint64_t sample_tick = 0;
++  std::map<std::pair<unsigned, std::uint64_t>, std::uint64_t> samples;
    while (std::chrono::steady_clock::now() - start < std::chrono::seconds(seconds)) {
      const auto status = session.step_engine_window(std::chrono::milliseconds(5));
++    if (sampling && found && ++sample_tick % 4 == 0) {
++      unsigned id = 0;
++      session.diagnostic_for_each_cpu([&](const cosmic_pc::Cpu& cpu) {
++        const bool user = (cpu.segments[cosmic_pc::Cpu::CS] & 3) != 0;
++        ++samples[{id++, user ? 0 : cpu.eip}];
++      });
++    }
      for (std::size_t n; (n = audio->take(buffer, sizeof buffer)) != 0;)
-@@ -263,7 +284,12 @@ int main(int argc, char** argv) try {
+       sound.write(reinterpret_cast<const char*>(buffer), std::streamsize(n));
+     for (std::size_t n; (n = com1.drain(buffer, sizeof buffer)) != 0;) {
+@@ -263,7 +305,12 @@ int main(int argc, char** argv) try {
        found_at = std::chrono::steady_clock::now();
        std::cerr << "\n[probe] encontrado \"" << expected << "\" en " << session.session_steps() << " pasos, "
                  << std::chrono::duration<double>(found_at - start).count() << " s\n";
@@ -183949,7 +184185,25 @@ index 3b5e86a..d6b3445 100644
        for (auto& c : input) if (c == '|') c = '\r';
        com1.offer(reinterpret_cast<const std::uint8_t*>(input.data()), input.size());
        answer_from = seen.size();
-@@ -289,7 +315,16 @@ int main(int argc, char** argv) try {
+@@ -276,12 +323,15 @@ int main(int argc, char** argv) try {
+     // Two PS/2 events per window: the guest drains its keyboard queue meanwhile.
+     for (int n = 0; n < 2 && ps2_next < ps2.size(); ++n, ++ps2_next)
+       session.key(0, ps2[ps2_next].first, ps2[ps2_next].second);
+-    if (found && !answer.empty() && seen.find(answer, answer_from) != std::string::npos) {
++    if (found && !answered && !answer.empty() && seen.find(answer, answer_from) != std::string::npos) {
+       answered = true;
+       std::cerr << "\n[probe] respuesta \"" << answer << "\" en " << session.session_steps() << " pasos, "
+                 << std::chrono::duration<double>(std::chrono::steady_clock::now() - found_at).count()
+                 << " s despues del prompt\n";
+-      break;
++      // PROBE_S3=tras: the sleep button once the answer shows (the guest decides how to sleep).
++      if (s3_mode != "tras") break;
++      std::cerr << "[probe] boton de dormir\n";
++      session.press_sleep_button();
+     }
+     const auto now = std::chrono::steady_clock::now();
+     if (now - last_report > std::chrono::seconds(30)) {
+@@ -289,7 +339,16 @@ int main(int argc, char** argv) try {
        std::cerr << "\n[probe] " << std::chrono::duration_cast<std::chrono::seconds>(now - start).count() << " s, "
                  << session.session_steps() << " pasos\n";
      }
@@ -183967,7 +184221,7 @@ index 3b5e86a..d6b3445 100644
        std::cerr << "\n[probe] la sesion se detuvo (estado " << int(status) << ")\n";
        break;
      }
-@@ -298,6 +333,22 @@ int main(int argc, char** argv) try {
+@@ -298,6 +357,22 @@ int main(int argc, char** argv) try {
    if (oracle) oracle->summary(std::cerr);
  #endif
    std::ofstream(folder / "diagnostic.json") << session.diagnostic(false, true) << '\n';
@@ -183990,12 +184244,21 @@ index 3b5e86a..d6b3445 100644
    // The guest screen (UEFI GOP framebuffer, efifb and fbcon under Linux): the
    // video path Windows uses too. Rectangles are composed into one PPM image.
    {
-@@ -329,7 +380,7 @@ int main(int argc, char** argv) try {
+@@ -329,7 +404,16 @@ int main(int argc, char** argv) try {
        std::cerr << "[probe] pantalla: sin cuadro grafico (texto " << frame.text_bytes << " bytes)\n";
      }
    }
 -  const bool pass = found && (answer.empty() || answered);
 +  const bool pass = !s3_mode.empty() ? slept : found && (answer.empty() || answered);
++  if (sampling) {
++    std::vector<std::pair<std::uint64_t, std::pair<unsigned, std::uint64_t>>> top;
++    for (const auto& [key, count] : samples) top.push_back({count, key});
++    std::sort(top.rbegin(), top.rend());
++    for (std::size_t i = 0; i < top.size() && i < 60; ++i)
++      std::cerr << "[probe] muestra cpu" << top[i].second.first << " " << std::hex << top[i].second.second << std::dec
++                << " " << top[i].first << "\n";
++  }
++  if (const char* dump = std::getenv("PROBE_VOLCADO")) session.diagnostic_dump_ram(dump);
    std::cerr << "[probe] pasos " << session.session_steps() << (pass ? " LINUX_PROBE_FOUND\n" : " LINUX_PROBE_NOT_FOUND\n");
    return pass ? 0 : 1;
  } catch (const std::exception& error) {

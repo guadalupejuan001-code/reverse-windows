@@ -1,8 +1,74 @@
+diff --git a/pc-android/native/ether_coordinate_field.hpp b/pc-android/native/ether_coordinate_field.hpp
+index c95152a..0c69553 100644
+--- a/pc-android/native/ether_coordinate_field.hpp
++++ b/pc-android/native/ether_coordinate_field.hpp
+@@ -11,6 +11,7 @@
+ #include <iterator>
+ #include <limits>
+ #include <map>
++#include <vector>
+ #include <optional>
+ #include <utility>
+ 
+@@ -137,6 +138,53 @@ class EtherCoordinateField {
+   }
+   bool active() const noexcept { return active_; }
+   std::uint64_t seed() const noexcept { return seed_.value_or(0); }
++  // Saved state: the guest's fills and repetitions over the seeded background.
++  // Words: seed, zero prefix pages, then each override (page, present, value),
++  // then each repetition (page, end, period, kMaxPeriod x (present, value)).
++  std::vector<std::uint64_t> export_ranges() const {
++    std::vector<std::uint64_t> out{seed(), zero_prefix_pages_, overrides_.size()};
++    for (const auto& [page, value] : overrides_) {
++      out.push_back(page); out.push_back(value.has_value()); out.push_back(value.value_or(0));
++    }
++    out.push_back(repetitions_.size());
++    for (const auto& [page, repeat] : repetitions_) {
++      out.push_back(page); out.push_back(repeat.end); out.push_back(repeat.period);
++      for (const auto& value : repeat.values) { out.push_back(value.has_value()); out.push_back(value.value_or(0)); }
++    }
++    return out;
++  }
++  // Accepts only ranges exported under the same seed and prefix; false leaves the field unchanged.
++  bool import_ranges(const std::vector<std::uint64_t>& in) {
++    std::size_t at = 0;
++    const auto take = [&](std::uint64_t& word) { if (at >= in.size()) return false; word = in[at++]; return true; };
++    std::uint64_t seed_word = 0, prefix = 0, count = 0;
++    if (!active_ || !take(seed_word) || !take(prefix) || seed_word != seed() || prefix != zero_prefix_pages_ ||
++        !take(count)) return false;
++    Boundaries overrides;
++    for (std::uint64_t i = 0; i < count; ++i) {
++      std::uint64_t page = 0, present = 0, value = 0;
++      if (!take(page) || !take(present) || !take(value) || present > 1) return false;
++      overrides.emplace_hint(overrides.end(), page, present ? std::optional<std::uint64_t>(value) : std::nullopt);
++    }
++    Repetitions repetitions;
++    if (!take(count)) return false;
++    for (std::uint64_t i = 0; i < count; ++i) {
++      Repetition repeat;
++      std::uint64_t page = 0, period = 0;
++      if (!take(page) || !take(repeat.end) || !take(period) || !period || period > kMaxPeriod) return false;
++      repeat.period = static_cast<std::size_t>(period);
++      for (auto& value : repeat.values) {
++        std::uint64_t present = 0, word = 0;
++        if (!take(present) || !take(word) || present > 1) return false;
++        if (present) value = word;
++      }
++      repetitions.emplace_hint(repetitions.end(), page, repeat);
++    }
++    if (at != in.size()) return false;
++    overrides_ = std::move(overrides);
++    repetitions_ = std::move(repetitions);
++    return true;
++  }
+   std::uint64_t zero_prefix_bytes() const noexcept { return zero_prefix_pages_ * PageBytes; }
+   std::size_t range_bytes() const noexcept {
+     return overrides_.size() * kBoundaryBytes + repetitions_.size() * kRepetitionBytes;
 diff --git a/pc-android/native/ether_state_ram.hpp b/pc-android/native/ether_state_ram.hpp
-index 2361d74..4ebf3b8 100644
+index 2361d74..dd9d2d0 100644
 --- a/pc-android/native/ether_state_ram.hpp
 +++ b/pc-android/native/ether_state_ram.hpp
-@@ -461,6 +461,12 @@ class EtherStateRam {
+@@ -461,6 +461,30 @@ class EtherStateRam {
      }
    }
    const std::shared_ptr<QuantumAuthority>& quantum_authority() const noexcept { return state().quantum; }
@@ -12,14 +78,32 @@ index 2361d74..4ebf3b8 100644
 +  template <class Visit> void for_each_mapped_page(Visit&& visit) const {
 +    for (const auto& item : state().pages) visit(item.first);
 +  }
++  // Saved state (S3): pages holding quantum-bound cells, outside the page map or not.
++  template <class Visit> void for_each_quantum_page(Visit&& visit) const {
++    if (!quantum_intersects(0, static_cast<std::size_t>(size()))) return;
++    std::uint64_t last = ~std::uint64_t{0};
++    for (const auto cell : state().quantum->bound_addresses(0, static_cast<std::size_t>(size())))
++      if (cell / kPageSize != last) visit(last = cell / kPageSize);
++  }
++  std::vector<std::uint64_t> field_ranges() const { return state().field.export_ranges(); }
++  // Wake from a saved state: every resident page goes back to the field, whose
++  // ranges become the saved ones. The caller then writes the saved pages.
++  bool restore_field_ranges(const std::vector<std::uint64_t>& ranges) {
++    if (has_pinned_writes() || !state().field.import_ranges(ranges)) return false;
++    std::vector<std::uint64_t> resident;
++    resident.reserve(state().pages.size());
++    for (const auto& item : state().pages) resident.push_back(item.first);
++    for (const auto index : resident) erase_page(index);
++    return true;
++  }
    const std::atomic<std::uint64_t>* quantum_revision_counter() const noexcept {
      return state().quantum_revision_counter;
    }
 diff --git a/pc-android/native/memory_fabric.hpp b/pc-android/native/memory_fabric.hpp
-index f62496e..2e1a606 100644
+index f62496e..f96dfcd 100644
 --- a/pc-android/native/memory_fabric.hpp
 +++ b/pc-android/native/memory_fabric.hpp
-@@ -467,6 +467,10 @@ class MemoryFabric {
+@@ -467,6 +467,15 @@ class MemoryFabric {
      if (code_page_versions_) code_page_versions_->clear();
    }
    [[nodiscard]] RamAuthority::WritePins pin_writes() noexcept { return ram_.pin_writes(); }
@@ -27,6 +111,11 @@ index f62496e..2e1a606 100644
 +  bool lane_can_write(std::uint64_t offset, std::size_t count) const noexcept { return lane_writable(offset, count); }
 +  // Page indices (address / kPageSize) of every page the RAM holds; see EtherStateRam.
 +  template <class Visit> void for_each_mapped_page(Visit&& visit) const { ram_.for_each_mapped_page(visit); }
++#if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
++  template <class Visit> void for_each_quantum_page(Visit&& visit) const { ram_.for_each_quantum_page(visit); }
++  std::vector<std::uint64_t> field_ranges() const { return ram_.field_ranges(); }
++  bool restore_field_ranges(const std::vector<std::uint64_t>& ranges) { return ram_.restore_field_ranges(ranges); }
++#endif
    void commit_write_scope() noexcept {
  #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
      ram_.commit_write_scope();
