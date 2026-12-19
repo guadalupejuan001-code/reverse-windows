@@ -24,7 +24,7 @@ fi
 export QRAM_KEYSTORE="$llave"
 mkdir -p entrega
 export QRAM_APK_OUTPUT="$PWD/entrega/franky-arm64.apk"
-prime="$RUNNER_TEMP/laplace-v11/Fuentes/Prime"
+prime="${PRIME:-$RUNNER_TEMP/laplace-v11/Fuentes/Prime}"
 bash "$prime/scripts/construir-apk.sh" "$prime"
 tools="$ANDROID_HOME/build-tools/35.0.0"
 apk="$QRAM_APK_OUTPUT"

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# franky sobre Q3 + Salto 1.0 (Windows Reverse 132.15, rama laplace/q3-salto-1):
+#   Q3 + Salto tal cual (preparar.py restaura sus cinco repositorios con sus commits exactos) →
+#   q3-mundox.patch (Éter de Reverse D Linux: desplazamientos tras otro productor y de 16 bits, IMUL/MUL,
+#   ADC/SBB, MOVZX desde AH-BH, XOR/OR/AND a RAM; bucles reales del arranque en la prueba fija) →
+#   q3-prime.patch (Terminal-X/Reverse Linux, Laplace fases 1 a 3, la máquina con Bluetooth y la ISO
+#   elegida, franky: la IA encima y la máquina debajo, los 16 procesadores en sus carriles con Laplace).
+set -euo pipefail
+r="$GITHUB_WORKSPACE/etapa1/terminalx/reverse-linux"
+base="$RUNNER_TEMP/q3"
+rm -rf "$base" && mkdir -p "$base"
+git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth=1 origin laplace/q3-salto-1
+git -C "$GITHUB_WORKSPACE" archive FETCH_HEAD laplace/salto-1/Q3-Salto-1 | tar -x -C "$base"
+q3="$base/laplace/salto-1/Q3-Salto-1"
+python3 "$q3/preparar.py"
+prime="$q3/Prime"
+export GIT_AUTHOR_NAME="Reverse Linux" GIT_AUTHOR_EMAIL="reverse-linux@example.invalid"
+export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+export GIT_AUTHOR_DATE=2026-12-18T12:00:00Z GIT_COMMITTER_DATE=2026-12-18T12:00:00Z
+git -C "$prime/deps/mundo-X" apply --index --binary "$r/q3-mundox.patch"
+git -C "$prime/deps/mundo-X" -c commit.gpgsign=false commit -qm "Mundo X: Éter de Reverse D Linux sobre Q3 + Salto"
+test "$(git -C "$prime/deps/mundo-X" rev-parse HEAD)" = a90c4f75a0966fbd8459d778a3c8c90596bce298
+git -C "$prime" apply --index --binary "$r/q3-prime.patch"
+git -C "$prime" -c commit.gpgsign=false commit -qm "franky sobre Q3 + Salto: Reverse D Linux, Laplace completo, IA encima y máquina debajo"
+test -z "$(git -C "$prime" status --porcelain)"
+(cd "$prime" && python3 scripts/verify_deps.py)
+echo "PRIME=$prime" >> "${GITHUB_ENV:-/dev/null}"
