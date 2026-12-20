@@ -378,7 +378,7 @@ index 2361d74..a0d9e85 100644
        if (state().backing->supports_grouped_writes()) {
          const PageBacking::PageWrite write{index, bytes};
 diff --git a/pc-android/native/memory_fabric.hpp b/pc-android/native/memory_fabric.hpp
-index f62496e..902ef59 100644
+index f62496e..8adbe2a 100644
 --- a/pc-android/native/memory_fabric.hpp
 +++ b/pc-android/native/memory_fabric.hpp
 @@ -467,6 +467,17 @@ class MemoryFabric {
@@ -399,7 +399,29 @@ index f62496e..902ef59 100644
    void commit_write_scope() noexcept {
  #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
      ram_.commit_write_scope();
-@@ -998,6 +1009,17 @@ class MemoryFabric {
+@@ -544,6 +555,21 @@ class MemoryFabric {
+     note_write(offset,count);
+   }
+ 
++  // Vigilantes de dispositivo: además del vigilante del video, cada dispositivo (p. ej. la ventana
++  // QRAM de reverseGPU) anota qué páginas de su tramo escribió el invitado, sin revisarlas después.
++  std::size_t add_device_watch(std::uint64_t base, std::size_t bytes) {
++    check_range(base, bytes);
++    if (!bytes || bytes / kPageSize >= UINT32_MAX || overlaps_window(base, bytes))
++      throw std::invalid_argument("MemoryFabric device watch size");
++    device_watches_.push_back(std::make_unique<WriteWatch>(bytes));
++    device_watches_.back()->range(base, bytes);
++    device_watches_.back()->clear();
++    return device_watches_.size() - 1;
++  }
++  const WriteWatch& device_watch(std::size_t id) const { return *device_watches_.at(id); }
++  void acknowledge_device_watch(std::size_t id) { device_watches_.at(id)->clear(); }
++  void remove_device_watches() noexcept { device_watches_.clear(); }
++
+   void enable_code_page_versions(bool enabled) noexcept {
+     if (!enabled) code_page_versions_.reset();
+     else if (!code_page_versions_)
+@@ -998,6 +1024,17 @@ class MemoryFabric {
  
    // RAM lane, under the bus: turn the page of offset into a dense, owned,
    // dirty page so lane writes to it need no bus. False when it cannot be.
@@ -417,11 +439,55 @@ index f62496e..902ef59 100644
    bool promote_lane_page(std::uint64_t offset) {
  #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
      if (tls_ram_lane || offset >= size() || overlaps_window(offset - offset % kPageSize, kPageSize)) return false;
+@@ -1129,6 +1166,9 @@ class MemoryFabric {
+   bool lane_write_permitted(std::uint64_t offset, std::size_t count) const noexcept {
+     if (overlaps_window(offset, count) || may_touch_page_tables(offset, count)) return false;
+     if (write_watch_ && offset < write_watch_->end_ && offset + count > write_watch_->base_) return false;
++    // A device's window (reverseGPU) needs every write noted: those stay on the bus.
++    for (const auto& watch : device_watches_)
++      if (offset < watch->end_ && offset + count > watch->base_) return false;
+     if (code_page_versions_) {
+       for (auto page = offset / kPageSize; page <= (offset + count - 1) / kPageSize; ++page)
+         if (code_page_versions_->get(page)) return false;
+@@ -1196,6 +1236,7 @@ class MemoryFabric {
+   void note_write(std::uint64_t offset, std::size_t count) noexcept {
+     if (may_touch_page_tables(offset, count)) invalidate_page_tables();
+     if (write_watch_ && count) write_watch_->note(offset, count);
++    for (auto& watch : device_watches_) if (count) watch->note(offset, count);
+     if (code_page_versions_ && count) code_page_versions_->note(offset, count);
+   }
+   RamAuthority ram_;
+@@ -1206,6 +1247,7 @@ class MemoryFabric {
+ #endif
+   std::uint64_t observed_quantum_revision_ = 0;
+   std::unique_ptr<WriteWatch> write_watch_;
++  std::vector<std::unique_ptr<WriteWatch>> device_watches_;
+   std::unique_ptr<CodePageVersions> code_page_versions_;
+   std::uint64_t base_ = 0;
+   std::size_t bytes_ = 0;
 diff --git a/pc-android/native/pc_machine.hpp b/pc-android/native/pc_machine.hpp
-index 9731274..55df997 100644
+index 9731274..92e1597 100644
 --- a/pc-android/native/pc_machine.hpp
 +++ b/pc-android/native/pc_machine.hpp
-@@ -454,6 +454,28 @@ class PcMachine {
+@@ -77,6 +77,17 @@ class PcMachine {
+     return installed_bytes + kFixedReservedBytes + (pci_mmio ? kPciMmioBytes : 0);
+   }
+   void reserve_pci_mmio(bool enabled) noexcept { pci_mmio_reserved_ = enabled; }
++  // Memoria de dispositivo: un tramo de la RAM lógica (QRAM) que pertenece a un dispositivo PCI
++  // (la ventana de memoria de reverseGPU). Sigue siendo RAM de la máquina para la CPU y la GPU,
++  // pero el E820 la marca reservada para que el sistema invitado no la use como RAM general.
++  void reserve_device_memory(std::uint64_t base, std::uint64_t bytes) {
++    if (!bytes) { device_memory_ = {}; return; }
++    if (base < kLegacyPhysicalLimit || base % 4096 || bytes % 4096 || base + bytes > cpu.memory.size() ||
++        base + bytes < base)
++      throw std::invalid_argument("La memoria de dispositivo debe estar en RAM alta, alineada a página.");
++    device_memory_ = {base, bytes};
++  }
++  std::pair<std::uint64_t, std::uint64_t> device_memory() const noexcept { return device_memory_; }
+   bool pci_mmio_reserved() const noexcept { return pci_mmio_reserved_; }
+   static constexpr std::uint32_t kVirtualCyclesPerSecond = 3579545;
+   static constexpr unsigned kPitClockDivider = 3; // Both timers derive from the same oscillator.
+@@ -454,6 +465,28 @@ class PcMachine {
        } else if (boot_acceleration_enabled_) {
          cpu.note_short_ether_grant();
        }
@@ -450,6 +516,60 @@ index 9731274..55df997 100644
        const bool time_step=boot_scalar_hotspots_&&!cpu.halted&&boot_scalar_hotspots_->wants_sample();
        const auto step_start=time_step?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
        StepResult r;
+@@ -917,6 +950,7 @@ class PcMachine {
+   bool yield_requested_=false;
+   bool bios_hard_disk_attached_=false;
+   bool pci_mmio_reserved_=false;
++  std::pair<std::uint64_t, std::uint64_t> device_memory_{};
+   GuestRestart guest_restart_=GuestRestart::None;
+   BootModeProgress boot_mode_progress_;
+   BootAcceleration boot_acceleration_;
+@@ -1369,7 +1403,7 @@ class PcMachine {
+   }
+   struct BiosMemoryRegion { std::uint64_t base, length; std::uint32_t type; };
+   struct BiosMemoryMap {
+-    std::array<BiosMemoryRegion, 9> regions{};
++    std::array<BiosMemoryRegion, 11> regions{};
+     std::size_t count = 0;
+     void append(std::uint64_t base, std::uint64_t end, std::uint32_t type) noexcept {
+       if (end > base) regions[count++] = {base, end - base, type};
+@@ -1397,7 +1431,14 @@ class PcMachine {
+     map.append(next, below_mmio, 1);
+     // The IOAPIC and LAPIC live in the reserved high MMIO area.
+     map.append(below_mmio, std::min(top, kLegacyPhysicalLimit), 2);
+-    map.append(kLegacyPhysicalLimit, top, 1);
++    const auto [device_base, device_bytes] = device_memory_;
++    if (device_bytes && device_base >= kLegacyPhysicalLimit && device_base + device_bytes <= top) {
++      map.append(kLegacyPhysicalLimit, device_base, 1);
++      map.append(device_base, device_base + device_bytes, 2);
++      map.append(device_base + device_bytes, top, 1);
++    } else {
++      map.append(kLegacyPhysicalLimit, top, 1);
++    }
+     return map;
+   }
+   void memory_bios(){
+diff --git a/pc-android/native/tests/pc_device_watch_test.cpp b/pc-android/native/tests/pc_device_watch_test.cpp
+new file mode 100644
+index 0000000..e36dcc3
+--- /dev/null
++++ b/pc-android/native/tests/pc_device_watch_test.cpp
+@@ -0,0 +1,15 @@
++#include "memory_fabric.hpp"
++#include <cstdio>
++int main(){
++  cosmic_pc::MemoryFabric m(1ull<<30);
++  auto id=m.add_device_watch(256ull<<20, 64ull<<20);
++  std::uint8_t b[10]={1};
++  m.write_block((256ull<<20)+4096*7+5,b,10);
++  m.write_block(0,b,10);               // fuera del tramo
++  m.write_block((256ull<<20)+4096*9+4090,b,10); // cruza dos páginas
++  auto& w=m.device_watch(id);
++  std::printf("paginas=%zu primeras=%u,%u,%u full=%d\n",w.pages().size(),w.pages()[0],w.pages()[1],w.pages()[2],w.full());
++  m.acknowledge_device_watch(id);
++  std::printf("tras acuse=%zu\n",m.device_watch(id).pages().size());
++  return m.device_watch(id).pages().empty() ? 0 : 1;
++}
 diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
 index dfab035..035297e 100644
 --- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
