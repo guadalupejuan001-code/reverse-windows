@@ -25,7 +25,7 @@ export QRAM_KEYSTORE="$llave"
 mkdir -p entrega
 export QRAM_APK_OUTPUT="$PWD/entrega/franky-arm64.apk"
 prime="${PRIME:-$RUNNER_TEMP/laplace-v11/Fuentes/Prime}"
-# Traductor DirectX Mundo X para el teléfono: motor DirectX nativo + tarjeta (libmundox_dx.so).
+# Traductor DirectX Mundo X para el teléfono: motores DirectX nativos (D3D9, D3D11, DXGI, D3D12) + tarjeta (libmundox_dx.so).
 export QRAM_EXTRA_NATIVE_DIR="$RUNNER_TEMP/mundox-dx-lib"
 bash "$prime/src/puente/mundox_dx/construir-android.sh" "$QRAM_EXTRA_NATIVE_DIR" "$RUNNER_TEMP/mundox-dx"
 bash "$prime/scripts/construir-apk.sh" "$prime"
@@ -39,6 +39,6 @@ grep -F "application-label:'franky'" entrega/manifest.txt
 grep -F "launchable-activity: name='com.reversewindows.android.FrankyActivity'" entrega/manifest.txt
 for f in franky-puente.py instalar.sh FRANKY-53.sh poppler-utils.deb; do unzip -l "$apk" "assets/franky/$f" | grep -q "assets/franky/$f"; done
 ! unzip -l "$apk" | grep -q 'assets/linux/terminal-x.iso'
-for f in libmundox_dx.so libdxvk_d3d11.so libdxvk_dxgi.so; do unzip -l "$apk" "lib/arm64-v8a/$f" | grep -q "lib/arm64-v8a/$f"; done
+for f in libmundox_dx.so libdxvk_d3d11.so libdxvk_dxgi.so libdxvk_d3d9.so libvkd3d-proton-d3d12.so libvkd3d-proton-d3d12core.so; do unzip -l "$apk" "lib/arm64-v8a/$f" | grep -q "lib/arm64-v8a/$f"; done
 unzip -p "$apk" assets/integration-manifest.json > entrega/integration-manifest.json
 (cd entrega && sha256sum *.apk | tee SHA256SUMS)
