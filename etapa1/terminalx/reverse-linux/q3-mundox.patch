@@ -65,10 +65,28 @@ index c95152a..0c69553 100644
    std::size_t range_bytes() const noexcept {
      return overrides_.size() * kBoundaryBytes + repetitions_.size() * kRepetitionBytes;
 diff --git a/pc-android/native/ether_state_ram.hpp b/pc-android/native/ether_state_ram.hpp
-index 2361d74..b6880ae 100644
+index 2361d74..a0d9e85 100644
 --- a/pc-android/native/ether_state_ram.hpp
 +++ b/pc-android/native/ether_state_ram.hpp
-@@ -461,6 +461,30 @@ class EtherStateRam {
+@@ -73,6 +73,7 @@ class EtherStateRam {
+   struct MediaReadStats { std::uint64_t hits = 0, misses = 0, source_reads = 0; };
+   struct ConnectorTranslation {
+     std::size_t visited = 0, translated = 0, seeded_fragments = 0, indexed_fragments = 0, field_fragments = 0;
++    std::size_t restored = 0;
+     std::uint64_t released = 0;
+     bool exhausted = false;
+   };
+@@ -240,6 +241,9 @@ class EtherStateRam {
+     bool spilled = false;
+     bool redundant_rule_words = false;
+     bool has_changes = false;
++    // Set by any read of this page's connector (lanes included, relaxed atomic):
++    // the next sweep brings a page that is still being read back to dense form.
++    mutable std::uint8_t connector_read = 0;
+     bool clean() const noexcept { return clean_slot != kNoCleanSlot; }
+     bool writable() const noexcept { return packed && packed.unique(); }
+     bool from_media() const noexcept { return media_offset != kNoMediaOffset; }
+@@ -461,6 +465,30 @@ class EtherStateRam {
      }
    }
    const std::shared_ptr<QuantumAuthority>& quantum_authority() const noexcept { return state().quantum; }
@@ -99,7 +117,7 @@ index 2361d74..b6880ae 100644
    const std::atomic<std::uint64_t>* quantum_revision_counter() const noexcept {
      return state().quantum_revision_counter;
    }
-@@ -503,7 +527,10 @@ class EtherStateRam {
+@@ -503,7 +531,10 @@ class EtherStateRam {
    void attach_page_backing(std::unique_ptr<PageBacking> backing,
                             BackingCachePolicy policy = BackingCachePolicy::Fixed,
                             std::size_t clean_history_pages = 512) {
@@ -111,7 +129,7 @@ index 2361d74..b6880ae 100644
        throw std::invalid_argument("EtherStateRam expects one backing and a clean page history");
      auto cache_pages = cache_capacity(state().payload_cap, policy);
      if (policy == BackingCachePolicy::Adaptive)
-@@ -536,7 +563,11 @@ class EtherStateRam {
+@@ -536,7 +567,11 @@ class EtherStateRam {
    }
    void set_backing_read_timing_enabled(bool enabled) noexcept { state().backing_timing = enabled; }
    void enable_compact_writes() noexcept { state().compact_writes = true; }
@@ -124,7 +142,74 @@ index 2361d74..b6880ae 100644
    void configure_qram_packed() {
      auto& s = state();
      if (has_pinned_writes() || s.backing || s.media || seeded_field())
-@@ -1081,6 +1112,8 @@ class EtherStateRam {
+@@ -761,12 +796,25 @@ class EtherStateRam {
+                   std::uint8_t* previous = nullptr) noexcept {
+     if (!lane_writable(address, count)) return false;
+     const auto inside = static_cast<std::size_t>(address % kPageSize);
+-    auto* data = find_page(address / kPageSize)->packed->data() + inside;
++    auto* page = find_page(address / kPageSize);
++    auto* data = page->packed->data() + inside;
+     if (previous) transfer_basis(inside, data, previous, count);
+     lane_before_store();
+     transfer_basis(inside, source, data, count);
+     return true;
+   }
++  // vCPU Mundo X: the stored 8-byte word at address (8-aligned) of a page this
++  // lane may write, for a host atomic (LOCK on the lane). Guest bytes are the
++  // stored bytes XOR mask. nullptr: the word needs the bus.
++  std::uint64_t* lane_atomic_word(std::uint64_t address, std::uint64_t& mask) noexcept {
++    if (address % 8 || !lane_writable(address, 8)) return nullptr;
++    auto* page = find_page(address / kPageSize);
++    auto* data = page->packed->data() + address % kPageSize;
++    if (reinterpret_cast<std::uintptr_t>(data) % alignof(std::uint64_t)) return nullptr;
++    mask = 0;
++    if (const auto* basis = state().coefficient_mask.get()) std::memcpy(&mask, basis->data() + address % kPageSize, 8);
++    return reinterpret_cast<std::uint64_t*>(data);
++  }
+   // Under the bus: make the page of address lane-writable (dense, owned,
+   // dirty), so the next lane writes to it need no bus.
+   bool promote_lane_page(std::uint64_t address) {
+@@ -777,6 +825,8 @@ class EtherStateRam {
+     auto* page = find_page(start / kPageSize);
+     if (!page || !page->writable()) return false;
+     if (page->clean() || page->spilled) mark_write(start / kPageSize, *page);
++    // The lanes write here now: recent for the cold sweeps (no per-store cost on the lane).
++    page->write_epoch = state().pin_epoch;
+     return lane_writable(address, 1);
+   }
+   // Reads on the lane: dense pages and rule pages (no materialization, no
+@@ -792,7 +842,29 @@ class EtherStateRam {
+       lane_after_load();
+       return true;
+     }
+-    if (page && (page->spilled || page->from_media() || page->connector)) return false;
++    if (page && page->connector) {
++      // Mundo X minimal state: an immutable connector decodes without the bus
++      // (no cache, no scratch, no materialization). Compressed fragments, which
++      // need a decode window, still escalate.
++      const auto& connector = *page->connector;
++      __atomic_store_n(&page->connector_read, std::uint8_t{1}, __ATOMIC_RELAXED);
++      constexpr auto bytes = EtherPageConnector::kFragmentBytes;
++      auto at = inside;
++      auto* output = destination;
++      auto left = count;
++      while (left) {
++        const auto fragment = at / bytes, offset = at % bytes;
++        const auto part = std::min(left, bytes - offset);
++        if (connector.fragment_kind(fragment) == EtherPageConnector::FragmentKind::Compressed ||
++            !connector.read_addressable(fragment, offset, output, part)) return false;
++        at += part;
++        output += part;
++        left -= part;
++      }
++      lane_after_load();
++      return true;
++    }
++    if (page && (page->spilled || page->from_media())) return false;
+     try {
+       copy_rule<false>(index, page, inside, destination, count);
+     } catch (...) {
+@@ -1081,6 +1153,8 @@ class EtherStateRam {
          ++state().pressure.write_promotion_attempts;
          const auto start = ReclaimClock::now();
          read_backing<true>(index, 0, bytes->data(), kPageSize);
@@ -133,7 +218,55 @@ index 2361d74..b6880ae 100644
          state().pressure.write_promotion_ns += elapsed(start);
        } else {
          copy_rule(index, page, 0, bytes->data(), kPageSize);
-@@ -1702,6 +1735,7 @@ class EtherStateRam {
+@@ -1617,12 +1691,17 @@ class EtherStateRam {
+     auto& s = state();
+     if (!seeded_field() || has_pinned_writes() || s.media_read_active) return result;
+     if (field_writes() && mode != EtherPageConnector::ReadMode::FieldCache) return result;
++    std::vector<std::uint64_t> still_read;
+     auto it = s.pages.lower_bound(s.connector_cursor);
+     while (it != s.pages.end() && result.visited < max_visited && ReclaimClock::now() < deadline) {
+       const auto index = it->first;
+       auto& page = (it++)->second;
+       ++result.visited;
+       s.connector_cursor = index + 1;
++      if (page.connector && page.connector_read && page.connector->materialized_reads()) {
++        try { still_read.push_back(index); } catch (const std::bad_alloc&) {}
++        continue;
++      }
+       if (!page.writable() || (page.write_epoch && s.pin_epoch - page.write_epoch < recent_writes) ||
+           quantum_intersects(index * kPageSize, kPageSize)) continue;
+       try {
+@@ -1644,6 +1723,7 @@ class EtherStateRam {
+         remove_accounting(page);
+         page.packed.reset();
+         page.connector = std::move(connector);
++        page.connector_read = 0;
+         set_changes(page, std::move(page.changes));
+         add_accounting(page);
+         ++result.translated;
+@@ -1652,6 +1732,21 @@ class EtherStateRam {
+       }
+     }
+     result.exhausted = it == s.pages.end();
++    // Minimal state is for pages nobody touches. One read since the last sweep:
++    // back to dense, and counted as recently written so it stays dense a while.
++    for (const auto index : still_read) {
++      try {
++        prepare_dense_pages(index * kPageSize, kPageSize, false);
++      } catch (...) {
++        break;  // budget or allocation: the page keeps its connector
++      }
++      if (auto* page = find_page(index); page && page->packed) {
++        page->write_epoch = s.pin_epoch;
++        ++result.restored;
++      }
++    }
++    // A full sweep starts over on the next call: pages cool down after they are passed.
++    if (result.exhausted) s.connector_cursor = 0;
+     return result;
+   }
+   std::size_t compact_repeating_pages(std::size_t max_pages,
+@@ -1702,6 +1797,7 @@ class EtherStateRam {
      if (!state().backing || has_pinned_writes() || state().dense_pages == clean_backing_pages() ||
          clean_backing_pages() >= ready_limit || ReclaimClock::now() >= deadline) return result;
      std::array<PageBacking::PageWrite, PageBacking::kMaxWritePages> writes{};
@@ -141,7 +274,7 @@ index 2361d74..b6880ae 100644
      const auto selection_limit = std::min(writes.size(), ready_limit - clean_backing_pages());
      const auto visit_limit = std::min(state().pages.size(), 4 * kPagesPerTable);
      std::size_t count = 0, candidates = 0;
-@@ -1723,7 +1757,13 @@ class EtherStateRam {
+@@ -1723,7 +1819,13 @@ class EtherStateRam {
          else ++result.compact_up_to_3k;
        } else {
          ++result.dense_pages;
@@ -156,7 +289,7 @@ index 2361d74..b6880ae 100644
        }
      }
      if (!count) return result;
-@@ -1963,8 +2003,10 @@ class EtherStateRam {
+@@ -1963,10 +2065,13 @@ class EtherStateRam {
      ++state().write_field_stats.compacted_pages;
      state().write_field_stats.saved_bytes += kPageSize - bytes;
    }
@@ -167,8 +300,11 @@ index 2361d74..b6880ae 100644
 +    release_backing_copy(index, page);
      page.packed.reset();
      page.connector = std::move(connector);
++    page.connector_read = 0;
      page.projection.reset();
-@@ -1987,7 +2029,7 @@ class EtherStateRam {
+     page.media_offset = kNoMediaOffset;
+     set_changes(page, {});
+@@ -1987,7 +2092,7 @@ class EtherStateRam {
        } else if (field_writes()) {
          if (auto connector = field_recipe(index, input)) {
            record_compaction(connector->retained_bytes());
@@ -177,7 +313,7 @@ index 2361d74..b6880ae 100644
          }
        }
      } catch (const std::bad_alloc&) {
-@@ -2077,7 +2119,7 @@ class EtherStateRam {
+@@ -2077,7 +2182,7 @@ class EtherStateRam {
          mark_write(index, page);
          if (update.connector) {
            record_compaction(update.connector->retained_bytes());
@@ -186,7 +322,7 @@ index 2361d74..b6880ae 100644
            continue;
          }
          if (field_writes()) ++state().write_field_stats.coefficient_pages;
-@@ -2088,6 +2130,7 @@ class EtherStateRam {
+@@ -2088,6 +2193,7 @@ class EtherStateRam {
          }
  #endif
          remove_accounting(page);
@@ -194,7 +330,7 @@ index 2361d74..b6880ae 100644
          page.packed = std::move(update.dense);
          page.connector.reset();
          page.projection.reset();
-@@ -2099,6 +2142,14 @@ class EtherStateRam {
+@@ -2099,6 +2205,14 @@ class EtherStateRam {
      }
      return true;
    }
@@ -209,7 +345,15 @@ index 2361d74..b6880ae 100644
    static constexpr std::size_t kMaxZeroFillPrefix = 256;
    bool has_zero_fill_prefix(std::uint64_t index, std::size_t count) const {
      const auto* page = find_page(index);
-@@ -3284,7 +3335,8 @@ class EtherStateRam {
+@@ -2436,6 +2550,7 @@ class EtherStateRam {
+   void copy_rule(std::uint64_t index, const BasisPage* page, std::size_t inside,
+                  std::uint8_t* destination, std::size_t count) const {
+     if (page && page->connector) {
++      __atomic_store_n(&page->connector_read, std::uint8_t{1}, __ATOMIC_RELAXED);
+       read_connector<Synchronized>(index, *page->connector, inside, destination, count);
+       return;
+     }
+@@ -3284,7 +3399,8 @@ class EtherStateRam {
        if (page.clean()) mark_spilled(candidate, page);
        else if (!compact_page(candidate)) {
          if (!state().backing) break;
@@ -219,7 +363,7 @@ index 2361d74..b6880ae 100644
            writes[count++] = {candidate, page.packed->data()};
            continue;
          }
-@@ -3337,8 +3389,11 @@ class EtherStateRam {
+@@ -3337,8 +3453,11 @@ class EtherStateRam {
      const bool clean = page.clean();
      if (!clean) {
        Bytes expanded;
@@ -234,7 +378,7 @@ index 2361d74..b6880ae 100644
        if (state().backing->supports_grouped_writes()) {
          const PageBacking::PageWrite write{index, bytes};
 diff --git a/pc-android/native/memory_fabric.hpp b/pc-android/native/memory_fabric.hpp
-index f62496e..3877ad4 100644
+index f62496e..902ef59 100644
 --- a/pc-android/native/memory_fabric.hpp
 +++ b/pc-android/native/memory_fabric.hpp
 @@ -467,6 +467,17 @@ class MemoryFabric {
@@ -255,6 +399,24 @@ index f62496e..3877ad4 100644
    void commit_write_scope() noexcept {
  #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
      ram_.commit_write_scope();
+@@ -998,6 +1009,17 @@ class MemoryFabric {
+ 
+   // RAM lane, under the bus: turn the page of offset into a dense, owned,
+   // dirty page so lane writes to it need no bus. False when it cannot be.
++  // vCPU Mundo X: a word for a host atomic on the lane (see EtherStateRam).
++  std::uint64_t* lane_atomic_word(std::uint64_t word, std::uint64_t& mask) noexcept {
++#if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
++    if (!tls_ram_lane || !lane_write_permitted(word, 8)) return nullptr;
++    return ram_.lane_atomic_word(word, mask);
++#else
++    (void)word;
++    (void)mask;
++    return nullptr;
++#endif
++  }
+   bool promote_lane_page(std::uint64_t offset) {
+ #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
+     if (tls_ram_lane || offset >= size() || overlaps_window(offset - offset % kPageSize, kPageSize)) return false;
 diff --git a/pc-android/native/pc_machine.hpp b/pc-android/native/pc_machine.hpp
 index 9731274..55df997 100644
 --- a/pc-android/native/pc_machine.hpp
@@ -378,10 +540,10 @@ index 0000000..5b15f82
 +  return loops;
 +}
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index 96f4171..245f9b8 100644
+index 96f4171..f7c2f84 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
-@@ -401,6 +401,27 @@ class Cpu {
+@@ -401,6 +401,28 @@ class Cpu {
    bool ether_arm64_known_decline(bool learned=false) noexcept;
    // yield_turn: the caller can hand this processor's turn to another one. See
    // LaplaceCycleMode::Act for when it is set.
@@ -403,13 +565,26 @@ index 96f4171..245f9b8 100644
 +  // After try_mundo_x_block returned 0 on a RAM lane: the instruction at RIP is one the lane
 +  // hands to the bus (LOCK, XCHG, HLT). The lane leaves without the scalar's exception.
 +  bool mundo_x_bus_form() const noexcept { return mx_bus_form_; }
++  std::uint64_t lane_atomics() const noexcept { return lane_atomics_; }
 +  bool mundo_x_enabled() const noexcept { return mx_enabled_ && mx_all_enabled_; }
 +  // Only for A/B measurements in tests (PROBE_MUNDO_X=off). The app never turns it off.
 +  static void set_mundo_x_everywhere(bool on) noexcept { mx_all_enabled_ = on; }
    unsigned try_ether_arm64_block(unsigned budget, std::unique_lock<BusMutex>* bus = nullptr,
        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
        bool* yield_turn = nullptr) {
-@@ -2705,6 +2726,7 @@ class Cpu {
+@@ -2356,8 +2378,9 @@ class Cpu {
+       if (!preserves_floating_state(op)) before.floating.emplace(snapshot_floating());
+       const auto op_index = decoded_.size()-1;
+       const bool source_long_mode = is_long_mode();
+-      // RAM lane: LOCK, XCHG with memory and HLT go to the control bus.
+-      if (ram_lane_ && (lock_prefix_ || op == 0xf4 || op == 0x86 || op == 0x87)) throw LaneEscalation{};
++      // RAM lane (vCPU Mundo X): LOCK and XCHG run here as host atomics (see
++      // lane_atomic_rmw); HLT and the forms without an atomic path go to the bus.
++      if (ram_lane_ && (op == 0xf4 || (lock_prefix_ && !lane_lock_form(op)))) throw LaneEscalation{};
+       execute(op);
+       if (ram_lane_ && tls_lane_violation) throw LaneEscalation{};
+       if (fault) fail(fault->reason, fault->code);
+@@ -2705,6 +2728,7 @@ class Cpu {
    std::optional<IdtLoad> last_idt_load_;
    std::array<NearCall, InterruptFaultOrigin::kRecentCalls> recent_near_calls_{};
    std::uint64_t last_relative_call_return_ip_ = 0;
@@ -417,7 +592,7 @@ index 96f4171..245f9b8 100644
    std::uint64_t last_xmm_copy_end_ip_ = 0;
    std::uint64_t last_immediate_rotate_ip_ = UINT64_MAX;
    std::uint64_t last_variable_rotate_ip_ = UINT64_MAX;
-@@ -2909,6 +2931,59 @@ class Cpu {
+@@ -2909,6 +2933,60 @@ class Cpu {
    std::uint8_t apic_task_priority_ = 0;
    static constexpr std::uint64_t kApicBsp = 1U << 8, kApicEnable = 1U << 11;
    enum class Access { Read, Write, Execute };
@@ -454,6 +629,7 @@ index 96f4171..245f9b8 100644
 +  std::vector<MxPlan> mx_plans_;
 +  MundoXStats mx_stats_;
 +  bool mx_enabled_ = true, mx_bus_form_ = false;
++  std::uint64_t lane_atomics_ = 0;
 +  bool mx_stopped_ = false;  // the last mx_run stopped before an instruction outside the plan
 +  bool mx_back_edge_ = false;  // the last mx_run ended with a taken backward JCC/JMP (a loop head)
 +  std::uint64_t mx_returned_at_ = ~std::uint64_t{0};  // loop head the chain last returned at (linear)
@@ -477,7 +653,76 @@ index 96f4171..245f9b8 100644
  #include "x86_laplace_wim.inc"
    std::optional<std::uint64_t> counted_loop_ram_address(unsigned segment, std::uint64_t offset,
                                                          unsigned bytes, Access access,
-@@ -6997,6 +7072,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+@@ -4417,7 +4495,57 @@ class Cpu {
+     if (lock_prefix_ && (operand.is_register || !modifies_memory))
+       fail("LOCK requires a writable memory destination", FaultCode::InvalidInstruction);
+   }
++  // LOCK forms that reach memory only through modify_operand (two-byte forms
++  // CMPXCHG, XADD and BTx included; CMPXCHG8B/16B uses atomic_ram, which escalates).
++  static bool lane_lock_form(unsigned op) noexcept {
++    switch (op) {
++      case 0x00: case 0x01: case 0x08: case 0x09: case 0x10: case 0x11: case 0x18: case 0x19:
++      case 0x20: case 0x21: case 0x28: case 0x29: case 0x30: case 0x31:
++      case 0x80: case 0x81: case 0x83: case 0x86: case 0x87: case 0xf6: case 0xf7: case 0xfe: case 0xff:
++      case 0x0f:  // CMPXCHG, XADD, BTS/BTR/BTC; CMPXCHG8B/16B escalates in atomic_ram
++        return true;
++      default:
++        return false;
++    }
++  }
++  // vCPU Mundo X: a locked read-modify-write on the lane, as one host
++  // compare-and-swap on the stored word. Other lanes keep running; nobody takes
++  // the bus. update() may run more than once: flags are restored before each try.
++  template<class Update>
++  bool lane_atomic_rmw(std::uint64_t linear, unsigned bytes, Update& update) {
++    std::uint64_t physical;
++    try { physical = translate(linear, Access::Write); } catch (const Trap&) { return false; }
++    if (mmio_at(physical) || bytes > 8) return false;
++    const auto index = physical_index(physical);
++    const auto word = index & ~std::uint64_t{7};
++    const unsigned shift = unsigned(index - word) * 8U;
++    if ((index - word) + bytes > 8) return false;  // a split lock keeps the bus
++    std::uint64_t basis = 0;
++    auto* cell = memory.lane_atomic_word(word, basis);
++    if (!cell) return false;
++    const auto field = (bytes == 8 ? ~std::uint64_t{0} : ((std::uint64_t{1} << (8U * bytes)) - 1U)) << shift;
++    const auto saved_flags = eflags;
++    auto stored = __atomic_load_n(cell, __ATOMIC_ACQUIRE);
++    for (;;) {
++      eflags = saved_flags;
++      const auto guest = stored ^ basis;
++      const auto old = (guest & field) >> shift;
++      const auto value = (update(old) << shift) & field;
++      const auto next = ((guest & ~field) | value) ^ basis;
++      if (__atomic_compare_exchange_n(cell, &stored, next, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
++        if (transaction_) {
++          WordUndo entry{index, {}, bytes};
++          for (unsigned i = 0; i < bytes; ++i) entry.previous[i] = std::uint8_t(old >> (8U * i));
++          journal_.push_back(entry);
++        }
++        ++lane_atomics_;
++        return true;
++      }
++    }
++  }
+   AtomicRam atomic_ram(std::uint64_t address, unsigned bytes) {
++    // A lane's atomics go through lane_atomic_rmw; anything else takes the bus.
++    if (ram_lane_) throw LaneEscalation{};
+     AtomicRam indices{};
+     // The single-vCPU board ticks between instructions. Resolve all page and
+     // bus addresses before reading the operand, using write-sense access for RMW.
+@@ -4460,6 +4588,10 @@ class Cpu {
+                       bool implicit_atomic = false) {
+     if (!operand.is_register && (lock_prefix_ || implicit_atomic)) {
+       const auto address = segment_linear(operand.segment, operand_offset(operand), bytes, Access::Write);
++      if (ram_lane_) {
++        if (!lane_atomic_rmw(address, bytes, update)) throw LaneEscalation{};
++        return;
++      }
+       const auto indices = atomic_ram(address, bytes);
+       write_atomic_ram(indices, 0, bytes, update(read_atomic_ram(indices, 0, bytes)));
+     } else {
+@@ -6997,6 +7129,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
  }
  
  #include "x86_ether_arm64.inc"
@@ -1088,10 +1333,10 @@ index f224af9..328c0e6 100644
      cpu.ether_arm64_commit_word(*physical, width, value);
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
 new file mode 100644
-index 0000000..bb90e96
+index 0000000..2a801e4
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
-@@ -0,0 +1,902 @@
+@@ -0,0 +1,900 @@
 +// Intérprete Mundo X: lee cada tramo de código una vez, lo guarda como plan y lo
 +// ejecuta sin volver a leer ni descifrar sus bytes y sin el armazón por paso del
 +// intérprete escalar (copia completa de la CPU, oráculos, trazas, clasificación).
@@ -1129,16 +1374,14 @@ index 0000000..bb90e96
 +  plan.ended_by = 0;
 +  plan.bus_form = false;
 +  {
-+    // LOCK, XCHG r/m and HLT at the start: a RAM lane must give this one to the bus.
++    // HLT at the start: a RAM lane gives this one to the bus. LOCK and XCHG
++    // now run on the lane as host atomics (vCPU Mundo X), in the scalar step.
 +    unsigned at = 0;
-+    bool lock = false;
 +    while (at < avail && (bytes[at] == 0xf0 || bytes[at] == 0x66 || bytes[at] == 0x64 || bytes[at] == 0x65 ||
 +                          bytes[at] == 0x2e || bytes[at] == 0x3e || bytes[at] == 0xf2 || bytes[at] == 0xf3 ||
-+                          (bytes[at] >= 0x40 && bytes[at] <= 0x4f))) {
-+      lock = lock || bytes[at] == 0xf0;
++                          (bytes[at] >= 0x40 && bytes[at] <= 0x4f)))
 +      ++at;
-+    }
-+    plan.bus_form = lock || (at < avail && (bytes[at] == 0xf4 || bytes[at] == 0x86 || bytes[at] == 0x87));
++    plan.bus_form = at < avail && bytes[at] == 0xf4;
 +  }
 +  unsigned pos = 0;
 +  // Remember the first opcode byte(s) of the form that ends this plan (for coverage).

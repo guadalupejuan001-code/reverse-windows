@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 499a76d..dd2874e 100644
+index 499a76d..dd4e53d 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -184,7 +184,7 @@ if(BUILD_TESTING)
@@ -7,7 +7,7 @@ index 499a76d..dd2874e 100644
      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/qram-lab/tests/qram_firmware_test.py"
        "$<TARGET_FILE:reverse_windows_boot_probe>")
 -  foreach(ram_test IN ITEMS quantum_ram_authority ether_state_ram_integration)
-+  foreach(ram_test IN ITEMS quantum_ram_authority ether_state_ram_integration seeded_ram_backing)
++  foreach(ram_test IN ITEMS quantum_ram_authority ether_state_ram_integration seeded_ram_backing seeded_ram_connector seeded_ram_lane_connector)
      add_executable(reverse_windows_${ram_test}_test tests/${ram_test}_test.cpp)
      target_link_libraries(reverse_windows_${ram_test}_test PRIVATE reverse_windows_component_headers)
      add_test(NAME reverse_windows_${ram_test} COMMAND reverse_windows_${ram_test}_test)
@@ -176464,10 +176464,10 @@ index 0000000..f1dec56
 +}  // namespace lab
 diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
 new file mode 100644
-index 0000000..91d3c5e
+index 0000000..2b132ef
 --- /dev/null
 +++ b/android/app/src/main/cpp/terminal_native.cpp
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,393 @@
 +// JNI de Terminal-X. Arranca la ISO de Linux incluida en la APK sobre la placa
 +// completa de Prime (UEFI propio, APIC, HPET, PCI, NVMe) con COM1 encendido, y
 +// mueve bytes entre la terminal de Android y el puerto serie del invitado.
@@ -176632,6 +176632,7 @@ index 0000000..91d3c5e
 +    machine->enable_network(std::move(net));
 +    auto terminal = std::make_shared<Terminal>();
 +    machine->enable_sound(terminal->audio);  // virtio-snd at PCI 00:08
++    machine->enable_free_page_reporting();  // virtio-balloon at PCI 00:09 → QRAM field
 +    machine->kd_serial().connected(true);
 +    // Saved state (S3) from the last "Apagar": Linux wakes where it was. An image
 +    // from another ISO, disk or RAM is deleted and the machine boots normally.
@@ -181725,7 +181726,7 @@ index 0000000..406d488
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index 2f4be28..ad14267 100644
+index 2f4be28..4f3cd98 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -181733,7 +181734,7 @@ index 2f4be28..ad14267 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "02692f62ba16732fba5cd92fca43cb33e5b9a2d4",
-+      "commit": "21cb2c491fb6f5520e0deb6d270c480faab7b9ea",
++      "commit": "60061312a573803beccf48b4b0c932f5cb319db8",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-local-132.15-q3-salto-1",
@@ -181780,7 +181781,7 @@ index ce2ecb8..5e4fde6 100755
      mkdir -p "$package/jni-headers"
      "$jdk/bin/javac" --release 17 -encoding UTF-8 -cp "$android_jar" -d "$package/classes" \
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index adae8ea..dbbee05 100644
+index adae8ea..5a9fb99 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
 @@ -43,7 +43,9 @@
@@ -181793,7 +181794,30 @@ index adae8ea..dbbee05 100644
  #include <filesystem>
  #include <limits>
  #include <map>
-@@ -1711,6 +1713,227 @@ class AndroidBootSession final {
+@@ -1406,6 +1408,13 @@ class AndroidBootSession final {
+     if (restarts_ == restarts_before)
+       pc_.cpu.laplace_window_result(duration.count(), engine_elapsed_ns_, engine_retired_, early_poll);
+     ++engine_windows_;
++    // Idle time only: a window in which the guest barely ran (its vCPUs wait in
++    // HLT for a timer or an interrupt) is followed by a short minimal-state slice.
++    // A busy window gets none.
++    if (restarts_ == restarts_before && engine_retired_ < kQramIdleWindowSteps) {
++      const auto now = Clock::now();
++      qram_minimal_state_pass(now, now + std::chrono::milliseconds(1));
++    }
+     engine_total_retired_ += engine_retired_;
+     engine_peak_retired_ = std::max(engine_peak_retired_, engine_retired_);
+     if (restarts_ == restarts_before) engine_window_routes_ = engine_routes() - routes_before;
+@@ -1626,6 +1635,8 @@ class AndroidBootSession final {
+         << "\",\"windows_ready\":" << (windows_boot_.ready() ? "true" : "false") << '}';
+     if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
+     if(const auto* nic=board_->attached_nic()){out<<",\"network\":";nic->write_json(out);}
++    if(const auto* bal=board_->attached_balloon()){out<<",\"free_page_reporting\":";bal->write_json(out);}
++    write_qram_minimal_state(out);
+     if(const auto* snd=board_->attached_sound()){out<<",\"sound\":";snd->write_json(out);}
+     write_windows_boot(out,detailed);
+     write_pci_config_evidence(out);
+@@ -1711,6 +1722,227 @@ class AndroidBootSession final {
    void enable_laplace_circuit(bool on){ board_->enable_laplace_circuit(on); }
    void enable_adaptive_bus(bool on){ board_->enable_adaptive_bus(on); }
    void enable_pc_details(){ board_->set_pc_details(true); }
@@ -182021,7 +182045,22 @@ index adae8ea..dbbee05 100644
    // Diagnostics: no Éter ARM64 blocks on any processor (see where a fault comes from).
    void disable_ether_blocks(){
      if(guest_step_started_)throw std::invalid_argument("Éter se apaga antes del primer turno.");
-@@ -2063,6 +2286,7 @@ class AndroidBootSession final {
+@@ -1736,6 +1968,14 @@ class AndroidBootSession final {
+     if(guest_step_started_)throw std::invalid_argument("Activa la red antes del primer turno del invitado.");
+     board_->enable_network(std::make_unique<UserNet>(std::move(options)));
+   }
++  // Free page reporting: Linux hands back the blocks it no longer uses and the
++  // QRAM returns them to its field. Same rule as the network: before the guest runs.
++  void set_ram_lanes(bool enabled) noexcept { board_->set_ram_lanes(enabled); }
++  void enable_free_page_reporting(){
++    if(guest_step_started_)throw std::invalid_argument("Activa el informe de páginas libres antes del primer turno del invitado.");
++    board_->enable_free_page_reporting();
++  }
++  const VirtioBalloon* attached_balloon() const { return board_->attached_balloon(); }
+   // Columns and rows of the host terminal, pushed to the guest (UDP 10.0.2.2:5).
+   void set_terminal_size(unsigned columns, unsigned rows){ board_->set_terminal_size(columns, rows); }
+   // A virtio-snd card (PCI 00:08) with one output stream; its sound lands in
+@@ -2063,6 +2303,7 @@ class AndroidBootSession final {
          << ",\"runs\":" << board_->ram_lane_stats().runs
          << ",\"steps\":" << board_->ram_lane_stats().steps
          << ",\"escalations\":" << board_->ram_lane_stats().escalations
@@ -182029,7 +182068,16 @@ index adae8ea..dbbee05 100644
          << ",\"bus_requests\":" << board_->ram_lane_stats().bus_requests
          << ",\"state_stops\":" << board_->ram_lane_stats().state_stops
          << ",\"refusals\":" << board_->ram_lane_stats().refusals
-@@ -2711,23 +2935,26 @@ class AndroidBootSession final {
+@@ -2695,6 +2936,8 @@ class AndroidBootSession final {
+     }
+     if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
+     if(const auto* nic=board_->attached_nic()){out<<",\"network\":";nic->write_json(out);}
++    if(const auto* bal=board_->attached_balloon()){out<<",\"free_page_reporting\":";bal->write_json(out);}
++    write_qram_minimal_state(out);
+     if(const auto* snd=board_->attached_sound()){out<<",\"sound\":";snd->write_json(out);}
+     write_windows_boot(out,detailed);
+     write_pci_config_evidence(out);
+@@ -2711,23 +2954,26 @@ class AndroidBootSession final {
      std::uint64_t pci_write_attempts;
    };
  
@@ -182069,7 +182117,7 @@ index adae8ea..dbbee05 100644
        if (black_box_.enabled()) {
          const auto start=bugcheck_detail::monotonic_ns();
          black_box_.trace(start,BootBlackBox::Kind::Uefi,"uefi",event.runtime?"runtime":"boot",
-@@ -3264,8 +3491,13 @@ class AndroidBootSession final {
+@@ -3264,8 +3510,13 @@ class AndroidBootSession final {
      SpillInfo info;
      auto& memory = pc.cpu.memory;
      // Runtime seed selection has already initialized a fresh fabric before
@@ -182085,7 +182133,7 @@ index adae8ea..dbbee05 100644
      if constexpr (kSeededEtherBuild && !kQramPackedBuild) {
        initialize_ether_boot_field(memory);
        return info;
-@@ -3274,8 +3506,14 @@ class AndroidBootSession final {
+@@ -3274,8 +3525,14 @@ class AndroidBootSession final {
        memory.enable_compact_writes();
        return info;
      }
@@ -182101,7 +182149,7 @@ index adae8ea..dbbee05 100644
      info.limit = std::min(AndroidRamBacking::spill_budget(directory), memory.size());
      if (!info.limit) {
        info.state = "unavailable";
-@@ -4059,6 +4297,8 @@ class AndroidBootSession final {
+@@ -4059,10 +4316,48 @@ class AndroidBootSession final {
    std::uint64_t initial_disk_commits_ = 0;
    bool guest_step_started_=false;
    std::uint64_t restarts_ = 0;
@@ -182110,6 +182158,46 @@ index adae8ea..dbbee05 100644
    std::uint64_t previous_boot_steps_ = 0;
    std::uint64_t engine_requested_ = 0, engine_retired_ = 0, engine_elapsed_ns_ = 0;
    EtherExecutionClock engine_clock_;
+   std::uint64_t engine_windows_ = 0, engine_total_retired_ = 0, engine_peak_retired_ = 0;
++  static constexpr std::uint64_t kQramIdleWindowSteps = 16384;
++  // QRAM, estado mínimo de Mundo X: páginas frías pasan a conector de campo.
++  struct QramMinimalState {
++    std::uint64_t passes = 0, visited = 0, translated = 0, restored = 0, released_bytes = 0, sweeps = 0, ns = 0;
++  } qram_minimal_;
++  // Between windows, every engine thread joined: a bounded slice of the sweep that
++  // turns pages not written for a while into Mundo X field connectors. A later
++  // write brings the page back to dense form, as for any compact page.
++  void qram_minimal_state_pass(cosmic_pc::PcMachine::RunClock::time_point start,
++                               cosmic_pc::PcMachine::RunClock::time_point window_end) noexcept {
++    constexpr std::size_t kPagesPerPass = 2048;
++    constexpr std::uint64_t kColdWriteEpochs = std::uint64_t(1) << 24;
++    constexpr auto kMaxSlice = std::chrono::milliseconds(2);
++    using Clock = cosmic_pc::PcMachine::RunClock;
++    const auto until = std::min(window_end, start + kMaxSlice);
++    const auto result = pc_.cpu.memory.translate_connector_pages({}, kPagesPerPass, kColdWriteEpochs,
++        until, true, cosmic_pc::EtherPageConnector::ReadMode::FieldCache);
++    ++qram_minimal_.passes;
++    qram_minimal_.visited += result.visited;
++    qram_minimal_.translated += result.translated;
++    qram_minimal_.restored += result.restored;
++    qram_minimal_.released_bytes += result.released;
++    qram_minimal_.sweeps += result.exhausted;
++    qram_minimal_.ns += std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
++  }
++  void write_qram_minimal_state(std::ostream& out) const {
++    out << ",\"qram_minimal_state\":{\"form\":\"mundo-x-field-connector\",\"passes\":" << qram_minimal_.passes
++        << ",\"visited\":" << qram_minimal_.visited << ",\"translated\":" << qram_minimal_.translated
++        << ",\"restored\":" << qram_minimal_.restored
++        << ",\"released_bytes\":" << qram_minimal_.released_bytes << ",\"sweeps\":" << qram_minimal_.sweeps
++        << ",\"ns\":" << qram_minimal_.ns << '}';
++    // vCPU Mundo X: LOCK/XCHG resolved on the lanes with host atomics (no bus).
++    std::uint64_t atomics = 0;
++    if (board_) board_->for_each_processor([&](const cosmic_pc::Cpu& cpu) { atomics += cpu.lane_atomics(); });
++    out << ",\"vcpu_mundo_x\":{\"lane_atomics\":" << atomics << '}';
++  }
+   std::optional<EngineWindowRoutes> engine_window_routes_;
+   cosmic_pc::PcMachine::RunClock::time_point next_engine_window_{};
+   unsigned rapid_restarts_ = 0;
 diff --git a/src/c06_acpi.hpp b/src/c06_acpi.hpp
 index 1109102..bd07fba 100644
 --- a/src/c06_acpi.hpp
@@ -182150,10 +182238,18 @@ index 1109102..bd07fba 100644
        fadt[128]=reset_value;
      } else u32(fadt,112,0x30);
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 7b4b18b..5381018 100644
+index 7b4b18b..b789979 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
-@@ -284,6 +284,7 @@ class PcMotherboardC06 {
+@@ -16,6 +16,7 @@
+ #include "qssd_usb3_installer.hpp"
+ #include "virtio_net.hpp"
+ #include "virtio_sound.hpp"
++#include "virtio_balloon.hpp"
+ #include "laplace_stream.hpp"
+ #include "ether_x86_sessions.hpp"
+ #include "hpet_c06.hpp"
+@@ -284,6 +285,7 @@ class PcMotherboardC06 {
      std::uint64_t runs = 0, steps = 0, escalations = 0, bus_requests = 0, state_stops = 0, refusals = 0;
      std::uint64_t bus_lane_waits = 0, promotions = 0, batch_handoffs = 0;
      std::uint64_t entry_waits = 0, rep_batches = 0, rep_elements = 0;
@@ -182161,8 +182257,11 @@ index 7b4b18b..5381018 100644
    };
    struct ParallelResidentRamStats {
      std::uint64_t attempts = 0, fewer_than_two_ready = 0, pending_events = 0;
-@@ -478,7 +479,7 @@ class PcMotherboardC06 {
+@@ -476,9 +478,10 @@ class PcMotherboardC06 {
+   std::unique_ptr<QssdUsb3Installer> installer_usb3_;
+   std::unique_ptr<VirtioNet> nic_;  // virtio-net with user-mode NAT, only when a session asks
    std::unique_ptr<VirtioSound> snd_;  // virtio-snd, only when a session asks
++  std::unique_ptr<VirtioBalloon> bal_;  // informe de páginas libres hacia la QRAM
    bool pc_details_=false;  // see set_pc_details
    std::uint16_t pm_enable_mask() const noexcept {
 -    return AcpiC06::timer_event | (pc_details_ ? AcpiC06::power_event : 0U);
@@ -182170,7 +182269,7 @@ index 7b4b18b..5381018 100644
    }
    std::uint64_t power_presses_=0, power_acks_=0, directed_eois_=0, level_releases_=0;
    std::uint64_t suppressed_eois_=0, level_resets_=0;
-@@ -514,6 +515,8 @@ class PcMotherboardC06 {
+@@ -514,6 +517,8 @@ class PcMotherboardC06 {
    std::uint16_t pm_status_=0,pm_enable_=0;
    bool sci_active_=false;
    bool powered_off_=false;
@@ -182179,7 +182278,7 @@ index 7b4b18b..5381018 100644
    bool ferr_was_asserted_=false;
    std::uint64_t ticks_=0,irq_delivered_=0,pit_irqs_=0,apic_irqs_=0,sci_irqs_=0;
    std::uint64_t pit_irq_signals_=0,pit_irq_coalesced_=0;
-@@ -664,6 +667,7 @@ class PcMotherboardC06 {
+@@ -664,6 +669,7 @@ class PcMotherboardC06 {
    ThreadedSmpStats threaded_smp_stats_;
    struct alignas(64) RamLaneCounters {
      std::atomic<std::uint64_t> runs{0}, steps{0}, escalations{0}, bus_requests{0}, state_stops{0}, refusals{0};
@@ -182187,7 +182286,54 @@ index 7b4b18b..5381018 100644
      std::atomic<std::uint64_t> promotions{0}, batch_handoffs{0}, entry_waits{0};
      std::atomic<std::uint64_t> rep_batches{0}, rep_elements{0};
    };
-@@ -1336,11 +1340,18 @@ class PcMotherboardC06 {
+@@ -810,6 +816,7 @@ class PcMotherboardC06 {
+     if(installer_usb3_)installer_usb3_->reset();
+     if(nic_)nic_->reset();
+     if(snd_)snd_->reset();
++    if(bal_)bal_->reset();
+     if(tpm_crb_)tpm_crb_->reset();
+     if(gpu_)gpu_->reset(ticks_);
+     pc_.cpu.set_apic_task_priority(0);
+@@ -903,7 +910,7 @@ class PcMotherboardC06 {
+            (p>=AcpiC06::pm_event_port&&p<AcpiC06::pm_timer_port+4);
+   }
+   bool pci_ecam_enabled() const noexcept {
+-    return gpu_ || installer_nvme_ || qssd_ahci_ || installer_usb3_ || nic_ || snd_;
++    return gpu_ || installer_nvme_ || qssd_ahci_ || installer_usb3_ || nic_ || snd_ || bal_;
+   }
+   static unsigned selected_pci_device(std::uint32_t selector) noexcept {
+     if(!(selector & 0x80000000U) ||
+@@ -936,6 +943,8 @@ class PcMotherboardC06 {
+       return nic_->config(static_cast<std::uint8_t>(offset), width);
+     if (snd_ && dev == VirtioSound::pci_device)
+       return snd_->config(static_cast<std::uint8_t>(offset), width);
++    if (bal_ && dev == VirtioBalloon::pci_device)
++      return bal_->config(static_cast<std::uint8_t>(offset), width);
+     if (offset >= RW_PRIME_PCI_CLOCK_HZ && offset < RW_PRIME_PCI_CLOCK_CYCLES + 8 &&
+         (dev == 0 || (dev == 2 && ide_present()) || (dev == GuestGpuC08::pci_device && gpu_))) {
+       if (offset == RW_PRIME_PCI_CLOCK_CYCLES) {
+@@ -1005,6 +1014,7 @@ class PcMotherboardC06 {
+           (installer_usb3_ && dev == QssdUsb3Installer::pci_device) ||
+           (nic_ && dev == VirtioNet::pci_device) ||
+           (snd_ && dev == VirtioSound::pci_device) ||
++          (bal_ && dev == VirtioBalloon::pci_device) ||
+           (gpu_ && dev == GuestGpuC08::pci_device)) reject(stats.read_only);
+       else reject(stats.absent_function);
+       return true;
+@@ -1039,6 +1049,12 @@ class PcMotherboardC06 {
+       pc_.cpu.memory.invalidate_page_tables();
+       return true;
+     }
++    if (bal_ && dev == VirtioBalloon::pci_device) {
++      bal_->set_config(static_cast<std::uint8_t>(offset), width, value);
++      routed();
++      pc_.cpu.memory.invalidate_page_tables();
++      return true;
++    }
+     if(gpu_ && dev==GuestGpuC08::pci_device) {
+       routed();
+       if(gpu_->config_write(offset,width,value))pc_.cpu.memory.invalidate_page_tables();
+@@ -1336,11 +1352,18 @@ class PcMotherboardC06 {
          powered_off_=true;
          pc_.power_off();
        }
@@ -182207,7 +182353,15 @@ index 7b4b18b..5381018 100644
        if (pm_status_ & clear & AcpiC06::power_event) ++power_acks_;
        pm_status_ &= ~clear;
        if(width==4)pm_enable_=std::uint16_t((value>>16)&pm_enable_mask());
-@@ -1521,6 +1532,8 @@ class PcMotherboardC06 {
+@@ -1421,6 +1444,7 @@ class PcMotherboardC06 {
+         (installer_usb3_ && installer_usb3_->claims(start,length)) ||
+         (nic_ && nic_->claims(start,length)) ||
+         (snd_ && snd_->claims(start,length)) ||
++        (bal_ && bal_->claims(start,length)) ||
+         (gpu_ && gpu_->claims(start,length)) ||
+         (prior_mmio_claim_ && (!prior_mmio_range_claim_ || prior_mmio_range_claim_(start,length))));
+   }
+@@ -1521,6 +1545,8 @@ class PcMotherboardC06 {
          return true;
        }
        switch(r){
@@ -182216,7 +182370,65 @@ index 7b4b18b..5381018 100644
          case 0x80:apic.cpu->set_apic_task_priority(std::uint8_t(v));return true;
          case 0xb0:complete_lapic_irq(apic);return true;
          case 0xd0:apic.ldr=v&0xff000000U;resample_inputs();return true;
-@@ -3200,6 +3213,16 @@ class PcMotherboardC06 {
+@@ -2428,6 +2454,7 @@ class PcMotherboardC06 {
+              (installer_usb3_ && installer_usb3_->owns(address)) ||
+              (nic_ && nic_->owns(address)) ||
+              (snd_ && snd_->owns(address)) ||
++             (bal_ && bal_->owns(address)) ||
+              (gpu_ && gpu_->claims(address)) || pci_mmio_claim(address) ||
+              (prior_mmio_claim_ && prior_mmio_claim_(address));
+     };
+@@ -2457,6 +2484,8 @@ class PcMotherboardC06 {
+         return std::optional<std::uint8_t>(nic_->read_mmio(address, 1));
+       if (snd_ && snd_->owns(address))
+         return std::optional<std::uint8_t>(snd_->read_mmio(address, 1));
++      if (bal_ && bal_->owns(address))
++        return std::optional<std::uint8_t>(bal_->read_mmio(address, 1));
+       if (gpu_ && gpu_->claims(address)) {
+         apic.cpu->note_guest_gpu_access();
+         return std::optional<std::uint8_t>(gpu_->read(address));
+@@ -2503,6 +2532,10 @@ class PcMotherboardC06 {
+         snd_->write_mmio(address, 1, value);
+         return true;
+       }
++      if (bal_ && bal_->owns(address)) {
++        bal_->write_mmio(address, 1, value);
++        return true;
++      }
+       if (gpu_ && gpu_->claims(address)) {
+         const bool accepted = gpu_->write(address, value);
+         if (accepted) apic.cpu->note_guest_gpu_access();
+@@ -2534,6 +2567,8 @@ class PcMotherboardC06 {
+         return std::optional<std::uint32_t>(std::uint32_t(nic_->read_mmio(address, 4)));
+       if (snd_ && snd_->owns(address))
+         return std::optional<std::uint32_t>(std::uint32_t(snd_->read_mmio(address, 4)));
++      if (bal_ && bal_->owns(address))
++        return std::optional<std::uint32_t>(std::uint32_t(bal_->read_mmio(address, 4)));
+       if (gpu_ && gpu_->claims(address)) {
+         apic.cpu->note_guest_gpu_access();
+         return std::optional<std::uint32_t>(gpu_->read32(address));
+@@ -2577,6 +2612,10 @@ class PcMotherboardC06 {
+         snd_->write_mmio(address, 4, value);
+         return true;
+       }
++      if (bal_ && bal_->owns(address)) {
++        bal_->write_mmio(address, 4, value);
++        return true;
++      }
+       if (gpu_ && gpu_->claims(address)) {
+         if (gpu_->write32(address, value)) {
+           apic.cpu->note_guest_gpu_access();
+@@ -2617,7 +2656,8 @@ class PcMotherboardC06 {
+            !(qssd_ahci_ && qssd_ahci_->claims(address, 8)) &&
+            !(installer_usb3_ && installer_usb3_->claims(address, 8)) &&
+            !(nic_ && nic_->claims(address, 8)) &&
+-           !(snd_ && snd_->claims(address, 8));
++           !(snd_ && snd_->claims(address, 8)) &&
++           !(bal_ && bal_->claims(address, 8));
+   }
+ 
+   bool needs_service(const LocalApic& apic) const noexcept {
+@@ -3200,6 +3240,16 @@ class PcMotherboardC06 {
            continue;
          }
        }
@@ -182233,7 +182445,7 @@ index 7b4b18b..5381018 100644
        const auto result = cpu.step();
        if (result == cosmic_pc::StepResult::Faulted) faulted_processor_ = id;
        if (result != cosmic_pc::StepResult::Executed) return;
-@@ -3627,6 +3650,10 @@ class PcMotherboardC06 {
+@@ -3627,6 +3677,10 @@ class PcMotherboardC06 {
      const auto& apic = apics_[id];
      const auto& cpu = *apic.cpu;
      if (!ram_lanes_ || !cpu.ram_lane_capable() || !pc_.boot_acceleration_enabled()) return false;
@@ -182244,7 +182456,7 @@ index 7b4b18b..5381018 100644
      if (id && (!apic.started || apic.init_pending || apic.startup_vector)) return false;
      if (parked_processors_[id] || wake_pending_.any() || deliverable_nmi(apic)) return false;
      if (cpu.flag(cosmic_pc::Cpu::IF) && deliverable_lapic_vector(apic)) return false;
-@@ -3714,6 +3741,18 @@ class PcMotherboardC06 {
+@@ -3714,6 +3768,18 @@ class PcMotherboardC06 {
            if (!ran && accelerate && !codec && budget-done>1 && cpu.series_candidate() &&
                !(off & (Machine::kOffSeries|Machine::kOffMulx|Machine::kOffPacked|Machine::kOffSha256|Machine::kOffMovntdq)))
              ran=cpu.try_laplace_series(D::Lane,budget-done,deadline);
@@ -182263,7 +182475,7 @@ index 7b4b18b..5381018 100644
            if (!ran) {
              const auto result = cpu.step();
              stop = result != cosmic_pc::StepResult::Executed;
-@@ -4318,6 +4357,20 @@ class PcMotherboardC06 {
+@@ -4318,6 +4384,20 @@ class PcMotherboardC06 {
      pc_details_=enabled;
      install_firmware_input();
    }
@@ -182284,7 +182496,16 @@ index 7b4b18b..5381018 100644
    void press_power_button() {
      if (!pc_details_ || powered_off_) return;
      ++power_presses_;
-@@ -4953,7 +5006,8 @@ class PcMotherboardC06 {
+@@ -4556,6 +4636,8 @@ class PcMotherboardC06 {
+     for (unsigned i=0;i<processor_count_;++i) apics_[i].cpu->enable_private_laws(on);
+     bus_only_streak_=bus_retry_rounds_=0;
+   }
++  // Diagnosis only (probe): processors keep their threads but always take the bus.
++  void set_ram_lanes(bool enabled) noexcept { ram_lanes_ = enabled; }
+   void enable_threaded_smp(unsigned worker_limit = kMaxProcessors) {
+     if (threaded_smp_enabled_) return;
+     if (!workers_ || workers_->size() == 1) worker_limit_ = std::clamp(worker_limit, 1U, kMaxProcessors);
+@@ -4953,7 +5035,8 @@ class PcMotherboardC06 {
      const auto& c = ram_lane_counters_;
      return {c.runs.load(), c.steps.load(), c.escalations.load(), c.bus_requests.load(),
              c.state_stops.load(), c.refusals.load(), ram_lane_bus_waits_, c.promotions.load(),
@@ -182294,6 +182515,55 @@ index 7b4b18b..5381018 100644
    }
    std::uint64_t pause_yields() const noexcept { return threaded_smp_stats_.pause_yields; }
    void configure_ether_x86_sessions(unsigned workers, unsigned max_sessions_per_vcpu) {
+@@ -5625,7 +5708,7 @@ class PcMotherboardC06 {
+   }
+   void enable_ps2_keyboard(){keyboard_.emplace();install_firmware_input();}
+   void install_firmware_input() {
+-    AcpiC06::install(pc_.cpu,ide_present(),gpu_ || installer_nvme_ || qssd_ahci_ || installer_usb3_ || nic_ || snd_,
++    AcpiC06::install(pc_.cpu,ide_present(),gpu_ || installer_nvme_ || qssd_ahci_ || installer_usb3_ || nic_ || snd_ || bal_,
+         bool(keyboard_),bool(tpm_crb_),tpm_crb_ && tpm_log_ ? tpm_log_() : AcpiC06::TpmLog{},reset_reason_,bool(kd_serial_),
+         kd_serial_ && kd_serial_->interrupts(),pc_details_);
+   }
+@@ -5734,7 +5817,38 @@ class PcMotherboardC06 {
+     pc_.reserve_pci_mmio(true);
+     install_firmware_input();
+   }
+-  void service_network(){ if(nic_) nic_->service(); if(snd_) snd_->service(); }
++  void service_network(){ if(nic_) nic_->service(); if(snd_) snd_->service(); if(bal_) bal_->service(); }
++  // virtio-balloon (PCI 00:09) con informe de páginas libres: los bloques que
++  // Linux ya no usa vuelven a la regla del campo de la QRAM (cero implícito,
++  // sin bytes en el teléfono). Atendido con la red, entre ventanas.
++  void enable_free_page_reporting(){
++    if(bal_) return;
++    const auto read=[this](std::uint64_t address,std::uint8_t* dest,std::size_t bytes){
++      if(!installer_dma_ram(address,bytes)) return false;
++      pc_.cpu.memory.read_block(address,dest,bytes);
++      return true;
++    };
++    const auto write=[this](std::uint64_t address,const std::uint8_t* source,std::size_t bytes){
++      if(!installer_dma_ram(address,bytes)) return false;
++      pc_.cpu.memory.write_block(address,source,bytes);
++      return true;
++    };
++    const auto release=[this](std::uint64_t address,std::uint64_t bytes)->std::uint64_t{
++      constexpr std::uint64_t page=4096;
++      const auto first=(address+page-1)&~(page-1), end=(address+bytes)&~(page-1);
++      if(end<=first||!installer_dma_ram(first,std::size_t(end-first))) return 0;
++      auto& memory=pc_.cpu.memory;
++      const auto before=memory.allocated_pages();
++      memory.fill(first,0,std::size_t(end-first));
++      const auto after=memory.allocated_pages();
++      return before>after?before-after:0;
++    };
++    bal_=std::make_unique<VirtioBalloon>(read,write,
++        [this](std::uint64_t address,std::uint16_t data){return signal_pci_msi(address,data);},release);
++    pc_.reserve_pci_mmio(true);
++    install_firmware_input();
++  }
++  const VirtioBalloon* attached_balloon() const {return bal_.get();}
+   const VirtioNet* attached_nic() const {return nic_.get();}
+   // The Android terminal's size, for the guest to read on UDP 10.0.2.2:5.
+   void set_terminal_size(unsigned columns,unsigned rows){ if(nic_) nic_->net().set_terminal_size(columns,rows); }
 diff --git a/src/laplace_crypto.hpp b/src/laplace_crypto.hpp
 new file mode 100644
 index 0000000..76e7f37
@@ -183786,7 +184056,7 @@ index 70a9667..f4a4342 100644
      bool set_load_options(std::u16string_view options) { return services_.set_load_options(options); }
      bool secure_boot_enabled() const noexcept { return services_.secure_boot_policy() != nullptr; }
 diff --git a/src/qssd_uefi_services.hpp b/src/qssd_uefi_services.hpp
-index ca95442..757351a 100644
+index ca95442..82cedb5 100644
 --- a/src/qssd_uefi_services.hpp
 +++ b/src/qssd_uefi_services.hpp
 @@ -123,6 +123,10 @@ class QssdUefiServices final {
@@ -183800,6 +184070,33 @@ index ca95442..757351a 100644
  
      void key(unsigned ascii,unsigned scan,bool pressed=true) {
          if (!has_console_input()) return;
+@@ -295,9 +299,10 @@ class QssdUefiServices final {
+     static constexpr std::uint64_t key_event_extended = console_input_extended + 48, rng_interface = 0x814c0;
+     static constexpr std::uint64_t rng_handle = 6, boot_mode_handle = 7, boot_mode_interface = 0x814d0;
+     static constexpr std::uint64_t hsti_handle = 8, hsti_interface = 0x814f0;
+-    // load_options: the UCS-2 command line of the first image (free space
+-    // between its EFI_LOADED_IMAGE record and the file system interface).
+-    static constexpr std::uint64_t load_options=0x81060;
++    // load_options: the UCS-2 command line of the first image, in the free space
++    // between the HSTI interface (0x814f0, 24 bytes) and the GOP (0x81600):
++    // 111 characters. The old slot after EFI_LOADED_IMAGE held only 79.
++    static constexpr std::uint64_t load_options=0x81520, load_options_end=0x81600;
+     static constexpr std::uint64_t thunks=0x80800, loaded=0x81000, simple_file=0x81100,
+         device_path=0x81120, image_path=0x81200, block_media=0x81300, block_io=0x81380,
+         disk_io=0x81400, file_handles=0x82000,
+@@ -490,10 +495,10 @@ class QssdUefiServices final {
+ public:
+     // LoadOptions of the image the firmware starts (EFI_LOADED_IMAGE at
+     // offsets 48 and 56). A Linux EFI stub reads its command line from here.
+-    // Set before the image runs; at most 79 characters.
++    // Set before the image runs; at most 111 characters.
+     bool set_load_options(std::u16string_view options) {
+         const auto bytes = (options.size() + 1) * 2;
+-        if (bytes > simple_file - load_options) return false;
++        if (bytes > load_options_end - load_options) return false;
+         std::vector<std::uint8_t> text(bytes,0);
+         for (std::size_t i = 0; i < options.size(); ++i) put(text.data() + 2 * i,options[i],2);
+         pc_.cpu.memory.write_block(load_options,text.data(),text.size());
 diff --git a/src/qssd_usb3_installer.hpp b/src/qssd_usb3_installer.hpp
 index 715b796..b4b57cc 100644
 --- a/src/qssd_usb3_installer.hpp
@@ -183823,6 +184120,390 @@ index 715b796..b4b57cc 100644
          case 0x78: slots_ = std::min(word & 255U,1U); return;
          case 0x440: write_port(word); return;
          case 0x2020:
+diff --git a/src/virtio_balloon.hpp b/src/virtio_balloon.hpp
+new file mode 100644
+index 0000000..834ea94
+--- /dev/null
++++ b/src/virtio_balloon.hpp
+@@ -0,0 +1,378 @@
++#pragma once
++
++// virtio-balloon 1.x sobre PCI (dispositivo moderno 1AF4:1045) para la placa C06,
++// solo con el informe de páginas libres (VIRTIO_BALLOON_F_REPORTING). Linux trae el
++// controlador dentro del kernel: cada vez que junta bloques libres de 2 MiB o más,
++// los anuncia por la cola 2. Sus bytes ya no importan, así que la QRAM los devuelve
++// a su regla (memoria ficticia: el invitado sigue viendo sus 64 GiB, el teléfono no
++// guarda esos bytes). Cuando Linux vuelva a usar una de esas páginas, la escribe y la
++// QRAM la materializa como a cualquier otra.
++//
++// El globo nunca se infla (num_pages queda en 0): las colas 0 y 1 solo devuelven lo
++// que lleguen a recibir. Mismo diseño que virtio-net: un BAR de 16 KiB con la
++// configuración común, las campanas, el ISR, la configuración del dispositivo y la
++// tabla MSI-X.
++
++#include "pci_memory_bar.hpp"
++
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <functional>
++#include <ostream>
++#include <stdexcept>
++#include <type_traits>
++
++namespace reverse_windows {
++
++class VirtioBalloon final {
++ public:
++  using ReadRam = std::function<bool(std::uint64_t, std::uint8_t*, std::size_t)>;
++  using WriteRam = std::function<bool(std::uint64_t, const std::uint8_t*, std::size_t)>;
++  using Interrupt = std::function<bool(std::uint64_t, std::uint16_t)>;
++  // Pages the guest gave back: the bytes in [address, address + bytes) no longer matter.
++  // Returns how many resident pages that released.
++  using Release = std::function<std::uint64_t(std::uint64_t, std::uint64_t)>;
++  static constexpr unsigned pci_device = 9, bar_bytes = 0x4000, queues = 3, queue_size = 256;
++  static constexpr std::uint32_t initial_bar = 0xe1500000;
++  static constexpr unsigned common = 0x0000, notify = 0x1000, isr = 0x2000, device = 0x2100;
++  static constexpr unsigned msix_table = 0x3000, msix_pba = 0x3800, vectors = 4, notify_multiplier = 4;
++  static constexpr unsigned reporting_queue = 2;
++  static constexpr std::uint16_t no_vector = 0xffff;
++
++  struct Evidence {
++    std::uint64_t reports = 0, reported_ranges = 0, reported_bytes = 0, released_pages = 0;
++    std::uint64_t interrupts = 0, notifies = 0, bad_descriptors = 0;
++    std::uint8_t status = 0;
++  };
++
++  VirtioBalloon(ReadRam read, WriteRam write, Interrupt irq, Release release)
++      : read_(std::move(read)), write_(std::move(write)), irq_(std::move(irq)), release_(std::move(release)) {
++    if (!read_ || !write_ || !irq_ || !release_) throw std::invalid_argument("virtio-balloon necesita DMA, MSI y la QRAM.");
++    reset_device();
++  }
++
++  const Evidence& evidence() const noexcept { return evidence_; }
++  bool owns(std::uint64_t address) const noexcept { return claims(address, 1); }
++  bool claims(std::uint64_t start, std::size_t length) const noexcept {
++    return (pci_command_ & 2) && bar_.claims(start, length);
++  }
++
++  // ------------------------------------------------------------ PCI config
++  std::uint32_t config(std::uint8_t offset, unsigned width) const noexcept {
++    std::uint32_t word = 0;
++    switch (offset & ~3U) {
++      case 0x00: word = 0x10451af4; break;
++      case 0x04: word = 0x00100000 | pci_command_; break;  // capability list
++      case 0x08: word = 0x05800001; break;                 // other memory controller, revision 1
++      case 0x10: word = bar_.config(); break;
++      case 0x2c: word = 0x00051af4; break;                 // subsystem: virtio memory balloon
++      case 0x34: word = 0x40; break;
++      case 0x40: word = 0x11 | (0x50 << 8) | ((vectors - 1U) << 16) | (msix_mask_ ? 1U << 30 : 0) |
++                        (msix_enabled_ ? 1U << 31 : 0); break;
++      case 0x44: word = msix_table; break;
++      case 0x48: word = msix_pba; break;
++      case 0x50: word = cap(0x60, 16, 1); break;
++      case 0x54: word = 0; break;
++      case 0x58: word = common; break;
++      case 0x5c: word = 0x38; break;
++      case 0x60: word = cap(0x74, 20, 2); break;
++      case 0x64: word = 0; break;
++      case 0x68: word = notify; break;
++      case 0x6c: word = queues * notify_multiplier; break;
++      case 0x70: word = notify_multiplier; break;
++      case 0x74: word = cap(0x84, 16, 3); break;
++      case 0x78: word = 0; break;
++      case 0x7c: word = isr; break;
++      case 0x80: word = 4; break;
++      case 0x84: word = cap(0x00, 16, 4); break;
++      case 0x88: word = 0; break;
++      case 0x8c: word = device; break;
++      case 0x90: word = 16; break;
++    }
++    return extract(word, offset, width);
++  }
++
++  void set_config(std::uint8_t offset, unsigned width, std::uint32_t value) noexcept {
++    if (width != 1 && width != 2 && width != 4) return;
++    switch (offset & ~3U) {
++      case 0x04: pci_command_ = merge(pci_command_, offset, width, value) & 0x0406; break;
++      case 0x10: if (!(pci_command_ & 2)) bar_.write(offset, width, value); break;
++      case 0x40: {
++        const auto word = merge(config(0x40, 4), offset, width, value);
++        msix_enabled_ = (word >> 31) & 1U;
++        msix_mask_ = (word >> 30) & 1U;
++        break;
++      }
++    }
++  }
++
++  void reset() noexcept {
++    bar_ = PciMemoryBar<bar_bytes>(initial_bar);
++    pci_command_ = 0;
++    msix_enabled_ = msix_mask_ = false;
++    for (auto& entry : msix_) entry = {0, 0, 0, 1};
++    pending_ = 0;
++    reset_device();
++  }
++
++  // ------------------------------------------------------------ MMIO
++  std::uint64_t read_mmio(std::uint64_t address, unsigned width) const noexcept {
++    const auto offset = address - bar_.address();
++    std::uint64_t value = 0;
++    for (unsigned i = 0; i < width && i < 8; ++i) value |= std::uint64_t(read_byte(offset + i)) << (8 * i);
++    if (offset >= isr && offset < isr + 4) isr_ = 0;  // reading the ISR acknowledges it
++    return value;
++  }
++
++  void write_mmio(std::uint64_t address, unsigned width, std::uint64_t value) {
++    const auto offset = address - bar_.address();
++    if (offset >= notify && offset < notify + queues * notify_multiplier) {
++      // Returning pages changes RAM: done in service(), between engine windows,
++      // never inside the guest instruction that rang the bell.
++      ++evidence_.notifies;
++      return;
++    }
++    for (unsigned i = 0; i < width && i < 8; ++i) write_byte(offset + i, std::uint8_t(value >> (8 * i)));
++  }
++
++  // Between engine windows: anything still pending, and interrupts.
++  void service() {
++    for (unsigned q = 0; q < queues; ++q) process(q);
++    deliver();
++  }
++
++  void write_json(std::ostream& out) const {
++    out << "{\"device\":\"virtio-balloon 1af4:1045 (informe de páginas libres)\",\"status\":" << unsigned(status_)
++        << ",\"reporting\":" << ((driver_features_ & kReporting) ? "true" : "false")
++        << ",\"reports\":" << evidence_.reports << ",\"reported_ranges\":" << evidence_.reported_ranges
++        << ",\"reported_bytes\":" << evidence_.reported_bytes << ",\"released_pages\":" << evidence_.released_pages
++        << ",\"interrupts\":" << evidence_.interrupts << ",\"notifies\":" << evidence_.notifies
++        << ",\"bad_descriptors\":" << evidence_.bad_descriptors << '}';
++  }
++
++ private:
++  struct Queue {
++    std::uint16_t size = queue_size, vector = no_vector, enable = 0;
++    std::uint16_t ring() const noexcept {
++      return size && size <= queue_size && !(size & (size - 1)) ? size : queue_size;
++    }
++    std::uint64_t desc = 0, driver = 0, device = 0;
++    std::uint16_t last_avail = 0, used_idx = 0;
++  };
++
++  static constexpr std::uint64_t kReporting = 1ULL << 5;    // VIRTIO_BALLOON_F_REPORTING
++  static constexpr std::uint64_t kFeatures = (1ULL << 32) |  // VIRTIO_F_VERSION_1
++                                             kReporting;
++
++  ReadRam read_;
++  WriteRam write_;
++  Interrupt irq_;
++  Release release_;
++  Evidence evidence_;
++  PciMemoryBar<bar_bytes> bar_{initial_bar};
++  std::uint32_t pci_command_ = 0;
++  bool msix_enabled_ = false, msix_mask_ = false;
++  std::array<std::array<std::uint32_t, 4>, vectors> msix_{};
++  std::uint32_t pending_ = 0;
++  std::uint32_t device_feature_select_ = 0, driver_feature_select_ = 0;
++  std::uint64_t driver_features_ = 0;
++  std::uint16_t msix_config_ = no_vector, queue_select_ = 0;
++  std::uint8_t status_ = 0, generation_ = 0;
++  mutable std::uint8_t isr_ = 0;
++  std::array<Queue, queues> queue_{};
++  std::uint32_t actual_ = 0;  // pages the guest says it gave to the balloon (always 0 here)
++
++  static std::uint32_t cap(unsigned next, unsigned length, unsigned type) noexcept {
++    return 0x09U | (next << 8) | (length << 16) | (type << 24);
++  }
++  static std::uint32_t extract(std::uint32_t word, unsigned offset, unsigned width) noexcept {
++    const auto shift = (offset & 3U) * 8;
++    return width >= 4 ? word : (word >> shift) & ((1U << (8 * width)) - 1U);
++  }
++  static std::uint32_t merge(std::uint32_t old, unsigned offset, unsigned width, std::uint32_t value) noexcept {
++    if (width >= 4) return value;
++    const auto shift = (offset & 3U) * 8;
++    const auto mask = ((1U << (8 * width)) - 1U) << shift;
++    return (old & ~mask) | ((value << shift) & mask);
++  }
++
++  void reset_device() noexcept {
++    device_feature_select_ = driver_feature_select_ = 0;
++    driver_features_ = 0;
++    msix_config_ = no_vector;
++    queue_select_ = 0;
++    status_ = 0;
++    isr_ = 0;
++    actual_ = 0;
++    for (auto& q : queue_) q = Queue{};
++  }
++
++  bool ready() const noexcept { return (status_ & 4) && !(status_ & 0x40); }
++
++  std::uint8_t read_byte(std::uint64_t offset) const noexcept {
++    if (offset < 0x38) {
++      const auto& q = queue_[queue_select_ < queues ? queue_select_ : 0];
++      const bool valid = queue_select_ < queues;
++      std::array<std::uint8_t, 0x38> c{};
++      const auto put = [&](unsigned at, std::uint64_t v, unsigned n) {
++        for (unsigned i = 0; i < n; ++i) c[at + i] = std::uint8_t(v >> (8 * i));
++      };
++      put(0x00, device_feature_select_, 4);
++      put(0x04, device_feature_select_ < 2 ? std::uint32_t(kFeatures >> (32 * device_feature_select_)) : 0, 4);
++      put(0x08, driver_feature_select_, 4);
++      put(0x0c, driver_feature_select_ < 2 ? std::uint32_t(driver_features_ >> (32 * driver_feature_select_)) : 0, 4);
++      put(0x10, msix_config_ < vectors ? msix_config_ : no_vector, 2);
++      put(0x12, queues, 2);
++      put(0x14, status_, 1);
++      put(0x15, generation_, 1);
++      put(0x16, queue_select_, 2);
++      put(0x18, valid ? q.size : 0, 2);
++      put(0x1a, valid && q.vector < vectors ? q.vector : no_vector, 2);
++      put(0x1c, valid ? q.enable : 0, 2);
++      put(0x1e, valid ? queue_select_ : 0, 2);
++      put(0x20, valid ? q.desc : 0, 8);
++      put(0x28, valid ? q.driver : 0, 8);
++      put(0x30, valid ? q.device : 0, 8);
++      return c[offset];
++    }
++    if (offset >= isr && offset < isr + 4) return offset == isr ? isr_ : 0;
++    if (offset >= device && offset < device + 16) {
++      const auto at = unsigned(offset - device);
++      // num_pages (0: never inflate), actual, free_page_hint_cmd_id, poison_val.
++      if (at >= 4 && at < 8) return std::uint8_t(actual_ >> (8 * (at - 4)));
++      return 0;
++    }
++    if (offset >= msix_table && offset < msix_table + vectors * 16) {
++      const auto at = offset - msix_table;
++      return std::uint8_t(msix_[at / 16][(at % 16) / 4] >> (8 * (at % 4)));
++    }
++    if (offset >= msix_pba && offset < msix_pba + 8) return std::uint8_t(pending_ >> (8 * (offset - msix_pba)));
++    return 0;
++  }
++
++  void write_byte(std::uint64_t offset, std::uint8_t b) {
++    const auto set = [&](auto& field, unsigned base) {
++      using T = std::remove_reference_t<decltype(field)>;
++      const auto shift = unsigned(offset - base) * 8;
++      field = T((field & ~(T(0xff) << shift)) | (T(b) << shift));
++    };
++    auto* q = queue_select_ < queues ? &queue_[queue_select_] : nullptr;
++    if (offset < 0x04) { set(device_feature_select_, 0x00); return; }
++    if (offset >= 0x08 && offset < 0x0c) { set(driver_feature_select_, 0x08); return; }
++    if (offset >= 0x0c && offset < 0x10) {
++      if (driver_feature_select_ < 2) {
++        auto word = std::uint32_t(driver_features_ >> (32 * driver_feature_select_));
++        set(word, 0x0c);
++        const auto shift = 32 * driver_feature_select_;
++        driver_features_ = (driver_features_ & ~(0xffffffffULL << shift)) | (std::uint64_t(word) << shift);
++        driver_features_ &= kFeatures;
++      }
++      return;
++    }
++    if (offset >= 0x10 && offset < 0x12) { set(msix_config_, 0x10); return; }
++    if (offset == 0x14) {
++      if (!b) { reset_device(); return; }
++      status_ = b;
++      evidence_.status = b;
++      if ((b & 8) && !(driver_features_ & (1ULL << 32))) status_ &= std::uint8_t(~8U);
++      return;
++    }
++    if (offset >= 0x16 && offset < 0x18) { set(queue_select_, 0x16); return; }
++    if (offset >= device + 4 && offset < device + 8) { set(actual_, device + 4); return; }
++    if (offset >= msix_table && offset < msix_table + vectors * 16) {
++      const auto at = offset - msix_table;
++      auto& word = msix_[at / 16][(at % 16) / 4];
++      const auto shift = unsigned(at % 4) * 8;
++      word = (word & ~(0xffU << shift)) | (std::uint32_t(b) << shift);
++      return;
++    }
++    if (!q) return;
++    if (offset >= 0x18 && offset < 0x1a) { set(q->size, 0x18); return; }
++    if (offset >= 0x1a && offset < 0x1c) { set(q->vector, 0x1a); return; }
++    if (offset >= 0x1c && offset < 0x1e) { set(q->enable, 0x1c); return; }
++    if (offset >= 0x20 && offset < 0x28) { set(q->desc, 0x20); return; }
++    if (offset >= 0x28 && offset < 0x30) { set(q->driver, 0x28); return; }
++    if (offset >= 0x30 && offset < 0x38) { set(q->device, 0x30); return; }
++  }
++
++  std::uint16_t ram16(std::uint64_t address) const {
++    std::uint8_t b[2] = {};
++    read_(address, b, 2);
++    return std::uint16_t(b[0] | b[1] << 8);
++  }
++  void put_ram16(std::uint64_t address, std::uint16_t v) {
++    const std::uint8_t b[2] = {std::uint8_t(v), std::uint8_t(v >> 8)};
++    write_(address, b, 2);
++  }
++
++  struct Descriptor { std::uint64_t addr; std::uint32_t len; std::uint16_t flags, next; };
++  bool descriptor(const Queue& q, std::uint16_t index, Descriptor& d) const {
++    if (index >= q.ring()) return false;
++    std::uint8_t raw[16];
++    if (!read_(q.desc + 16ULL * index, raw, 16)) return false;
++    std::memcpy(&d.addr, raw, 8);
++    std::memcpy(&d.len, raw + 8, 4);
++    std::memcpy(&d.flags, raw + 12, 2);
++    std::memcpy(&d.next, raw + 14, 2);
++    return true;
++  }
++
++  void used(Queue& q, unsigned index, std::uint16_t head, std::uint32_t length) {
++    std::uint8_t element[8];
++    const std::uint32_t id = head;
++    std::memcpy(element, &id, 4);
++    std::memcpy(element + 4, &length, 4);
++    write_(q.device + 4 + 8ULL * (q.used_idx % q.ring()), element, 8);
++    ++q.used_idx;
++    put_ram16(q.device + 2, q.used_idx);
++    if (!(ram16(q.driver) & 1)) raise(index);
++  }
++
++  void raise(unsigned queue) {
++    isr_ |= 1;
++    const auto vector = queue_[queue].vector;
++    if (vector < vectors) pending_ |= 1U << vector;
++  }
++
++  void deliver() {
++    if (!msix_enabled_ || msix_mask_) return;
++    for (unsigned i = 0; i < vectors; ++i) {
++      const auto bit = 1U << i;
++      if (!(pending_ & bit) || (msix_[i][3] & 1U)) continue;
++      const auto address = msix_[i][0] | (std::uint64_t(msix_[i][1]) << 32);
++      if (irq_(address, std::uint16_t(msix_[i][2]))) { pending_ &= ~bit; ++evidence_.interrupts; }
++    }
++  }
++
++  // Each chain on the reporting queue lists free blocks (one per descriptor,
++  // written by the device in the spec's sense: their contents are the host's).
++  // Inflate and deflate chains are only returned: the balloon never inflates.
++  void process(unsigned index) {
++    if (index >= queues) return;
++    auto& q = queue_[index];
++    if (!ready() || !q.enable) return;
++    const bool reporting = index == reporting_queue && (driver_features_ & kReporting);
++    const auto avail = ram16(q.driver + 2);
++    while (q.last_avail != avail) {
++      const auto head = ram16(q.driver + 4 + 2ULL * (q.last_avail % q.ring()));
++      ++q.last_avail;
++      Descriptor d{};
++      auto at = head;
++      for (unsigned hops = 0; hops < q.ring(); ++hops) {
++        if (!descriptor(q, at, d)) { ++evidence_.bad_descriptors; break; }
++        if (reporting && d.len) {
++          ++evidence_.reported_ranges;
++          evidence_.reported_bytes += d.len;
++          evidence_.released_pages += release_(d.addr, d.len);
++        }
++        if (!(d.flags & 1)) break;
++        at = d.next;
++      }
++      if (reporting) ++evidence_.reports;
++      used(q, index, head, 0);
++    }
++  }
++};
++
++}  // namespace reverse_windows
 diff --git a/tests/laplace_stream_hash_test.cpp b/tests/laplace_stream_hash_test.cpp
 new file mode 100644
 index 0000000..14bef51
@@ -184345,7 +185026,7 @@ index 0000000..14bef51
 +  return 1;
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
-index 3b5e86a..f97dbcf 100644
+index 3b5e86a..2e7c373 100644
 --- a/tests/linux_boot_probe.cpp
 +++ b/tests/linux_boot_probe.cpp
 @@ -14,6 +14,8 @@
@@ -184387,7 +185068,16 @@ index 3b5e86a..f97dbcf 100644
                    // An existing disk (PROBE_DISK) is opened, not created, as in the app.
                    std::filesystem::exists(folder / "qssd.rqvd") ? 0 : Session::kPrimeQssdBytes, optical, false, {},
                    env("PROBE_THREADS", "on") != "off",
-@@ -239,14 +243,58 @@ int main(int argc, char** argv) try {
+@@ -196,6 +200,8 @@ int main(int argc, char** argv) try {
+     probe_net(net);
+     session.enable_network(net);
+   }
++  if (env("PROBE_BALLOON", "on") != "off") session.enable_free_page_reporting();
++  if (env("PROBE_CARRILES", "on") == "off") session.set_ram_lanes(false);  // threads, but every step on the bus
+   if (const char* size = std::getenv("PROBE_SIZE")) {  // "columns rows" of the host terminal
+     unsigned columns = 0, rows = 0;
+     if (std::sscanf(size, "%u %u", &columns, &rows) == 2) session.set_terminal_size(columns, rows);
+@@ -239,14 +245,58 @@ int main(int argc, char** argv) try {
          efi.flush();
        },
        {});
@@ -184446,7 +185136,7 @@ index 3b5e86a..f97dbcf 100644
      for (std::size_t n; (n = audio->take(buffer, sizeof buffer)) != 0;)
        sound.write(reinterpret_cast<const char*>(buffer), std::streamsize(n));
      for (std::size_t n; (n = com1.drain(buffer, sizeof buffer)) != 0;) {
-@@ -258,12 +306,21 @@ int main(int argc, char** argv) try {
+@@ -258,12 +308,21 @@ int main(int argc, char** argv) try {
      }
      if (seen.find("TX_ERROR ") != std::string::npos ||
          seen.find("Kernel panic - not syncing") != std::string::npos) break;
@@ -184470,7 +185160,7 @@ index 3b5e86a..f97dbcf 100644
        for (auto& c : input) if (c == '|') c = '\r';
        com1.offer(reinterpret_cast<const std::uint8_t*>(input.data()), input.size());
        answer_from = seen.size();
-@@ -276,12 +333,15 @@ int main(int argc, char** argv) try {
+@@ -276,12 +335,15 @@ int main(int argc, char** argv) try {
      // Two PS/2 events per window: the guest drains its keyboard queue meanwhile.
      for (int n = 0; n < 2 && ps2_next < ps2.size(); ++n, ++ps2_next)
        session.key(0, ps2[ps2_next].first, ps2[ps2_next].second);
@@ -184488,7 +185178,7 @@ index 3b5e86a..f97dbcf 100644
      }
      const auto now = std::chrono::steady_clock::now();
      if (now - last_report > std::chrono::seconds(30)) {
-@@ -289,7 +349,16 @@ int main(int argc, char** argv) try {
+@@ -289,7 +351,16 @@ int main(int argc, char** argv) try {
        std::cerr << "\n[probe] " << std::chrono::duration_cast<std::chrono::seconds>(now - start).count() << " s, "
                  << session.session_steps() << " pasos\n";
      }
@@ -184506,7 +185196,7 @@ index 3b5e86a..f97dbcf 100644
        std::cerr << "\n[probe] la sesion se detuvo (estado " << int(status) << ")\n";
        break;
      }
-@@ -298,6 +367,22 @@ int main(int argc, char** argv) try {
+@@ -298,6 +369,22 @@ int main(int argc, char** argv) try {
    if (oracle) oracle->summary(std::cerr);
  #endif
    std::ofstream(folder / "diagnostic.json") << session.diagnostic(false, true) << '\n';
@@ -184529,7 +185219,7 @@ index 3b5e86a..f97dbcf 100644
    // The guest screen (UEFI GOP framebuffer, efifb and fbcon under Linux): the
    // video path Windows uses too. Rectangles are composed into one PPM image.
    {
-@@ -329,7 +414,16 @@ int main(int argc, char** argv) try {
+@@ -329,7 +416,16 @@ int main(int argc, char** argv) try {
        std::cerr << "[probe] pantalla: sin cuadro grafico (texto " << frame.text_bytes << " bytes)\n";
      }
    }
@@ -184707,4 +185397,378 @@ index 0000000..6762a99
 +    std::cerr << "SEEDED_RAM_BACKING_FAIL seed=" << seed << ": " << error.what() << '\n';
 +    return 1;
 +  }
++}
+diff --git a/tests/seeded_ram_connector_test.cpp b/tests/seeded_ram_connector_test.cpp
+new file mode 100644
+index 0000000..71b1eed
+--- /dev/null
++++ b/tests/seeded_ram_connector_test.cpp
+@@ -0,0 +1,176 @@
++// Estado mínimo de Mundo X en la QRAM sembrada (escrituras de campo, como corre
++// Terminal-X): entre "ventanas" las páginas frías pasan a conector de campo y las
++// páginas que Linux devuelve vuelven a la regla (cero). Todo se compara byte a byte
++// con un gemelo que recibe las mismas escrituras y nunca se compacta.
++// Con BACKING=1 la RAM pequeña además tiene disco y un presupuesto mínimo.
++#include "x86_cpu.hpp"
++
++#include <array>
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <optional>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++using cosmic_pc::Cpu;
++using cosmic_pc::EtherPageConnector;
++using cosmic_pc::MemoryFabric;
++using cosmic_pc::SparseRam;
++
++namespace {
++constexpr std::size_t kPage = MemoryFabric::kPageSize;
++constexpr std::uint64_t kLogical = 64ULL << 20;
++constexpr std::uint64_t kSpan = 8ULL << 20;
++constexpr std::uint64_t kPrefix = 1ULL << 20;
++
++struct MemoryBacking final : SparseRam::PageBacking {
++  std::unordered_map<std::uint64_t, std::array<std::uint8_t, kPage>> pages;
++  std::uint64_t reads = 0, writes = 0;
++  void read(std::uint64_t page, std::uint8_t* bytes) override {
++    const auto it = pages.find(page);
++    if (it == pages.end()) throw std::runtime_error("backing read of a page it never got: " + std::to_string(page));
++    std::memcpy(bytes, it->second.data(), kPage);
++    ++reads;
++  }
++  void write(std::uint64_t page, const std::uint8_t* bytes) override {
++    std::memcpy(pages[page].data(), bytes, kPage);
++    ++writes;
++  }
++  void discard(std::uint64_t page) noexcept override { pages.erase(page); }
++  void reset() noexcept override { pages.clear(); }
++  std::size_t prepare_pages(const PageWrite* list, std::size_t count, SparseRam::ReclaimClock::time_point) override {
++    for (std::size_t i = 0; i < count; ++i) write(list[i].page, list[i].bytes);
++    return count;
++  }
++};
++
++void fail(const std::string& what) { throw std::runtime_error(what); }
++
++// Like Linux's struct page array (as read from a real dump): 64-byte records with
++// the flags word, an empty list head pointing at itself (+64 per record), the
++// mapcount word, and now and then a record in use.
++void struct_pages(std::mt19937_64& random, std::uint8_t* out, std::size_t count) {
++  const std::uint64_t flags = 0x0017ffffc0000000ULL | (random() % 4);
++  const std::uint64_t self = 0xfffff8b700000008ULL + (random() % (1ULL << 30)) * 64;
++  for (std::size_t at = 0; at + 8 <= count; at += 8) {
++    const auto line = at / 64, pos = (at / 8) % 8;
++    std::uint64_t word = pos == 0 ? flags : pos == 1 || pos == 2 ? self + line * 64 : pos == 6 ? 0xffffffffULL : 0;
++    if (random() % 64 == 0) word = random();
++    std::memcpy(out + at, &word, 8);
++  }
++}
++}  // namespace
++
++int main(int argc, char** argv) {
++  const std::uint64_t seed = argc > 1 ? std::stoull(argv[1]) : 1;
++  const std::uint64_t operations = argc > 2 ? std::stoull(argv[2]) : 200000;
++  const bool backed = std::getenv("BACKING") != nullptr;
++  try {
++    Cpu small(kLogical, (backed ? 256 : 4096) * kPage), twin(kLogical, kLogical);
++    small.memory.configure_seeded_field(0, kPrefix, true);
++    twin.memory.configure_seeded_field(0, kPrefix, true);
++    MemoryBacking* store = nullptr;
++    if (backed) {
++      auto backing = std::make_unique<MemoryBacking>();
++      store = backing.get();
++      small.memory.attach_page_backing(std::move(backing), SparseRam::BackingCachePolicy::Fixed, 64);
++    }
++    if (!small.memory.field_writes()) fail("field writes are off");
++
++    std::mt19937_64 random(seed);
++    std::vector<std::uint8_t> a(4 * kPage), b(4 * kPage), data(4 * kPage);
++    std::uint64_t compared = 0, translated = 0, released = 0, visited = 0;
++    std::optional<decltype(std::declval<MemoryFabric&>().pin_writes())> pin_small, pin_twin;
++    std::uint64_t pinned_left = 0;
++    const auto check = [&](std::uint64_t where, std::size_t count, std::uint64_t op, const char* how) {
++      if (std::memcmp(a.data(), b.data(), count)) {
++        std::size_t i = 0;
++        while (a[i] == b[i]) ++i;
++        fail(std::string(how) + " op " + std::to_string(op) + ": byte " + std::to_string(where + i) + " is " +
++             std::to_string(a[i]) + ", expected " + std::to_string(b[i]));
++      }
++      compared += count;
++    };
++    for (std::uint64_t op = 0; op < operations; ++op) {
++      if (!pinned_left && random() % 8 == 0) {
++        pin_small.emplace(small.memory.pin_writes());
++        pin_twin.emplace(twin.memory.pin_writes());
++        pinned_left = 1 + random() % 6;
++      }
++      const auto address = random() % (kSpan - 4 * kPage);
++      const auto kind = random() % 100;
++      std::size_t count = 1 + random() % 64;
++      if (kind < 15) count = kPage;
++      else if (kind < 25) count = 1 + random() % (3 * kPage);
++      const auto where = kind < 15 ? address / kPage * kPage : address;
++      if (kind < 50) {
++        const auto style = kind < 15 && random() % 2 ? 2 : random() % 4;
++        if (style == 0) for (std::size_t i = 0; i < count; ++i) data[i] = std::uint8_t(random());
++        else if (style == 1) std::memset(data.data(), int(random() & 0xff), count);
++        else if (style == 2) struct_pages(random, data.data(), count);
++        else {
++          twin.memory.read_block(where, data.data(), count);
++          for (int i = 0; i < 4; ++i) data[random() % count] ^= std::uint8_t(1 + random() % 255);
++        }
++        if (count == 1 && random() % 2) {
++          small.memory.write_byte(where, data[0]);
++          twin.memory.write_byte(where, data[0]);
++        } else {
++          small.memory.write_block(where, data.data(), count);
++          twin.memory.write_block(where, data.data(), count);
++        }
++      } else {
++        if (count == 1 && random() % 2) {
++          a[0] = small.memory.read_byte(where);
++          b[0] = twin.memory.read_byte(where);
++        } else {
++          small.memory.read_block(where, a.data(), count);
++          twin.memory.read_block(where, b.data(), count);
++        }
++        check(where, count, op, "read");
++      }
++      if (pinned_left && --pinned_left == 0) { pin_small.reset(); pin_twin.reset(); }
++      if (pinned_left) continue;
++      using Clock = SparseRam::ReclaimClock;
++      if (op % 211 == 0) {
++        // Between windows, as the session does: cold pages to Mundo X's minimal state.
++        const auto result = small.memory.translate_connector_pages({}, 256, 1 + random() % 64,
++            Clock::now() + std::chrono::milliseconds(2), true, EtherPageConnector::ReadMode::FieldCache);
++        translated += result.translated;
++        visited += result.visited;
++        if (std::getenv("TRACE")) std::cerr << op << " visited " << result.visited << " exhausted " << result.exhausted << " pinned " << small.memory.has_pinned_writes() << "\n";
++      }
++      if (op % 1499 == 0) {
++        // Free page reporting: a page-aligned block Linux no longer uses goes back to the rule.
++        const auto first = (random() % (kSpan / kPage - 8)) * kPage;
++        const auto pages = 1 + random() % 8;
++        small.memory.fill(first, 0, pages * kPage);
++        twin.memory.fill(first, 0, pages * kPage);
++        released += pages;
++      }
++      if (backed && op % 997 == 0) {
++        small.memory.prepare_reclaim(48, Clock::now() + std::chrono::milliseconds(5));
++        small.memory.adjust_payload_budget(192 * kPage, 128, Clock::now() + std::chrono::milliseconds(5), 16);
++      }
++    }
++    for (std::uint64_t at = 0; at < kSpan; at += 4 * kPage) {
++      small.memory.read_block(at, a.data(), a.size());
++      twin.memory.read_block(at, b.data(), b.size());
++      if (a != b) fail("final sweep differs in the 16 KiB at " + std::to_string(at));
++    }
++    std::cout << "SEEDED_RAM_CONNECTOR_PASS seed=" << seed << " ops=" << operations << (backed ? " backed" : "")
++              << " compared=" << compared << " visited=" << visited << " translated=" << translated << " released_pages=" << released
++              << " dense_small=" << small.memory.allocated_pages() << " dense_twin=" << twin.memory.allocated_pages()
++              << (store ? " backing_writes=" + std::to_string(store->writes) : std::string()) << '\n';
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "SEEDED_RAM_CONNECTOR_FAIL seed=" << seed << ": " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/tests/seeded_ram_lane_connector_test.cpp b/tests/seeded_ram_lane_connector_test.cpp
+new file mode 100644
+index 0000000..e01ee4b
+--- /dev/null
++++ b/tests/seeded_ram_lane_connector_test.cpp
+@@ -0,0 +1,186 @@
++// QRAM sembrada con carriles: varios hilos leen y escriben en su carril (sin bus),
++// suben al bus cuando la página no lo permite, y entre "ventanas" (hilos unidos)
++// el barrido de estado mínimo pasa páginas a conector de campo. Cada hilo tiene
++// sus propias páginas y su copia esperada: cualquier byte distinto es corrupción.
++#include "x86_cpu.hpp"
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <mutex>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <vector>
++
++using cosmic_pc::BusMutex;
++using cosmic_pc::Cpu;
++using cosmic_pc::EtherPageConnector;
++using cosmic_pc::LaneEscalation;
++using cosmic_pc::MemoryFabric;
++using cosmic_pc::RamLaneScope;
++using cosmic_pc::SparseRam;
++
++namespace {
++constexpr std::size_t kPage = MemoryFabric::kPageSize;
++constexpr std::uint64_t kLogical = 64ULL << 20;
++constexpr std::uint64_t kPrefix = 1ULL << 20;
++constexpr unsigned kThreads = 4;
++constexpr std::uint64_t kPagesPerThread = 128;
++
++void struct_pages(std::mt19937_64& random, std::uint8_t* out, std::size_t count) {
++  const std::uint64_t flags = 0x0017ffffc0000000ULL | (random() % 4);
++  const std::uint64_t self = 0xfffff8b700000008ULL + (random() % (1ULL << 30)) * 64;
++  for (std::size_t at = 0; at + 8 <= count; at += 8) {
++    const auto line = at / 64, pos = (at / 8) % 8;
++    std::uint64_t word = pos == 0 ? flags : pos == 1 || pos == 2 ? self + line * 64 : pos == 6 ? 0xffffffffULL : 0;
++    if (random() % 64 == 0) word = random();
++    std::memcpy(out + at, &word, 8);
++  }
++}
++}  // namespace
++
++int main(int argc, char** argv) {
++  const std::uint64_t seed = argc > 1 ? std::stoull(argv[1]) : 1;
++  const unsigned windows = argc > 2 ? unsigned(std::stoul(argv[2])) : 400;
++  Cpu cpu(kLogical, kLogical);
++  auto& ram = cpu.memory;
++  ram.configure_seeded_field(0, kPrefix, true);
++  const std::uint64_t base = 2ULL << 20;
++  std::vector<std::vector<std::uint8_t>> expect(kThreads, std::vector<std::uint8_t>(kPagesPerThread * kPage, 0));
++  // Untouched seeded RAM is the field's pattern, not zeros: start from it.
++  for (unsigned t = 0; t < kThreads; ++t)
++    ram.read_block(base + t * kPagesPerThread * kPage, expect[t].data(), expect[t].size());
++  std::atomic<bool> failed{false};
++  std::string failure;
++  std::mutex failure_lock;
++  std::atomic<std::uint64_t> lane_ops{0}, bus_ops{0};
++  std::uint64_t translated = 0;
++  // One word every thread increments with LOCK semantics: host CAS on the lane, the bus otherwise.
++  const std::uint64_t counter = base + kThreads * kPagesPerThread * kPage + 64;
++  std::atomic<std::uint64_t> increments{0}, lane_atomics{0};
++  { const std::uint64_t zero = 0; ram.write_block(counter, reinterpret_cast<const std::uint8_t*>(&zero), 8); }
++  std::mt19937_64 main_random(seed);
++  for (unsigned window = 0; window < windows && !failed; ++window) {
++    BusMutex bus;
++    std::vector<std::thread> threads;
++    for (unsigned t = 0; t < kThreads; ++t) {
++      threads.emplace_back([&, t] {
++        std::mt19937_64 random(seed * 1000003 + window * 31 + t);
++        auto& mine = expect[t];
++        const auto first = base + t * kPagesPerThread * kPage;
++        std::vector<std::uint8_t> data(kPage), got(kPage);
++        for (unsigned op = 0; op < 400 && !failed; ++op) {
++          const auto page = random() % kPagesPerThread;
++          const bool whole = random() % 8 == 0;
++          const auto inside = whole ? 0 : random() % (kPage - 64);
++          const std::size_t count = whole ? kPage : 1 + random() % 64;
++          const auto at = first + page * kPage + inside;
++          const bool write = random() % 2;
++          if (write) {
++            if (whole && random() % 2) struct_pages(random, data.data(), count);
++            else for (std::size_t i = 0; i < count; ++i) data[i] = std::uint8_t(random());
++          }
++          bool done = false;
++          if (!std::getenv("NOLANE") && bus.enter_lane()) {
++            try {
++              RamLaneScope scope;
++              if (write) ram.write_block(at, data.data(), count);
++              else ram.read_block(at, got.data(), count);
++              done = true;
++              lane_ops.fetch_add(1, std::memory_order_relaxed);
++            } catch (const LaneEscalation&) {
++            }
++            bus.leave_lane();
++          }
++          if (!done) {
++            std::lock_guard<BusMutex> hold(bus);
++            // As the board does: first make the page the lane stopped on lane-writable,
++            // then repeat the access under the bus.
++            if (const auto miss = cosmic_pc::tls_lane_miss) { ram.promote_lane_page(miss - 1); cosmic_pc::tls_lane_miss = 0; }
++            if (write) {
++              ram.write_block(at, data.data(), count);
++            } else {
++              ram.read_block(at, got.data(), count);
++            }
++            bus_ops.fetch_add(1, std::memory_order_relaxed);
++          }
++          if (random() % 4 == 0) {
++            bool counted = false;
++            if (!std::getenv("NOLANE") && bus.enter_lane()) {
++              {
++                RamLaneScope scope;
++                std::uint64_t basis = 0;
++                if (auto* cell = ram.lane_atomic_word(counter, basis)) {
++                  auto stored = __atomic_load_n(cell, __ATOMIC_ACQUIRE);
++                  while (!__atomic_compare_exchange_n(cell, &stored, ((stored ^ basis) + 1) ^ basis, false,
++                                                      __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {}
++                  counted = true;
++                  lane_atomics.fetch_add(1, std::memory_order_relaxed);
++                }
++              }
++              bus.leave_lane();
++            }
++            if (!counted) {
++              std::lock_guard<BusMutex> hold(bus);
++              std::uint64_t value = 0;
++              ram.read_block(counter, reinterpret_cast<std::uint8_t*>(&value), 8);
++              ++value;
++              ram.write_block(counter, reinterpret_cast<const std::uint8_t*>(&value), 8);
++              ram.promote_lane_page(counter);
++            }
++            increments.fetch_add(1, std::memory_order_relaxed);
++          }
++          const auto offset = page * kPage + inside;
++          if (write) std::memcpy(mine.data() + offset, data.data(), count);
++          else if (std::memcmp(got.data(), mine.data() + offset, count)) {
++            std::lock_guard<std::mutex> g(failure_lock);
++            std::size_t i = 0;
++            while (got[i] == mine[offset + i]) ++i;
++            failure = "window " + std::to_string(window) + " thread " + std::to_string(t) + ": byte " +
++                      std::to_string(at + i) + " is " + std::to_string(got[i]) + ", expected " +
++                      std::to_string(mine[offset + i]);
++            failed = true;
++          }
++        }
++      });
++    }
++    for (auto& thread : threads) thread.join();
++    // Between windows, every thread joined: the session's minimal-state slice.
++    using Clock = SparseRam::ReclaimClock;
++    const auto result = ram.translate_connector_pages({}, 512, 1 + main_random() % 64,
++        Clock::now() + std::chrono::milliseconds(2), true, EtherPageConnector::ReadMode::FieldCache);
++    translated += result.translated;
++  }
++  if (!failed) {
++    std::vector<std::uint8_t> got(kPage);
++    for (unsigned t = 0; t < kThreads && !failed; ++t)
++      for (std::uint64_t p = 0; p < kPagesPerThread; ++p) {
++        ram.read_block(base + (t * kPagesPerThread + p) * kPage, got.data(), kPage);
++        if (std::memcmp(got.data(), expect[t].data() + p * kPage, kPage)) {
++          failure = "final sweep: thread " + std::to_string(t) + " page " + std::to_string(p);
++          failed = true;
++          break;
++        }
++      }
++  }
++  if (!failed) {
++    std::uint64_t value = 0;
++    ram.read_block(counter, reinterpret_cast<std::uint8_t*>(&value), 8);
++    if (value != increments.load()) {
++      failure = "counter is " + std::to_string(value) + ", expected " + std::to_string(increments.load());
++      failed = true;
++    }
++  }
++  if (failed) {
++    std::cerr << "SEEDED_RAM_LANE_CONNECTOR_FAIL seed=" << seed << ": " << failure << '\n';
++    return 1;
++  }
++  std::cout << "SEEDED_RAM_LANE_CONNECTOR_PASS seed=" << seed << " windows=" << windows
++            << " lane_ops=" << lane_ops << " bus_ops=" << bus_ops << " translated=" << translated << " atomics=" << increments << " on_lane=" << lane_atomics << '\n';
++  return 0;
 +}
