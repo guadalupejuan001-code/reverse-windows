@@ -571,7 +571,7 @@ index 0000000..e36dcc3
 +  return m.device_watch(id).pages().empty() ? 0 : 1;
 +}
 diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
-index dfab035..035297e 100644
+index dfab035..fe965a0 100644
 --- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
 +++ b/pc-android/native/tests/x86_ether_fuzz_test.cpp
 @@ -13,6 +13,7 @@
@@ -613,7 +613,7 @@ index dfab035..035297e 100644
      for (std::uint64_t n = 0; n < programs; ++n) {
        Rng program_rng{rng.next()};
        Generator generator(program_rng);
-@@ -849,7 +874,11 @@ int main(int argc, char** argv) {
+@@ -849,7 +874,13 @@ int main(int argc, char** argv) {
                << " reference_steps=" << steps << " translated_steps=" << translated
                << " arm64_blocks=" << (Cpu::ether_arm64_host() ? "yes" : "no")
                << " prefix_steps=" << prefix << " chain_links=" << chain_links << " reference_ns=" << reference_ns
@@ -622,7 +622,9 @@ index dfab035..035297e 100644
 +              << " mundo_x_steps=" << (serial.machine.cpu.mundo_x_stats().steps + bus.machine.cpu.mundo_x_stats().steps +
 +                                       live.machine.cpu.mundo_x_stats().steps)
 +              << " mundo_x_plans=" << serial.machine.cpu.mundo_x_stats().plans
-+              << " mundo_x_hits=" << serial.machine.cpu.mundo_x_stats().hits << '\n';
++              << " mundo_x_hits=" << serial.machine.cpu.mundo_x_stats().hits
++              << " banderas_escritas=" << serial.machine.cpu.mundo_x_stats().flag_writers
++              << " banderas_no_observadas=" << serial.machine.cpu.mundo_x_stats().flags_unobserved << '\n';
      return mismatches ? 1 : 0;
    } catch (const std::exception& error) {
      std::cerr << "FAIL: " << error.what() << '\n';
@@ -660,10 +662,10 @@ index 0000000..5b15f82
 +  return loops;
 +}
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index 96f4171..f7c2f84 100644
+index 96f4171..1b7fbc8 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
-@@ -401,6 +401,28 @@ class Cpu {
+@@ -401,6 +401,31 @@ class Cpu {
    bool ether_arm64_known_decline(bool learned=false) noexcept;
    // yield_turn: the caller can hand this processor's turn to another one. See
    // LaplaceCycleMode::Act for when it is set.
@@ -676,6 +678,9 @@ index 96f4171..f7c2f84 100644
 +    std::uint64_t chained = 0, back_edges = 0;  // plans run after another in one call; returns at loop heads
 +    std::uint64_t loops_through = 0;  // back edges chained through: Laplace declined that loop head before
 +    std::uint64_t tlb_hits = 0, tlb_misses = 0;
++    // Arithmetic flags: ops that write them, and how many of those were never materialized
++    // because a later op overwrote them before anything could observe them.
++    std::uint64_t flag_writers = 0, flags_unobserved = 0;
 +    // First byte(s) of the instruction that ended a plan before a transfer: what to cover next.
 +    std::array<std::uint64_t, 512> ended_by{};
 +  };
@@ -692,7 +697,7 @@ index 96f4171..f7c2f84 100644
    unsigned try_ether_arm64_block(unsigned budget, std::unique_lock<BusMutex>* bus = nullptr,
        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
        bool* yield_turn = nullptr) {
-@@ -2356,8 +2378,9 @@ class Cpu {
+@@ -2356,8 +2381,9 @@ class Cpu {
        if (!preserves_floating_state(op)) before.floating.emplace(snapshot_floating());
        const auto op_index = decoded_.size()-1;
        const bool source_long_mode = is_long_mode();
@@ -704,7 +709,7 @@ index 96f4171..f7c2f84 100644
        execute(op);
        if (ram_lane_ && tls_lane_violation) throw LaneEscalation{};
        if (fault) fail(fault->reason, fault->code);
-@@ -2705,6 +2728,7 @@ class Cpu {
+@@ -2705,6 +2731,7 @@ class Cpu {
    std::optional<IdtLoad> last_idt_load_;
    std::array<NearCall, InterruptFaultOrigin::kRecentCalls> recent_near_calls_{};
    std::uint64_t last_relative_call_return_ip_ = 0;
@@ -712,7 +717,7 @@ index 96f4171..f7c2f84 100644
    std::uint64_t last_xmm_copy_end_ip_ = 0;
    std::uint64_t last_immediate_rotate_ip_ = UINT64_MAX;
    std::uint64_t last_variable_rotate_ip_ = UINT64_MAX;
-@@ -2909,6 +2933,60 @@ class Cpu {
+@@ -2909,6 +2936,65 @@ class Cpu {
    std::uint8_t apic_task_priority_ = 0;
    static constexpr std::uint64_t kApicBsp = 1U << 8, kApicEnable = 1U << 11;
    enum class Access { Read, Write, Execute };
@@ -736,6 +741,10 @@ index 96f4171..f7c2f84 100644
 +    std::uint8_t reg = 0, rm = 0, group = 0, alu = 0;
 +    std::uint8_t base = 0xff, index = 0xff, scale = 0;
 +    bool mem = false, rip = false;
++    // Flags materialized only where observed: index of the later op in this plan that overwrites
++    // every flag this one writes, with nothing reading them and nothing able to stop in between
++    // (0: none, the flags are observed).
++    std::uint8_t flags_by = 0;
 +  };
 +  struct MxPlan {
 +    std::uint64_t physical = ~std::uint64_t{0}, version = 0;
@@ -766,6 +775,7 @@ index 96f4171..f7c2f84 100644
 +  static unsigned mx_page_slot(std::uint64_t physical) noexcept;
 +  bool mx_ready() const noexcept;
 +  void mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned avail) noexcept;
++  static void mx_mark_flags(MxPlan& plan) noexcept;
 +  bool mx_resolve(std::uint64_t linear, unsigned bytes, Access access, std::uint64_t& bus);
 +  std::uint64_t mx_address(const MxOp& op, std::uint64_t next) const noexcept;
 +  unsigned mx_run(const MxPlan& plan, unsigned budget);
@@ -773,7 +783,7 @@ index 96f4171..f7c2f84 100644
  #include "x86_laplace_wim.inc"
    std::optional<std::uint64_t> counted_loop_ram_address(unsigned segment, std::uint64_t offset,
                                                          unsigned bytes, Access access,
-@@ -4417,7 +4495,57 @@ class Cpu {
+@@ -4417,7 +4503,57 @@ class Cpu {
      if (lock_prefix_ && (operand.is_register || !modifies_memory))
        fail("LOCK requires a writable memory destination", FaultCode::InvalidInstruction);
    }
@@ -831,7 +841,7 @@ index 96f4171..f7c2f84 100644
      AtomicRam indices{};
      // The single-vCPU board ticks between instructions. Resolve all page and
      // bus addresses before reading the operand, using write-sense access for RMW.
-@@ -4460,6 +4588,10 @@ class Cpu {
+@@ -4460,6 +4596,10 @@ class Cpu {
                        bool implicit_atomic = false) {
      if (!operand.is_register && (lock_prefix_ || implicit_atomic)) {
        const auto address = segment_linear(operand.segment, operand_offset(operand), bytes, Access::Write);
@@ -842,7 +852,28 @@ index 96f4171..f7c2f84 100644
        const auto indices = atomic_ram(address, bytes);
        write_atomic_ram(indices, 0, bytes, update(read_atomic_ram(indices, 0, bytes)));
      } else {
-@@ -6997,6 +7129,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+@@ -5689,6 +5829,20 @@ class Cpu {
+     set_flag(PF, (parity & 1U) == 0);
+   }
+   // Group 1: ADD, OR, ADC, SBB, AND, SUB, XOR, CMP.
++  // The value of an ALU operation, without its flags (they are not observed).
++  std::uint64_t alu_value(unsigned operation, std::uint64_t a, std::uint64_t b, unsigned bytes) const {
++    const auto m = mask(bytes);
++    a &= m; b &= m;
++    switch (operation) {
++      case 0: return (a + b) & m;
++      case 1: return a | b;
++      case 2: return (a + b + (flag(CF) ? 1 : 0)) & m;
++      case 3: return (a - b - (flag(CF) ? 1 : 0)) & m;
++      case 4: return a & b;
++      case 6: return a ^ b;
++      default: return (a - b) & m;   // 5 SUB, 7 CMP
++    }
++  }
+   std::uint64_t alu(unsigned operation, std::uint64_t a, std::uint64_t b, unsigned bytes) {
+     const auto m = mask(bytes), sign = sign_bit(bytes);
+     a &= m; b &= m;
+@@ -6997,6 +7151,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
  }
  
  #include "x86_ether_arm64.inc"
@@ -1453,10 +1484,10 @@ index f224af9..328c0e6 100644
      cpu.ether_arm64_commit_word(*physical, width, value);
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
 new file mode 100644
-index 0000000..2a801e4
+index 0000000..c972010
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
-@@ -0,0 +1,900 @@
+@@ -0,0 +1,952 @@
 +// Intérprete Mundo X: lee cada tramo de código una vez, lo guarda como plan y lo
 +// ejecuta sin volver a leer ni descifrar sus bytes y sin el armazón por paso del
 +// intérprete escalar (copia completa de la CPU, oráculos, trazas, clasificación).
@@ -1905,6 +1936,7 @@ index 0000000..2a801e4
 +    plan.physical = code_physical;
 +    plan.version = version;
 +    mx_decode(plan, plan.bytes.data(), avail);
++    mx_mark_flags(plan);
 +    if (plan.ended_by) ++mx_stats_.ended_by[plan.ended_by & 0x1ffU];
 +    if (!plan.count) { ++mx_stats_.empty; mx_bus_form_ = ram_lane_ && plan.bus_form; mx_plan_ = nullptr; return 0; }
 +  } else {
@@ -1913,6 +1945,39 @@ index 0000000..2a801e4
 +  mx_plan_ = &plan;
 +  // Even one instruction from the plan costs far less than the scalar step.
 +  return mx_run(plan, budget);
++}
++
++// Flags as a joint transformation of the plan: an op's arithmetic flags are only computed if
++// something can observe them. A later op of the same plan that writes every one of them, with no
++// reader and no op that could stop (memory, faults, calls) in between, makes them unobserved.
++// The last writer of the plan is always observed: the next plan, a device or an exception sees it.
++inline void Cpu::mx_mark_flags(MxPlan& plan) noexcept {
++  constexpr unsigned all = CF | PF | AF | ZF | SF | OF, logical = CF | PF | ZF | SF | OF, incdec = PF | AF | ZF | SF | OF;
++  struct Use { unsigned writes; bool reads, may_stop; };
++  const auto use = [&](const MxOp& op) -> Use {
++    switch (op.kind) {
++      case MxKind::AluRegRm: case MxKind::AluRmReg: case MxKind::AluRmImm: case MxKind::AluAccImm:
++        if (op.alu == 2 || op.alu == 3) return {all, true, op.mem};
++        return {(op.alu == 1 || op.alu == 4 || op.alu == 6) ? logical : all, false, op.mem};
++      case MxKind::TestRmReg: case MxKind::TestRmImm: case MxKind::TestAccImm: return {logical, false, op.mem};
++      case MxKind::IncDec: return {incdec, false, op.mem};
++      case MxKind::Nop: case MxKind::MovRegImm: case MxKind::MovRmReg: case MxKind::MovRmImm: case MxKind::MovRegRm:
++      case MxKind::Lea: case MxKind::Movsxd: case MxKind::MovExtend: case MxKind::Cbw: case MxKind::Cwd:
++        return {0, false, op.mem};
++      default: return {0, true, true};   // readers, and everything that may leave the plan early
++    }
++  };
++  for (unsigned i = 0; i < plan.count; ++i) {
++    auto& op = plan.ops[i];
++    op.flags_by = 0;
++    const unsigned mine = use(op).writes;
++    if (!mine) continue;
++    for (unsigned k = i + 1; k < plan.count; ++k) {
++      const auto u = use(plan.ops[k]);
++      if (u.reads || u.may_stop) break;
++      if ((u.writes & mine) == mine) { op.flags_by = std::uint8_t(k); break; }
++    }
++  }
 +}
 +
 +inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
@@ -1949,6 +2014,8 @@ index 0000000..2a801e4
 +    std::uint32_t lane_flags = 0, lane_mxcsr = 0;
 +    decltype(xmm) lane_xmm;
 +    if (ram_lane_) { lane_regs = regs; lane_flags = eflags; }
++    // the op that overwrites these flags runs in this same call: they are never observed
++    const bool unobserved = op.flags_by && unsigned(op.flags_by - i) < budget - retired;
 +    try {
 +      switch (op.kind) {
 +        case MxKind::Nop: break;
@@ -1992,11 +2059,14 @@ index 0000000..2a801e4
 +          }
 +          const auto other = (op.kind == MxKind::AluRmImm || op.kind == MxKind::TestRmImm) ? op.imm
 +                                                                                             : get_reg(op.reg, w);
++          if (unobserved) ++mx_stats_.flags_unobserved;
++          ++mx_stats_.flag_writers;
 +          if (op.kind == MxKind::AluRegRm) {
-+            const auto result = alu(operation, get_reg(op.reg, w), rm_value, w);
++            const auto a = get_reg(op.reg, w);
++            const auto result = unobserved ? alu_value(operation, a, rm_value, w) : alu(operation, a, rm_value, w);
 +            if (operation != 7) put_reg(op.reg, w, result);
 +          } else {
-+            const auto result = alu(operation, rm_value, other, w);
++            const auto result = unobserved ? alu_value(operation, rm_value, other, w) : alu(operation, rm_value, other, w);
 +            if (writes_rm) {
 +              if (!op.mem) put_reg(op.rm, w, result);
 +              else write_ram_word(bus, w, result);
@@ -2005,11 +2075,17 @@ index 0000000..2a801e4
 +          break;
 +        }
 +        case MxKind::AluAccImm: {
-+          const auto result = alu(op.alu, get_reg(EAX, w), op.imm, w);
++          ++mx_stats_.flag_writers;
++          if (unobserved) ++mx_stats_.flags_unobserved;
++          const auto result = unobserved ? alu_value(op.alu, get_reg(EAX, w), op.imm, w) : alu(op.alu, get_reg(EAX, w), op.imm, w);
 +          if (op.alu != 7) put_reg(EAX, w, result);
 +          break;
 +        }
-+        case MxKind::TestAccImm: (void)alu(4, get_reg(EAX, w), op.imm, w); break;
++        case MxKind::TestAccImm:
++          ++mx_stats_.flag_writers;
++          if (unobserved) ++mx_stats_.flags_unobserved;   // TEST only makes flags: nothing to do
++          else (void)alu(4, get_reg(EAX, w), op.imm, w);
++          break;
 +        case MxKind::IncDec: {
 +          std::uint64_t value, bus = 0;
 +          if (!op.mem) value = get_reg(op.rm, w);
@@ -2018,9 +2094,16 @@ index 0000000..2a801e4
 +              goto stop;
 +            value = read_ram_span(bus, w);
 +          }
-+          const bool old_cf = flag(CF);
-+          const auto result = alu(op.group == 0 ? 0 : 5, value, 1, w);
-+          set_flag(CF, old_cf);
++          ++mx_stats_.flag_writers;
++          std::uint64_t result;
++          if (unobserved) {
++            ++mx_stats_.flags_unobserved;
++            result = alu_value(op.group == 0 ? 0 : 5, value, 1, w);
++          } else {
++            const bool old_cf = flag(CF);
++            result = alu(op.group == 0 ? 0 : 5, value, 1, w);
++            set_flag(CF, old_cf);
++          }
 +          if (!op.mem) put_reg(op.rm, w, result);
 +          else write_ram_word(bus, w, result);
 +          break;

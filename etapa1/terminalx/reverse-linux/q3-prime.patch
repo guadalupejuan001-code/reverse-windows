@@ -182449,7 +182449,7 @@ index 0000000..406d488
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index 2f4be28..fb4eec2 100644
+index 2f4be28..211390d 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -182457,7 +182457,7 @@ index 2f4be28..fb4eec2 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "02692f62ba16732fba5cd92fca43cb33e5b9a2d4",
-+      "commit": "5fe4a299c812a953bc4480880f458b1be70f549a",
++      "commit": "6291c1261bdeaa0885f884a438572c84cc305edd",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-local-132.15-q3-salto-1",
@@ -234460,10 +234460,10 @@ index 0000000..00e5d07
 +#endif /* VN_PROTOCOL_DRIVER_TYPES_H */
 diff --git a/src/puente/mundox/mx_motor.hpp b/src/puente/mundox/mx_motor.hpp
 new file mode 100644
-index 0000000..47d3291
+index 0000000..4855629
 --- /dev/null
 +++ b/src/puente/mundox/mx_motor.hpp
-@@ -0,0 +1,1137 @@
+@@ -0,0 +1,1150 @@
 +// Motor Mundo X de la GPU: ejecuta en la GPU real del anfitrión lo que el driver Vulkan del
 +// invitado (Venus de Mesa) le manda. El decodificador y el ejecutor de los 296 comandos
 +// Vulkan son generados (mx_venus_gen.hpp, mx_venus_exec.hpp); aquí vive lo propio de la
@@ -234790,7 +234790,7 @@ index 0000000..47d3291
 +    return it == by_host_.end() ? 0 : it->second;
 +  }
 +
-+  struct Stats { std::atomic<uint64_t> commands{0}, replies{0}, rings{0}, fatal_commands{0}; } stats;
++  struct Stats { std::atomic<uint64_t> commands{0}, replies{0}, rings{0}, fatal_commands{0}, ring_notify_turns{0}; } stats;
 +  // Flow of recordings: what arrived, what the host actually did, what was not done again.
 +  struct Flow {
 +    std::atomic<uint64_t> recorded{0}, materialized{0}, reused{0}, reused_commands{0}, host_commands{0}, dead_skipped{0};
@@ -234946,7 +234946,10 @@ index 0000000..47d3291
 +        return;
 +      }
 +      case VK_COMMAND_TYPE_vkNotifyRingMESA_EXT:
-+        if (auto* r = ring(static_cast<mx_args_vkNotifyRingMESA*>(a)->ring)) r->notify(); else set_fatal("anillo desconocido");
++        if (auto* r = ring(static_cast<mx_args_vkNotifyRingMESA*>(a)->ring)) {
++          if (r->threaded()) r->notify();
++          else { ++stats.ring_notify_turns; r->step(); }   // the machine turns it now, as it is observed
++        } else set_fatal("anillo desconocido");
 +        return;
 +      case VK_COMMAND_TYPE_vkWriteRingExtraMESA_EXT: {
 +        auto* x = static_cast<mx_args_vkWriteRingExtraMESA*>(a);
@@ -235517,7 +235520,11 @@ index 0000000..47d3291
 +inline bool Ring::step() {
 +  const uint32_t tail = __atomic_load_n(tail_, __ATOMIC_ACQUIRE);
 +  const uint32_t size = tail - cur_;
-+  if (!size) return true;
++  // Machine mode: the ring has no thread polling it. Empty, it says so (IDLE): the guest's next
++  // command comes with a NotifyRing and the card turns it at that moment, when it is observed,
++  // instead of at the machine's next turn.
++  if (!size) { __atomic_or_fetch(status_, VK_RING_STATUS_IDLE_BIT_MESA, __ATOMIC_SEQ_CST); return true; }
++  __atomic_and_fetch(status_, ~static_cast<uint32_t>(VK_RING_STATUS_IDLE_BIT_MESA), __ATOMIC_SEQ_CST);
 +  if (size > buffer_size_) { __atomic_or_fetch(status_, VK_RING_STATUS_FATAL_BIT_MESA, __ATOMIC_SEQ_CST); return false; }
 +  const uint32_t off = cur_ & (buffer_size_ - 1);
 +  if (off + size <= buffer_size_) {
@@ -235534,6 +235541,12 @@ index 0000000..47d3291
 +  cur_ += static_cast<uint32_t>(consumed);
 +  __atomic_store_n(head_, cur_, __ATOMIC_RELEASE);
 +  if (!ok) { __atomic_or_fetch(status_, VK_RING_STATUS_FATAL_BIT_MESA, __ATOMIC_SEQ_CST); return false; }
++  // All consumed and nothing waiting: idle again, unless the guest already wrote more.
++  if (!pulse_stream_->blocked && __atomic_load_n(tail_, __ATOMIC_ACQUIRE) == cur_) {
++    __atomic_or_fetch(status_, VK_RING_STATUS_IDLE_BIT_MESA, __ATOMIC_SEQ_CST);
++    if (__atomic_load_n(tail_, __ATOMIC_ACQUIRE) != cur_)
++      __atomic_and_fetch(status_, ~static_cast<uint32_t>(VK_RING_STATUS_IDLE_BIT_MESA), __ATOMIC_SEQ_CST);
++  }
 +  return true;
 +}
 +
@@ -263642,10 +263655,10 @@ index 0000000..ba88a66
 +#endif
 diff --git a/src/puente/reverse_gpu.hpp b/src/puente/reverse_gpu.hpp
 new file mode 100644
-index 0000000..3abe8f7
+index 0000000..a094685
 --- /dev/null
 +++ b/src/puente/reverse_gpu.hpp
-@@ -0,0 +1,732 @@
+@@ -0,0 +1,738 @@
 +#pragma once
 +// reverseGPU · paso 2 del puente gráfico.
 +// La tarjeta de la máquina con puerta virtio-gpu: el kernel de Reverse Linux la reconoce con su
@@ -264160,7 +264173,13 @@ index 0000000..3abe8f7
 +          if (B + 8 + std::size_t(size) > r.size()) return reply(h, vgpu::ERR_INVALID_PARAMETER);
 +          ++stats_.submits; stats_.submit_bytes += size;
 +          sync_mapped();
-+          return reply(h, motor_->submit(h.ctx, r.data() + B + 8, size) ? vgpu::OK_NODATA : vgpu::ERR_INVALID_PARAMETER);
++          const bool ok = motor_->submit(h.ctx, r.data() + B + 8, size);
++          // What the card answered in this submit (replies, ring heads turned by a NotifyRing) is
++          // what the guest observes next: it goes back now, not at the machine's next turn.
++          std::vector<std::uint32_t> touched;
++          motor_->touched(touched);
++          sync_to_guest(&touched);
++          return reply(h, ok ? vgpu::OK_NODATA : vgpu::ERR_INVALID_PARAMETER);
 +        }
 +        case vgpu::RESOURCE_CREATE_BLOB: return create_blob(h, r);
 +        case vgpu::RESOURCE_MAP_BLOB: {
