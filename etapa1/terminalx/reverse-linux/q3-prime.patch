@@ -176956,10 +176956,10 @@ index 0000000..de55a1f
 +}  // extern "C"
 diff --git a/android/app/src/main/java/com/reversewindows/android/FrankyActivity.java b/android/app/src/main/java/com/reversewindows/android/FrankyActivity.java
 new file mode 100644
-index 0000000..8191fbd
+index 0000000..318296f
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/FrankyActivity.java
-@@ -0,0 +1,603 @@
+@@ -0,0 +1,652 @@
 +package com.reversewindows.android;
 +
 +import android.app.Activity;
@@ -177196,11 +177196,13 @@ index 0000000..8191fbd
 +        maquinaTexto.setBackgroundColor(0xff0b0e12);
 +        maquinaTexto.setOnClickListener(v -> {
 +            TerminalMachine m = TerminalMachine.get();
-+            if (!TerminalMachine.hasIso(this)) abrirSistema(false);
++            if (!TerminalMachine.hasIso(this)) elegirIso();
 +            else if (!m.running() && m.lastError() != null)
 +                new AlertDialog.Builder(this).setTitle("Reverse D Linux se detuvo").setMessage(m.lastError())
 +                        .setPositiveButton("Encender de nuevo", (d, w) -> encenderMaquina())
++                        .setNeutralButton("Insertar otra ISO", (d, w) -> elegirIso())
 +                        .setNegativeButton("Cerrar", null).show();
++            else maquinaMenu();
 +        });
 +        chatCol.addView(maquinaTexto, new LinearLayout.LayoutParams(-1, -2));
 +        Button chats = FrankyUi.boton(this, "Chats", FrankyUi.Tipo.SECUNDARIO);
@@ -177272,8 +177274,8 @@ index 0000000..8191fbd
 +        lista.addView(texto(ingeniero ? "Franky lo hace en su mesa de trabajo, dentro de tu sistema."
 +                : "Franky vive en tu sistema. Cuéntale una idea o retomen un chat.", 15, TENUE, false));
 +        if (!TerminalMachine.hasIso(this)) {
-+            View c = tarjeta("Falta tu sistema", "Elige la ISO de Reverse D Linux para que Franky tenga dónde vivir.", "Elegir ISO",
-+                    () -> abrirSistema(false));
++            View c = tarjeta("Falta tu sistema", "Elige la ISO de Reverse D Linux para que Franky tenga dónde vivir.", "Insertar ISO",
++                    this::elegirIso);
 +            lista.addView(c);
 +        }
 +        if (!memoria.sugerencias.isEmpty()) {
@@ -177444,14 +177446,18 @@ index 0000000..8191fbd
 +        p.getMenu().add(0, 2, 0, "Aprender de tus datos");
 +        p.getMenu().add(0, 3, 0, "Memoria local");
 +        p.getMenu().add(0, 4, 0, "Mandos y teclados (Bluetooth)");
-+        p.getMenu().add(0, 5, 0, "Elegir ISO de Reverse D Linux");
++        p.getMenu().add(0, 5, 0, "Insertar ISO de Reverse D Linux");
++        p.getMenu().add(0, 6, 0, "Abrir el sistema (open workspace)");
++        p.getMenu().add(0, 7, 0, TerminalMachine.get().running() ? "Apagar la máquina (guarda la sesión)" : "Encender la máquina");
 +        p.setOnMenuItemClickListener(i -> {
 +            switch (i.getItemId()) {
 +                case 1: actual = memoria.nuevo(ingeniero); pintarChat(); break;
 +                case 2: alimentar(); break;
 +                case 3: memoriaLocal(); break;
 +                case 4: startActivity(new Intent(this, TerminalActivity.class).putExtra(TerminalActivity.EXTRA_MANDOS, true)); break;
-+                case 5: startActivity(new Intent(this, TerminalActivity.class).putExtra(TerminalActivity.EXTRA_ISO, true)); break;
++                case 5: elegirIso(); break;
++                case 6: abrirSistema(false); break;
++                case 7: if (TerminalMachine.get().running()) confirmarApagar(null); else encenderMaquina(); break;
 +                default: return false;
 +            }
 +            return true;
@@ -177460,6 +177466,49 @@ index 0000000..8191fbd
 +    }
 +
 +    // ── La máquina debajo ─────────────────────────────────────────────────────
++    /** La máquina en un toque: abrir el sistema, insertar otra ISO o apagar. */
++    private void maquinaMenu() {
++        boolean on = TerminalMachine.get().running();
++        new AlertDialog.Builder(this).setTitle("Reverse D Linux")
++                .setItems(new CharSequence[]{"Abrir el sistema (open workspace)", "Insertar otra ISO",
++                        on ? "Apagar la máquina (guarda la sesión)" : "Encender la máquina"}, (d, w) -> {
++                    if (w == 0) abrirSistema(false);
++                    else if (w == 1) elegirIso();
++                    else if (TerminalMachine.get().running()) confirmarApagar(null);
++                    else encenderMaquina();
++                }).show();
++    }
++
++    /** Insertar ISO: con la máquina encendida, primero se apaga (guardando la sesión) y luego se elige. */
++    private void elegirIso() {
++        Runnable elegir = () -> startActivity(new Intent(this, TerminalActivity.class).putExtra(TerminalActivity.EXTRA_ISO, true));
++        if (TerminalMachine.get().running()) confirmarApagar(elegir);
++        else elegir.run();
++    }
++
++    private void confirmarApagar(Runnable despues) {
++        new AlertDialog.Builder(this).setTitle("¿Apagar Reverse D Linux?")
++                .setMessage(despues == null
++                        ? "Se guarda tu sesión tal como está y al volver a encender sigue donde la dejaste. Tarda unos segundos."
++                        : "Para insertar otra ISO la máquina se apaga primero. Con la ISO nueva arranca desde cero: tus archivos del disco se quedan, los programas abiertos no.")
++                .setPositiveButton("Apagar", (d, w) -> apagar(despues))
++                .setNegativeButton("Cancelar", null).show();
++    }
++
++    private void apagar(Runnable despues) {
++        startService(new Intent(this, TerminalService.class).setAction(TerminalService.STOP));
++        Toast.makeText(this, "Apagando Reverse D Linux…", Toast.LENGTH_SHORT).show();
++        if (despues == null) return;
++        Runnable[] mirar = new Runnable[1];
++        long hasta = System.currentTimeMillis() + 120_000;
++        mirar[0] = () -> {
++            if (!TerminalMachine.get().running()) despues.run();
++            else if (System.currentTimeMillis() < hasta) main.postDelayed(mirar[0], 500);
++            else Toast.makeText(this, "La máquina sigue apagándose; vuelve a intentarlo en un momento.", Toast.LENGTH_LONG).show();
++        };
++        main.postDelayed(mirar[0], 500);
++    }
++
 +    private void encenderMaquina() {
 +        TerminalMachine m = TerminalMachine.get();
 +        if (m.running() || !TerminalMachine.hasIso(this)) return;
@@ -178900,10 +178949,10 @@ index 0000000..4e5d116
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
 new file mode 100644
-index 0000000..57beb11
+index 0000000..f845473
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
-@@ -0,0 +1,898 @@
+@@ -0,0 +1,920 @@
 +package com.reversewindows.android;
 +
 +import android.app.Activity;
@@ -179083,7 +179132,10 @@ index 0000000..57beb11
 +                Toast.makeText(this, "Visor: miras a franky trabajar. Toca y teclea cuando quieras usarlo tú.", Toast.LENGTH_LONG).show();
 +        });
 +        if (pedido.getBooleanExtra(EXTRA_MANDOS, false)) main.post(this::devicesPanel);
-+        if (pedido.getBooleanExtra(EXTRA_ISO, false) && !machine.running()) { main.post(this::pickIso); return; }
++        if (pedido.getBooleanExtra(EXTRA_ISO, false)) {
++            main.post(() -> { if (machine.running()) apagarYElegirIso(); else pickIso(); });
++            return;
++        }
 +        if (!machine.running() && !TerminalMachine.hasIso(this)) {
 +            // Sin ISO no hay sistema: X elige la de Reverse D Linux (el .iso o el .zip tal como lo bajó).
 +            main.post(this::askIso);
@@ -179126,7 +179178,7 @@ index 0000000..57beb11
 +        new AlertDialog.Builder(this)
 +                .setTitle("Elige tu sistema operativo")
 +                .setMessage("Busca la ISO de Reverse D Linux en tu teléfono: el archivo .iso, o el .zip tal como lo "
-+                        + "bajaste (no hace falta descomprimirlo, salvo que venga en partes .z01).\n\n"
++                        + "bajaste. Si llegó en partes (.7z.001, .z01), primero sácala con ZArchiver o 7-Zip.\n\n"
 +                        + "Se copia una vez dentro de la app; después la máquina arranca sola.")
 +                .setPositiveButton("Elegir archivo", (d, w) -> pickIso())
 +                .setNegativeButton("Después", null)
@@ -179146,11 +179198,31 @@ index 0000000..57beb11
 +        }
 +    }
 +
++    /** Insertar otra ISO con la máquina encendida: se apaga guardando la sesión y luego se elige el archivo. */
++    private void apagarYElegirIso() {
++        new AlertDialog.Builder(this)
++                .setTitle("Insertar otra ISO")
++                .setMessage("Reverse D Linux está encendido. Para cambiar la ISO se apaga primero y luego eliges el archivo. "
++                        + "Con la ISO nueva arranca desde cero: tus archivos del disco se quedan, los programas abiertos no.")
++                .setPositiveButton("Apagar y elegir", (d, w) -> {
++                    startService(new Intent(this, TerminalService.class).setAction(TerminalService.STOP));
++                    Toast.makeText(this, "Apagando Reverse D Linux…", Toast.LENGTH_SHORT).show();
++                    final long hasta = System.currentTimeMillis() + 120_000;
++                    Runnable[] mirar = new Runnable[1];
++                    mirar[0] = () -> {
++                        if (!machine.running()) pickIso();
++                        else if (System.currentTimeMillis() < hasta) main.postDelayed(mirar[0], 500);
++                        else Toast.makeText(this, "La máquina sigue apagándose; vuelve a intentarlo en un momento.",
++                                Toast.LENGTH_LONG).show();
++                    };
++                    main.postDelayed(mirar[0], 500);
++                })
++                .setNegativeButton("Cancelar", null)
++                .show();
++    }
++
 +    private void importIso(Uri uri) {
-+        if (machine.running()) {
-+            Toast.makeText(this, "Primero ⋮ → Apagar Linux; luego elige la ISO nueva.", Toast.LENGTH_LONG).show();
-+            return;
-+        }
++        if (machine.running()) { apagarYElegirIso(); return; }
 +        TextView msg = new TextView(this);
 +        msg.setPadding(dp(24), dp(16), dp(24), dp(8));
 +        msg.setText("Copiando la ISO…");
@@ -179536,8 +179608,7 @@ index 0000000..57beb11
 +                }
 +                case 10: machine.requestSnapshot(); break;
 +                case 11: devicesPanel(); break;
-+                case 12: if (machine.running()) Toast.makeText(this, "Primero ⋮ → Apagar Linux; luego elige la ISO nueva.",
-+                        Toast.LENGTH_LONG).show(); else pickIso(); break;
++                case 12: if (machine.running()) apagarYElegirIso(); else pickIso(); break;
 +                case 8: help(); break;
 +                case 9: confirmPowerOff(); break;
 +                default: return false;
@@ -181246,10 +181317,10 @@ index 0000000..c640e17
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 new file mode 100644
-index 0000000..d5a5b52
+index 0000000..a73b176
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,611 @@
 +package com.reversewindows.android;
 +
 +import android.app.ActivityManager;
@@ -181532,6 +181603,9 @@ index 0000000..d5a5b52
 +        new File(dir, ARRANQUE).delete();
 +        new File(dir, ARRANQUE_LISTO).delete();
 +        new File(dir, MEDIO_LIBRE).delete();
++        // y arranca de verdad: despertar el estado guardado seguiría con el sistema viejo en la RAM
++        // (Laplace solo desempaca la versión nueva al arrancar). El disco y sus archivos se quedan.
++        new File(dir, "estado.s3").delete();
 +        return nombre != null ? nombre : iso.getName();
 +    }
 +
