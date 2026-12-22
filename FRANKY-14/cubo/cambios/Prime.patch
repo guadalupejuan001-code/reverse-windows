@@ -1,0 +1,741 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ac24728..7a5eb88 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -396,6 +396,11 @@ if(BUILD_TESTING)
+     "${REVERSE_MUNDO_X_ROOT}/pc-android/native/tests/x86_lock_rmw_test.cpp")
+   target_link_libraries(reverse_windows_lock_rmw_test PRIVATE reverse_windows_component_headers)
+   add_test(NAME reverse_windows_lock_rmw COMMAND reverse_windows_lock_rmw_test)
++  foreach(op IN ITEMS cube pages)
++    add_executable(reverse_windows_laplace_mx_${op}_test tests/laplace_mx_${op}_test.cpp)
++    target_link_libraries(reverse_windows_laplace_mx_${op}_test PRIVATE reverse_windows_component_headers)
++    add_test(NAME reverse_windows_laplace_mx_${op} COMMAND reverse_windows_laplace_mx_${op}_test)
++  endforeach()
+   add_executable(reverse_windows_portable_interpreter_block_test tests/portable_interpreter_block_test.cpp)
+   target_link_libraries(reverse_windows_portable_interpreter_block_test PRIVATE reverse_windows_component_headers)
+   add_test(NAME reverse_windows_portable_interpreter_block COMMAND reverse_windows_portable_interpreter_block_test)
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
+index e42f004..cb4180c 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
+@@ -527,7 +527,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+                     "QRAM %d GiB · %s · bus %d bits\nCarga residente de QRAM  %,d MiB\n"
+                     + "vCPU iniciadas  %d de %d · hilos anfitriones  %d\n"
+                     + "QSSD %.2f TB · NVMe %s\n\nLaplace  %s · %,d pasos totales\n"
+-                    + "Pasos por ciclos cerrados  %,d\nCopias periódicas  %,d bytes\n"
++                    + "Pasos en forma cerrada  %,d\n  Ciclos idénticos  %,d · Estado que avanza  %,d\nCopias periódicas  %,d bytes\n"
+                     + "Gzip  %,d compresiones · %,d descompresiones\n"
+                     + "Hashes  %,d SHA-256 · %,d SHA-512 · %,d SHA-1 · %,d MiB\n"
+                     + "OpenSSL  SHA %,d MiB · AES-CTR %,d MiB · ChaCha20 %,d MiB · GHASH %,d MiB · Poly1305 %,d MiB\n"
+@@ -543,7 +543,8 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+                     ram.getLong("resident_bytes") >>> 20, cpu.getInt("started"), cpu.getInt("logical_processors"),
+                     cpu.getInt("host_workers"), d.getJSONObject("disk").getLong("logical_bytes") / 1e12,
+                     nvme.getBoolean("ready") ? "listo" : "esperando al invitado", lp.getString("mode"),
+-                    lp.getJSONObject("steps").getLong("phase"), lp.getJSONObject("steps").getLong("cycle_closed_form"),
++                    lp.getJSONObject("steps").getLong("phase"), lp.getJSONObject("steps").getLong("closed_form_total"),
++                    lp.getJSONObject("steps").getLong("cycle_closed_form"), lp.getJSONObject("steps").getLong("projected_closed_form"),
+                     d.getJSONObject("laplace_periodic").getLong("bytes"),
+                     stream == null ? 0L : stream.optLong("gzip_ok"), stream == null ? 0L : stream.optLong("gunzip_ok"),
+                     stream == null ? 0L : stream.optLong("sha256_ok"), stream == null ? 0L : stream.optLong("sha512_ok"),
+diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
+index 211390d..1a72261 100644
+--- a/config/dependencies.lock.json
++++ b/config/dependencies.lock.json
+@@ -6,7 +6,7 @@
+     {
+       "key": "mundo_x",
+       "repository": "guadalupejuan001-code/mundo-X",
+-      "commit": "6291c1261bdeaa0885f884a438572c84cc305edd",
++      "commit": "5577ae5488bbfb1857a5450de112680b96cf6ef0",
+       "checkout": "deps/mundo-X",
+       "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
+       "status": "candidate-local-132.15-q3-salto-1",
+diff --git a/config/integration-manifest.json b/config/integration-manifest.json
+index a5d4761..e7c70ec 100644
+--- a/config/integration-manifest.json
++++ b/config/integration-manifest.json
+@@ -6,7 +6,7 @@
+   "version_code": 5,
+   "application_id": "com.reversewindows.android.eter",
+   "qram_release": {
+-    "version_name": "1.0.0-terminalx.ubuntu.5-qssd-mx.9-puerto",
++    "version_name": "1.0.0-franky.11-cubo.1",
+     "version_code": 11,
+     "package_suffix": ".terminalx.ubuntu.c08",
+     "label": "Terminal-X Ubuntu C08",
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index cf957a6..edd28e8 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -868,7 +868,7 @@ class AndroidBootSession final {
+     // Its estimated savings are never a second credit to guest work.
+     const auto answers = board_->laplace_codec_totals().takeovers;
+     const auto reused = board_->laplace_dispatch_totals().control.reuse_hits;
+-    const auto known = translated_steps + law_steps + cycles.jumped_steps + answers;
++    const auto known = translated_steps + law_steps + cycles.jumped_steps + cycles.projected_steps + answers;
+     unsigned started = 0, halted = 0;
+     for (unsigned id = 0; id < board_->logical_processors(); ++id) {
+       const std::string_view state = board_->processor_state(id);
+@@ -880,6 +880,8 @@ class AndroidBootSession final {
+         << "\",\"steps\":{\"phase\":" << phase_steps
+         << ",\"law\":" << law_steps
+         << ",\"cycle_closed_form\":" << cycles.jumped_steps
++        << ",\"projected_closed_form\":" << cycles.projected_steps
++        << ",\"closed_form_total\":" << cycles.jumped_steps + cycles.projected_steps
+         << ",\"reuse\":" << reused
+         << ",\"codec_fresh\":" << answers - reused
+         << ",\"translated\":" << translated_steps
+@@ -896,6 +898,10 @@ class AndroidBootSession final {
+         << ",\"longest_cycle_steps\":" << cycles.longest_cycle
+         << ",\"turns_handed_over\":" << cycles.yields
+         << ",\"closed_form_answers\":" << cycles.jumps
++        << ",\"projections\":" << cycles.projections
++        << ",\"descriptor_steps\":" << cycles.page_steps
++        << ",\"fill_steps\":" << cycles.fill_steps
++        << ",\"countdown_steps\":" << cycles.projected_steps - cycles.page_steps - cycles.fill_steps
+         << ",\"processors_with_proofs\":" << laplace.processors_with_proofs
+         << "},\"waiting\":{\"turns_handed_over_total\":" << board_->pause_yields()
+         << ",\"processors_started\":" << started
+diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
+index f03ad58..df441d1 100644
+--- a/src/c06_motherboard.hpp
++++ b/src/c06_motherboard.hpp
+@@ -3292,7 +3292,7 @@ class PcMotherboardC06 {
+       if (!codec && remaining > 1 && cpu.mundo_x_enabled()) {
+         const auto limit = cpu.flag(cosmic_pc::Cpu::IF) ? secondary_batch_limit(apic, remaining) : remaining;
+         if (limit > 1) {
+-          if (const auto steps = cpu.try_mundo_x_block(limit)) {
++          if (const auto steps = cpu.try_mundo_x_block(limit, false)) {
+             used += steps;
+             continue;
+           }
+@@ -3818,7 +3818,7 @@ class PcMotherboardC06 {
+             ran=cpu.try_laplace_series(D::Lane,budget-done,deadline);
+           // Intérprete Mundo X on the lane: RAM the lane may touch, everything else escalates.
+           if (!ran && !codec && budget - done >= 2 && cpu.mundo_x_enabled()) {
+-            ran = cpu.try_mundo_x_block(budget - done);
++            ran = cpu.try_mundo_x_block(budget - done, false);
+             // The next instruction needs the bus (LOCK, XCHG, HLT): leave as the scalar's
+             // escalation would, without throwing and unwinding an exception for it.
+             if (!ran && cpu.mundo_x_bus_form()) {
+@@ -5004,6 +5004,10 @@ class PcMotherboardC06 {
+       totals.cycles.yields += stats.yields;
+       totals.cycles.jumps += stats.jumps;
+       totals.cycles.jumped_steps += stats.jumped_steps;
++      totals.cycles.projections += stats.projections;
++      totals.cycles.projected_steps += stats.projected_steps;
++      totals.cycles.page_steps += stats.page_steps;
++      totals.cycles.fill_steps += stats.fill_steps;
+       totals.cycles.longest_cycle = std::max(totals.cycles.longest_cycle, stats.longest_cycle);
+       totals.processors_with_proofs += stats.proofs != 0;
+     }
+diff --git a/tests/laplace_mx_cube_test.cpp b/tests/laplace_mx_cube_test.cpp
+new file mode 100644
+index 0000000..a143433
+--- /dev/null
++++ b/tests/laplace_mx_cube_test.cpp
+@@ -0,0 +1,306 @@
++#include "c06_motherboard.hpp"
++
++#include <algorithm>
++#include <cstdint>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++
++namespace {
++
++using cosmic_pc::Cpu;
++using cosmic_pc::PcMachine;
++using cosmic_pc::StepResult;
++using Mode = Cpu::LaplaceCycleMode;
++using Bytes = std::vector<std::uint8_t>;
++
++constexpr std::uint64_t entry = 0xa000, data = 0xc000;
++constexpr unsigned initial_flags = 2 | Cpu::CF | Cpu::DF | Cpu::OF | Cpu::AF;
++const Bytes spin{0xeb, 0xfe, 0xf4};                         // JMP $; HLT
++const Bytes stable{0x89, 0xc1, 0x85, 0xc0, 0x75, 0xfa, 0xf4}; // MOV ECX,EAX; TEST EAX,EAX; JNZ head; HLT
++
++void require(bool ok, const char* message) {
++    if (!ok) throw std::runtime_error(message);
++}
++
++void step(Cpu& cpu, unsigned count) {
++    const auto before = cpu.instructions;
++    for (unsigned i = 0; i < count; ++i)
++        require(cpu.step() != StepResult::Faulted, "scalar fault");
++    require(cpu.instructions - before == count, "scalar reference stopped early");
++}
++
++struct Pair {
++    PcMachine reference{4U << 20}, guest{4U << 20};
++    Cpu& scalar = reference.cpu;
++    Cpu& mx = guest.cpu;
++
++    Pair() {
++        for (auto* machine : {&reference, &guest}) {
++            machine->boot_long_mode_demo();
++            machine->enable_boot_acceleration(false);
++            auto& cpu = machine->cpu;
++            cpu.enable_ether_arm64_blocks(false);
++            cpu.set_mundo_x(false);
++            machine->run(4096);
++            require(cpu.is_long_mode() && cpu.halted && !cpu.fault, "long-mode boot failed");
++            cpu.enable_page_translation_cache();
++        }
++        mx.set_mundo_x(true);
++    }
++
++    void load(const Bytes& bytes, Mode mode = Mode::Act, std::uint64_t ip = entry) {
++        for (auto* cpu : {&scalar, &mx}) {
++            cpu->memory.write_block(ip, bytes.data(), bytes.size());
++            cpu->eip = ip;
++            cpu->halted = false;
++            cpu->eflags = initial_flags;
++            cpu->regs[Cpu::EAX] = 0x1020'3040'8000'0001ULL;
++            cpu->regs[Cpu::ECX] = 0xaaaa'bbbb'cccc'ddddULL;
++            cpu->regs[Cpu::EBX] = data;
++            cpu->set_laplace_cycle_mode(cpu == &mx ? mode : Mode::Off);
++        }
++    }
++
++    void compare() const {
++        require(!scalar.fault && !mx.fault && scalar.halted == mx.halted, "fault or halt mismatch");
++        require(scalar.instructions == mx.instructions && scalar.clock_cycles() == mx.clock_cycles(),
++                "retirement or clock mismatch");
++        require(scalar.eip == mx.eip, "RIP mismatch");
++        require(scalar.regs == mx.regs, "register mismatch");
++        require(scalar.eflags == mx.eflags, "EFLAGS mismatch");
++        require(scalar.read32(data) == mx.read32(data), "RAM mismatch");
++    }
++
++    // Match the scalar CPU at every return, including the last partial round before a device event.
++    unsigned attempt(unsigned grant) {
++        const auto start = mx.instructions;
++        const auto walked = mx.mundo_x_stats().steps;
++        const auto old = mx.laplace_cycle_stats();
++        const auto n = mx.try_mundo_x_block(grant);
++        const auto& now = mx.laplace_cycle_stats();
++        const auto jumped = now.jumped_steps - old.jumped_steps;
++        const auto projected = now.projected_steps - old.projected_steps;
++        require(n <= grant && mx.instructions - start == n, "grant exceeded or incorrect return count");
++        require(jumped <= n && projected <= n - jumped &&
++                    mx.mundo_x_stats().steps - walked == n - jumped - projected,
++                "retirement was lost or credited twice");
++        step(scalar, n);
++        compare();
++        return n;
++    }
++
++    void run(unsigned budget) {
++        while (budget) {
++            const auto n = attempt(budget);
++            if (n) {
++                budget -= n;
++            } else {
++                step(scalar, 1);
++                step(mx, 1);
++                compare();
++                --budget;
++            }
++        }
++    }
++
++    void no_skip(const Cpu::LaplaceCycleStats& old) const {
++        const auto& now = mx.laplace_cycle_stats();
++        require(now.jumps == old.jumps && now.jumped_steps == old.jumped_steps &&
++                    now.projections == old.projections &&
++                    now.projected_steps == old.projected_steps, "ineligible loop received credit");
++    }
++};
++
++void check_fills(Pair& p) {
++    const Bytes pairs{0x44,0x88,0x01,0x48,0x83,0xc1,0x02,0x44,0x88,0x41,0xff,0x48,0x39,0xf9,0x75,0xf0,0xf4};
++    const Bytes wide{0x48,0xff,0xc9,0x48,0x89,0x07,0x48,0x89,0x47,0x08,0x48,0x89,0x47,0x10,0x48,0x89,0x47,
++        0x18,0x48,0x89,0x47,0x20,0x48,0x89,0x47,0x28,0x48,0x89,0x47,0x30,0x48,0x89,0x47,0x38,0x48,0x8d,
++        0x7f,0x40,0x75,0xd8,0xf4};
++    for (bool small : {false,true}) for (unsigned offset : {0U,7U,4054U}) {
++        for (auto value : {0ULL, 0x00fedcba98765432ULL}) for (auto mode : {Mode::Act,Mode::Observe,Mode::Off}) {
++            p.load(small ? pairs : wide, mode);
++            const auto addr = data + offset;
++            const auto period = small ? 5U : 11U;
++            for (auto* cpu : {&p.mx, &p.scalar}) {
++                cpu->memory.fill(data - 32, 0xa5, 12288);
++                cpu->regs[Cpu::EAX] = cpu->regs[Cpu::R8] = value;
++                cpu->regs[Cpu::ECX] = small ? addr : 97;
++                cpu->regs[Cpu::EDI] = small ? addr + 194 : addr;
++                step(*cpu, period);
++            }
++            const auto old = p.mx.laplace_cycle_stats();
++            p.run(period * 2 - 1);
++            p.no_skip(old);
++            p.run(period * 94 + 2);
++            const auto& now = p.mx.laplace_cycle_stats();
++            require(p.mx.halted, "fill did not exit");
++            if (mode == Mode::Act) {
++                require(now.fill_steps > old.fill_steps && (now.fill_steps-old.fill_steps) % period == 0 &&
++                        now.fill_steps-old.fill_steps == now.projected_steps-old.projected_steps,
++                        "fill missing or rounded past the grant");
++            } else p.no_skip(old);
++            Bytes left(12288), right(12288);
++            p.mx.memory.read_block(data - 32, left.data(), left.size());
++            p.scalar.memory.read_block(data - 32, right.data(), right.size());
++            require(left == right, "bulk fill or canaries differ");
++        }
++    }
++    p.load(pairs);
++    for (auto* cpu : {&p.mx, &p.scalar}) {
++        cpu->regs[Cpu::ECX] = data;
++        cpu->regs[Cpu::EDI] = data + 513; // unreachable stop by stride 2
++    }
++    const auto old = p.mx.laplace_cycle_stats();
++    p.run(450);
++    p.no_skip(old);
++}
++
++void check_cycles(Pair& p) {
++    for (const auto* loop : {&spin, &stable}) {
++        const auto period = loop == &spin ? 1U : 3U;
++        for (auto mode : {Mode::Act, Mode::Observe, Mode::Off}) {
++            p.load(*loop, mode);
++            const auto old = p.mx.laplace_cycle_stats();
++            require(p.attempt(0) == 0 && p.attempt(1) == 0, "short grant was not declined");
++            for (unsigned grant : {2U, 3U, 4U, 127U, 1025U, 4097U}) p.run(grant);
++            if (mode != Mode::Act) {
++                p.no_skip(old);
++                require((p.mx.laplace_cycle_stats().proofs > old.proofs) == (mode == Mode::Observe),
++                        "Observe must prove the cycle and Off must ignore it");
++                continue;
++            }
++            const auto& now = p.mx.laplace_cycle_stats();
++            require(now.jumps > old.jumps && now.jumped_steps > old.jumped_steps &&
++                        (now.jumped_steps - old.jumped_steps) % period == 0 &&
++                        now.projected_steps == old.projected_steps,
++                    "stable register cycle did not skip complete periods");
++        }
++    }
++    p.load(stable);
++    p.mx.regs[Cpu::EAX] = p.scalar.regs[Cpu::EAX] = 0;
++    const auto old = p.mx.laplace_cycle_stats();
++    p.run(4);
++    require(p.mx.halted, "untaken JNZ did not exit");
++    p.no_skip(old);
++}
++
++void check_counters(Pair& p) {
++    for (bool wide : {false, true}) for (bool dec : {false, true}) {
++        // DEC ECX / SUB EAX,1, optionally prefixed with REX.W.
++        Bytes code = dec ? Bytes{0xff, 0xc9} : Bytes{0x83, 0xe8, 0x01};
++        if (wide) code.insert(code.begin(), 0x48);
++        code.insert(code.end(), {0x75, static_cast<std::uint8_t>(0U - (code.size() + 2)), 0xf4});
++        const auto reg = dec ? Cpu::ECX : Cpu::EAX;
++        const auto start = [&](std::uint64_t count, unsigned flags, Mode mode) {
++            p.load(code, mode);
++            p.mx.regs[reg] = p.scalar.regs[reg] = wide ? count : count | 0xcafe'beef'0000'0000ULL;
++            p.mx.eflags = p.scalar.eflags = flags;
++            return p.mx.laplace_cycle_stats();
++        };
++        for (unsigned flags : {2U, initial_flags}) {
++            const auto old = start(513, flags, Mode::Act);
++            p.run(257); // Pause after the decrement, before the branch.
++            p.run(768);
++            require(p.mx.regs[reg] == 0 && p.mx.flag(Cpu::ZF) && p.mx.eip == entry + code.size() - 3,
++                    "zero crossing or final JNZ boundary lost");
++            p.run(2); // Fall through and halt.
++            const auto& now = p.mx.laplace_cycle_stats();
++            require(p.mx.halted && now.projections > old.projections &&
++                        now.projected_steps > old.projected_steps &&
++                        (now.projected_steps - old.projected_steps) % 2 == 0 &&
++                        now.jumped_steps == old.jumped_steps,
++                    "countdown missing or credited as identical state");
++        }
++        // A zero input wraps. High bits matter for 64-bit operands and disappear after a 32-bit write.
++        const std::uint64_t sign = std::uint64_t{1} << (wide ? 63 : 31);
++        for (std::uint64_t count : {std::uint64_t{0}, sign + 64, (std::uint64_t{1} << 32) + 129}) {
++            const auto old = start(count, initial_flags, Mode::Act);
++            p.run(130); // Includes a projection ending exactly at signed overflow.
++            require(p.mx.laplace_cycle_stats().jumped_steps == old.jumped_steps,
++                    "changing counter treated as identical state");
++        }
++        for (unsigned count : {1U, 2U, 3U, 16U, 17U, 255U}) {
++            start(count, initial_flags, Mode::Act);
++            p.run(count * 2 + 1);
++            require(p.mx.halted && p.mx.regs[reg] == 0, "projection overshot loop exit");
++        }
++        for (auto mode : {Mode::Observe, Mode::Off}) {
++            const auto old = start(513, initial_flags, mode);
++            p.run(1027);
++            p.no_skip(old);
++        }
++    }
++}
++
++void check_guards(Pair& p) {
++    p.load(spin);
++    p.run(512);
++    const auto old = p.mx.laplace_cycle_stats();
++    p.mx.eflags |= Cpu::TF;
++    p.scalar.eflags |= Cpu::TF;
++    require(p.attempt(1024) == 0, "single step accepted a plan");
++    p.load(spin, Mode::Act, entry + 4095);
++    require(p.attempt(1024) == 0, "plan crossed a code page inside JMP");
++
++    // An idempotent store can leave all registers, flags and data unchanged on every return.
++    p.load({0x89, 0x03, 0xeb, 0xfc}); // MOV [RBX],EAX; JMP head
++    p.scalar.write32(data, 0);
++    p.mx.write32(data, 0);
++    p.run(1024);
++    require(p.mx.read32(data) == 0x8000'0001U, "store did not reach RAM");
++    p.no_skip(old);
++}
++
++void check_device_event(Pair& p) {
++    p.load(spin);
++    constexpr unsigned edge = 257;
++    const auto old = p.mx.laplace_cycle_stats();
++    step(p.scalar, edge);
++    unsigned ticks = 0;
++    bool delivered = false;
++    p.guest.device_step_hook = [&] {
++        if (ticks == edge) {
++            p.compare();
++            // DMA changes the cached JMP $ to JMP +0. The new target is HLT.
++            p.mx.write8(entry + 1, 0);
++            p.scalar.write8(entry + 1, 0);
++            delivered = true;
++        }
++        ++ticks;
++    };
++    p.guest.device_batch_limit_hook = [&](unsigned requested) {
++        return delivered ? requested : std::min(requested, edge + 1 - ticks);
++    };
++    p.guest.device_batch_advance_hook = [&](unsigned extra) {
++        ticks += extra;
++        require(delivered || ticks <= edge, "batch passed a pending device event");
++    };
++    p.guest.run(edge + 2);
++    p.guest.device_step_hook = {};
++    p.guest.device_batch_limit_hook = {};
++    p.guest.device_batch_advance_hook = {};
++    require(delivered && ticks == edge + 2, "missing device event or lost ticks");
++    step(p.scalar, 2);
++    p.compare();
++    require(p.mx.halted && p.mx.eip == entry + spin.size(), "stale code survived device write");
++    require(p.mx.laplace_cycle_stats().jumped_steps > old.jumped_steps,
++            "device-limited dispatch never used the cycle path");
++}
++
++} // namespace
++
++int main() {
++    try {
++        Pair pair;
++        check_cycles(pair);
++        check_fills(pair);
++        check_counters(pair);
++        check_guards(pair);
++        check_device_event(pair);
++        std::cout << "LAPLACE_MX_CUBE_PASS\n";
++    } catch (const std::exception& error) {
++        std::cerr << "LAPLACE_MX_CUBE_FAIL " << error.what() << '\n';
++        return 1;
++    }
++}
+diff --git a/tests/laplace_mx_pages_test.cpp b/tests/laplace_mx_pages_test.cpp
+new file mode 100644
+index 0000000..4bc39bb
+--- /dev/null
++++ b/tests/laplace_mx_pages_test.cpp
+@@ -0,0 +1,292 @@
++#include "c06_motherboard.hpp"
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <iostream>
++#include <memory>
++#include <stdexcept>
++#include <vector>
++
++namespace {
++using cosmic_pc::Cpu;
++using cosmic_pc::PcMachine;
++using cosmic_pc::StepResult;
++using Mode = Cpu::LaplaceCycleMode;
++using U64 = std::uint64_t;
++constexpr U64 entry = 0xa025, control = 0x10800, pointer = 0x11900, base = 0x20000;
++constexpr U64 tag = 0xe733'098a'54dd'2912ULL, original_cx = 0x1234'5678'9abc'de71ULL;
++constexpr unsigned period = 27;
++constexpr unsigned flags = 2 | Cpu::CF | Cpu::AF | Cpu::DF | Cpu::OF | Cpu::SF;
++
++// The RDL kernel's descriptor initializer. Only the two RIP-relative data
++// displacements are relocated for the identity-mapped long-mode fixture.
++constexpr std::uint8_t body[] = {
++    0x48,0x83,0xc3,0x01, 0x4c,0x39,0xfb, 0x0f,0x83,0x94,0x00,0x00,0x00,
++    0x45,0x85,0xed, 0x75,0x8c, 0x0f,0xb6,0x05,0x32,0x67,0xc9,0x02,
++    0x3c,0x01, 0x0f,0x87,0xd8,0xe4,0xdf,0x00, 0x49,0x83,0xfe,0x03,
++    0x0f,0x94,0xc1, 0x20,0xc8, 0x0f,0x85,0x9a,0x00,0x00,0x00,
++    0x48,0x89,0xdf, 0x48,0xc1,0xe7,0x06, 0x48,0x03,0x3d,0x85,0x25,0x94,0x01,
++    0x48,0x8d,0x47,0x08, 0xc7,0x47,0x34,0x01,0x00,0x00,0x00,
++    0x48,0xc7,0x47,0x38,0x00,0x00,0x00,0x00, 0xc7,0x47,0x30,0xff,0xff,0xff,0xff,
++    0x48,0xc7,0x47,0x28,0x00,0x00,0x00,0x00, 0x48,0x89,0x47,0x08,
++    0x48,0xc7,0x47,0x20,0x00,0x00,0x00,0x00, 0x48,0xc7,0x47,0x18,0x00,0x00,0x00,0x00,
++    0x4c,0x89,0x27, 0x48,0x89,0x47,0x10, 0xf7,0xc3,0xff,0x01,0x00,0x00,
++    0x0f,0x85,0x79,0xff,0xff,0xff
++};
++static_assert(sizeof body == 0x87);
++
++void require(bool ok, const char* message) {
++    if (!ok) throw std::runtime_error(message);
++}
++
++void walk(Cpu& cpu, unsigned n) {
++    for (unsigned i = 0; i < n; ++i)
++        require(cpu.step() == StepResult::Executed, "unexpected stop on the ordinary path");
++}
++
++struct Pair {
++    PcMachine reference{4U << 20}, guest{4U << 20};
++    Cpu& scalar = reference.cpu;
++    Cpu& mx = guest.cpu;
++    std::vector<std::uint8_t> left = std::vector<std::uint8_t>(0x2a000);
++    std::vector<std::uint8_t> right = left;
++    U64 page_steps = 0;
++
++    Pair() {
++        for (auto* m : {&reference, &guest}) {
++            m->boot_long_mode_demo();
++            m->enable_boot_acceleration(false);
++            m->cpu.set_mundo_x(false);
++            m->cpu.enable_ether_arm64_blocks(false);
++            m->run(4096);
++            require(m->cpu.halted && m->cpu.is_long_mode() && !m->cpu.fault, "long64 setup failed");
++        }
++    }
++
++    void compare() {
++        require(!scalar.fault && !mx.fault && mx.halted == scalar.halted, "fault or halt mismatch");
++        require(mx.regs == scalar.regs, "general register mismatch");
++        require(mx.eflags == scalar.eflags, "RFLAGS mismatch");
++        require(mx.eip == scalar.eip, "RIP mismatch");
++        require(mx.instructions == scalar.instructions && mx.clock_cycles() == scalar.clock_cycles(),
++                "retirement or clock mismatch");
++        // Includes the page tables, input cells, entire code, output and surrounding canaries.
++        scalar.memory.read_block(0, left.data(), left.size());
++        mx.memory.read_block(0, right.data(), right.size());
++        require(left == right, "RAM differs from the scalar execution");
++    }
++
++    void load(unsigned b = 1, Mode mode = Mode::Act, U64 h = entry) {
++        std::vector<std::uint8_t> sentinel(0xb000, 0xa5);
++        for (auto* c : {&scalar, &mx}) {
++            c->enable_page_translation_cache();
++            c->set_laplace_cycle_mode(Mode::Off);
++            c->set_mundo_x(false);
++            c->memory.write_block(base - 4096, sentinel.data(), sentinel.size());
++            c->memory.write_block(h, body, sizeof body);
++            c->write32(h + 0x15, std::uint32_t(control - (h + 0x19)));
++            c->write32(h + 0x3a, std::uint32_t(pointer - (h + 0x3e)));
++            // Each exit ends in an explicit HLT. The far JA target aliases a low page.
++            c->write64(0x3000 + 7*8, 0xe3);
++            for (auto target : {h - 0x62, h + 0x87, h + 0xa1, h + 0xca, h + 0xdfe4f9})
++                c->write8(target & 0x1fffff, 0xf4);
++            c->write8(control, 0);
++            c->write64(pointer, base);
++            c->regs[Cpu::EBX] = b - 1;
++            c->regs[Cpu::R12] = tag;
++            c->regs[Cpu::R13] = 0;
++            c->regs[Cpu::R14] = 3;
++            c->regs[Cpu::R15] = 1024;
++            c->eip = h;
++            c->halted = false;
++            c->eflags = flags;
++            walk(*c, period); // Ordinary walk establishes the RAM translations and A/D bits.
++            require(c->eip == h && c->regs[Cpu::EBX] == b && (c->read64(0x3000) & 0x60) == 0x60,
++                    "failed to warm a complete round");
++            c->regs[Cpu::ECX] = original_cx;
++            c->eflags = flags;
++        }
++        mx.set_mundo_x(true);
++        mx.set_laplace_cycle_mode(mode);
++        page_steps = mx.laplace_cycle_stats().page_steps;
++        compare();
++    }
++
++    U64 credited() const { return mx.laplace_cycle_stats().page_steps - page_steps; }
++
++    unsigned attempt(unsigned grant, bool exclusive = true) {
++        const auto before = mx.instructions, old = credited();
++        const unsigned n = mx.try_mundo_x_block(grant, exclusive);
++        const auto saved = credited() - old;
++        require(n <= grant && mx.instructions - before == n, "grant or return count mismatch");
++        require(saved <= n && saved % period == 0, "partial or excess page credit");
++        walk(scalar, n);
++        compare();
++        return n;
++    }
++
++    void run(unsigned grant) {
++        while (grant) {
++            if (auto n = attempt(grant)) grant -= n;
++            else {
++                walk(scalar, 1);
++                walk(mx, 1);
++                compare();
++                --grant;
++            }
++        }
++    }
++};
++
++void check_rounds(Pair& p) {
++    for (auto h : {entry, U64{0x18025}}) { // Also exercise negative disp32 operands.
++        p.load(1, Mode::Act, h);
++        p.run(12 * period);
++        require(p.credited() && p.mx.eip == h, "positive case never used the page operator");
++        require(p.mx.regs[Cpu::ECX] == ((original_cx & ~U64{255}) | 1) &&
++                p.mx.regs[Cpu::EBX] == 13 && !p.mx.flag(Cpu::AF), "wrong CL, RBX or auxiliary carry");
++        for (unsigned i = 2; i <= 13; ++i) {
++            const U64 d = base + 64*i;
++            const std::array<U64,8> expected{tag, d+8, d+8, 0, 0, 0, 0x1ffffffffULL, 0};
++            for (unsigned j = 0; j < 8; ++j)
++                require(p.mx.read64(d + 8*j) == expected[j], "wrong 64-byte descriptor");
++        }
++        require(p.mx.read64(base + 14*64) == 0xa5a5a5a5a5a5a5a5ULL, "wrote beyond the grant");
++    }
++    p.load();
++    for (auto* c : {&p.scalar,&p.mx}) {
++        c->regs[Cpu::R13] = U64{1} << 32; // TEST R13D ignores this high bit.
++        c->regs[Cpu::R14] = (U64{1} << 32) + 3; // CMP R14,3 must not ignore it.
++        c->write8(control, 1);
++    }
++    p.run(8 * period);
++    require(p.credited() && p.mx.regs[Cpu::ECX] == (original_cx & ~U64{255}), "wrong register widths");
++}
++
++void check_boundaries(Pair& p) {
++    for (unsigned grant : {0U, 1U, 26U, 27U, 53U, 54U, 217U, 1728U, 1733U}) {
++        p.load();
++        if (!grant) require(p.attempt(0) == 0, "zero quota changed the machine");
++        p.run(grant);
++        require(p.credited() <= grant && (grant < 8*period || p.credited()), "budget case untested");
++    }
++    p.load(59);
++    p.run(11*period); // Straddles 4 KiB, both pages have canaries.
++    require(p.mx.regs[Cpu::EBX] == 70 && p.mx.eip == entry, "incorrect page transition");
++    p.load(504);
++    p.run(8*period);
++    require(p.mx.regs[Cpu::EBX] == 512 && p.mx.eip == entry+0x87 && p.mx.flag(Cpu::ZF),
++            "crossed the 512-entry service boundary");
++    for (unsigned bound : {2U, 3U, 15U}) {
++        p.load();
++        p.mx.regs[Cpu::R15] = p.scalar.regs[Cpu::R15] = bound;
++        p.run((bound-2)*period + 3);
++        require(p.mx.eip == entry+0xa1 && p.mx.regs[Cpu::EBX] == bound, "missed unsigned R15 exit");
++    }
++}
++
++void check_guards(Pair& p) {
++    for (auto m : {Mode::Off, Mode::Observe}) {
++        p.load(1, m);
++        p.run(12*period);
++        require(!p.credited(), "page projection outside Act");
++    }
++    p.load();
++    p.attempt(8*period, false);
++    require(!p.credited(), "a shared grant published a block");
++    p.load();
++    for (auto* c : {&p.scalar,&p.mx}) c->write64(pointer, control-2*64);
++    p.attempt(8*period);
++    require(!p.credited(), "projected stores aliasing the control operand");
++    p.load();
++    for (auto* c : {&p.scalar,&p.mx}) c->write64(pointer, pointer-2*64);
++    p.attempt(8*period);
++    require(!p.credited(), "projected stores aliasing the base operand");
++    p.load();
++    for (auto* c : {&p.scalar,&p.mx}) c->write64(pointer, base+1);
++    p.run(8*period);
++    require(!p.credited(), "misaligned base accepted");
++    p.load();
++    p.mx.enable_page_translation_cache(false);
++    p.run(10*period);
++    require(!p.credited(), "projected without translation cache");
++    p.load();
++    p.mx.eflags |= Cpu::TF;
++    p.scalar.eflags |= Cpu::TF;
++    require(!p.attempt(8*period) && !p.credited(), "projected during single-step");
++    p.load(1, Mode::Act, 0xafc0);
++    p.run(8*period);
++    require(!p.credited(), "projected across a code page");
++    p.load();
++    p.run(8*period);
++    require(p.credited(), "stale-plan fixture did not warm the operator");
++    const auto previous = p.credited();
++    for (auto* c : {&p.scalar,&p.mx}) c->write8(entry+0x45, 2); // Beyond the first 64 bytes.
++    p.run(8*period);
++    require(p.credited() == previous && p.mx.read32(base + 10*64 + 0x34) == 2,
++            "projection used an obsolete store immediate");
++    for (unsigned which : {0U, 1U, 2U}) {
++        p.load();
++        for (auto* c : {&p.scalar,&p.mx}) {
++            if (!which) c->regs[Cpu::R13] = 1;
++            else c->write8(control, std::uint8_t(which));
++        }
++        // Offer a large grant even though the scalar branch will leave early.
++        const unsigned exit_steps = !which ? 5 : which == 1 ? 12 : 8;
++        const U64 target = !which ? entry-0x62 : which == 1 ? entry+0xca : entry+0xdfe4f9;
++        for (unsigned done = 0; done < exit_steps;) {
++            const auto n = p.attempt(8*period);
++            if (n) done += n;
++            else { p.run(1); ++done; }
++        }
++        require(!p.credited() && p.mx.eip == target, "projected through a control exit");
++    }
++}
++
++void check_device(Pair& p) {
++    p.load();
++    constexpr unsigned edge = 7*period;
++    walk(p.scalar, edge);
++    unsigned ticks = 0;
++    bool delivered = false;
++    p.guest.device_step_hook = [&] {
++        if (ticks == edge) {
++            p.compare();
++            p.mx.write8(control, 1);
++            p.scalar.write8(control, 1);
++            delivered = true;
++        }
++        ++ticks;
++    };
++    p.guest.device_batch_limit_hook = [&](unsigned requested) {
++        return delivered ? requested : std::min(requested, edge+1-ticks);
++    };
++    p.guest.device_batch_advance_hook = [&](unsigned extra) {
++        ticks += extra;
++        require(delivered || ticks <= edge, "projection crossed device edge");
++    };
++    p.guest.run(edge + 12);
++    p.guest.device_step_hook = {};
++    p.guest.device_batch_limit_hook = {};
++    p.guest.device_batch_advance_hook = {};
++    walk(p.scalar, 12);
++    p.compare();
++    require(delivered && ticks == edge+12 && p.credited() == edge && p.mx.eip == entry+0xca,
++            "device did not interrupt the projected run at the expected control read");
++}
++} // namespace
++
++int main() {
++    try {
++        auto p = std::make_unique<Pair>();
++        check_rounds(*p);
++        check_boundaries(*p);
++        check_guards(*p);
++        check_device(*p);
++        std::cout << "LAPLACE_MX_PAGES_PASS\n";
++    } catch (const std::exception& e) {
++        std::cerr << "LAPLACE_MX_PAGES_FAIL " << e.what() << '\n';
++        return 1;
++    }
++}

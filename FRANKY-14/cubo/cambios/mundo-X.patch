@@ -1,0 +1,365 @@
+diff --git a/pc-android/native/pc_machine.hpp b/pc-android/native/pc_machine.hpp
+index 92e1597..30a7999 100644
+--- a/pc-android/native/pc_machine.hpp
++++ b/pc-android/native/pc_machine.hpp
+@@ -476,7 +476,7 @@ class PcMachine {
+           else grant=std::min(grant,device_batch_limit_hook(grant));
+         }
+         if(allowed&&grant>1) {
+-          if(const auto n=cpu.try_mundo_x_block(grant)) {
++          if(const auto n=cpu.try_mundo_x_block(grant, bus == nullptr)) {
+             if(device_step_hook)device_batch_advance_hook(n-1);
+             if(sample)sample->add_steps(0,n);
+             sample_boot(mode,cs,ip,n);
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index 1b7fbc8..f46e6ce 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -416,7 +416,7 @@ class Cpu {
+     // First byte(s) of the instruction that ended a plan before a transfer: what to cover next.
+     std::array<std::uint64_t, 512> ended_by{};
+   };
+-  unsigned try_mundo_x_block(unsigned budget);
++  unsigned try_mundo_x_block(unsigned budget, bool exclusive = true);
+   const MundoXStats& mundo_x_stats() const noexcept { return mx_stats_; }
+   void set_mundo_x(bool on) noexcept { mx_enabled_ = on; }
+   // After try_mundo_x_block returned 0 on a RAM lane: the instruction at RIP is one the lane
+@@ -470,6 +470,8 @@ class Cpu {
+     std::uint64_t yields = 0;          // proofs answered by handing the turn over
+     std::uint64_t jumps = 0;           // proofs answered in closed form
+     std::uint64_t jumped_steps = 0;    // steps retired by those answers without executing them
++    std::uint64_t page_steps = 0, fill_steps = 0; // subsets of projected_steps
++    std::uint64_t projections = 0, projected_steps = 0; // advancing state, disjoint from identical cycles
+     std::uint64_t longest_cycle = 0;   // steps in the longest proven cycle
+   };
+   void set_laplace_cycle_mode(LaplaceCycleMode mode) noexcept {
+@@ -2961,7 +2963,9 @@ class Cpu {
+     // (0: none, the flags are observed).
+     std::uint8_t flags_by = 0;
+   };
++  enum class MxProjection : std::uint8_t { None, FixedPoint, Countdown, Descriptors, BytePairs, Qwords };
+   struct MxPlan {
++    MxProjection projection = MxProjection::None;
+     std::uint64_t physical = ~std::uint64_t{0}, version = 0;
+     std::uint8_t count = 0, size = 0;
+     std::uint16_t ended_by = 0;  // 0x100 | second byte for 0F xx, the opcode otherwise; 0 = transfer or page end
+@@ -2983,13 +2987,16 @@ class Cpu {
+   // page-table epoch, CR3 and paging policy as translate()'s own sets. Device checks still run.
+   struct MxTlb { std::uint64_t linear = ~std::uint64_t{0}, physical = 0, epoch = 0, cr3 = 0; unsigned policy = ~0u; };
+   std::array<MxTlb, 64> mx_tlb_{};
+-  unsigned mx_plan_run(unsigned budget);
++  unsigned mx_plan_run(unsigned budget, bool exclusive);
+   MxPlan* mx_peek_plan(std::uint64_t linear);
+   std::vector<std::uint8_t> mx_recent_;  // per set: the way used last
+   static inline bool mx_all_enabled_ = true;
+   static unsigned mx_page_slot(std::uint64_t physical) noexcept;
+   bool mx_ready() const noexcept;
+   void mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned avail) noexcept;
++  static MxProjection mx_classify_projection(const MxPlan& plan) noexcept;
++  unsigned mx_project_memory(const MxPlan& plan, unsigned budget);
++  unsigned mx_project(const MxPlan& plan, unsigned budget);
+   static void mx_mark_flags(MxPlan& plan) noexcept;
+   bool mx_resolve(std::uint64_t linear, unsigned bytes, Access access, std::uint64_t& bus);
+   std::uint64_t mx_address(const MxOp& op, std::uint64_t next) const noexcept;
+diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
+index c972010..71ec02a 100644
+--- a/pc-android/native/x86_mundo_x_interpreter.inc
++++ b/pc-android/native/x86_mundo_x_interpreter.inc
+@@ -30,6 +30,7 @@ inline bool Cpu::mx_ready() const noexcept {
+ // One plan: up to kMxOps instructions in one code page, ending at the first transfer
+ // (Jcc, JMP, CALL, RET) or before the first form the plan does not own.
+ inline void Cpu::mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned avail) noexcept {
++  plan.laws_declined = 0;
+   plan.count = 0;
+   plan.size = 0;
+   plan.ended_by = 0;
+@@ -370,7 +371,7 @@ inline Cpu::MxPlan* Cpu::mx_peek_plan(std::uint64_t linear) {
+ // the next device event), without going back to the machine loop between tramos. It returns at
+ // a loop head (a taken backward jump) so the Laplace laws and series can take the loop there,
+ // and before any instruction outside the plans.
+-inline unsigned Cpu::try_mundo_x_block(unsigned budget) {
++inline unsigned Cpu::try_mundo_x_block(unsigned budget, bool exclusive) {
+   mx_bus_form_ = false;
+   if (budget < 2 || !mx_ready() || laplace_codec_stop(eip)) return 0;
+   mx_back_edge_ = false;
+@@ -380,8 +381,8 @@ inline unsigned Cpu::try_mundo_x_block(unsigned budget) {
+   unsigned total = 0;
+   for (bool first = true;; first = false) {
+     const auto head = eip;
+-    const auto n = mx_plan_run(budget - total);
+-    if (first && laws_passed && mx_plan_ && mx_plan_->laws_declined < 255) ++mx_plan_->laws_declined;
++    const auto n = mx_plan_run(budget - total, exclusive);
++    if (n && first && laws_passed && mx_plan_ && mx_plan_->laws_declined < 255) ++mx_plan_->laws_declined;
+     total += n;
+     if (!n || mx_stopped_ || total + 1 >= budget || halted || fault || laplace_codec_stop(eip)) break;
+     if (mx_back_edge_) {
+@@ -400,7 +401,7 @@ inline unsigned Cpu::try_mundo_x_block(unsigned budget) {
+   return total;
+ }
+ 
+-inline unsigned Cpu::mx_plan_run(unsigned budget) {
++inline unsigned Cpu::mx_plan_run(unsigned budget, bool exclusive) {
+   if (mx_plans_.empty()) {
+     if (ram_lane_) return 0;  // the plans and code versions are set up on the bus first
+     mx_plans_.resize(kMxPlans);
+@@ -447,16 +448,260 @@ inline unsigned Cpu::mx_plan_run(unsigned budget) {
+     plan.version = version;
+     mx_decode(plan, plan.bytes.data(), avail);
+     mx_mark_flags(plan);
++    plan.projection = mx_classify_projection(plan);
+     if (plan.ended_by) ++mx_stats_.ended_by[plan.ended_by & 0x1ffU];
+     if (!plan.count) { ++mx_stats_.empty; mx_bus_form_ = ram_lane_ && plan.bus_form; mx_plan_ = nullptr; return 0; }
+   } else {
+     ++mx_stats_.hits;
+   }
+   mx_plan_ = &plan;
++  if (plan.projection != MxProjection::None && !ram_lane_ &&
++      laplace_mode_ != LaplaceCycleMode::Off && budget >= 2U * plan.count)
++  {
++    if (plan.projection == MxProjection::Countdown || plan.projection == MxProjection::FixedPoint)
++      return mx_project(plan, budget);
++    if (exclusive) {
++      if (const auto steps = mx_project_memory(plan, budget)) return steps;
++    }
++  }
+   // Even one instruction from the plan costs far less than the scalar step.
+   return mx_run(plan, budget);
+ }
+ 
++// A one-page plan has already been checked against the current executable mapping.
++// Only a direct branch to the very first byte can repeat the whole plan. Keep
++// admission here (once per decode), not on every instruction of a hot loop.
++inline Cpu::MxProjection Cpu::mx_classify_projection(const MxPlan& p) noexcept {
++  if (!p.count) return MxProjection::None;
++  if (p.size == 13) {
++    static constexpr std::uint8_t signature[]{0x48,0x83,0xc3,0x01,0x4c,0x39,0xfb,0x0f,0x83,0x94,0x00,0x00,0x00};
++    if (std::memcmp(p.bytes.data(), signature, sizeof signature) == 0) return MxProjection::Descriptors;
++  }
++  if (p.size == 16) {
++    static constexpr std::uint8_t signature[]{0x44,0x88,0x01,0x48,0x83,0xc1,0x02,0x44,0x88,0x41,0xff,0x48,0x39,0xf9,0x75,0xf0};
++    if (std::memcmp(p.bytes.data(), signature, sizeof signature) == 0) return MxProjection::BytePairs;
++  }
++  if (p.size == 40) {
++    static constexpr std::uint8_t signature[]{0x48,0xff,0xc9,0x48,0x89,0x07,0x48,0x89,0x47,0x08,0x48,0x89,0x47,0x10,0x48,0x89,0x47,0x18,0x48,0x89,0x47,0x20,0x48,0x89,0x47,0x28,0x48,0x89,0x47,0x30,0x48,0x89,0x47,0x38,0x48,0x8d,0x7f,0x40,0x75,0xd8};
++    if (std::memcmp(p.bytes.data(), signature, sizeof signature) == 0) return MxProjection::Qwords;
++  }
++  const auto& tail = p.ops[p.count - 1];
++  if ((tail.kind != MxKind::Jmp && tail.kind != MxKind::Jcc) ||
++      tail.imm + std::uint64_t(p.size) != 0) return MxProjection::None;
++  if (p.count == 2 && tail.kind == MxKind::Jcc && tail.alu == 5) {
++    const auto& a = p.ops[0];
++    if (!a.mem && (a.width == 4 || a.width == 8) &&
++        ((a.kind == MxKind::IncDec && a.group == 1) ||
++         ((a.kind == MxKind::AluRmImm || a.kind == MxKind::AluAccImm) && a.alu == 5 && a.imm == 1)))
++      return MxProjection::Countdown;
++  }
++  // No implicit state, clocks, external reads, writes, stack, or SIMD. GPRs,
++  // architectural flags and RIP determine every future turn of this plan.
++  for (unsigned i = 0; i + 1 < p.count; ++i) {
++    const auto& a = p.ops[i];
++    if (a.mem) return MxProjection::None;
++    switch (a.kind) {
++      case MxKind::Nop: case MxKind::MovRegImm: case MxKind::MovRmReg:
++      case MxKind::MovRmImm: case MxKind::MovRegRm: case MxKind::TestAccImm:
++      case MxKind::TestRmReg: case MxKind::TestRmImm: case MxKind::AluRmImm:
++      case MxKind::AluAccImm: case MxKind::AluRegRm: case MxKind::AluRmReg:
++      case MxKind::IncDec: break;
++      default: return MxProjection::None;
++    }
++  }
++  return MxProjection::FixedPoint;
++}
++
++// Only the outstanding part of THIS grant is available. The board already
++// capped it by the next device event and scheduling boundary. Nothing survives
++// into the next call except the guest state and diagnostic counters.
++inline unsigned Cpu::mx_project(const MxPlan& p, unsigned budget) {
++  const auto head = eip;
++  const bool fixed = p.projection == MxProjection::FixedPoint;
++  std::array<std::uint64_t,16> before;
++  std::uint32_t flags = 0;
++  if (fixed) {
++    materialize_ether_flags();
++    before = regs;
++    flags = eflags;
++    ++laplace_stats_.snapshots;
++  }
++  const unsigned retired = mx_run(p, budget);
++  if (retired != p.count || mx_stopped_ || !mx_back_edge_ || eip != head || fault || halted) return retired;
++  unsigned rounds = (budget - retired) / p.count;
++  if (fixed) {
++    materialize_ether_flags();
++    if (before != regs || flags != eflags) {
++      ++laplace_stats_.changed_returns;
++      return retired;
++    }
++    ++laplace_stats_.proofs;
++    laplace_stats_.repeated_steps += retired;
++    laplace_stats_.longest_cycle = std::max<std::uint64_t>(laplace_stats_.longest_cycle, retired);
++    if (!rounds || laplace_mode_ != LaplaceCycleMode::Act) return retired;
++    ++laplace_stats_.jumps;
++    laplace_stats_.jumped_steps += rounds * p.count;
++    batch_families_.cycle_without_kinds += rounds * p.count;
++  } else {
++    // DEC/SUB 1; JNZ. An ordinary turn has already taken the branch.
++    // Keep the final exit in the interpreter. Derive all flags from the
++    // last subtraction, preserving CF for DEC and zero-extending r32 writes.
++    const auto& a = p.ops[0];
++    const auto r = a.kind == MxKind::AluAccImm ? unsigned(EAX) : unsigned(a.rm);
++    const auto value = get_reg(r, a.width);
++    if (value <= 1 || !rounds || laplace_mode_ != LaplaceCycleMode::Act) return retired;
++    rounds = unsigned(std::min<std::uint64_t>(value - 1, rounds));
++    const bool carry = flag(CF);
++    put_reg(r, a.width, alu(5, value - rounds + 1, 1, a.width));
++    if (a.kind == MxKind::IncDec) set_flag(CF, carry);
++    ++laplace_stats_.projections;
++    laplace_stats_.projected_steps += rounds * p.count;
++    batch_families_.note(RetireFamily::Arithmetic, rounds);
++    batch_families_.note(RetireFamily::Control, rounds);
++  }
++  const unsigned skipped = rounds * p.count;
++  retire_guest_work(skipped);
++  return retired + skipped;
++}
++
++// These are transformations of complete loops, not the retirement of a
++// repeated machine state. Only the owner of the bus can publish a range.
++// Every address is checked against the current mappings before any write.
++inline unsigned Cpu::mx_project_memory(const MxPlan& p, unsigned budget) {
++  if (!can_cache_translations() || ram_lane_ || laplace_mode_ != LaplaceCycleMode::Act) return 0;
++  constexpr unsigned page = 4096;
++  const bool descriptors = p.projection == MxProjection::Descriptors;
++  const bool pairs = p.projection == MxProjection::BytePairs;
++  const unsigned period = descriptors ? 27 : p.count;
++  if (budget < 2 * period) return 0;
++  const auto limit = budget / period;
++  const unsigned stride = pairs ? 2 : 64;
++  std::uint64_t dest, rounds, base = 0;
++  const auto b = regs[EBX];
++  const auto code_bytes = descriptors ? 135u : unsigned(p.size);
++  std::uint64_t from_c = 0, from_p = 0;
++  try {
++    const auto code = counted_loop_ram_address(CS, eip, code_bytes, Access::Execute);
++    if (!code) return 0;
++    if (descriptors) {
++      // Initialize an array of 64-byte page descriptors. The head consists
++      // of five plans. Check the complete path, allowing only RIP-relative
++      // data displacements to relocate. No exception or branch may be lost.
++      static constexpr std::array<std::uint8_t,135> body{
++        0x48,0x83,0xc3,0x01,0x4c,0x39,0xfb,0x0f,0x83,0x94,0x00,0x00,
++        0x00,0x45,0x85,0xed,0x75,0x8c,0x0f,0xb6,0x05,0x32,0x67,0xc9,
++        0x02,0x3c,0x01,0x0f,0x87,0xd8,0xe4,0xdf,0x00,0x49,0x83,0xfe,
++        0x03,0x0f,0x94,0xc1,0x20,0xc8,0x0f,0x85,0x9a,0x00,0x00,0x00,
++        0x48,0x89,0xdf,0x48,0xc1,0xe7,0x06,0x48,0x03,0x3d,0x85,0x25,
++        0x94,0x01,0x48,0x8d,0x47,0x08,0xc7,0x47,0x34,0x01,0x00,0x00,
++        0x00,0x48,0xc7,0x47,0x38,0x00,0x00,0x00,0x00,0xc7,0x47,0x30,
++        0xff,0xff,0xff,0xff,0x48,0xc7,0x47,0x28,0x00,0x00,0x00,0x00,
++        0x48,0x89,0x47,0x08,0x48,0xc7,0x47,0x20,0x00,0x00,0x00,0x00,
++        0x48,0xc7,0x47,0x18,0x00,0x00,0x00,0x00,0x4c,0x89,0x27,0x48,
++        0x89,0x47,0x10,0xf7,0xc3,0xff,0x01,0x00,0x00,0x0f,0x85,0x79,
++        0xff,0xff,0xff,
++      };
++      std::array<std::uint8_t,135> actual;
++      memory.read_block(*code, actual.data(), actual.size());
++      auto relative = [&](unsigned at) {
++        const auto displacement = std::int32_t(little_endian_word(actual.data() + at, 4));
++        std::copy_n(body.data() + at, 4, actual.data() + at);
++        return eip + at + 4 + std::uint64_t(std::int64_t(displacement));
++      };
++      const auto ctrl = relative(0x15), pointer = relative(0x3a);
++      if (actual != body || std::uint32_t(regs[R13]) || b >= regs[R15] || b >= (UINT64_MAX >> 6)) return 0;
++      const auto c = counted_loop_ram_address(DS, ctrl, 1, Access::Read);
++      if (!c) return 0;
++      from_c = *c;
++      const auto control = read_ram_span(from_c, 1);
++      if (control > 1 || (control && regs[R14] == 3)) return 0;
++      const auto ptr = counted_loop_ram_address(DS, pointer, 8, Access::Read);
++      if (!ptr) return 0;
++      from_p = *ptr;
++      base = read_ram_span(from_p, 8);
++      if (base % 64 || base > UINT64_MAX - ((b + 1) << 6)) return 0;
++      dest = base + ((b + 1) << 6);
++      rounds = std::min<std::uint64_t>(regs[R15] - b - 1, 511 - (b & 511));
++    } else if (pairs) {
++      // MOV [RCX],R8B; ADD RCX,2; MOV [RCX-1],R8B; CMP RCX,RDI; JNE head.
++      dest = regs[ECX];
++      if (regs[EDI] <= dest || ((regs[EDI] - dest) & 1)) return 0;
++      rounds = (regs[EDI] - dest) / 2 - 1;
++    } else {
++      // DEC RCX; eight qword stores of RAX; LEA RDI,[RDI+64]; JNE head.
++      if (!regs[ECX]) return 0;
++      dest = regs[EDI];
++      rounds = regs[ECX] - 1;
++    }
++    rounds = std::min<std::uint64_t>({rounds, limit, (page - dest % page) / stride});
++    const unsigned bytes = unsigned(rounds) * stride;
++    if (rounds < 2 || dest > UINT64_MAX - bytes) return 0;
++    const auto target = counted_loop_ram_address(DS, dest, bytes, Access::Write);
++    if (!target || memory.may_touch_page_tables(*target, bytes)) return 0;
++    const auto overlaps = [&](std::uint64_t start, unsigned size) {
++      return *target < start + size && start < *target + bytes;
++    };
++    if (overlaps(*code, code_bytes) || (descriptors && (overlaps(from_c,1) || overlaps(from_p,8)))) return 0;
++    const auto writes = memory.pin_writes();
++    memory.prepare_write(*target, bytes);
++    if (pairs || (!descriptors && !regs[EAX])) {
++      memory.fill(*target, pairs ? std::uint8_t(regs[R8]) : 0, bytes);
++    } else {
++      // The output itself is materialized. No guest branch or intermediate
++      // CPU state is evaluated for any of these entries.
++      std::array<std::uint64_t,page/8> data;
++      if (!descriptors) std::fill_n(data.data(), bytes/8, regs[EAX]);
++      else for (unsigned i = 0; i < bytes/8; i += 8) {
++        data[i] = regs[R12];
++        data[i+1] = data[i+2] = dest + 8*i + 8;
++        data[i+3] = data[i+4] = data[i+5] = data[i+7] = 0;
++        data[i+6] = 0x1ffffffffULL;
++      }
++      memory.write_block(*target, reinterpret_cast<const std::uint8_t*>(data.data()), bytes);
++    }
++    memory.finish_bulk_writes();
++  } catch (const Trap&) { return 0; }
++  materialize_ether_flags();
++  const auto steps = period * unsigned(rounds);
++  if (descriptors) {
++    regs[EBX] += rounds;
++    regs[EDI] = alu(0, regs[EBX] << 6, base, 8);
++    regs[EAX] = regs[EDI] + 8;
++    regs[ECX] = (regs[ECX] & ~std::uint64_t(255)) | unsigned(regs[R14] == 3);
++    (void)alu(4, regs[EBX], 511, 4);
++    laplace_stats_.page_steps += steps;
++    batch_families_.note(RetireFamily::Registers, 13 * rounds);
++    batch_families_.note(RetireFamily::Arithmetic, 5 * rounds);
++    batch_families_.note(RetireFamily::Logic, 3 * rounds);
++    batch_families_.note(RetireFamily::Bits, rounds);
++    batch_families_.note(RetireFamily::Control, 5 * rounds);
++  } else if (pairs) {
++    regs[ECX] += rounds * 2;
++    (void)alu(7, regs[ECX], regs[EDI], 8);
++    laplace_stats_.fill_steps += steps;
++    batch_families_.note(RetireFamily::Registers, 2 * rounds);
++    batch_families_.note(RetireFamily::Arithmetic, 2 * rounds);
++    batch_families_.note(RetireFamily::Control, rounds);
++  } else {
++    const bool carry = flag(CF);
++    regs[ECX] = alu(5, regs[ECX] - rounds + 1, 1, 8);
++    set_flag(CF, carry);
++    regs[EDI] += rounds * 64;
++    laplace_stats_.fill_steps += steps;
++    batch_families_.note(RetireFamily::Registers, 9 * rounds);
++    batch_families_.note(RetireFamily::Arithmetic, rounds);
++    batch_families_.note(RetireFamily::Control, rounds);
++  }
++  eflags |= 2;
++  mx_stopped_ = false;
++  mx_back_edge_ = true;
++  ip_written_ = false; // no scalar decoder history may be reused
++  ++laplace_stats_.projections;
++  laplace_stats_.projected_steps += steps;
++  retire_guest_work(steps);
++  return steps;
++}
++
+ // Flags as a joint transformation of the plan: an op's arithmetic flags are only computed if
+ // something can observe them. A later op of the same plan that writes every one of them, with no
+ // reader and no op that could stop (memory, faults, calls) in between, makes them unobserved.
