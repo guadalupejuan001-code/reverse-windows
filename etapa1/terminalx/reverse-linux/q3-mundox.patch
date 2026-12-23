@@ -377,8 +377,34 @@ index 2361d74..a0d9e85 100644
        const auto start = ReclaimClock::now();
        if (state().backing->supports_grouped_writes()) {
          const PageBacking::PageWrite write{index, bytes};
+diff --git a/pc-android/native/lane_bus.hpp b/pc-android/native/lane_bus.hpp
+index 1d426f1..305ac0b 100644
+--- a/pc-android/native/lane_bus.hpp
++++ b/pc-android/native/lane_bus.hpp
+@@ -23,6 +23,8 @@
+ #include <exception>
+ #include <mutex>
+ #include <thread>
++#include <array>
++#include <atomic>
+ 
+ namespace cosmic_pc {
+ 
+@@ -32,6 +34,12 @@ namespace cosmic_pc {
+ struct LaneEscalation : std::exception {
+   const char* what() const noexcept override { return "RAM lane needs the control bus"; }
+ };
++// Why processors leave their lanes: one counter per place that asks for the bus.
++inline std::array<std::atomic<std::uint64_t>, 48> lane_causes{};
++inline LaneEscalation lane_escalation(unsigned cause) noexcept {
++  lane_causes[cause].fetch_add(1, std::memory_order_relaxed);
++  return {};
++}
+ 
+ // True while this host thread runs a processor on its RAM lane.
+ inline thread_local bool tls_ram_lane = false;
 diff --git a/pc-android/native/memory_fabric.hpp b/pc-android/native/memory_fabric.hpp
-index f62496e..8adbe2a 100644
+index f62496e..2e71039 100644
 --- a/pc-android/native/memory_fabric.hpp
 +++ b/pc-android/native/memory_fabric.hpp
 @@ -467,6 +467,17 @@ class MemoryFabric {
@@ -421,6 +447,42 @@ index f62496e..8adbe2a 100644
    void enable_code_page_versions(bool enabled) noexcept {
      if (!enabled) code_page_versions_.reset();
      else if (!code_page_versions_)
+@@ -775,7 +801,7 @@ class MemoryFabric {
+                                         std::uint8_t value) const {
+     const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::Ram);
+     check_range(offset, count);
+-    if (tls_ram_lane) throw LaneEscalation{};
++    if (tls_ram_lane) throw lane_escalation(1);
+     if (overlaps_window(offset, count)) throw std::invalid_argument("Byte scan requires ordinary RAM");
+     return ram_.scan_until_byte(offset, count, value);
+   }
+@@ -848,7 +874,7 @@ class MemoryFabric {
+     const auto count = rule.length();
+     check_range(offset, static_cast<std::size_t>(count));
+     if (!count) return true;
+-    if (tls_ram_lane) throw LaneEscalation{};
++    if (tls_ram_lane) throw lane_escalation(2);
+ #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
+     if (overlaps_window(offset, static_cast<std::size_t>(count)) || !ram_.can_assign(offset, count)) return false;
+     note_write(offset, static_cast<std::size_t>(count));
+@@ -873,7 +899,7 @@ class MemoryFabric {
+   }
+ 
+   void fill(std::uint64_t offset, std::uint8_t value, std::size_t count) {
+-    if (tls_ram_lane) throw LaneEscalation{};
++    if (tls_ram_lane) throw lane_escalation(3);
+     const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::Ram);
+     check_range(offset, count);
+     if (!count) return;
+@@ -956,7 +982,7 @@ class MemoryFabric {
+     if (!count) return;
+     if (tls_ram_lane) {
+       // Nothing to materialize on a lane: every target must already be lane-writable.
+-      if (!lane_writable(offset, count)) throw LaneEscalation{};
++      if (!lane_writable(offset, count)) throw lane_escalation(4);
+       return;
+     }
+     if (!overlaps_window(offset, count)) {
 @@ -998,6 +1024,17 @@ class MemoryFabric {
  
    // RAM lane, under the bus: turn the page of offset into a dense, owned,
@@ -449,7 +511,47 @@ index f62496e..8adbe2a 100644
      if (code_page_versions_) {
        for (auto page = offset / kPageSize; page <= (offset + count - 1) / kPageSize; ++page)
          if (code_page_versions_->get(page)) return false;
-@@ -1196,6 +1236,7 @@ class MemoryFabric {
+@@ -1158,11 +1198,11 @@ class MemoryFabric {
+     if (!lane_writable(offset, count)) {
+       // Only the page's representation stood in the way: the bus can fix that.
+       if (lane_write_permitted(offset, count)) tls_lane_miss = offset + 1;
+-      throw LaneEscalation{};
++      throw lane_escalation(5);
+     }
+     while (count) {
+       const auto chunk = std::min<std::size_t>(count, kPageSize - offset % kPageSize);
+-      if (!ram_.lane_write(offset, source, chunk, previous)) throw LaneEscalation{};
++      if (!ram_.lane_write(offset, source, chunk, previous)) throw lane_escalation(6);
+       offset += chunk;
+       source += chunk;
+       if (previous) previous += chunk;
+@@ -1173,15 +1213,15 @@ class MemoryFabric {
+     (void)source;
+     (void)count;
+     (void)previous;
+-    throw LaneEscalation{};
++    throw lane_escalation(7);
+ #endif
+   }
+   void lane_read(std::uint64_t offset, std::uint8_t* destination, std::size_t count) const {
+ #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
+-    if (overlaps_window(offset, count)) throw LaneEscalation{};
++    if (overlaps_window(offset, count)) throw lane_escalation(8);
+     while (count) {
+       const auto chunk = std::min<std::size_t>(count, kPageSize - offset % kPageSize);
+-      if (!ram_.lane_read(offset, destination, chunk)) throw LaneEscalation{};
++      if (!ram_.lane_read(offset, destination, chunk)) throw lane_escalation(9);
+       offset += chunk;
+       destination += chunk;
+       count -= chunk;
+@@ -1190,12 +1230,13 @@ class MemoryFabric {
+     (void)offset;
+     (void)destination;
+     (void)count;
+-    throw LaneEscalation{};
++    throw lane_escalation(10);
+ #endif
+   }
    void note_write(std::uint64_t offset, std::size_t count) noexcept {
      if (may_touch_page_tables(offset, count)) invalidate_page_tables();
      if (write_watch_ && count) write_watch_->note(offset, count);
@@ -662,7 +764,7 @@ index 0000000..5b15f82
 +  return loops;
 +}
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index 96f4171..1b7fbc8 100644
+index 96f4171..2373dec 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -401,6 +401,31 @@ class Cpu {
@@ -697,7 +799,36 @@ index 96f4171..1b7fbc8 100644
    unsigned try_ether_arm64_block(unsigned budget, std::unique_lock<BusMutex>* bus = nullptr,
        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
        bool* yield_turn = nullptr) {
-@@ -2356,8 +2381,9 @@ class Cpu {
+@@ -2040,8 +2065,8 @@ class Cpu {
+     return !fault && !halted && !oracle_before_step && !oracle_after_step && !step_trace_hook &&
+            !irq_trace_hook && !probe_user_retirement_ && !boot_scalar_timing_;
+   }
+-  void lane_board() const {
+-    if (ram_lane_) throw LaneEscalation{};
++  void lane_board(unsigned cause) const {
++    if (ram_lane_) throw lane_escalation(cause);
+   }
+   static bool director_plain_form(const std::uint8_t* b, unsigned n, bool long_mode) noexcept {
+     unsigned i = 0;
+@@ -2194,7 +2219,7 @@ class Cpu {
+   std::uint8_t read8(std::uint64_t address) const {
+     const auto bus=bus_address(address);
+     if (mmio_claim_hook && may_decode_device(bus) && mmio_claim_hook(bus)) {
+-      lane_board();
++      lane_board(20);
+       ++device_touches_;  // the Laplace director ends its run after any device access
+       const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
+       if (mmio_read_hook) {
+@@ -2211,7 +2236,7 @@ class Cpu {
+   void write8(std::uint64_t address, std::uint8_t value) {
+     const auto bus=bus_address(address);
+     if (mmio_claim_hook && may_decode_device(bus) && mmio_claim_hook(bus)) {
+-      lane_board();
++      lane_board(21);
+       ++device_touches_;  // the Laplace director ends its run after any device access
+       const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
+       if (!mmio_write_hook || !mmio_write_hook(bus,value))
+@@ -2356,10 +2381,11 @@ class Cpu {
        if (!preserves_floating_state(op)) before.floating.emplace(snapshot_floating());
        const auto op_index = decoded_.size()-1;
        const bool source_long_mode = is_long_mode();
@@ -705,10 +836,36 @@ index 96f4171..1b7fbc8 100644
 -      if (ram_lane_ && (lock_prefix_ || op == 0xf4 || op == 0x86 || op == 0x87)) throw LaneEscalation{};
 +      // RAM lane (vCPU Mundo X): LOCK and XCHG run here as host atomics (see
 +      // lane_atomic_rmw); HLT and the forms without an atomic path go to the bus.
-+      if (ram_lane_ && (op == 0xf4 || (lock_prefix_ && !lane_lock_form(op)))) throw LaneEscalation{};
++      if (ram_lane_ && (op == 0xf4 || (lock_prefix_ && !lane_lock_form(op)))) throw lane_escalation(12);
        execute(op);
-       if (ram_lane_ && tls_lane_violation) throw LaneEscalation{};
+-      if (ram_lane_ && tls_lane_violation) throw LaneEscalation{};
++      if (ram_lane_ && tls_lane_violation) throw lane_escalation(13);
        if (fault) fail(fault->reason, fault->code);
+       if ((before.eflags | eflags) & TF) {
+         const bool software_interrupt = opcode_ == 0xcc || opcode_ == 0xcd ||
+@@ -2462,7 +2488,7 @@ class Cpu {
+       // A guest exception on the RAM lane is delivered under the control bus.
+       if (ram_lane_) {
+         rollback(before);
+-        throw LaneEscalation{};
++        throw lane_escalation(14);
+       }
+       // Debug traps preserve the retired instruction and any device effects
+       // even if delivery of #DB faults.
+@@ -2569,11 +2595,11 @@ class Cpu {
+       }
+     } catch (const MemoryFabric::BudgetExceeded& e) {
+       rollback(before);
+-      if (ram_lane_) throw LaneEscalation{};
++      if (ram_lane_) throw lane_escalation(15);
+       fault = Fault{FaultCode::MemoryBudget, start_cs_, start_ip_, opcode_, decoded_, e.what()};
+     } catch (const std::exception& e) {
+       rollback(before);
+-      if (ram_lane_) throw LaneEscalation{};
++      if (ram_lane_) throw lane_escalation(16);
+       fault = Fault{FaultCode::HostError, start_cs_, start_ip_, opcode_, decoded_, e.what()};
+     }
+     attach_idt_attempts();
 @@ -2705,6 +2731,7 @@ class Cpu {
    std::optional<IdtLoad> last_idt_load_;
    std::array<NearCall, InterruptFaultOrigin::kRecentCalls> recent_near_calls_{};
@@ -717,7 +874,7 @@ index 96f4171..1b7fbc8 100644
    std::uint64_t last_xmm_copy_end_ip_ = 0;
    std::uint64_t last_immediate_rotate_ip_ = UINT64_MAX;
    std::uint64_t last_variable_rotate_ip_ = UINT64_MAX;
-@@ -2909,6 +2936,65 @@ class Cpu {
+@@ -2909,6 +2936,66 @@ class Cpu {
    std::uint8_t apic_task_priority_ = 0;
    static constexpr std::uint64_t kApicBsp = 1U << 8, kApicEnable = 1U << 11;
    enum class Access { Read, Write, Execute };
@@ -731,7 +888,7 @@ index 96f4171..1b7fbc8 100644
 +    ScalarOp
 +  };
 +  static constexpr std::uint8_t kMxNone = 0xff;
-+  static constexpr unsigned kMxOps = 16, kMxBytes = 64, kMxSets = 4096, kMxPlans = 2 * kMxSets;  // 2-way
++  static constexpr unsigned kMxOps = 16, kMxBytes = 64, kMxSets = 16384, kMxPlans = 2 * kMxSets;  // 2-way
 +  struct MxOp {
 +    std::uint64_t imm = 0;
 +    std::int32_t disp = 0;
@@ -767,7 +924,8 @@ index 96f4171..1b7fbc8 100644
 +  // Micro-TLB of the plans' data accesses: linear page -> physical page, valid under the same
 +  // page-table epoch, CR3 and paging policy as translate()'s own sets. Device checks still run.
 +  struct MxTlb { std::uint64_t linear = ~std::uint64_t{0}, physical = 0, epoch = 0, cr3 = 0; unsigned policy = ~0u; };
-+  std::array<MxTlb, 64> mx_tlb_{};
++  static constexpr unsigned kMxTlb = 1024;  // 64 missed one access in four on the RDL desktop
++  std::array<MxTlb, kMxTlb> mx_tlb_{};
 +  unsigned mx_plan_run(unsigned budget);
 +  MxPlan* mx_peek_plan(std::uint64_t linear);
 +  std::vector<std::uint8_t> mx_recent_;  // per set: the way used last
@@ -783,7 +941,34 @@ index 96f4171..1b7fbc8 100644
  #include "x86_laplace_wim.inc"
    std::optional<std::uint64_t> counted_loop_ram_address(unsigned segment, std::uint64_t offset,
                                                          unsigned bytes, Access access,
-@@ -4417,7 +4503,57 @@ class Cpu {
+@@ -3777,7 +3864,7 @@ class Cpu {
+   std::uint64_t idle_clock_steps_ = 0;
+   std::uint64_t timestamp_counter() const {
+     if (before_timestamp_read_hook) {
+-      lane_board();
++      lane_board(22);
+       before_timestamp_read_hook();
+     }
+     return sampled_tsc();
+@@ -3993,7 +4080,7 @@ class Cpu {
+   std::optional<Word> read_mmio(std::uint64_t address,
+       const std::function<std::optional<Word>(std::uint64_t)>& hook) const {
+     if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return std::nullopt;
+-    lane_board();
++    lane_board(23);
+       ++device_touches_;  // the Laplace director ends its run after any device access
+     const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
+     return hook(bus_address(address));
+@@ -4002,7 +4089,7 @@ class Cpu {
+   bool write_mmio(std::uint64_t address, Word value,
+                   const std::function<std::optional<bool>(std::uint64_t, Word)>& hook) {
+     if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return false;
+-    lane_board();
++    lane_board(24);
+       ++device_touches_;  // the Laplace director ends its run after any device access
+     const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
+     const auto written = hook(bus_address(address), value);
+@@ -4417,7 +4504,57 @@ class Cpu {
      if (lock_prefix_ && (operand.is_register || !modifies_memory))
        fail("LOCK requires a writable memory destination", FaultCode::InvalidInstruction);
    }
@@ -837,22 +1022,22 @@ index 96f4171..1b7fbc8 100644
 +  }
    AtomicRam atomic_ram(std::uint64_t address, unsigned bytes) {
 +    // A lane's atomics go through lane_atomic_rmw; anything else takes the bus.
-+    if (ram_lane_) throw LaneEscalation{};
++    if (ram_lane_) throw lane_escalation(17);
      AtomicRam indices{};
      // The single-vCPU board ticks between instructions. Resolve all page and
      // bus addresses before reading the operand, using write-sense access for RMW.
-@@ -4460,6 +4596,10 @@ class Cpu {
+@@ -4460,6 +4597,10 @@ class Cpu {
                        bool implicit_atomic = false) {
      if (!operand.is_register && (lock_prefix_ || implicit_atomic)) {
        const auto address = segment_linear(operand.segment, operand_offset(operand), bytes, Access::Write);
 +      if (ram_lane_) {
-+        if (!lane_atomic_rmw(address, bytes, update)) throw LaneEscalation{};
++        if (!lane_atomic_rmw(address, bytes, update)) throw lane_escalation(18);
 +        return;
 +      }
        const auto indices = atomic_ram(address, bytes);
        write_atomic_ram(indices, 0, bytes, update(read_atomic_ram(indices, 0, bytes)));
      } else {
-@@ -5689,6 +5829,20 @@ class Cpu {
+@@ -5689,6 +5830,20 @@ class Cpu {
      set_flag(PF, (parity & 1U) == 0);
    }
    // Group 1: ADD, OR, ADC, SBB, AND, SUB, XOR, CMP.
@@ -873,7 +1058,70 @@ index 96f4171..1b7fbc8 100644
    std::uint64_t alu(unsigned operation, std::uint64_t a, std::uint64_t b, unsigned bytes) {
      const auto m = mask(bytes), sign = sign_bit(bytes);
      a &= m; b &= m;
-@@ -6997,6 +7151,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+@@ -5829,7 +5984,7 @@ class Cpu {
+     if (cpl() > ((eflags >> 12) & 3U))
+       fail("CPL exceeds IOPL for IN (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
+     if (!in_hook) fail("IN has no port backend", FaultCode::UnsupportedPort);
+-    lane_board();
++    lane_board(25);
+       ++device_touches_;  // the Laplace director ends its run after any device access
+     const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
+     const auto value = in_hook(port, bytes);
+@@ -5846,7 +6001,7 @@ class Cpu {
+   void port_out(std::uint16_t port, unsigned bytes, std::uint32_t value) {
+     if (cpl() > ((eflags >> 12) & 3U))
+       fail("CPL exceeds IOPL for OUT (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
+-    lane_board();
++    lane_board(26);
+       ++device_touches_;  // the Laplace director ends its run after any device access
+     const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
+     const auto payload = std::uint32_t(value & mask(bytes));
+@@ -5888,7 +6043,7 @@ class Cpu {
+     }
+     eip = cursor_ & code_mask(); ip_written_ = true;
+     if (interrupt_hook) {
+-      lane_board();
++      lane_board(27);
+       ++device_touches_;  // the Laplace director ends its run after any device access
+       const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
+       if (interrupt_hook(*this, vector)) return;
+@@ -6455,7 +6610,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
+ }
+ 
+ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
+-  lane_board();
++  lane_board(28);
+   if (number == kTscMsr) return timestamp_counter();
+   if (number == kTscDeadlineMsr) {
+     if (!tsc_deadline_available()) fail("IA32_TSC_DEADLINE is unavailable", FaultCode::ProtectionFault);
+@@ -6486,7 +6641,7 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
+ }
+ 
+ inline void Cpu::write_msr(std::uint32_t number, std::uint64_t value) {
+-  lane_board();
++  lane_board(29);
+   if (number == kTscMsr) {
+     tsc_offset_ += value - timestamp_counter();
+     if (after_timestamp_write_hook) after_timestamp_write_hook();
+@@ -6715,7 +6870,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+       if constexpr (!ParallelRead)
+         if (marked != entry) {
+           // A/D updates are atomic on a real walker: the control bus does them.
+-          if (ram_lane_) throw LaneEscalation{};
++          if (ram_lane_) throw lane_escalation(19);
+           write64(entry_address, marked);
+         }
+     }
+@@ -6859,7 +7014,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+       elements = LaplaceDispatch::lane_elements(elements, width_bytes, memory.lane_write_limit());
+     const auto port=reg16(EDX);
+     if (pio) {
+-      lane_board();
++      lane_board(30);
+       if (io_breakpoint_mask(port, width_bytes)) return refuse(RepRefusal::PortIo);
+       elements = std::min(elements, pio_batch_limit_hook(port, width_bytes, input, elements));
+     }
+@@ -6997,6 +7152,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
  }
  
  #include "x86_ether_arm64.inc"
@@ -881,6 +1129,42 @@ index 96f4171..1b7fbc8 100644
  #include "x86_shift_loop.inc"
  #include "x86_counted_call_loop.inc"
  #include "x86_sse_copy_loop.inc"
+@@ -8671,8 +8827,25 @@ inline void Cpu::extended() {
+       if(large && (address&15U))
+         fail("CMPXCHG16B requires 16-byte aligned address",
+              FaultCode::ProtectionFault);
+-      const auto indices=atomic_ram(address,amount);
+       const unsigned half=amount/2;
++      // vCPU Mundo X: without LOCK this is not atomic on a real processor either (the
++      // kernel's per-CPU allocator uses it on %gs data only this processor touches).
++      // It runs on the lane as two words of one page: 1.2 M bus turns on the RDL test.
++      if(ram_lane_ && !lock_prefix_ && (address&0xfffU)+amount<=0x1000U) {
++        const auto low=read_linear(address,half,Access::Write);
++        const auto high=read_linear(address+half,half,Access::Write);
++        const bool equal=low==get_reg(EAX,half) && high==get_reg(EDX,half);
++        if(equal) {
++          write_linear(address,half,get_reg(EBX,half));
++          write_linear(address+half,half,get_reg(ECX,half));
++        }else{
++          put_reg(EAX,half,low);
++          put_reg(EDX,half,high);
++        }
++        set_flag(ZF,equal);
++        return;
++      }
++      const auto indices=atomic_ram(address,amount);
+       const auto low=read_atomic_ram(indices,0,half);
+       const auto high=read_atomic_ram(indices,half,half);
+       const auto rax=get_reg(EAX,half);
+@@ -9042,7 +9215,7 @@ inline void Cpu::extended() {
+       };
+       if (requested_leaf==0x4c505831U && laplace_request && laplace_mode_==LaplaceCycleMode::Act &&
+           cpl()==3 && is_long_mode() && !supervisor_internal_ && (cr0 & 0x80000000U)) {
+-        lane_board();  // the stream service is shared: it answers under the control bus
++        lane_board(31);  // the stream service is shared: it answers under the control bus
+         ++device_touches_;
+         auto reply=laplace_request(*this,subleaf);
+         eax=reply[0]; ebx=reply[1]; ecx=reply[2]; edx=reply[3];
 diff --git a/pc-android/native/x86_ether_arm64.hpp b/pc-android/native/x86_ether_arm64.hpp
 index 5062f6b..6d32391 100644
 --- a/pc-android/native/x86_ether_arm64.hpp
@@ -1482,9 +1766,53 @@ index f224af9..328c0e6 100644
      }
      if (frame->pending) return frame->pending->stage(*physical, width, value);
      cpu.ether_arm64_commit_word(*physical, width, value);
+diff --git a/pc-android/native/x86_laplace_codec.inc b/pc-android/native/x86_laplace_codec.inc
+index b75d744..b50273e 100644
+--- a/pc-android/native/x86_laplace_codec.inc
++++ b/pc-android/native/x86_laplace_codec.inc
+@@ -307,7 +307,7 @@ inline bool Cpu::laplace_codec_step() {
+   using namespace laplace_codec_detail;
+   if (!codec_enabled_ || !is_long_mode() || cpl() != 3) return false;
+   if (codec_lane_pending_ && eip == codec_watch_.target) {
+-    lane_board();  // no changes until the bus retries this instruction
++    lane_board(32);  // no changes until the bus retries this instruction
+     codec_lane_pending_ = false;
+     codec_armed_ = codec_gate_count_ != 0;
+     // An intervening switch or a reused stack cannot supply this sample.
+@@ -322,7 +322,7 @@ inline bool Cpu::laplace_codec_step() {
+   }
+   if (codec_watch_.active && eip == codec_watch_.ret) {
+     if (cr3 != codec_watch_.cr3 || regs[ESP] != codec_watch_.rsp + 8) return false;
+-    if (on_ram_lane()) lane_board();
++    if (on_ram_lane()) lane_board(33);
+     codec_returned();
+     return false;  // the instruction at the return address runs as usual
+   }
+@@ -330,7 +330,7 @@ inline bool Cpu::laplace_codec_step() {
+   for (unsigned g = 0; g < codec_gate_count_; ++g)
+     if (codec_gates_[g].target == eip && codec_gates_[g].cr3 == cr3) gate = &codec_gates_[g];
+   if (!gate) return false;
+-  if (on_ram_lane()) lane_board();
++  if (on_ram_lane()) lane_board(34);
+   struct Acting {
+     bool& flag;
+     explicit Acting(bool& f) : flag(f) { flag = true; }
+diff --git a/pc-android/native/x86_laplace_wim.inc b/pc-android/native/x86_laplace_wim.inc
+index 0df3bdc..cfab46b 100644
+--- a/pc-android/native/x86_laplace_wim.inc
++++ b/pc-android/native/x86_laplace_wim.inc
+@@ -145,7 +145,7 @@
+   }
+   bool wim_step() {
+     // The lane restarts the same boundary on the board with the bus held.
+-    if(on_ram_lane())lane_board();
++    if(on_ram_lane())lane_board(35);
+     auto& w=wim_watch_;
+     auto& s=codec_stats_;
+     wim_stop_=0;
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
 new file mode 100644
-index 0000000..c972010
+index 0000000..974513c
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
 @@ -0,0 +1,952 @@
@@ -1808,7 +2136,7 @@ index 0000000..c972010
 +inline bool Cpu::mx_resolve(std::uint64_t linear, unsigned bytes, Access access, std::uint64_t& bus) {
 +  if ((linear & 0xfffU) + bytes > 0x1000U) return false;
 +  const auto page = linear >> 12;
-+  auto& slot = mx_tlb_[(page ^ (page >> 6)) & 63U];
++  auto& slot = mx_tlb_[(page ^ (page >> 10)) & (kMxTlb - 1)];
 +  const auto epoch = memory.page_table_epoch();
 +  const auto policy = paging_policy(access);
 +  std::uint64_t physical;

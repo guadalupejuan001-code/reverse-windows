@@ -179118,7 +179118,7 @@ index 0000000..4e5d116
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
 new file mode 100644
-index 0000000..285f01d
+index 0000000..1bab227
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
 @@ -0,0 +1,938 @@
@@ -179507,7 +179507,7 @@ index 0000000..285f01d
 +            if (velocimetro != null) {
 +                // la línea de la velocidad (M/s · pasos); si no la hay, el estado
 +                String[] lineas = text.split("\n");
-+                velocimetro.setText(lineas.length > 1 ? lineas[1] : lineas[0]);
++                velocimetro.setText((lineas.length > 1 ? lineas[1] : lineas[0]).replace(" · Éter", "\nÉter"));
 +                velocimetro.setTextColor(machine.lastError() != null ? 0xfff87171 : 0xff3ddc84);
 +            }
 +        });
@@ -181504,10 +181504,10 @@ index 0000000..c640e17
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 new file mode 100644
-index 0000000..a73b176
+index 0000000..6130c5e
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-@@ -0,0 +1,611 @@
+@@ -0,0 +1,638 @@
 +package com.reversewindows.android;
 +
 +import android.app.ActivityManager;
@@ -181958,6 +181958,11 @@ index 0000000..a73b176
 +        final byte[] buffer = new byte[4096];
 +        final long start = SystemClock.elapsedRealtime();
 +        long lastStatusAt = 0, lastScreen = 0, lastSteps = 0;
++        // Medidor: de dónde salen los pasos (Éter traducido, leyes, paso a paso), cuántos van por
++        // carril y cuánto espera la flash. Cada 10 s, del diagnóstico de la propia máquina.
++        long medidoAt = 0;
++        long[] antes = new long[6];
++        String medidor = "";
 +        int sentCols = 0, sentRows = 0;
 +        boolean ready = linuxReady;
 +        String tail = "";
@@ -182041,12 +182046,34 @@ index 0000000..a73b176
 +                lastStatusAt = tick;
 +                lastSteps = steps;
 +                long secs = (tick - start) / 1000;
++                if (tick - medidoAt > 10000) {
++                    medidoAt = tick;
++                    try {
++                        org.json.JSONObject d = new org.json.JSONObject(TerminalNative.diagnostic(handle));
++                        org.json.JSONObject pasos = d.getJSONObject("laplace").getJSONObject("steps");
++                        org.json.JSONObject topo = d.getJSONObject("cpu_topology");
++                        org.json.JSONObject diario = d.getJSONObject("storage_io").getJSONObject("qssd_journal");
++                        long[] ahora = {pasos.optLong("phase"), pasos.optLong("translated"), pasos.optLong("law"),
++                                topo.getJSONObject("ram_lanes").optLong("steps"), diario.optLong("fsync_ns"),
++                                topo.optLong("sampled_bus_wait_ns")};
++                        long total = Math.max(1, ahora[0] - antes[0]);
++                        long eter = ahora[1] - antes[1], ley = ahora[2] - antes[2];
++                        medidor = String.format(java.util.Locale.ROOT,
++                                " · Éter %d%% ley %d%% paso %d%% · carril %d%% · bus %.1fs flash %.1fs",
++                                eter * 100 / total, ley * 100 / total, Math.max(0, total - eter - ley) * 100 / total,
++                                Math.min(100, (ahora[3] - antes[3]) * 100 / total),
++                                (ahora[5] - antes[5]) * 64 / 1e9, (ahora[4] - antes[4]) / 1e9);
++                        antes = ahora;
++                    } catch (Throwable ignored) {
++                        medidor = "";
++                    }
++                }
 +                // Dos renglones para la barra de arriba: qué hace y qué tan rápido va.
 +                long boot = bootSeconds;
-+                say(String.format(java.util.Locale.ROOT, "%s · %d:%02d\n%.1f M/s · %,d M pasos",
++                say(String.format(java.util.Locale.ROOT, "%s · %d:%02d\n%.1f M/s · %,d M pasos%s",
 +                        ready ? String.format(java.util.Locale.ROOT, "Linux listo en %d:%02d", boot / 60, boot % 60)
 +                              : "Arrancando Reverse Linux", secs / 60, secs % 60, rate / 1e6,
-+                        steps / 1_000_000));
++                        steps / 1_000_000, medidor));
 +            }
 +            // Asleep by "Apagar", or because Linux itself suspended (systemctl suspend): save it too.
 +            if ((sleepDeadline != 0 || result == TerminalNative.POWERED_OFF) && TerminalNative.sleeping(handle)) {
@@ -182778,7 +182805,7 @@ index 0000000..406d488
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index 2f4be28..211390d 100644
+index 2f4be28..af7b020 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -182786,7 +182813,7 @@ index 2f4be28..211390d 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "02692f62ba16732fba5cd92fca43cb33e5b9a2d4",
-+      "commit": "6291c1261bdeaa0885f884a438572c84cc305edd",
++      "commit": "b65906a9360005f4ddce0e9e06710c3ef3557df7",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-local-132.15-q3-salto-1",
@@ -182923,7 +182950,7 @@ index ce2ecb8..4612d7e 100755
  }
  
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index adae8ea..987a479 100644
+index adae8ea..433bf7b 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
 @@ -43,7 +43,9 @@
@@ -182971,7 +182998,7 @@ index adae8ea..987a479 100644
      if(const auto* snd=board_->attached_sound()){out<<",\"sound\":";snd->write_json(out);}
      write_windows_boot(out,detailed);
      write_pci_config_evidence(out);
-@@ -1711,6 +1727,227 @@ class AndroidBootSession final {
+@@ -1711,6 +1727,228 @@ class AndroidBootSession final {
    void enable_laplace_circuit(bool on){ board_->enable_laplace_circuit(on); }
    void enable_adaptive_bus(bool on){ board_->enable_adaptive_bus(on); }
    void enable_pc_details(){ board_->set_pc_details(true); }
@@ -183038,6 +183065,7 @@ index adae8ea..987a479 100644
 +  // Writes RAM and the waking vector after the guest entered S3. Returns the bytes written.
 +  std::uint64_t save_sleep_image(const std::filesystem::path& file) {
 +    if (!sleeping()) throw std::logic_error("La máquina no está dormida (S3).");
++    flush(); // the disks must hold every write the image's RAM remembers
 +    std::array<std::uint8_t,64> facs{};
 +    pc_.cpu.memory.read_block(AcpiC06::facs_address, facs.data(), facs.size());
 +    std::uint32_t vector = 0; std::uint64_t xvector = 0;
@@ -183199,7 +183227,7 @@ index adae8ea..987a479 100644
    // Diagnostics: no Éter ARM64 blocks on any processor (see where a fault comes from).
    void disable_ether_blocks(){
      if(guest_step_started_)throw std::invalid_argument("Éter se apaga antes del primer turno.");
-@@ -1736,6 +1973,14 @@ class AndroidBootSession final {
+@@ -1736,6 +1974,14 @@ class AndroidBootSession final {
      if(guest_step_started_)throw std::invalid_argument("Activa la red antes del primer turno del invitado.");
      board_->enable_network(std::make_unique<UserNet>(std::move(options)));
    }
@@ -183214,7 +183242,7 @@ index adae8ea..987a479 100644
    // Columns and rows of the host terminal, pushed to the guest (UDP 10.0.2.2:5).
    void set_terminal_size(unsigned columns, unsigned rows){ board_->set_terminal_size(columns, rows); }
    // A virtio-snd card (PCI 00:08) with one output stream; its sound lands in
-@@ -2063,6 +2308,7 @@ class AndroidBootSession final {
+@@ -2063,6 +2309,7 @@ class AndroidBootSession final {
          << ",\"runs\":" << board_->ram_lane_stats().runs
          << ",\"steps\":" << board_->ram_lane_stats().steps
          << ",\"escalations\":" << board_->ram_lane_stats().escalations
@@ -183222,7 +183250,7 @@ index adae8ea..987a479 100644
          << ",\"bus_requests\":" << board_->ram_lane_stats().bus_requests
          << ",\"state_stops\":" << board_->ram_lane_stats().state_stops
          << ",\"refusals\":" << board_->ram_lane_stats().refusals
-@@ -2695,6 +2941,8 @@ class AndroidBootSession final {
+@@ -2695,6 +2942,8 @@ class AndroidBootSession final {
      }
      if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
      if(const auto* nic=board_->attached_nic()){out<<",\"network\":";nic->write_json(out);}
@@ -183231,7 +183259,7 @@ index adae8ea..987a479 100644
      if(const auto* snd=board_->attached_sound()){out<<",\"sound\":";snd->write_json(out);}
      write_windows_boot(out,detailed);
      write_pci_config_evidence(out);
-@@ -2711,23 +2959,26 @@ class AndroidBootSession final {
+@@ -2711,23 +2960,26 @@ class AndroidBootSession final {
      std::uint64_t pci_write_attempts;
    };
  
@@ -183271,7 +183299,7 @@ index adae8ea..987a479 100644
        if (black_box_.enabled()) {
          const auto start=bugcheck_detail::monotonic_ns();
          black_box_.trace(start,BootBlackBox::Kind::Uefi,"uefi",event.runtime?"runtime":"boot",
-@@ -3264,8 +3515,13 @@ class AndroidBootSession final {
+@@ -3264,8 +3516,13 @@ class AndroidBootSession final {
      SpillInfo info;
      auto& memory = pc.cpu.memory;
      // Runtime seed selection has already initialized a fresh fabric before
@@ -183287,7 +183315,7 @@ index adae8ea..987a479 100644
      if constexpr (kSeededEtherBuild && !kQramPackedBuild) {
        initialize_ether_boot_field(memory);
        return info;
-@@ -3274,8 +3530,14 @@ class AndroidBootSession final {
+@@ -3274,8 +3531,14 @@ class AndroidBootSession final {
        memory.enable_compact_writes();
        return info;
      }
@@ -183303,7 +183331,7 @@ index adae8ea..987a479 100644
      info.limit = std::min(AndroidRamBacking::spill_budget(directory), memory.size());
      if (!info.limit) {
        info.state = "unavailable";
-@@ -4059,10 +4321,48 @@ class AndroidBootSession final {
+@@ -4059,10 +4322,48 @@ class AndroidBootSession final {
    std::uint64_t initial_disk_commits_ = 0;
    bool guest_step_started_=false;
    std::uint64_t restarts_ = 0;
@@ -183438,7 +183466,7 @@ index 1109102..6ae45d7 100644
      if(dsdt_pointer==dsdt_address && dsdt.size()>tpm2_address-dsdt_address)
        throw std::length_error("Single-processor ACPI namespace overlaps the TPM table");
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 7b4b18b..c0deb09 100644
+index 7b4b18b..64875b8 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -16,6 +16,9 @@
@@ -183711,7 +183739,24 @@ index 7b4b18b..c0deb09 100644
      if (id && (!apic.started || apic.init_pending || apic.startup_vector)) return false;
      if (parked_processors_[id] || wake_pending_.any() || deliverable_nmi(apic)) return false;
      if (cpu.flag(cosmic_pc::Cpu::IF) && deliverable_lapic_vector(apic)) return false;
-@@ -3714,6 +3813,18 @@ class PcMotherboardC06 {
+@@ -3662,7 +3761,7 @@ class PcMotherboardC06 {
+     cosmic_pc::BusMutex own;
+     std::unique_lock<cosmic_pc::BusMutex> held(own);
+     const auto start = processor_steps(id);
+-    const bool interrupts = cpu.flag(cosmic_pc::Cpu::IF);
++    bool interrupts = cpu.flag(cosmic_pc::Cpu::IF);
+     auto& counters = ram_lane_counters_;
+     using Machine = cosmic_pc::PcMachine;
+     using D = cosmic_pc::LaplaceDispatch;
+@@ -3674,6 +3773,7 @@ class PcMotherboardC06 {
+       for (unsigned done = 0; done < budget;) {
+         if (bus.held()) {
+           counters.bus_requests.fetch_add(1, std::memory_order_relaxed);
++          cosmic_pc::lane_causes[39].fetch_add(1, std::memory_order_relaxed);
+           gave_way = true;
+           break;
+         }
+@@ -3714,6 +3814,18 @@ class PcMotherboardC06 {
            if (!ran && accelerate && !codec && budget-done>1 && cpu.series_candidate() &&
                !(off & (Machine::kOffSeries|Machine::kOffMulx|Machine::kOffPacked|Machine::kOffSha256|Machine::kOffMovntdq)))
              ran=cpu.try_laplace_series(D::Lane,budget-done,deadline);
@@ -183730,7 +183775,44 @@ index 7b4b18b..c0deb09 100644
            if (!ran) {
              const auto result = cpu.step();
              stop = result != cosmic_pc::StepResult::Executed;
-@@ -4061,6 +4172,48 @@ class PcMotherboardC06 {
+@@ -3725,11 +3837,34 @@ class PcMotherboardC06 {
+         }
+         const auto ran = processor_steps(id) - before;
+         done += unsigned(ran);
+-        if (stop || !ran || cpu.halted || cpu.fault || cpu.flag(cosmic_pc::Cpu::IF) != interrupts ||
+-            cpu.last_step_was_pause()) {
++        if (stop || !ran || cpu.halted || cpu.fault || cpu.last_step_was_pause()) {
++          cosmic_pc::lane_causes[stop ? 40 : !ran ? 41 : cpu.halted ? 42 : cpu.fault ? 43 : 45]
++              .fetch_add(1, std::memory_order_relaxed);
+           counters.state_stops.fetch_add(1, std::memory_order_relaxed);
+           break;
+         }
++        // IF changed (CLI, STI, POPF, IRET: every spin_lock_irqsave of the guest kernel).
++        // Measured on RDL: 7 of every 13 lane stops were this one, each one a bus turn that
++        // also stopped every other lane. The lane's limit is the one the bus path computes:
++        //  - IF cleared: the limit taken with IF set is the shorter one, it still holds.
++        //  - IF set: take the limit again as the board would now (pending vector, local
++        //    timer). Board state is stable here: nobody holds the bus while a lane runs.
++        if (cpu.flag(cosmic_pc::Cpu::IF) != interrupts) {
++          interrupts = !interrupts;
++          if (interrupts) {
++            const auto left = budget - std::min(budget, done);
++            const auto limit = !left ? 0U : id ? secondary_batch_limit(apics_[id], left) : batch_limit(left);
++            if (limit < 2 || !ram_lane_ready(id)) {
++              cosmic_pc::lane_causes[47].fetch_add(1, std::memory_order_relaxed);
++              counters.state_stops.fetch_add(1, std::memory_order_relaxed);
++              break;
++            }
++            budget = done + limit;
++            cosmic_pc::lane_causes[37].fetch_add(1, std::memory_order_relaxed);
++          } else {
++            cosmic_pc::lane_causes[36].fetch_add(1, std::memory_order_relaxed);
++          }
++        }
+       }
+     }
+     const auto retired = processor_steps(id) - start;
+@@ -4061,6 +4196,48 @@ class PcMotherboardC06 {
      if(!graphics_vram.empty())gpu_=std::make_unique<GuestGpuC08>(
          pc_,graphics_vram,[this](auto address,auto data){return signal_pci_msi(address,data);},workers_,
          [this]{return device_clock_cycles(RW_PRIME_COMPONENT_HZ);});
@@ -183779,7 +183861,7 @@ index 7b4b18b..c0deb09 100644
      if(gpu_ && joint_dma_) {
        gpu_->bind_laplace_dma(joint_dma_.get());
        const auto pattern=[this](std::uint64_t address,std::size_t bytes)
-@@ -4185,6 +4338,7 @@ class PcMotherboardC06 {
+@@ -4185,6 +4362,7 @@ class PcMotherboardC06 {
        pc_.cpu.after_timestamp_write_hook = std::move(prior_timestamp_write_);
      }
      pc_.reserve_pci_mmio(prior_pci_reservation_);
@@ -183787,7 +183869,7 @@ index 7b4b18b..c0deb09 100644
      pc_.cpu.set_x87_ignne(false);
      pc_.cpu.in_hook=std::move(prior_in_);
      pc_.cpu.out_hook=std::move(prior_out_);
-@@ -4318,6 +4472,20 @@ class PcMotherboardC06 {
+@@ -4318,6 +4496,20 @@ class PcMotherboardC06 {
      pc_details_=enabled;
      install_firmware_input();
    }
@@ -183808,7 +183890,7 @@ index 7b4b18b..c0deb09 100644
    void press_power_button() {
      if (!pc_details_ || powered_off_) return;
      ++power_presses_;
-@@ -4556,6 +4724,8 @@ class PcMotherboardC06 {
+@@ -4556,6 +4748,8 @@ class PcMotherboardC06 {
      for (unsigned i=0;i<processor_count_;++i) apics_[i].cpu->enable_private_laws(on);
      bus_only_streak_=bus_retry_rounds_=0;
    }
@@ -183817,7 +183899,7 @@ index 7b4b18b..c0deb09 100644
    void enable_threaded_smp(unsigned worker_limit = kMaxProcessors) {
      if (threaded_smp_enabled_) return;
      if (!workers_ || workers_->size() == 1) worker_limit_ = std::clamp(worker_limit, 1U, kMaxProcessors);
-@@ -4953,7 +5123,8 @@ class PcMotherboardC06 {
+@@ -4953,7 +5147,8 @@ class PcMotherboardC06 {
      const auto& c = ram_lane_counters_;
      return {c.runs.load(), c.steps.load(), c.escalations.load(), c.bus_requests.load(),
              c.state_stops.load(), c.refusals.load(), ram_lane_bus_waits_, c.promotions.load(),
@@ -183827,7 +183909,7 @@ index 7b4b18b..c0deb09 100644
    }
    std::uint64_t pause_yields() const noexcept { return threaded_smp_stats_.pause_yields; }
    void configure_ether_x86_sessions(unsigned workers, unsigned max_sessions_per_vcpu) {
-@@ -5625,9 +5796,10 @@ class PcMotherboardC06 {
+@@ -5625,9 +5820,10 @@ class PcMotherboardC06 {
    }
    void enable_ps2_keyboard(){keyboard_.emplace();install_firmware_input();}
    void install_firmware_input() {
@@ -183840,7 +183922,7 @@ index 7b4b18b..c0deb09 100644
    }
    const TpmCrb* attached_tpm_crb() const noexcept { return tpm_crb_.get(); }
    void pointer(int dx,int dy,unsigned buttons){if(keyboard_)mouse_.input(dx,dy,buttons);}
-@@ -5642,6 +5814,7 @@ class PcMotherboardC06 {
+@@ -5642,6 +5838,7 @@ class PcMotherboardC06 {
      return joint_dma_?joint_dma_->stats():LaplaceDma::Stats{};
    }
    const GuestGpuC08* attached_gpu() const noexcept {return gpu_.get();}
@@ -183848,7 +183930,7 @@ index 7b4b18b..c0deb09 100644
    GuestGpuC08* attached_gpu() noexcept {return gpu_.get();}
    void set_gpu_cache_enabled(bool enabled) noexcept {
      if (gpu_) gpu_->set_vram_cache_enabled(enabled);
-@@ -5734,7 +5907,38 @@ class PcMotherboardC06 {
+@@ -5734,7 +5931,38 @@ class PcMotherboardC06 {
      pc_.reserve_pci_mmio(true);
      install_firmware_input();
    }
@@ -183888,6 +183970,56 @@ index 7b4b18b..c0deb09 100644
    const VirtioNet* attached_nic() const {return nic_.get();}
    // The Android terminal's size, for the guest to read on UDP 10.0.2.2:5.
    void set_terminal_size(unsigned columns,unsigned rows){ if(nic_) nic_->net().set_terminal_size(columns,rows); }
+diff --git a/src/c07_ata.hpp b/src/c07_ata.hpp
+index 3a5e12a..33078b7 100644
+--- a/src/c07_ata.hpp
++++ b/src/c07_ata.hpp
+@@ -50,6 +50,7 @@ class AtaC07 {
+   std::array<std::uint8_t,kMaxMultipleSectors*512> buffer_{};
+   enum class Transfer {Idle,Identify,Read,Write} transfer_=Transfer::Idle;
+   std::uint8_t error_=1,features_=0,sector_count_=1,sector_number_=1;
++  bool write_cache_=true; // SET FEATURES 02h/82h; on after power-on.
+   std::uint8_t cylinder_low_=0,cylinder_high_=0,drive_=0xe0,control_=0;
+   std::uint8_t prev_count_=0,prev_sector_=0,prev_cyl_low_=0,prev_cyl_high_=0;
+   std::uint8_t status_=0x50; // DRDY | DSC
+@@ -99,7 +100,9 @@ class AtaC07 {
+     capacity(identify_data,disk_.sectors());
+     word(identify_data,80,1u<<6); // ATA/ATAPI-6 introduced the LBA48 commands.
+     constexpr std::uint16_t commands=(1u<<13)|(1u<<12)|(1u<<10); // FLUSH EXT, FLUSH, LBA48
++    word(identify_data,82,1u<<5); // Volatile write cache; word 85 says whether it is on.
+     word(identify_data,83,0x4000|commands);word(identify_data,84,0x4000);
++    word(identify_data,85,write_cache_?1u<<5:0);
+     word(identify_data,86,commands);word(identify_data,87,0x4000);
+     word(identify_data,106,0x4000); // Valid 512-byte logical and physical geometry.
+     // Vendor words 129–136 hold two little-endian uint64 values. Latch the
+@@ -157,7 +160,11 @@ class AtaC07 {
+     if(writing) {
+       const auto started=std::chrono::steady_clock::now();
+       bool ok=false;
+-      try {ok=disk_.write(lba_,static_cast<std::uint16_t>(active_sectors_),buffer_.data());}
++      try {
++        ok=disk_.write(lba_,static_cast<std::uint16_t>(active_sectors_),buffer_.data());
++        // A host that switched the cache off gets writes that wait for the flash.
++        if(ok&&!write_cache_)ok=disk_.flush();
++      }
+       catch(const std::exception&) {}
+       backend_.write_time+=std::chrono::steady_clock::now()-started;
+       ++backend_.writes;
+@@ -218,6 +225,14 @@ class AtaC07 {
+       // Default or explicit PIO 0–2 require the same virtual data path.
+       const bool pio=features_==0x03 &&
+           (sector_count_<=1 || (sector_count_>=0x08 && sector_count_<=0x0a));
++      if(features_==0x82) {
++        // Turning the cache off first writes back what it holds.
++        bool ok=false;
++        try{ok=disk_.flush();}catch(const std::exception&){ok=false;}
++        if(!ok){fail(0x04);return;}
++        write_cache_=false;
++      }
++      if(features_==0x02)write_cache_=true;
+       if(pio||features_==0x82||features_==0x02) {
+         error_=0;status_=kReady|kDsc;irq();return;
+       }
 diff --git a/src/laplace_crypto.hpp b/src/laplace_crypto.hpp
 new file mode 100644
 index 0000000..76e7f37
@@ -328343,8 +328475,70 @@ index 0000000..a094685
 +};
 +
 +}  // namespace reverse_windows::puente
+diff --git a/src/qssd_ahci.hpp b/src/qssd_ahci.hpp
+index dab82e7..82ee51f 100644
+--- a/src/qssd_ahci.hpp
++++ b/src/qssd_ahci.hpp
+@@ -170,6 +170,7 @@ private:
+         std::uint64_t command_list = 0, received_fis = 0;
+         std::uint32_t status = 0, interrupts = 0, command = 0, control = 0, errors = 0, issued = 0;
+         unsigned task_file = ready, transfer_mode = default_transfer_mode, current_slot = 0;
++        bool write_cache = true; // SET FEATURES 02h/82h; on after power-on and COMRESET.
+         bool signature_pending = true, soft_reset = false, failed = false;
+     };
+     struct Descriptor { std::uint64_t address; std::size_t length; bool notify; };
+@@ -318,6 +319,7 @@ private:
+                 p.issued = 0;
+                 p.failed = p.soft_reset = false;
+                 p.transfer_mode = default_transfer_mode;
++                p.write_cache = true;
+             } else if (!was_linked) {
+                 p.task_file = ready;
+                 p.signature_pending = true;
+@@ -389,6 +391,7 @@ private:
+             else if (port.soft_reset) {
+                 port.soft_reset = false;
+                 port.transfer_mode = default_transfer_mode;
++                port.write_cache = true;
+                 if (!post_signature(port)) { fail_slot(); return; }
+                 result.events = 0;
+             } else { result.events = 0; }
+@@ -510,8 +513,10 @@ private:
+         word(data,77,6);      // Current negotiated speed is Gen3.
+         word(data,80,1U << 8); // ATA8-ACS.
+         constexpr auto commands = (1U << 13) | (1U << 12) | (1U << 10); // Flush, Flush Ext, LBA48.
++        word(data,82,1U << 5); // Volatile write cache, enabled below while the host keeps it on.
+         word(data,83,0x4000 | commands);
+         word(data,84,0x4000);
++        word(data,85,ports_[index].write_cache ? 1U << 5 : 0U);
+         word(data,86,commands);
+         word(data,87,0x4000);
+         const auto selected_udma = transfer_mode >= ultra_dma_min
+@@ -544,7 +549,12 @@ private:
+             const bool multiword_dma = mode >= multiword_dma_min && mode <= multiword_dma_max;
+             const bool ultra_dma = mode >= ultra_dma_min && mode <= default_transfer_mode;
+             if (fis[3] == 3 && (pio || multiword_dma || ultra_dma)) ports_[index].transfer_mode = mode;
+-            else if (fis[3] != 0x82) result.error = abort_command;
++            else if (fis[3] == 0x02) ports_[index].write_cache = true;
++            else if (fis[3] == 0x82) {
++                // Turning the cache off first writes back what it holds.
++                if (disk.flush()) ports_[index].write_cache = false;
++                else result.error = abort_command;
++            } else result.error = abort_command;
+             break;
+         }
+         case 0xf8: case 0x27:
+@@ -614,6 +624,8 @@ private:
+                 evidence_.written_sectors[index] += bytes / sector_bytes;
+                 at += bytes;
+             }
++            // A host that switched the cache off gets writes that wait for the flash.
++            if (!ports_[index].write_cache && !disk.flush()) { r.error = abort_command; return r; }
+         } else {
+             std::vector<std::uint8_t> data(size);
+             if (!disk.read_bytes(offset,data.data(),data.size()) ||
 diff --git a/src/qssd_disk.hpp b/src/qssd_disk.hpp
-index 2abbefd..eecf6d5 100644
+index 2abbefd..d42f9bf 100644
 --- a/src/qssd_disk.hpp
 +++ b/src/qssd_disk.hpp
 @@ -205,6 +205,12 @@ class QssdDisk final : public BlockDisk {
@@ -328368,7 +328562,51 @@ index 2abbefd..eecf6d5 100644
    std::unordered_map<std::uint64_t,std::vector<std::uint64_t>> dedup_;
    using BlockData=std::array<std::uint8_t,kBlockSize>;
    mutable std::mutex cache_mutex_;
-@@ -551,6 +558,20 @@ class QssdDisk final : public BlockDisk {
+@@ -452,11 +459,43 @@ class QssdDisk final : public BlockDisk {
+     errno=error;
+     return result;
+   }
++  // Mundo X: a guest write reaches the journal without waiting for the flash. Only
++  // the guest's FLUSH (or a clean close) waits for it, as a real drive with a write
++  // cache does. Header bytes 56..63 hold an end that was already fsynced; replay
++  // reads damage past it as an unfinished tail to drop, never as a corrupt disk.
++  // The mark may lag one flush behind, never ahead of what is durable.
++  static constexpr std::size_t kDurableMarkAt=56;
++  std::uint64_t durable_mark_=0;
++  void mark_durable(std::uint64_t end) noexcept {
++    if(access_!=Access::ReadWrite||fd_<0||end==durable_mark_)return;
++    std::array<std::uint8_t,8> value{};
++    put64(value.data(),end);
++    if(::pwrite(fd_,value.data(),value.size(),kDurableMarkAt)==ssize_t(value.size()))durable_mark_=end;
++  }
++  // Called with writer_ held: every acknowledged write becomes durable.
++  // Before the first unsynced append of this open: the mark must be on the flash
++  // ahead of those records, so a torn tail is always recognised as one.
++  bool mark_armed_=false;
++  void arm_durable_mark() {
++    if(mark_armed_)return;
++    std::array<std::uint8_t,8> value{};
++    put64(value.data(),committed_end_);
++    write_all(fd_,kDurableMarkAt,value.data(),value.size());
++    if(sync_volume()!=0)throw std::system_error(errno,std::generic_category(),"QSSD durable mark");
++    durable_mark_=committed_end_;
++    mark_armed_=true;
++  }
++  bool sync_journal() noexcept {
++    if(!journal_synced_&&sync_volume()!=0)return false;
++    mark_durable(committed_end_);
++    return true;
++  }
+   // Called with writer_ held. A failed recovery must stay pending until the
+   // append is discarded durably, before another write or guest flush succeeds.
+   bool discard_uncommitted_tail() noexcept {
+     if(!rollback_pending_)return true;
+     if(::ftruncate(fd_,static_cast<off_t>(committed_end_))!=0||sync_volume()!=0)return false;
++    mark_durable(committed_end_);
+     rollback_pending_=false;
+     return true;
+   }
+@@ -551,6 +590,20 @@ class QssdDisk final : public BlockDisk {
                    prefix|(std::uint64_t(index)<<shift),visit);
      }
    }
@@ -328389,7 +328627,7 @@ index 2abbefd..eecf6d5 100644
    static NodePtr uniform_node(Ref ref,std::uint64_t blocks) {
      auto node=std::make_shared<Node>();
      node->ref=ref;
-@@ -885,6 +906,13 @@ class QssdDisk final : public BlockDisk {
+@@ -885,6 +938,13 @@ class QssdDisk final : public BlockDisk {
          throw std::runtime_error("QSSD index unavailable/incomplete");
        std::array<std::uint8_t,kSeedIndexHeader> head{};
        read_all(index,0,head.data(),kLegacyIndexHeader);
@@ -328403,7 +328641,7 @@ index 2abbefd..eecf6d5 100644
        const auto version=u64(head.data()+8);
        const bool seeded=version==2&&std::memcmp(head.data(),"RQIX0002",8)==0;
        const auto header_bytes=seeded?kSeedIndexHeader:kLegacyIndexHeader;
-@@ -964,6 +992,7 @@ class QssdDisk final : public BlockDisk {
+@@ -964,6 +1024,7 @@ class QssdDisk final : public BlockDisk {
        recovery_.checkpoint_blocks=count;
        recovery_.used_checkpoint=true;
        loaded=std::move(state);
@@ -328411,7 +328649,7 @@ index 2abbefd..eecf6d5 100644
      }catch(const std::exception&){
        dedup_.clear();dedup_fifo_.clear();
        recovery_.used_checkpoint=false;
-@@ -983,43 +1012,46 @@ class QssdDisk final : public BlockDisk {
+@@ -983,43 +1044,46 @@ class QssdDisk final : public BlockDisk {
      if(out<0)return false;
      bool published=false;
      try {
@@ -328492,7 +328730,7 @@ index 2abbefd..eecf6d5 100644
        if(::fsync(out)!=0)
          throw std::system_error(errno,std::generic_category(),"QSSD index fsync");
        ::close(out);out=-1;
-@@ -1027,6 +1059,7 @@ class QssdDisk final : public BlockDisk {
+@@ -1027,6 +1091,7 @@ class QssdDisk final : public BlockDisk {
          throw std::system_error(errno,std::generic_category(),"QSSD index atomic publish");
        published=true;
        fsync_parent(target);
@@ -328500,7 +328738,7 @@ index 2abbefd..eecf6d5 100644
        return true;
      }catch(const std::exception&){
        if(out>=0)::close(out);
-@@ -1034,6 +1067,67 @@ class QssdDisk final : public BlockDisk {
+@@ -1034,6 +1099,67 @@ class QssdDisk final : public BlockDisk {
        return false; // a failed index is a performance miss, never data loss
      }
    }
@@ -328568,7 +328806,49 @@ index 2abbefd..eecf6d5 100644
  
    void replay() {
      const auto sz=file_size();
-@@ -1338,7 +1432,18 @@ class QssdDisk final : public BlockDisk {
+@@ -1046,6 +1172,10 @@ class QssdDisk final : public BlockDisk {
+       throw std::runtime_error("QSSD invalid volume header");
+     capacity_=u64(head.data()+16);
+     generation_=u64(head.data()+40); // old C03 images have zero generation
++    // Zero: an image whose every commit was fsynced (older APKs). Strict to the end.
++    durable_mark_=u64(head.data()+kDurableMarkAt);
++    if(durable_mark_<kHeader||durable_mark_>sz)durable_mark_=0;
++    const auto strict_end=durable_mark_?durable_mark_:sz;
+     if(generation_ && u64(head.data()+48)!=digest(head.data(),48))
+       throw std::runtime_error("QSSD compacted generation/header checksum mismatch");
+     if(capacity_<kGiB||capacity_>kMaxLogicalBytes||capacity_%kBlockSize)
+@@ -1069,6 +1199,7 @@ class QssdDisk final : public BlockDisk {
+     std::vector<std::uint8_t> buffer;
+     std::uint64_t buffer_from=pos, buffer_end=pos;
+     while(pos<sz){
++     try{
+       if(buffer_end<sz&&buffer_end-pos<kDigestLanes*kRawRecordBytes){
+         const auto bytes=std::size_t(std::min<std::uint64_t>(sz-pos,chunk_bytes));
+         buffer.resize(bytes);
+@@ -1076,7 +1207,8 @@ class QssdDisk final : public BlockDisk {
+         buffer_from=pos;buffer_end=pos+bytes;
+       }
+       if(pending.size()+kDigestLanes<=kMaxBulkTransactionBlocks&&
+-         kDigestLanes*kRawRecordBytes<=buffer_end-pos){
++         kDigestLanes*kRawRecordBytes<=buffer_end-pos&&
++         kDigestLanes*kRawRecordBytes<=strict_end-std::min(strict_end,pos)){
+         std::array<const std::uint8_t*,kDigestLanes> headers{};
+         const auto* base=buffer.data()+std::size_t(pos-buffer_from);
+         bool raw=true;
+@@ -1141,6 +1273,12 @@ class QssdDisk final : public BlockDisk {
+         if(record->kind==Seeded)pending_seeds.add(count,record->payload.size());
+       }
+       pos=record->next;
++     }catch(const std::exception&){
++      // Past the durable mark the flash may hold half of what was being written
++      // when Android stopped the app: the last fsynced transaction is the disk.
++      if(pos<strict_end)throw;
++      break;
++     }
+     }
+     if(sz!=last_commit && access_==Access::ReadWrite){
+       if(::ftruncate(fd_,static_cast<off_t>(last_commit))!=0||sync_volume()!=0)
+@@ -1338,7 +1476,18 @@ class QssdDisk final : public BlockDisk {
        replay();
      }catch(...){::close(fd_);fd_=-1;throw;}
    }
@@ -328578,7 +328858,7 @@ index 2abbefd..eecf6d5 100644
 +    if(fd_>=0&&access_==Access::ReadWrite) {
 +      try {
 +        std::lock_guard<std::mutex> hold(writer_);
-+        if(discard_uncommitted_tail()&&(journal_synced_||sync_volume()==0)&&
++        if(discard_uncommitted_tail()&&sync_journal()&&
 +           states_.snapshot()->value->end!=index_end_)(void)save_checkpoint_locked();
 +      }catch(...){}
 +    }
@@ -328588,12 +328868,21 @@ index 2abbefd..eecf6d5 100644
    QssdDisk(const QssdDisk&)=delete;
    QssdDisk& operator=(const QssdDisk&)=delete;
    std::uint64_t bytes() const noexcept override {return capacity_;}
-@@ -1583,7 +1688,17 @@ class QssdDisk final : public BlockDisk {
+@@ -1381,7 +1530,7 @@ class QssdDisk final : public BlockDisk {
+   bool checkpoint() {
+     if(access_==Access::ReadOnly)return false;
+     std::lock_guard<std::mutex> hold(writer_);
+-    return save_checkpoint_locked();
++    return discard_uncommitted_tail()&&sync_journal()&&save_checkpoint_locked();
+   }
+ 
+   // Record offsets name immutable block contents for this open volume.
+@@ -1583,7 +1732,17 @@ class QssdDisk final : public BlockDisk {
      std::lock_guard<std::mutex> hold(writer_);
      // The first barrier on an existing image may still need to sync it.
      // Successful writes and replay truncations already sync the journal.
 -    return fd_ >= 0 && discard_uncommitted_tail() && (journal_synced_ || sync_volume()==0);
-+    const bool ok=fd_ >= 0 && discard_uncommitted_tail() && (journal_synced_ || sync_volume()==0);
++    const bool ok=fd_ >= 0 && discard_uncommitted_tail() && sync_journal();
 +    if(ok)refresh_index_locked();
 +    return ok;
 +  }
@@ -328607,6 +328896,85 @@ index 2abbefd..eecf6d5 100644
    }
  
    bool write(std::uint64_t lba,std::uint16_t count,const std::uint8_t* source) override {
+@@ -1916,9 +2075,10 @@ class QssdDisk final : public BlockDisk {
+       encode_record(journal,Commit,next.commits,0,block_count,nullptr,0);
+       const auto end=original_end+journal.size();
+       next.end=end;
++      arm_durable_mark();
+       appending=true;
+       write_all(fd_,original_end,journal.data(),journal.size(),&physical_writes_);
+-      if(sync_volume()!=0)throw std::system_error(errno,std::generic_category(),"QSSD transaction fsync");
++      journal_synced_=false; // durable at the guest's next FLUSH
+       states_.publish(std::move(next),"guest-sector-commit",old);
+       committed_end_=end;
+       seed_hints_.add(hint_stats);
+diff --git a/src/qssd_nvme_installer.hpp b/src/qssd_nvme_installer.hpp
+index 0f16cd6..a06c2e8 100644
+--- a/src/qssd_nvme_installer.hpp
++++ b/src/qssd_nvme_installer.hpp
+@@ -380,6 +380,7 @@ private:
+     std::uint8_t power_workload_hint_ = 0;
+     static constexpr unsigned composite_kelvin = 300, default_over_kelvin = 0x157;
+     std::uint32_t arbitration_ = 0;
++    bool write_cache_ = true; // Volatile Write Cache feature (WCE), on after every reset.
+     std::uint16_t coalescing_ = 0, over_kelvin_ = default_over_kelvin, under_kelvin_ = 0;
+     std::uint8_t smart_enables_ = 0;
+     std::bitset<QssdNvmeMsix::vectors> coalescing_disabled_;
+@@ -408,6 +409,7 @@ private:
+         io_submission_limit_ = io_completion_limit_ = next_completion_ = 1;
+         io_queues_created_ = false;
+         arbitration_ = coalescing_ = smart_enables_ = 0;
++        write_cache_ = true;
+         coalescing_disabled_.reset();
+         over_kelvin_ = default_over_kelvin;
+         under_kelvin_ = 0;
+@@ -654,7 +656,7 @@ private:
+             data[261] = 1U << 2; // Supports log page offsets and the extended dword count.
+             data[512] = 0x66; data[513] = 0x44;
+             put(data + 516,disks_[1] ? 2 : 1,4);
+-            put(data + 525,0,1); // Writes are durable on completion.
++            put(data + 525,1,1); // VWC: Mundo X writes reach the journal and wait only for FLUSH (or FUA).
+             constexpr char name[] = "nqn.2026-01.local.reverse:prime-qssd";
+             std::memcpy(data + 768,name,sizeof(name) - 1);
+         } else if (cns == 0 && ns >= 1 && ns <= disks_.size() && disks_[ns - 1]) {
+@@ -789,6 +791,15 @@ private:
+             break;
+         case 2:
+             return power_management(set,cdw11,result);
++        case 6: // Volatile Write Cache. Turning it off first writes back what it holds.
++            if (set) {
++                if (cdw11 & ~1U) return 2;
++                if (!(cdw11 & 1U))
++                    for (unsigned i = 0; i < disks_.size(); ++i)
++                        if (disks_[i] && access_ == Access::ReadWrite && !disks_[i]->flush()) return 6;
++                write_cache_ = cdw11 & 1U;
++            } else result = write_cache_ ? 1U : 0U;
++            break;
+         case 4: {
+             const auto sensor = (cdw11 >> 16) & 15, type = (cdw11 >> 20) & 3;
+             if ((cdw11 >> 22) || type > 1 || (sensor && !(set && sensor == 15))) return 2;
+@@ -876,10 +887,9 @@ private:
+         case 0x0c: return 0x105; // AERL=0 permits one outstanding request.
+         case 0x09: case 0x0a:
+             switch (cdw10 & 255) {
+-            case 1: case 2: case 4: case 7: case 8: case 9: case 0x0b:
++            case 1: case 2: case 4: case 6: case 7: case 8: case 9: case 0x0b:
+                 return controller_feature(cmd,cdw10,cdw11,result);
+             case 5: return error_recovery(cmd,cdw10,cdw11,result);
+-            case 6: return 2; // Identify Controller.VWC=0: the QSSD commits before completion.
+             case 0xd0: {
+                 if (cmd[0] != 0x0a || cdw10 != 0xd0 || get(cmd + 4, 4) || !address) return 2;
+                 // Windows device polling configuration v1.0. Zero overrides use the guest's defaults.
+@@ -942,6 +952,9 @@ private:
+                 : disk.write_captured(lba*512,length,buffer_.data(),&hints,
+                                       digest_provider_?digest_provider_(length):nullptr);
+             if (!committed) return 4;
++            // FUA, or a host that switched the cache off: this write waits for the flash.
++            const bool fua = (get(cmd + 48,4) >> 30) & 1U;
++            if ((fua || !write_cache_) && !disk.flush()) return 4;
+             evidence_.written_sectors[index] += count;
+             return 0;
+         }
 diff --git a/src/qssd_uefi_entry.hpp b/src/qssd_uefi_entry.hpp
 index 70a9667..f4a4342 100644
 --- a/src/qssd_uefi_entry.hpp
@@ -328642,7 +329010,7 @@ index 5dcaab8..d6c82e9 100644
  
      std::uint64_t key() const noexcept { return key_; }
 diff --git a/src/qssd_uefi_services.hpp b/src/qssd_uefi_services.hpp
-index ca95442..82cedb5 100644
+index ca95442..c2f9bf1 100644
 --- a/src/qssd_uefi_services.hpp
 +++ b/src/qssd_uefi_services.hpp
 @@ -123,6 +123,10 @@ class QssdUefiServices final {
@@ -328683,6 +329051,39 @@ index ca95442..82cedb5 100644
          std::vector<std::uint8_t> text(bytes,0);
          for (std::size_t i = 0; i < options.size(); ++i) put(text.data() + 2 * i,options[i],2);
          pc_.cpu.memory.write_block(load_options,text.data(),text.size());
+@@ -1670,7 +1675,8 @@ private:
+             if (args.d > (4U << 20)) return bad_size;
+             std::vector<std::uint8_t> data(args.d);
+             if (!load(*target,data.data(),data.size()) ||
+-                !volume.disk->write_bytes(volume.lba * 512 + offset,data.size(),data.data())) return device_error;
++                !volume.disk->write_bytes(volume.lba * 512 + offset,data.size(),data.data()) ||
++                !volume.disk->flush()) return device_error; // firmware writes stay write-through
+             ++stats_.target_writes;
+             return success;
+         }
+diff --git a/src/qssd_uefi_variables.hpp b/src/qssd_uefi_variables.hpp
+index a084b63..5a13df7 100644
+--- a/src/qssd_uefi_variables.hpp
++++ b/src/qssd_uefi_variables.hpp
+@@ -115,7 +115,7 @@ class QssdUefiVariables final {
+             id[8]=(id[8]&63)|0x80;
+             std::copy(tag.begin(),tag.end(),record.begin());
+             std::copy(id.begin(),id.end(),record.begin()+tag.size());
+-            if (!disk_->write_bytes(address,record.size(),record.data())) return {};
++            if (!disk_->write_bytes(address,record.size(),record.data()) || !disk_->flush()) return {};
+             return id;
+         } catch (const std::exception&) {
+             // SMBIOS specifies all zeroes when the system UUID is unavailable.
+@@ -505,7 +505,8 @@ class QssdUefiVariables final {
+                 }
+                 record += record_size(key,value);
+             }
+-            return disk_->write_bytes(0,bytes.size(),bytes.data());
++            // SetVariable is durable when it returns: wait for the flash.
++            return disk_->write_bytes(0,bytes.size(),bytes.data()) && disk_->flush();
+         } catch (const std::exception&) {
+             return false;
+         }
 diff --git a/src/qssd_usb3_installer.hpp b/src/qssd_usb3_installer.hpp
 index 715b796..b4b57cc 100644
 --- a/src/qssd_usb3_installer.hpp
@@ -328706,6 +329107,19 @@ index 715b796..b4b57cc 100644
          case 0x78: slots_ = std::min(word & 255U,1U); return;
          case 0x440: write_port(word); return;
          case 0x2020:
+diff --git a/src/quantum_vram_backing.hpp b/src/quantum_vram_backing.hpp
+index 4dd0c2c..ffc6c42 100644
+--- a/src/quantum_vram_backing.hpp
++++ b/src/quantum_vram_backing.hpp
+@@ -47,7 +47,7 @@ class QuantumVramBacking {
+         put(header.data()+8, next);
+         put(header.data()+12, static_cast<std::uint32_t>(snapshot.size()));
+         put(header.data()+16, crc32(0, bytes, static_cast<uInt>(snapshot.size())));
+-        if (!disk_->write_bytes(0, header.size(), header.data())) return RWGPU_FAILED;
++        if (!disk_->write_bytes(0, header.size(), header.data()) || !disk_->flush()) return RWGPU_FAILED;
+         transferred = snapshot.size();
+       } else {
+         if (empty) return RWGPU_NO_CHECKPOINT;
 diff --git a/src/virtio_balloon.hpp b/src/virtio_balloon.hpp
 new file mode 100644
 index 0000000..834ea94
@@ -329612,7 +330026,7 @@ index 0000000..14bef51
 +  return 1;
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
-index 3b5e86a..2e7c373 100644
+index 3b5e86a..d794428 100644
 --- a/tests/linux_boot_probe.cpp
 +++ b/tests/linux_boot_probe.cpp
 @@ -14,6 +14,8 @@
@@ -329624,7 +330038,17 @@ index 3b5e86a..2e7c373 100644
  #include <array>
  #include <chrono>
  #include <cstdio>
-@@ -78,7 +80,7 @@ int main(int argc, char** argv) try {
+@@ -67,7 +69,9 @@ std::vector<std::pair<unsigned, bool>> ps2_events(const char* text) {
+ }
+ }  // namespace
+ 
++static void print_lane_causes(){ for(unsigned i=0;i<cosmic_pc::lane_causes.size();++i){ auto v=cosmic_pc::lane_causes[i].load(); if(v) std::fprintf(stderr,"[causa] %u %llu\n",i,(unsigned long long)v);} }
+ int main(int argc, char** argv) try {
++  std::atexit(print_lane_causes);
+   if (argc < 4 || argc > 7) {
+     std::cerr << "Uso: reverse_windows_linux_boot_probe ISO DIRECTORIO_NUEVO SEGUNDOS [ESPERADO] [ENTRADA] [RESPUESTA]\n";
+     return 2;
+@@ -78,7 +82,7 @@ int main(int argc, char** argv) try {
    // PROBE_DISK=FOLDER: start from that folder's disk (qssd.rqvd), as a second boot of the same
    // phone would. The copy keeps the original untouched.
    if (const char* disk = std::getenv("PROBE_DISK")) {
@@ -329633,7 +330057,7 @@ index 3b5e86a..2e7c373 100644
        if (std::filesystem::exists(std::filesystem::path(disk) / name))
          std::filesystem::copy_file(std::filesystem::path(disk) / name, folder / name);
      std::cerr << "[probe] disco de " << disk << "\n";
-@@ -96,7 +98,8 @@ int main(int argc, char** argv) try {
+@@ -96,7 +100,8 @@ int main(int argc, char** argv) try {
    std::size_t ps2_next = 0;
  #if defined(REVERSE_WINDOWS_QRAM_PACKED)
    // Match TerminalNative.open. Simulated Android headroom limits resident pages only.
@@ -329643,7 +330067,7 @@ index 3b5e86a..2e7c373 100644
  #else
    const Session::RamProfile ram{Session::kDefaultRamProfile.physical_bytes, 2560ULL << 20, Session::kPrimeRamBytes,
                                  Session::RamRuleMode::Packed, 0};
-@@ -138,8 +141,9 @@ int main(int argc, char** argv) try {
+@@ -138,8 +143,9 @@ int main(int argc, char** argv) try {
                                                                    : Session::OpticalAccess::Direct;
    std::cerr << "[probe] motor: laplace=" << laplace_name << " ramas=" << branch_name << " identidad=" << identity
              << " optico=" << env("PROBE_OPTICAL", "direct") << "\n";
@@ -329654,7 +330078,7 @@ index 3b5e86a..2e7c373 100644
                    // An existing disk (PROBE_DISK) is opened, not created, as in the app.
                    std::filesystem::exists(folder / "qssd.rqvd") ? 0 : Session::kPrimeQssdBytes, optical, false, {},
                    env("PROBE_THREADS", "on") != "off",
-@@ -196,6 +200,8 @@ int main(int argc, char** argv) try {
+@@ -196,6 +202,8 @@ int main(int argc, char** argv) try {
      probe_net(net);
      session.enable_network(net);
    }
@@ -329663,7 +330087,7 @@ index 3b5e86a..2e7c373 100644
    if (const char* size = std::getenv("PROBE_SIZE")) {  // "columns rows" of the host terminal
      unsigned columns = 0, rows = 0;
      if (std::sscanf(size, "%u %u", &columns, &rows) == 2) session.set_terminal_size(columns, rows);
-@@ -239,14 +245,58 @@ int main(int argc, char** argv) try {
+@@ -239,14 +247,58 @@ int main(int argc, char** argv) try {
          efi.flush();
        },
        {});
@@ -329722,7 +330146,7 @@ index 3b5e86a..2e7c373 100644
      for (std::size_t n; (n = audio->take(buffer, sizeof buffer)) != 0;)
        sound.write(reinterpret_cast<const char*>(buffer), std::streamsize(n));
      for (std::size_t n; (n = com1.drain(buffer, sizeof buffer)) != 0;) {
-@@ -258,12 +308,21 @@ int main(int argc, char** argv) try {
+@@ -258,12 +310,21 @@ int main(int argc, char** argv) try {
      }
      if (seen.find("TX_ERROR ") != std::string::npos ||
          seen.find("Kernel panic - not syncing") != std::string::npos) break;
@@ -329746,7 +330170,7 @@ index 3b5e86a..2e7c373 100644
        for (auto& c : input) if (c == '|') c = '\r';
        com1.offer(reinterpret_cast<const std::uint8_t*>(input.data()), input.size());
        answer_from = seen.size();
-@@ -276,12 +335,15 @@ int main(int argc, char** argv) try {
+@@ -276,12 +337,15 @@ int main(int argc, char** argv) try {
      // Two PS/2 events per window: the guest drains its keyboard queue meanwhile.
      for (int n = 0; n < 2 && ps2_next < ps2.size(); ++n, ++ps2_next)
        session.key(0, ps2[ps2_next].first, ps2[ps2_next].second);
@@ -329764,7 +330188,7 @@ index 3b5e86a..2e7c373 100644
      }
      const auto now = std::chrono::steady_clock::now();
      if (now - last_report > std::chrono::seconds(30)) {
-@@ -289,7 +351,16 @@ int main(int argc, char** argv) try {
+@@ -289,7 +353,16 @@ int main(int argc, char** argv) try {
        std::cerr << "\n[probe] " << std::chrono::duration_cast<std::chrono::seconds>(now - start).count() << " s, "
                  << session.session_steps() << " pasos\n";
      }
@@ -329782,7 +330206,7 @@ index 3b5e86a..2e7c373 100644
        std::cerr << "\n[probe] la sesion se detuvo (estado " << int(status) << ")\n";
        break;
      }
-@@ -298,6 +369,22 @@ int main(int argc, char** argv) try {
+@@ -298,6 +371,22 @@ int main(int argc, char** argv) try {
    if (oracle) oracle->summary(std::cerr);
  #endif
    std::ofstream(folder / "diagnostic.json") << session.diagnostic(false, true) << '\n';
@@ -329805,7 +330229,7 @@ index 3b5e86a..2e7c373 100644
    // The guest screen (UEFI GOP framebuffer, efifb and fbcon under Linux): the
    // video path Windows uses too. Rectangles are composed into one PPM image.
    {
-@@ -329,7 +416,16 @@ int main(int argc, char** argv) try {
+@@ -329,7 +418,16 @@ int main(int argc, char** argv) try {
        std::cerr << "[probe] pantalla: sin cuadro grafico (texto " << frame.text_bytes << " bytes)\n";
      }
    }
@@ -329823,6 +330247,23 @@ index 3b5e86a..2e7c373 100644
    std::cerr << "[probe] pasos " << session.session_steps() << (pass ? " LINUX_PROBE_FOUND\n" : " LINUX_PROBE_NOT_FOUND\n");
    return pass ? 0 : 1;
  } catch (const std::exception& error) {
+diff --git a/tests/prime_qssd_guest_test.cpp b/tests/prime_qssd_guest_test.cpp
+index 2b8ce39..fe41b41 100644
+--- a/tests/prime_qssd_guest_test.cpp
++++ b/tests/prime_qssd_guest_test.cpp
+@@ -283,8 +283,10 @@ Result measure(const std::filesystem::path& path,Route route,unsigned multiple_s
+     require(bios_route?(bios.transfers().bulk_copies==units):
+                        (write?ata.writes:ata.reads)==groups,
+             "The guest did not exercise the expected backend transfer sizes");
+-    require(!write||(out.written.commits==groups&&io.sync_calls==groups&&io.write_calls==groups),
+-            "Every acknowledged QSSD revision needs one durable append");
++    // Mundo X write cache: one append per revision, none waits for the flash
++    // (one sync arms the durable mark); the guest's FLUSH makes them durable.
++    require(!write||(out.written.commits==groups&&io.sync_calls<=1&&io.write_calls==groups),
++            "Every acknowledged QSSD revision needs one append, without a flash wait");
+   }
+   return out;
+ }
 diff --git a/tests/puente_driver.hpp b/tests/puente_driver.hpp
 new file mode 100644
 index 0000000..1d22205
@@ -330662,6 +331103,38 @@ index 0000000..7770883
 +  std::printf("%s (%d fallas)\n", fallos ? "VENTANA_QRAM FALLA" : "VENTANA_QRAM OK", fallos);
 +  return fallos != 0;
 +}
+diff --git a/tests/qram_qssd_seed_dma_test.cpp b/tests/qram_qssd_seed_dma_test.cpp
+index 063075f..c5322b6 100644
+--- a/tests/qram_qssd_seed_dma_test.cpp
++++ b/tests/qram_qssd_seed_dma_test.cpp
+@@ -87,7 +87,8 @@ std::vector<Region> exercise_dma(QssdDisk& disk, Bus bus, bool enabled) {
+          source.unavailable_pages == (enabled ? 1U : 0U) && source.zero_prefix_skips == (enabled ? 1U : 0U) &&
+          !source.provider_failures,
+          "Source telemetry distinguishes coordinate, zero and dense paths");
+-    need(disk.io_stats().sync_calls == 5 && disk.stats().commits == 5,
++    // Mundo X write cache: five commits, none waits for the flash (one sync arms the mark).
++    need(disk.io_stats().sync_calls == 1 && disk.stats().commits == 5,
+          "Hinted and baseline use identical five commits and fsync calls");
+     need(stats.verified_bytes == (enabled ? 4U * page : 0) &&
+          stats.record_bytes == stats.recipe_bytes + stats.accepted_pages * 56,
+diff --git a/tests/qssd_disk_guest_test.cpp b/tests/qssd_disk_guest_test.cpp
+index 2d62a2c..3484985 100644
+--- a/tests/qssd_disk_guest_test.cpp
++++ b/tests/qssd_disk_guest_test.cpp
+@@ -125,8 +125,12 @@ int main() {
+            "QSSD exact dedup/zero/pattern not activated");
+       need(stats.commits==5&&stats.qssd_serial>=6,"QSSD StateBus not recording guest transactions");
+       need(stats.physical_bytes<8192,"QSSD storage failed to avoid repeated physical blocks");
++      // Mundo X write cache: guest writes never wait for the flash (one sync at
++      // open writes the durable mark); the first FLUSH syncs once, a second is free.
+       const auto syncs=disk.io_stats().sync_calls;
+-      need(syncs==stats.commits&&disk.flush()&&disk.flush()&&disk.io_stats().sync_calls==syncs,
++      need(syncs<=1,"QSSD guest write waited for the flash");
++      need(disk.flush()&&disk.io_stats().sync_calls==syncs+1&&disk.flush()&&
++           disk.io_stats().sync_calls==syncs+1,
+            "Clean flush resynced an already durable QSSD journal");
+       std::cout<<"REVERSE_QSSD_STORAGE_PASS logical="<<stats.logical_bytes
+                <<" physical="<<stats.physical_bytes
 diff --git a/tests/seeded_ram_backing_test.cpp b/tests/seeded_ram_backing_test.cpp
 new file mode 100644
 index 0000000..6762a99
@@ -331197,3 +331670,20 @@ index 0000000..e01ee4b
 +            << " lane_ops=" << lane_ops << " bus_ops=" << bus_ops << " translated=" << translated << " atomics=" << increments << " on_lane=" << lane_atomics << '\n';
 +  return 0;
 +}
+diff --git a/tests/storage_throughput_contract_test.cpp b/tests/storage_throughput_contract_test.cpp
+index d1e03c2..004edc8 100644
+--- a/tests/storage_throughput_contract_test.cpp
++++ b/tests/storage_throughput_contract_test.cpp
+@@ -53,7 +53,11 @@ void disk_contract(const std::filesystem::path& path) {
+         std::copy_n(source.data(),count,oracle.data()+at);
+         need(disk.read_bytes(base,readback.data(),bytes)&&
+              std::equal(oracle.begin(),oracle.end(),readback.begin()),"unaligned write exact");
+-        need(disk.io_stats().sync_calls==disk.stats().commits,"write durability barrier retained");
++        // Mundo X write cache: writes never wait for the flash (one sync arms the
++        // durable mark); the barrier is the FLUSH, which syncs once and is free twice.
++        const auto armed=disk.io_stats().sync_calls;
++        need(armed<=1&&disk.flush()&&disk.io_stats().sync_calls==armed+1&&disk.flush()&&
++             disk.io_stats().sync_calls==armed+1,"write durability barrier retained");
+         need(!disk.read_bytes(D::kMaxLogicalBytes-1,readback.data(),2)&&
+              !disk.read_bytes(base,nullptr,1)&&disk.read_bytes(base,nullptr,0),"read range contract");
+         need(!disk.write_bytes(D::kMaxLogicalBytes-1,2,source.data()),"write range contract");
