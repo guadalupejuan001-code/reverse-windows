@@ -181523,10 +181523,10 @@ index 0000000..c640e17
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 new file mode 100644
-index 0000000..b9ea792
+index 0000000..92025fe
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-@@ -0,0 +1,641 @@
+@@ -0,0 +1,643 @@
 +package com.reversewindows.android;
 +
 +import android.app.ActivityManager;
@@ -181981,7 +181981,7 @@ index 0000000..b9ea792
 +        // paso a paso), cuántos van por carril y cuánto espera la flash. Cada 10 s, del
 +        // diagnóstico de la propia máquina.
 +        long medidoAt = 0;
-+        long[] antes = new long[7];
++        long[] antes = new long[8];
 +        String medidor = "";
 +        int sentCols = 0, sentRows = 0;
 +        boolean ready = linuxReady;
@@ -182075,13 +182075,15 @@ index 0000000..b9ea792
 +                        org.json.JSONObject diario = d.getJSONObject("storage_io").getJSONObject("qssd_journal");
 +                        long[] ahora = {pasos.optLong("phase"), pasos.optLong("translated"), pasos.optLong("law"),
 +                                topo.getJSONObject("ram_lanes").optLong("steps"), diario.optLong("fsync_ns"),
-+                                topo.optLong("sampled_bus_wait_ns"), pasos.optLong("plans")};
++                                topo.optLong("sampled_bus_wait_ns"), pasos.optLong("plans"), pasos.optLong("native")};
 +                        long total = Math.max(1, ahora[0] - antes[0]);
 +                        long eter = ahora[1] - antes[1], ley = ahora[2] - antes[2];
 +                        long nucleo = Math.min(Math.max(0, total - eter - ley), Math.max(0, ahora[6] - antes[6]));
++                        // nativo: la parte del núcleo que corrió como código ARM64 del teléfono
++                        long nativo = Math.min(nucleo, Math.max(0, ahora[7] - antes[7]));
 +                        medidor = String.format(java.util.Locale.ROOT,
-+                                " · Éter %d%% ley %d%% núcleo %d%% paso %d%% · carril %d%% · bus %.1fs flash %.1fs",
-+                                eter * 100 / total, ley * 100 / total, nucleo * 100 / total,
++                                " · Éter %d%% ley %d%% núcleo %d%% (nativo %d%%) paso %d%% · carril %d%% · bus %.1fs flash %.1fs",
++                                eter * 100 / total, ley * 100 / total, nucleo * 100 / total, nativo * 100 / total,
 +                                Math.max(0, total - eter - ley - nucleo) * 100 / total,
 +                                Math.min(100, (ahora[3] - antes[3]) * 100 / total),
 +                                (ahora[5] - antes[5]) * 64 / 1e9, (ahora[4] - antes[4]) / 1e9);
@@ -182827,7 +182829,7 @@ index 0000000..406d488
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index 2f4be28..6af8cf9 100644
+index 2f4be28..521ea74 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -182835,7 +182837,7 @@ index 2f4be28..6af8cf9 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "02692f62ba16732fba5cd92fca43cb33e5b9a2d4",
-+      "commit": "844bc1fa4b9c9ccecc2f3b72e4db92d92f47caf2",
++      "commit": "482c274ff42987952c1b4c2a29886f44fb810619",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-local-132.15-q3-salto-1",
@@ -182972,7 +182974,7 @@ index ce2ecb8..4612d7e 100755
  }
  
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index adae8ea..7614a7c 100644
+index adae8ea..d5d881a 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
 @@ -43,7 +43,9 @@
@@ -183015,16 +183017,18 @@ index adae8ea..7614a7c 100644
      // QSSD reads become relations in QRAM, published by Mundo X. The option
      // only chooses between that and moving every byte; the guest sees the same.
      state_level_ = std::min(state_level,kStateLevelComposer);
-@@ -869,6 +887,8 @@ class AndroidBootSession final {
+@@ -869,6 +887,10 @@ class AndroidBootSession final {
          << ",\"reuse\":" << reused
          << ",\"codec_fresh\":" << answers - reused
          << ",\"translated\":" << translated_steps
 +        // Núcleo Mundo X: steps its plans retired (part of "interpreted": not one at a time).
 +        << ",\"plans\":" << mundo_x_stats().steps
++        // Núcleo Mundo X nativo: the part of those steps that ran as the plan's own ARM64 code.
++        << ",\"native\":" << mundo_x_stats().native_steps
          << ",\"interpreted\":";
      if (known <= phase_steps) out << phase_steps - known;
      else out << "null";
-@@ -1406,6 +1426,13 @@ class AndroidBootSession final {
+@@ -1406,6 +1428,13 @@ class AndroidBootSession final {
      if (restarts_ == restarts_before)
        pc_.cpu.laplace_window_result(duration.count(), engine_elapsed_ns_, engine_retired_, early_poll);
      ++engine_windows_;
@@ -183038,7 +183042,7 @@ index adae8ea..7614a7c 100644
      engine_total_retired_ += engine_retired_;
      engine_peak_retired_ = std::max(engine_peak_retired_, engine_retired_);
      if (restarts_ == restarts_before) engine_window_routes_ = engine_routes() - routes_before;
-@@ -1626,6 +1653,8 @@ class AndroidBootSession final {
+@@ -1626,6 +1655,8 @@ class AndroidBootSession final {
          << "\",\"windows_ready\":" << (windows_boot_.ready() ? "true" : "false") << '}';
      if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
      if(const auto* nic=board_->attached_nic()){out<<",\"network\":";nic->write_json(out);}
@@ -183047,7 +183051,7 @@ index adae8ea..7614a7c 100644
      if(const auto* snd=board_->attached_sound()){out<<",\"sound\":";snd->write_json(out);}
      write_windows_boot(out,detailed);
      write_pci_config_evidence(out);
-@@ -1705,12 +1734,260 @@ class AndroidBootSession final {
+@@ -1705,12 +1736,263 @@ class AndroidBootSession final {
    // CPUID declares SSE4.1 too (the instructions run either way). Linux and its
    // programs take SSE4.1 for granted next to SSE4.2 and PCLMULQDQ.
    void declare_sse41(){ board_->set_sse41_declared(true); }
@@ -183079,6 +183083,9 @@ index adae8ea..7614a7c 100644
 +      t.fast_ops += s.fast_ops; t.general_ops += s.general_ops; t.direct_drops += s.direct_drops; t.safepoints += s.safepoints;
 +      t.refused_read += s.refused_read; t.refused_watched += s.refused_watched; t.refused_store += s.refused_store; t.refused_device += s.refused_device;
 +      for (std::size_t i = 0; i < t.general_kinds.size(); ++i) t.general_kinds[i] += s.general_kinds[i];
++      t.native_plans += s.native_plans; t.native_runs += s.native_runs; t.native_steps += s.native_steps;
++      t.native_returns += s.native_returns; t.native_words += s.native_words;
++      for (std::size_t i = 0; i < t.emitted_kinds.size(); ++i) { t.emitted_kinds[i] += s.emitted_kinds[i]; t.unemitted_kinds[i] += s.unemitted_kinds[i]; }
 +      for (std::size_t i = 0; i < t.ended_by.size(); ++i) t.ended_by[i] += s.ended_by[i];
 +      for (std::size_t i = 0; i < t.empty_by.size(); ++i) t.empty_by[i] += s.empty_by[i];
 +      for (std::size_t i = 0; i < t.scalar_forms.size(); ++i) t.scalar_forms[i] += s.scalar_forms[i];
@@ -183308,7 +183315,7 @@ index adae8ea..7614a7c 100644
    // Diagnostics: no Éter ARM64 blocks on any processor (see where a fault comes from).
    void disable_ether_blocks(){
      if(guest_step_started_)throw std::invalid_argument("Éter se apaga antes del primer turno.");
-@@ -1736,6 +2013,14 @@ class AndroidBootSession final {
+@@ -1736,6 +2018,14 @@ class AndroidBootSession final {
      if(guest_step_started_)throw std::invalid_argument("Activa la red antes del primer turno del invitado.");
      board_->enable_network(std::make_unique<UserNet>(std::move(options)));
    }
@@ -183323,7 +183330,7 @@ index adae8ea..7614a7c 100644
    // Columns and rows of the host terminal, pushed to the guest (UDP 10.0.2.2:5).
    void set_terminal_size(unsigned columns, unsigned rows){ board_->set_terminal_size(columns, rows); }
    // A virtio-snd card (PCI 00:08) with one output stream; its sound lands in
-@@ -2063,6 +2348,7 @@ class AndroidBootSession final {
+@@ -2063,6 +2353,7 @@ class AndroidBootSession final {
          << ",\"runs\":" << board_->ram_lane_stats().runs
          << ",\"steps\":" << board_->ram_lane_stats().steps
          << ",\"escalations\":" << board_->ram_lane_stats().escalations
@@ -183331,7 +183338,7 @@ index adae8ea..7614a7c 100644
          << ",\"bus_requests\":" << board_->ram_lane_stats().bus_requests
          << ",\"state_stops\":" << board_->ram_lane_stats().state_stops
          << ",\"refusals\":" << board_->ram_lane_stats().refusals
-@@ -2695,6 +2981,8 @@ class AndroidBootSession final {
+@@ -2695,6 +2986,8 @@ class AndroidBootSession final {
      }
      if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
      if(const auto* nic=board_->attached_nic()){out<<",\"network\":";nic->write_json(out);}
@@ -183340,7 +183347,7 @@ index adae8ea..7614a7c 100644
      if(const auto* snd=board_->attached_sound()){out<<",\"sound\":";snd->write_json(out);}
      write_windows_boot(out,detailed);
      write_pci_config_evidence(out);
-@@ -2711,23 +2999,26 @@ class AndroidBootSession final {
+@@ -2711,23 +3004,26 @@ class AndroidBootSession final {
      std::uint64_t pci_write_attempts;
    };
  
@@ -183380,7 +183387,7 @@ index adae8ea..7614a7c 100644
        if (black_box_.enabled()) {
          const auto start=bugcheck_detail::monotonic_ns();
          black_box_.trace(start,BootBlackBox::Kind::Uefi,"uefi",event.runtime?"runtime":"boot",
-@@ -3264,8 +3555,13 @@ class AndroidBootSession final {
+@@ -3264,8 +3560,13 @@ class AndroidBootSession final {
      SpillInfo info;
      auto& memory = pc.cpu.memory;
      // Runtime seed selection has already initialized a fresh fabric before
@@ -183396,7 +183403,7 @@ index adae8ea..7614a7c 100644
      if constexpr (kSeededEtherBuild && !kQramPackedBuild) {
        initialize_ether_boot_field(memory);
        return info;
-@@ -3274,8 +3570,14 @@ class AndroidBootSession final {
+@@ -3274,8 +3575,14 @@ class AndroidBootSession final {
        memory.enable_compact_writes();
        return info;
      }
@@ -183412,7 +183419,7 @@ index adae8ea..7614a7c 100644
      info.limit = std::min(AndroidRamBacking::spill_budget(directory), memory.size());
      if (!info.limit) {
        info.state = "unavailable";
-@@ -4059,10 +4361,49 @@ class AndroidBootSession final {
+@@ -4059,10 +4366,49 @@ class AndroidBootSession final {
    std::uint64_t initial_disk_commits_ = 0;
    bool guest_step_started_=false;
    std::uint64_t restarts_ = 0;
@@ -330509,7 +330516,7 @@ index 0000000..14bef51
 +  return 1;
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
-index 3b5e86a..a1e0588 100644
+index 3b5e86a..2dda05d 100644
 --- a/tests/linux_boot_probe.cpp
 +++ b/tests/linux_boot_probe.cpp
 @@ -14,6 +14,8 @@
@@ -330581,15 +330588,17 @@ index 3b5e86a..a1e0588 100644
                    // An existing disk (PROBE_DISK) is opened, not created, as in the app.
                    std::filesystem::exists(folder / "qssd.rqvd") ? 0 : Session::kPrimeQssdBytes, optical, false, {},
                    env("PROBE_THREADS", "on") != "off",
-@@ -149,6 +168,7 @@ int main(int argc, char** argv) try {
+@@ -149,6 +168,9 @@ int main(int argc, char** argv) try {
    session.enable_com1();
    session.enable_open_bus();
    session.declare_sse41();
++  // measurement (build with -DMUNDO_X_MEASURE_EMITS): what the ARM64 emitter covers
++  if (std::getenv("PROBE_EMITS")) cosmic_pc::Cpu::set_mundo_x_measure_emits(true);
 +  if (env("PROBE_LANE_TSC", "on") != "off") session.enable_lane_timestamps();  // the app does: see terminal_native.cpp
    session.enable_pc_details();
    // PROBE_MEMCHAIN=on|off: whether memory blocks link into native chains.
    if (const auto chains = env("PROBE_MEMCHAIN", ""); !chains.empty()) {
-@@ -196,6 +216,8 @@ int main(int argc, char** argv) try {
+@@ -196,6 +218,8 @@ int main(int argc, char** argv) try {
      probe_net(net);
      session.enable_network(net);
    }
@@ -330598,7 +330607,7 @@ index 3b5e86a..a1e0588 100644
    if (const char* size = std::getenv("PROBE_SIZE")) {  // "columns rows" of the host terminal
      unsigned columns = 0, rows = 0;
      if (std::sscanf(size, "%u %u", &columns, &rows) == 2) session.set_terminal_size(columns, rows);
-@@ -239,14 +261,58 @@ int main(int argc, char** argv) try {
+@@ -239,14 +263,58 @@ int main(int argc, char** argv) try {
          efi.flush();
        },
        {});
@@ -330657,7 +330666,7 @@ index 3b5e86a..a1e0588 100644
      for (std::size_t n; (n = audio->take(buffer, sizeof buffer)) != 0;)
        sound.write(reinterpret_cast<const char*>(buffer), std::streamsize(n));
      for (std::size_t n; (n = com1.drain(buffer, sizeof buffer)) != 0;) {
-@@ -258,12 +324,21 @@ int main(int argc, char** argv) try {
+@@ -258,12 +326,21 @@ int main(int argc, char** argv) try {
      }
      if (seen.find("TX_ERROR ") != std::string::npos ||
          seen.find("Kernel panic - not syncing") != std::string::npos) break;
@@ -330681,7 +330690,7 @@ index 3b5e86a..a1e0588 100644
        for (auto& c : input) if (c == '|') c = '\r';
        com1.offer(reinterpret_cast<const std::uint8_t*>(input.data()), input.size());
        answer_from = seen.size();
-@@ -276,12 +351,15 @@ int main(int argc, char** argv) try {
+@@ -276,12 +353,15 @@ int main(int argc, char** argv) try {
      // Two PS/2 events per window: the guest drains its keyboard queue meanwhile.
      for (int n = 0; n < 2 && ps2_next < ps2.size(); ++n, ++ps2_next)
        session.key(0, ps2[ps2_next].first, ps2[ps2_next].second);
@@ -330699,7 +330708,7 @@ index 3b5e86a..a1e0588 100644
      }
      const auto now = std::chrono::steady_clock::now();
      if (now - last_report > std::chrono::seconds(30)) {
-@@ -289,7 +367,16 @@ int main(int argc, char** argv) try {
+@@ -289,7 +369,16 @@ int main(int argc, char** argv) try {
        std::cerr << "\n[probe] " << std::chrono::duration_cast<std::chrono::seconds>(now - start).count() << " s, "
                  << session.session_steps() << " pasos\n";
      }
@@ -330717,7 +330726,7 @@ index 3b5e86a..a1e0588 100644
        std::cerr << "\n[probe] la sesion se detuvo (estado " << int(status) << ")\n";
        break;
      }
-@@ -298,6 +385,64 @@ int main(int argc, char** argv) try {
+@@ -298,6 +387,74 @@ int main(int argc, char** argv) try {
    if (oracle) oracle->summary(std::cerr);
  #endif
    std::ofstream(folder / "diagnostic.json") << session.diagnostic(false, true) << '\n';
@@ -330735,6 +330744,16 @@ index 3b5e86a..a1e0588 100644
 +              << " escritura no en sitio " << mx.refused_store << " posible dispositivo " << mx.refused_device
 +              << "\n[mx] generales por tipo:";
 +    for (unsigned i = 0; i < mx.general_kinds.size(); ++i) if (mx.general_kinds[i]) std::cerr << " " << i << "=" << mx.general_kinds[i];
++    std::cerr << "\n[mx] nativo: planes emitidos " << mx.native_plans << " corridas " << mx.native_runs << " pasos " << mx.native_steps
++              << " devueltos " << mx.native_returns << " palabras " << mx.native_words;
++    {
++      std::uint64_t yes = 0, no = 0;
++      for (unsigned i = 0; i < mx.emitted_kinds.size(); ++i) { yes += mx.emitted_kinds[i]; no += mx.unemitted_kinds[i]; }
++      if (yes + no) {
++        std::cerr << "\n[mx] el emisor ARM64 cubre " << yes << " de " << yes + no << " operaciones de plan; no cubre por tipo:";
++        for (unsigned i = 0; i < mx.unemitted_kinds.size(); ++i) if (mx.unemitted_kinds[i]) std::cerr << " " << i << "=" << mx.unemitted_kinds[i];
++      }
++    }
 +    std::cerr << "" 
 +              << "\n[probe] Mundo X, formas que cortan planes:";
 +    std::vector<std::pair<std::uint64_t, unsigned>> ends;
@@ -330782,7 +330801,7 @@ index 3b5e86a..a1e0588 100644
    // The guest screen (UEFI GOP framebuffer, efifb and fbcon under Linux): the
    // video path Windows uses too. Rectangles are composed into one PPM image.
    {
-@@ -329,7 +474,16 @@ int main(int argc, char** argv) try {
+@@ -329,7 +486,16 @@ int main(int argc, char** argv) try {
        std::cerr << "[probe] pantalla: sin cuadro grafico (texto " << frame.text_bytes << " bytes)\n";
      }
    }

@@ -228,6 +228,65 @@ Pruebas del disco que fallan igual en lo publicado antes de este cambio (causa p
 índice al cerrar limpio): `qssd_disk_test` ("tampered complete QSSD record was accepted"),
 `qram_qssd_seed_dma_test`, `c08_maintenance_test`. La lectura sigue verificando la huella de cada bloque.
 
+## 3e. Núcleo Mundo X nativo: los tramos como código ARM64 (23 de diciembre)
+
+X pidió: "traducir todo x86 a instrucción nativa del cpu de android", nada operación por operación.
+Hasta aquí el núcleo traducía cada tramo una vez pero un bucle seguía despachando sus operaciones
+(`mx_run`, 46 % del tiempo del servidor). Ahora un tramo que vuelve 16 veces se emite como código ARM64
+y desde entonces lo ejecuta el procesador del teléfono.
+
+- `deps/mundo-X/pc-android/native/x86_mundo_x_arm64.inc`: ensamblador A64 propio y `Cpu::mxj_compile`.
+  Usa el almacén de código de Éter (`ether_arm64::CodeArena`, dos vistas: escribir y ejecutar).
+- El código emitido es el tramo directo de `mx_run` y nada más: registros, y RAM por los bytes de una
+  página ya concedida (`mx_dread_`/`mx_dwrite_`, con su máscara y el orden de memoria del carril). No
+  llama a nada ni guarda estado del invitado en registros del anfitrión entre operaciones: puede salir
+  antes de cualquier operación con todo lo anterior confirmado, y `mx_run` sigue desde ahí como siempre.
+  Devuelve: operaciones retiradas, `kMxjBranch`/`kMxjTaken` (el salto lo confirma `mx_run`), `kMxjRip`
+  (RET, CALL o salto indirecto: el código escribió RIP).
+- `mxj_gate_`: lo que `mx_run` decide en el momento (CALL vigilado por el códec Laplace o el lector WIM;
+  SSE utilizable). El código lo consulta y devuelve la operación si no toca.
+- El código no depende de dónde vive el tramo (lee RIP al correr): `mxj_codes_` lo guarda por los bytes
+  del tramo, y un tramo releído (su casilla fue ocupada y devuelta) lo encuentra sin emitir de nuevo.
+- Si el teléfono no da memoria ejecutable, `mxj_dead_` y todo sigue como antes.
+- Medidor de la APK: `núcleo N % (nativo M %)`; M es la parte del núcleo que corrió como ARM64.
+
+### Qué emite
+
+MOV, ADD/OR/AND/SUB/XOR/CMP/TEST (8, 16, 32 y 64 bits, con AH/CH/DH/BH), INC/DEC, NOT/NEG, LEA,
+PUSH/POP/LEAVE, MOVZX/MOVSX/MOVSXD, CBW/CWD, CMOVcc, SETcc, Jcc/JMP, CALL/RET, CALL y JMP indirectos,
+SHL/SHR/SAR/ROL/ROR de 32 y 64 bits (inmediato y CL), IMUL de 32 y 64, BT/BTS/BTR/BTC, BSF/BSR, BSWAP y
+SSE2 entero (MOVDQA/MOVDQU/MOVAPS/MOVUPS, MOVD/MOVQ, PMOVMSKB, PXOR/POR/PAND/PANDN, PCMPEQB/W/D,
+PADD/PSUB B/W/D/Q, PMINUB/PMAXUB).
+
+En un arranque de Reverse D Linux hasta el escritorio (medido en el servidor con
+`-DMUNDO_X_MEASURE_EMITS` y `PROBE_EMITS=1`): **7 123 357 031 de 7 152 947 990 operaciones de tramo
+(99,59 %)** son de las que se emiten. Lo que queda para el intérprete del tramo: SSE restante 13,3 M,
+ADC/SBB 8,0 M, MUL/DIV 5,2 M, desplazamientos RCL/RCR y de 8/16 bits 1,7 M, BT sobre RAM con índice en
+registro 1,4 M.
+
+### Pruebas
+
+- Diferencial ARM64 (bajo qemu-aarch64), candidato nuevo "nucleus" (sin bloques de Éter, cada tramo
+  como código ARM64 desde su primera corrida) contra el paso escalar: registros, banderas, RIP, XMM,
+  memoria y cuenta de pasos. El generador ganó las formas que no hacía (acumulador corto, PUSH imm y
+  PUSH r/m, CBW, BSWAP, JMP indirecto, AH/CH/DH, rotaciones y CL). Resultado en el resumen de la entrega.
+- Banco de un bucle largo (`--bench 250000`, 2,37 M de pasos, mismo resultado que la referencia), bajo
+  qemu-aarch64: 64 ns por paso como ARM64 contra 198 ns con el intérprete del tramo (3,1×). qemu emula el
+  ARM64, así que la razón aproxima cuántas instrucciones menos se ejecutan; **el número real es el del
+  teléfono y no está medido**.
+- Servidor x86: no emite (no es ARM64); arranque exacto (39 archivos, md5 `d9989a46…`).
+
+### Lo que NO está hecho
+
+- Éter sigue corriendo primero en el teléfono (leyes → Éter → series → tramos → escalar): el nativo
+  actúa sobre la parte que llega a los tramos. Para decidir si los tramos pasan delante de Éter hace
+  falta el medidor del teléfono (Éter %, núcleo %, nativo %).
+- El código emitido carga y guarda cada registro del invitado en cada operación (sin registros del
+  anfitrión entre operaciones) y calcula las banderas completas cuando son observadas. Siguiente paso
+  de velocidad: registros en caché por tramo y fusionar CMP/TEST con su Jcc.
+- Las formas de la lista de arriba que quedan en el intérprete, y las ~161 M de instrucciones que nunca
+  entran en un tramo (LOCK CMPXCHG, CLI/STI, PUSHF…: sección 3d).
+
 ## 4. Gráficos: el traductor Vulkan Mundo X (`src/puente/mundox`)
 
 - Mesa Venus en el invitado → reverseGPU → `motor_mundox.hpp` → decodificador **generado**

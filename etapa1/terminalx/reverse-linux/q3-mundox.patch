@@ -1165,18 +1165,106 @@ index 0000000..e36dcc3
 +  return m.device_watch(id).pages().empty() ? 0 : 1;
 +}
 diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
-index dfab035..fb3cdb2 100644
+index dfab035..e85f0ea 100644
 --- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
 +++ b/pc-android/native/tests/x86_ether_fuzz_test.cpp
-@@ -13,6 +13,7 @@
+@@ -13,6 +13,8 @@
  //
  // On a host without ARM64 blocks the same programs still check the portable
  // batches. A mismatch is reduced to a minimal program and printed as bytes.
++#define MUNDO_X_MEASURE_EMITS 1  // which plan operations ran, by kind (printed at the end)
 +#include "x86_ether_hot_loops.hpp"
  #include <pc_machine.hpp>
  
  #include <algorithm>
-@@ -364,10 +365,43 @@ struct Generator {
+@@ -203,8 +205,86 @@ struct Generator {
+   // would write RSP/RBP/RSI/RDI's neighbours' high bytes. Force REX then.
+   void byte_safe(Insn& in, unsigned bytes) { if (bytes == 1) in.rex_force = true; }
+ 
++  // Forms the families below do not make: the accumulator's short encodings, PUSH imm and
++  // PUSH r/m with their POP, CBW/CWDE/CDQE, BSWAP, an indirect JMP, the legacy high-byte
++  // registers (AH, CH, DH: no REX), rotates and shifts by CL of every width.
++  Insn extra() {
++    Insn in;
++    // RAX, RCX or RDX that no enclosing loop counts with (the forms below write them); none free: a NOP
++    std::vector<unsigned> open;
++    for (unsigned reg : {unsigned(RAX), unsigned(RCX), unsigned(RDX)}) if (!is_locked(reg)) open.push_back(reg);
++    if (open.empty() || is_locked(RAX)) { in.opcode = {0x90}; return in; }
++    const auto low3 = [&] { return open[r.below(unsigned(open.size()))]; };
++    const auto raw = [&](std::initializer_list<unsigned> bytes) { for (auto b : bytes) in.opcode.push_back(std::uint8_t(b)); };
++    switch (r.below(12)) {
++      case 0: case 1: {  // ALU AL/eAX/RAX, imm
++        const unsigned op = r.below(8), bytes = pick_width(true);
++        width(in, bytes); in.rex_force = false;
++        in.opcode = {std::uint8_t(op * 8 + (bytes == 1 ? 4 : 5))};
++        push_imm(in, interesting(r), bytes == 1 ? 1 : bytes == 2 ? 2 : 4);
++        break;
++      }
++      case 2: {  // TEST AL/eAX/RAX, imm
++        const unsigned bytes = pick_width(true);
++        width(in, bytes); in.rex_force = false;
++        in.opcode = {std::uint8_t(bytes == 1 ? 0xa8 : 0xa9)};
++        push_imm(in, interesting(r), bytes == 1 ? 1 : bytes == 2 ? 2 : 4);
++        break;
++      }
++      case 3: {  // PUSH imm; POP r
++        const auto v = interesting(r);
++        if (r.chance(50)) raw({0x6a, unsigned(v & 0xff)}); else raw({0x68, unsigned(v & 0xff), unsigned((v >> 8) & 0xff), unsigned((v >> 16) & 0xff), unsigned((v >> 24) & 0xff)});
++        raw({0x58 + low3()});
++        break;
++      }
++      case 4: {  // PUSH r/m64; POP r
++        if (r.chance(50)) raw({0xff, 0xf0 | low3()}); else raw({0xff, 0x73, 8 * r.below(12)});
++        raw({0x58 + low3()});
++        break;
++      }
++      case 5: width(in, std::array<unsigned, 3>{2, 4, 8}[r.below(3)]); in.opcode = {0x98}; break;  // CBW, CWDE, CDQE
++      case 6: {  // BSWAP
++        width(in, std::array<unsigned, 3>{4, 8, 4}[r.below(3)]);
++        in.rm = free_reg();
++        in.opcode = {0x0f, std::uint8_t(0xc8 + (in.rm & 7))};
++        break;
++      }
++      case 7: raw({0x48, 0x8d, 0x05, 2, 0, 0, 0, 0xff, 0xe0}); break;  // LEA RAX,[RIP+2]; JMP RAX
++      case 8: case 9: {  // the high-byte registers, no REX
++        const unsigned hi = 4 + low3(), other = r.chance(50) ? low3() : 4 + low3();
++        const bool hi_is_reg = r.chance(50);
++        const unsigned reg = hi_is_reg ? hi : other, rm = hi_is_reg ? other : hi;
++        const unsigned mod_reg = 0xc0 | (reg << 3) | rm, disp = r.below(100);
++        switch (r.below(8)) {
++          case 0: raw({0x88, mod_reg}); break;                                    // MOV r/m8, r8
++          case 1: raw({0x8a, 0x40 | (hi << 3) | 3, disp}); break;                 // MOV hi, [RBX+d]
++          case 2: raw({0x88, 0x40 | (hi << 3) | 3, disp}); break;                 // MOV [RBX+d], hi
++          case 3: raw({8 * r.below(8), mod_reg}); break;                          // ALU r/m8, r8
++          case 4: raw({8 * r.below(8) + 2, 0x40 | (hi << 3) | 3, disp}); break;   // ALU hi, [RBX+d]
++          case 5: raw({0x0f, r.chance(50) ? 0xb6u : 0xbeu, 0xc0 | (low3() << 3) | hi}); break;  // MOVZX/MOVSX r32, hi
++          case 6: raw({0x0f, 0x90 + r.below(16), 0xc0 | hi}); break;              // SETcc hi
++          default: raw({0xfe, 0xc0 | (r.below(2) << 3) | hi}); break;             // INC/DEC hi
++        }
++        break;
++      }
++      default: {  // rotates and shifts, by 1, by an immediate and by CL, of every width
++        const unsigned bytes = pick_width(true), group = std::array<unsigned, 6>{0, 1, 4, 5, 7, 4}[r.below(6)];
++        width(in, bytes); byte_safe(in, bytes);
++        in.modrm = true;
++        in.reg = group;
++        const unsigned how = r.below(3);
++        in.opcode = {std::uint8_t((how == 0 ? 0xd0 : how == 1 ? 0xc0 : 0xd2) + (bytes == 1 ? 0 : 1))};
++        if (r.chance(30)) { in.memory = true; in.mem = memory(bytes); } else in.rm = free_reg();
++        if (how == 1) push_imm(in, r.chance(20) ? r.below(256) : r.below(bytes * 8 + 2), 1);
++        break;
++      }
++    }
++    return in;
++  }
++
+   Insn plain() {
+     Insn in;
++    if (r.chance(12)) return extra();
+     const auto pick = r.below(100);
+     if (pick < 22) {  // MOV
+       const unsigned form = r.below(5);
+@@ -364,10 +444,43 @@ struct Generator {
        in.prefixes.push_back(0x66);
        in.modrm = true;
        in.reg = r.below(16);
@@ -1223,7 +1311,7 @@ index dfab035..fb3cdb2 100644
        else if (form == 3) {  // MOVDQU load/store
          in.prefixes.back() = 0xf3;
          in.opcode = {0x0f, std::uint8_t(r.chance(50) ? 0x6f : 0x7f)};
-@@ -386,9 +420,19 @@ struct Generator {
+@@ -386,9 +499,19 @@ struct Generator {
      }
      // Instructions the translator does not take: they end its blocks and
      // must read and write the exact flag image the translated code left.
@@ -1244,9 +1332,80 @@ index dfab035..fb3cdb2 100644
        case 0: in.modrm = false; in.opcode = {std::uint8_t(is_locked(RAX) ? 0x90 : 0x9f)}; break;  // LAHF
        case 1: in.modrm = false; in.opcode = {0x9e}; break;  // SAHF
        case 2: in.modrm = false; in.opcode = {std::uint8_t(std::array<std::uint8_t, 3>{0xf5, 0xf8, 0xf9}[r.below(3)])}; break;
-@@ -803,6 +847,30 @@ int main(int argc, char** argv) {
+@@ -640,8 +763,10 @@ Initial random_initial(Rng& r) {
+   return s;
+ }
+ 
+-enum class Mode { Reference, Serial, Bus, Live };
+-constexpr const char* kModeNames[]{"reference", "serial", "bus", "live"};
++// Nucleus: no Ether blocks, so the Mundo X plans carry the program, each as its own ARM64 code
++// from its first run (Núcleo Mundo X nativo).
++enum class Mode { Reference, Serial, Bus, Live, Nucleus };
++constexpr const char* kModeNames[]{"reference", "serial", "bus", "live", "nucleus"};
+ 
+ struct Result {
+   bool faulted = false, halted = false;
+@@ -669,7 +794,7 @@ struct Fixture {
+     cpu.idtr = {0, 0};
+     if (mode == Mode::Reference) return;
+     cpu.enable_page_translation_cache();
+-    cpu.enable_ether_arm64_blocks();
++    if (mode != Mode::Nucleus) cpu.enable_ether_arm64_blocks();
+ #if defined(MUNDO_X_PC_ETHER_NEXT)
+     cpu.enable_ether_next();
+ #endif
+@@ -788,21 +913,79 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
+ int main(int argc, char** argv) {
+   std::uint64_t seed = 0x45746865724655ULL, programs = 400;
+   unsigned show = 4;
++  std::uint64_t bench = 0;
+   for (int i = 1; i + 1 < argc; i += 2) {
+     const std::string flag = argv[i];
+     if (flag == "--seed") seed = std::strtoull(argv[i + 1], nullptr, 0);
+     else if (flag == "--programs") programs = std::strtoull(argv[i + 1], nullptr, 0);
+     else if (flag == "--show") show = unsigned(std::strtoul(argv[i + 1], nullptr, 0));
+     // --memory-chains on: memory blocks also link into native chains (serial mode).
++    else if (flag == "--bench") bench = std::strtoull(argv[i + 1], nullptr, 0);
+     else if (flag == "--memory-chains") Cpu::set_ether_memory_chains(std::string(argv[i + 1]) == "on");
+   }
+   try {
+-    Fixture reference(Mode::Reference), serial(Mode::Serial), bus(Mode::Bus), live(Mode::Live);
+-    std::array<Fixture*, 3> candidates{&serial, &bus, &live};
++    Cpu::set_mundo_x_native_after(0);
++    if (const char* after = std::getenv("FUZZ_NATIVE_AFTER")) Cpu::set_mundo_x_native_after(std::uint32_t(std::strtoul(after, nullptr, 0)));
++    Cpu::set_mundo_x_measure_emits(true);
++    if (bench) {
++      // One long loop with a load, a store, arithmetic, a data-dependent branch and LEA: the time
++      // of the plans alone (Nucleus), to compare their ARM64 code against their interpreter.
++      Fixture reference(Mode::Reference), nucleus(Mode::Nucleus);
++      std::vector<std::uint8_t> code{0xb9, 0, 0, 0, 0,
++          0x8b, 0x43, 0x08, 0x01, 0xc8, 0x31, 0xc2, 0xf6, 0xc2, 0x01, 0x74, 0x03, 0x49, 0x01, 0xd0,
++          0x89, 0x53, 0x10, 0x4d, 0x8d, 0x4c, 0x41, 0x03, 0xff, 0xc9, 0x75, 0xe5, 0xf4};
++      const std::uint32_t turns = std::uint32_t(bench);
++      std::memcpy(code.data() + 1, &turns, 4);
++      Rng state_rng{seed};
++      const auto initial = random_initial(state_rng);
++      const std::uint64_t limit = 12ULL * turns + 100;
++      const auto expected = reference.run(code, initial, limit);
++      std::uint64_t best = ~std::uint64_t{0};
++      std::string verdict = "igual";
++      for (unsigned round = 0; round < 3; ++round) {
++        const auto got = nucleus.run(code, initial, limit);
++        best = std::min(best, got.elapsed_ns);
++        if (!difference(expected, got).empty()) verdict = "DISTINTO";
++      }
++      const auto& st = nucleus.machine.cpu.mundo_x_stats();
++      std::cout << "bench: pasos=" << expected.retired << " resultado=" << verdict << " ns=" << best
++                << " ns_por_paso=" << double(best) / double(expected.retired)
++                << " nucleo_pasos=" << st.steps << " nativo_pasos=" << st.native_steps << " referencia_ns=" << expected.elapsed_ns << '\n';
++      return verdict == "igual" ? 0 : 1;
++    }
++    Fixture reference(Mode::Reference), serial(Mode::Serial), bus(Mode::Bus), live(Mode::Live), nucleus(Mode::Nucleus);
++    std::array<Fixture*, 4> candidates{&serial, &bus, &live, &nucleus};
+     Rng rng{seed};
      std::uint64_t compared = 0, mismatches = 0, steps = 0, translated = 0, prefix = 0, chain_links = 0;
      std::uint64_t reference_ns = 0, candidate_ns = 0;
++    std::array<std::uint64_t, 5> mode_ns{}, hot_ns{}, hot_steps{};  // time of each candidate on the same programs
      constexpr std::uint64_t cap = 3'000'000;
 +    // The hot loops of a real Reverse Linux boot first, each from many random states.
 +    for (const auto& loop : hot_loops()) {
@@ -1262,6 +1421,8 @@ index dfab035..fb3cdb2 100644
 +        for (auto* candidate : candidates) {
 +          const auto got = candidate->run(loop.code, initial, cap);
 +          loop_native += got.translated_steps;
++          hot_ns[unsigned(candidate->mode)] += got.elapsed_ns;
++          hot_steps[unsigned(candidate->mode)] += got.retired;
 +          ++compared;
 +          const auto diff = difference(expected, got);
 +          if (diff.empty()) continue;
@@ -1275,7 +1436,15 @@ index dfab035..fb3cdb2 100644
      for (std::uint64_t n = 0; n < programs; ++n) {
        Rng program_rng{rng.next()};
        Generator generator(program_rng);
-@@ -849,7 +917,19 @@ int main(int argc, char** argv) {
+@@ -823,6 +1006,7 @@ int main(int argc, char** argv) {
+         prefix += got.prefix_steps;
+         chain_links += got.chain_links;
+         candidate_ns += got.elapsed_ns;
++        mode_ns[unsigned(candidate->mode)] += got.elapsed_ns;
+         ++compared;
+         const auto diff = difference(expected, got);
+         if (diff.empty()) continue;
+@@ -849,7 +1033,31 @@ int main(int argc, char** argv) {
                << " reference_steps=" << steps << " translated_steps=" << translated
                << " arm64_blocks=" << (Cpu::ether_arm64_host() ? "yes" : "no")
                << " prefix_steps=" << prefix << " chain_links=" << chain_links << " reference_ns=" << reference_ns
@@ -1283,6 +1452,18 @@ index dfab035..fb3cdb2 100644
 +              << " candidates_ns=" << candidate_ns
 +              << " mundo_x_steps=" << (serial.machine.cpu.mundo_x_stats().steps + bus.machine.cpu.mundo_x_stats().steps +
 +                                       live.machine.cpu.mundo_x_stats().steps)
++              << " nativo_planes=" << nucleus.machine.cpu.mundo_x_stats().native_plans
++              << " nativo_pasos=" << nucleus.machine.cpu.mundo_x_stats().native_steps
++              << " nativo_devueltos=" << nucleus.machine.cpu.mundo_x_stats().native_returns
++              << " nucleo_pasos=" << nucleus.machine.cpu.mundo_x_stats().steps
++              << " bucles_ns_eter=" << hot_ns[unsigned(Mode::Serial)] << " bucles_ns_nucleo=" << hot_ns[unsigned(Mode::Nucleus)]
++              << " bucles_pasos=" << hot_steps[unsigned(Mode::Nucleus)]
++              << " ns_eter=" << mode_ns[unsigned(Mode::Serial)] << " ns_nucleo=" << mode_ns[unsigned(Mode::Nucleus)]
++              << " nucleo_tipos=" << [&] { std::string t; const auto& st = nucleus.machine.cpu.mundo_x_stats();
++                                           for (unsigned k = 0; k < st.emitted_kinds.size(); ++k)
++                                             if (st.emitted_kinds[k] || st.unemitted_kinds[k])
++                                               t += std::to_string(k) + ":" + std::to_string(st.emitted_kinds[k]) + "/" + std::to_string(st.unemitted_kinds[k]) + ",";
++                                           return t; }()
 +              << " mundo_x_plans=" << serial.machine.cpu.mundo_x_stats().plans
 +              << " mundo_x_hits=" << serial.machine.cpu.mundo_x_stats().hits
 +              << " banderas_escritas=" << serial.machine.cpu.mundo_x_stats().flag_writers
@@ -1395,10 +1576,10 @@ index 8f04e21..e411e5c 100644
      check(page && *page == kOutput, "a read was refused for a page-table watch");
      std::cout << "X86_LAPLACE_USER_PAGE_PASS checks=" << checks << "\n";
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index 96f4171..790664a 100644
+index 96f4171..85bc20f 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
-@@ -401,6 +401,46 @@ class Cpu {
+@@ -401,6 +401,56 @@ class Cpu {
    bool ether_arm64_known_decline(bool learned=false) noexcept;
    // yield_turn: the caller can hand this processor's turn to another one. See
    // LaplaceCycleMode::Act for when it is set.
@@ -1423,6 +1604,13 @@ index 96f4171..790664a 100644
 +    // Arithmetic flags: ops that write them, and how many of those were never materialized
 +    // because a later op overwrote them before anything could observe them.
 +    std::uint64_t flag_writers = 0, flags_unobserved = 0;
++    // Núcleo Mundo X nativo: plans emitted as ARM64 code, times one ran, operations it retired,
++    // times it handed an operation back to the plan's interpreter, and words of code emitted.
++    std::uint64_t native_plans = 0, native_runs = 0, native_steps = 0, native_returns = 0, native_words = 0;
++    std::uint64_t native_reused = 0;  // plans read again that found their code already emitted
++    // Measurement only (set_mundo_x_measure_emits): operations a plan ran, by MxKind, that the native
++    // code emits and that it does not.
++    std::array<std::uint64_t, 48> emitted_kinds{}, unemitted_kinds{};
 +    // First byte(s) of the instruction that ended a plan before a transfer: what to cover next.
 +    std::array<std::uint64_t, 512> ended_by{};
 +    std::array<std::uint64_t, 512> empty_by{};  // the same forms, weighted by how often they ran scalar
@@ -1442,10 +1630,13 @@ index 96f4171..790664a 100644
 +  bool mundo_x_enabled() const noexcept { return mx_enabled_ && mx_all_enabled_; }
 +  // Only for A/B measurements in tests (PROBE_MUNDO_X=off). The app never turns it off.
 +  static void set_mundo_x_everywhere(bool on) noexcept { mx_all_enabled_ = on; }
++  // Runs of a plan before it is emitted as ARM64 code (tests: 0, from the first run).
++  static void set_mundo_x_native_after(std::uint32_t runs) noexcept { mx_native_after_ = runs; }
++  static void set_mundo_x_measure_emits(bool on) noexcept { mx_measure_emits_ = on; }
    unsigned try_ether_arm64_block(unsigned budget, std::unique_lock<BusMutex>* bus = nullptr,
        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
        bool* yield_turn = nullptr) {
-@@ -811,11 +851,10 @@ class Cpu {
+@@ -811,11 +861,10 @@ class Cpu {
        if (!ordinary || !bulk_ram_range(physical,4096)) return refuse(3);
        if (memory.intersects_quantum_bytes(physical,4096)) return refuse(4);
        if (write && memory.may_touch_page_tables(physical,4096)) {
@@ -1461,7 +1652,7 @@ index 96f4171..790664a 100644
          if (!set_bits || tls_ram_lane) return refuse(5);
          memory.invalidate_page_tables();
        }
-@@ -962,6 +1001,9 @@ class Cpu {
+@@ -962,6 +1011,9 @@ class Cpu {
    const char* cpuid_vendor() const noexcept {
      return windows_x64_profile_ ? "GenuineIntel" : "MUNDOX PC   ";
    }
@@ -1471,7 +1662,7 @@ index 96f4171..790664a 100644
    const std::uint64_t* set_shared_clock(const std::uint64_t* cycles) noexcept {
      return std::exchange(shared_clock_, cycles);
    }
-@@ -2038,10 +2080,14 @@ class Cpu {
+@@ -2038,10 +2090,14 @@ class Cpu {
    bool on_ram_lane() const noexcept { return ram_lane_; }
    bool ram_lane_capable() const noexcept {
      return !fault && !halted && !oracle_before_step && !oracle_after_step && !step_trace_hook &&
@@ -1489,7 +1680,7 @@ index 96f4171..790664a 100644
    }
    static bool director_plain_form(const std::uint8_t* b, unsigned n, bool long_mode) noexcept {
      unsigned i = 0;
-@@ -2141,9 +2187,18 @@ class Cpu {
+@@ -2141,9 +2197,18 @@ class Cpu {
      if (last_user_probe_cr3_ == cr3 && instructions - last_user_probe_step_ < 4096) return;
      prepare_user_execution_probe();
    }
@@ -1509,7 +1700,7 @@ index 96f4171..790664a 100644
      probe_user_retirement_ = eligible && user_probe_enabled_->load(std::memory_order_acquire);
      await_user_probe_gate_ = eligible && !probe_user_retirement_;
    }
-@@ -2194,7 +2249,7 @@ class Cpu {
+@@ -2194,7 +2259,7 @@ class Cpu {
    std::uint8_t read8(std::uint64_t address) const {
      const auto bus=bus_address(address);
      if (mmio_claim_hook && may_decode_device(bus) && mmio_claim_hook(bus)) {
@@ -1518,7 +1709,7 @@ index 96f4171..790664a 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (mmio_read_hook) {
-@@ -2211,7 +2266,7 @@ class Cpu {
+@@ -2211,7 +2276,7 @@ class Cpu {
    void write8(std::uint64_t address, std::uint8_t value) {
      const auto bus=bus_address(address);
      if (mmio_claim_hook && may_decode_device(bus) && mmio_claim_hook(bus)) {
@@ -1527,7 +1718,7 @@ index 96f4171..790664a 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (!mmio_write_hook || !mmio_write_hook(bus,value))
-@@ -2356,10 +2411,11 @@ class Cpu {
+@@ -2356,10 +2421,11 @@ class Cpu {
        if (!preserves_floating_state(op)) before.floating.emplace(snapshot_floating());
        const auto op_index = decoded_.size()-1;
        const bool source_long_mode = is_long_mode();
@@ -1542,7 +1733,7 @@ index 96f4171..790664a 100644
        if (fault) fail(fault->reason, fault->code);
        if ((before.eflags | eflags) & TF) {
          const bool software_interrupt = opcode_ == 0xcc || opcode_ == 0xcd ||
-@@ -2462,7 +2518,7 @@ class Cpu {
+@@ -2462,7 +2528,7 @@ class Cpu {
        // A guest exception on the RAM lane is delivered under the control bus.
        if (ram_lane_) {
          rollback(before);
@@ -1551,7 +1742,7 @@ index 96f4171..790664a 100644
        }
        // Debug traps preserve the retired instruction and any device effects
        // even if delivery of #DB faults.
-@@ -2569,11 +2625,11 @@ class Cpu {
+@@ -2569,11 +2635,11 @@ class Cpu {
        }
      } catch (const MemoryFabric::BudgetExceeded& e) {
        rollback(before);
@@ -1565,7 +1756,7 @@ index 96f4171..790664a 100644
        fault = Fault{FaultCode::HostError, start_cs_, start_ip_, opcode_, decoded_, e.what()};
      }
      attach_idt_attempts();
-@@ -2705,6 +2761,7 @@ class Cpu {
+@@ -2705,6 +2771,7 @@ class Cpu {
    std::optional<IdtLoad> last_idt_load_;
    std::array<NearCall, InterruptFaultOrigin::kRecentCalls> recent_near_calls_{};
    std::uint64_t last_relative_call_return_ip_ = 0;
@@ -1573,7 +1764,7 @@ index 96f4171..790664a 100644
    std::uint64_t last_xmm_copy_end_ip_ = 0;
    std::uint64_t last_immediate_rotate_ip_ = UINT64_MAX;
    std::uint64_t last_variable_rotate_ip_ = UINT64_MAX;
-@@ -2745,18 +2802,22 @@ class Cpu {
+@@ -2745,18 +2812,22 @@ class Cpu {
    // RAM lane (lane_bus.hpp): this processor runs without the control bus.
    bool ram_lane_ = false;
    std::uint64_t last_user_probe_cr3_ = UINT64_MAX, last_user_probe_step_ = 0;
@@ -1596,7 +1787,7 @@ index 96f4171..790664a 100644
    }
  
    // Batched instructions cannot switch CPL or CR3. A CPU awaiting an
-@@ -2909,6 +2970,183 @@ class Cpu {
+@@ -2909,6 +2980,210 @@ class Cpu {
    std::uint8_t apic_task_priority_ = 0;
    static constexpr std::uint64_t kApicBsp = 1U << 8, kApicEnable = 1U << 11;
    enum class Access { Read, Write, Execute };
@@ -1642,7 +1833,34 @@ index 96f4171..790664a 100644
 +    std::uint8_t laws_declined = 0;  // times this loop head came back to the plans: Laplace did not take it
 +    std::array<std::uint8_t, kMxBytes> bytes{};
 +    std::array<MxOp, kMxOps> ops{};
++    // Its ARM64 code once it has come back enough times (valid while the arena keeps its generation).
++    mutable void* native = nullptr;
++    mutable std::uint64_t native_generation = 0;
++    mutable std::uint32_t runs = 0;
++    mutable bool native_refused = false;
 +  };
++  static constexpr std::uint32_t kMxjBranch = 0x100, kMxjTaken = 0x200, kMxjRip = 0x400;
++  static inline bool mx_measure_emits_ = false;
++  static inline std::uint32_t mx_native_after_ = 16;  // runs of a plan before it is emitted
++  bool mxj_dead_ = false;
++  // What the emitted code asks before it runs a form mx_run decides at run time: bit 0, a CALL
++  // nobody watches (Laplace codec, WIM reader); bit 1, SSE usable (CR4.OSFXSR, no EM or TS).
++  std::uint8_t mxj_gate_ = 0;
++  static bool mxj_emits(const MxOp& op) noexcept;
++#if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++  std::unique_ptr<ether_arm64::CodeArena> mxj_arena_;
++  bool mxj_compile(const MxPlan& plan);
++  // Code already emitted, by the plan's own bytes: the code does not depend on where the plan
++  // lives, so a plan read again (its slot was taken and given back) finds its code here.
++  struct MxjCode {
++    std::uint64_t hash = 0, generation = 0;
++    void* entry = nullptr;
++    std::uint8_t size = 0, count = 0;
++    std::array<std::uint8_t, kMxBytes> bytes{};
++  };
++  static constexpr unsigned kMxjCodes = 32768;
++  std::vector<MxjCode> mxj_codes_;
++#endif
 +  std::vector<MxPlan> mx_plans_;
 +  MundoXStats mx_stats_;
 +  bool mx_enabled_ = true, mx_bus_form_ = false;
@@ -1780,7 +1998,7 @@ index 96f4171..790664a 100644
  #include "x86_laplace_wim.inc"
    std::optional<std::uint64_t> counted_loop_ram_address(unsigned segment, std::uint64_t offset,
                                                          unsigned bytes, Access access,
-@@ -3774,10 +4012,22 @@ class Cpu {
+@@ -3774,10 +4049,22 @@ class Cpu {
    static constexpr std::uint32_t kTscMsr = 0x10U, kTscDeadlineMsr = 0x6e0U, kTscAuxMsr = 0xc0000103U;
    static constexpr std::uint32_t kCr4Tsd = 1U << 2;
    std::uint64_t tsc_offset_ = 0;
@@ -1804,7 +2022,7 @@ index 96f4171..790664a 100644
        before_timestamp_read_hook();
      }
      return sampled_tsc();
-@@ -3993,7 +4243,11 @@ class Cpu {
+@@ -3993,7 +4280,11 @@ class Cpu {
    std::optional<Word> read_mmio(std::uint64_t address,
        const std::function<std::optional<Word>(std::uint64_t)>& hook) const {
      if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return std::nullopt;
@@ -1817,7 +2035,7 @@ index 96f4171..790664a 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      return hook(bus_address(address));
-@@ -4002,7 +4256,7 @@ class Cpu {
+@@ -4002,7 +4293,7 @@ class Cpu {
    bool write_mmio(std::uint64_t address, Word value,
                    const std::function<std::optional<bool>(std::uint64_t, Word)>& hook) {
      if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return false;
@@ -1826,7 +2044,7 @@ index 96f4171..790664a 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto written = hook(bus_address(address), value);
-@@ -4417,7 +4671,57 @@ class Cpu {
+@@ -4417,7 +4708,57 @@ class Cpu {
      if (lock_prefix_ && (operand.is_register || !modifies_memory))
        fail("LOCK requires a writable memory destination", FaultCode::InvalidInstruction);
    }
@@ -1884,7 +2102,7 @@ index 96f4171..790664a 100644
      AtomicRam indices{};
      // The single-vCPU board ticks between instructions. Resolve all page and
      // bus addresses before reading the operand, using write-sense access for RMW.
-@@ -4460,6 +4764,10 @@ class Cpu {
+@@ -4460,6 +4801,10 @@ class Cpu {
                        bool implicit_atomic = false) {
      if (!operand.is_register && (lock_prefix_ || implicit_atomic)) {
        const auto address = segment_linear(operand.segment, operand_offset(operand), bytes, Access::Write);
@@ -1895,7 +2113,7 @@ index 96f4171..790664a 100644
        const auto indices = atomic_ram(address, bytes);
        write_atomic_ram(indices, 0, bytes, update(read_atomic_ram(indices, 0, bytes)));
      } else {
-@@ -5689,6 +5997,20 @@ class Cpu {
+@@ -5689,6 +6034,20 @@ class Cpu {
      set_flag(PF, (parity & 1U) == 0);
    }
    // Group 1: ADD, OR, ADC, SBB, AND, SUB, XOR, CMP.
@@ -1916,7 +2134,7 @@ index 96f4171..790664a 100644
    std::uint64_t alu(unsigned operation, std::uint64_t a, std::uint64_t b, unsigned bytes) {
      const auto m = mask(bytes), sign = sign_bit(bytes);
      a &= m; b &= m;
-@@ -5829,7 +6151,7 @@ class Cpu {
+@@ -5829,7 +6188,7 @@ class Cpu {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for IN (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
      if (!in_hook) fail("IN has no port backend", FaultCode::UnsupportedPort);
@@ -1925,7 +2143,7 @@ index 96f4171..790664a 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto value = in_hook(port, bytes);
-@@ -5846,7 +6168,7 @@ class Cpu {
+@@ -5846,7 +6205,7 @@ class Cpu {
    void port_out(std::uint16_t port, unsigned bytes, std::uint32_t value) {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for OUT (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
@@ -1934,7 +2152,7 @@ index 96f4171..790664a 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto payload = std::uint32_t(value & mask(bytes));
-@@ -5888,7 +6210,7 @@ class Cpu {
+@@ -5888,7 +6247,7 @@ class Cpu {
      }
      eip = cursor_ & code_mask(); ip_written_ = true;
      if (interrupt_hook) {
@@ -1943,7 +2161,7 @@ index 96f4171..790664a 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (interrupt_hook(*this, vector)) return;
-@@ -6455,7 +6777,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
+@@ -6455,7 +6814,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
  }
  
  inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
@@ -1952,7 +2170,7 @@ index 96f4171..790664a 100644
    if (number == kTscMsr) return timestamp_counter();
    if (number == kTscDeadlineMsr) {
      if (!tsc_deadline_available()) fail("IA32_TSC_DEADLINE is unavailable", FaultCode::ProtectionFault);
-@@ -6486,7 +6808,7 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
+@@ -6486,7 +6845,7 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
  }
  
  inline void Cpu::write_msr(std::uint32_t number, std::uint64_t value) {
@@ -1961,7 +2179,7 @@ index 96f4171..790664a 100644
    if (number == kTscMsr) {
      tsc_offset_ += value - timestamp_counter();
      if (after_timestamp_write_hook) after_timestamp_write_hook();
-@@ -6715,7 +7037,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -6715,7 +7074,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
        if constexpr (!ParallelRead)
          if (marked != entry) {
            // A/D updates are atomic on a real walker: the control bus does them.
@@ -1970,7 +2188,7 @@ index 96f4171..790664a 100644
            write64(entry_address, marked);
          }
      }
-@@ -6859,7 +7181,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+@@ -6859,7 +7218,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
        elements = LaplaceDispatch::lane_elements(elements, width_bytes, memory.lane_write_limit());
      const auto port=reg16(EDX);
      if (pio) {
@@ -1979,15 +2197,16 @@ index 96f4171..790664a 100644
        if (io_breakpoint_mask(port, width_bytes)) return refuse(RepRefusal::PortIo);
        elements = std::min(elements, pio_batch_limit_hook(port, width_bytes, input, elements));
      }
-@@ -6997,6 +7319,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+@@ -6997,6 +7356,8 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
  }
  
  #include "x86_ether_arm64.inc"
 +#include "x86_mundo_x_interpreter.inc"
++#include "x86_mundo_x_arm64.inc"
  #include "x86_shift_loop.inc"
  #include "x86_counted_call_loop.inc"
  #include "x86_sse_copy_loop.inc"
-@@ -8671,8 +8994,25 @@ inline void Cpu::extended() {
+@@ -8671,8 +9032,25 @@ inline void Cpu::extended() {
        if(large && (address&15U))
          fail("CMPXCHG16B requires 16-byte aligned address",
               FaultCode::ProtectionFault);
@@ -2014,7 +2233,7 @@ index 96f4171..790664a 100644
        const auto low=read_atomic_ram(indices,0,half);
        const auto high=read_atomic_ram(indices,half,half);
        const auto rax=get_reg(EAX,half);
-@@ -9042,7 +9382,7 @@ inline void Cpu::extended() {
+@@ -9042,7 +9420,7 @@ inline void Cpu::extended() {
        };
        if (requested_leaf==0x4c505831U && laplace_request && laplace_mode_==LaplaceCycleMode::Act &&
            cpl()==3 && is_long_mode() && !supervisor_internal_ && (cr0 & 0x80000000U)) {
@@ -2668,12 +2887,877 @@ index 0df3bdc..cfab46b 100644
      auto& w=wim_watch_;
      auto& s=codec_stats_;
      wim_stop_=0;
+diff --git a/pc-android/native/x86_mundo_x_arm64.inc b/pc-android/native/x86_mundo_x_arm64.inc
+new file mode 100644
+index 0000000..3e86e79
+--- /dev/null
++++ b/pc-android/native/x86_mundo_x_arm64.inc
+@@ -0,0 +1,859 @@
++// Núcleo Mundo X nativo: a plan that keeps coming back is emitted once as ARM64 code and from
++// then on runs on the phone's processor itself, with nothing dispatching its operations one by one.
++//
++// The emitted code is the plan's direct tier and nothing else: registers, and RAM through the
++// stored bytes of a page already given (mx_dread_/mx_dwrite_). It calls nothing and keeps no
++// guest state in host registers between operations, so it can leave before any operation with
++// everything committed up to there. Whatever it does not do — a page not yet given, a form it
++// does not emit, a branch to commit — it returns to mx_run at that operation, untouched, and
++// mx_run goes on exactly as it always did.
++//
++// Returns: bits 0-7 operations retired; kMxjBranch: the next operation is the plan's JCC/JMP,
++// kMxjTaken with its condition; kMxjRip: the last retired operation wrote RIP itself (RET).
++#if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++namespace mxj {
++// A64, by hand. Registers 0-30; 31 is ZR or SP by instruction.
++struct Asm {
++  std::vector<std::uint32_t> code;
++  struct Fix { std::uint32_t at, label; std::uint8_t kind; };  // 0 b.cond/cbz (imm19), 1 tbz (imm14), 2 b (imm26)
++  std::vector<Fix> fixes;
++  std::vector<std::int32_t> labels;
++  bool ok = true;
++
++  enum : unsigned { EQ = 0, NE = 1, CS = 2, CC = 3, MI = 4, PL = 5, VS = 6, VC = 7, HI = 8, LS = 9 };
++  void w(std::uint32_t word) { code.push_back(word); }
++  unsigned label() { labels.push_back(-1); return unsigned(labels.size() - 1); }
++  void bind(unsigned l) { labels[l] = std::int32_t(code.size()); }
++
++  void mov_imm(unsigned rd, std::uint64_t v) {
++    bool first = true;
++    for (unsigned hw = 0; hw < 4; ++hw) {
++      const auto part = std::uint32_t((v >> (16 * hw)) & 0xffffU);
++      if (!part) continue;
++      w((first ? 0xD2800000U : 0xF2800000U) | (hw << 21) | (part << 5) | rd);
++      first = false;
++    }
++    if (first) w(0xD2800000U | rd);
++  }
++  // shifted-register arithmetic and logic; x: 64-bit
++  void rrr(std::uint32_t base, bool x, unsigned rd, unsigned rn, unsigned rm, unsigned shift = 0, unsigned amount = 0) {
++    w(base | (x ? 0x80000000U : 0U) | (shift << 22) | (rm << 16) | (amount << 10) | (rn << 5) | rd);
++  }
++  void add(bool x, unsigned rd, unsigned rn, unsigned rm, unsigned lsl = 0) { rrr(0x0B000000U, x, rd, rn, rm, 0, lsl); }
++  void adds(bool x, unsigned rd, unsigned rn, unsigned rm) { rrr(0x2B000000U, x, rd, rn, rm); }
++  void sub(bool x, unsigned rd, unsigned rn, unsigned rm) { rrr(0x4B000000U, x, rd, rn, rm); }
++  void subs(bool x, unsigned rd, unsigned rn, unsigned rm) { rrr(0x6B000000U, x, rd, rn, rm); }
++  void cmp(bool x, unsigned rn, unsigned rm) { subs(x, 31, rn, rm); }
++  void and_(bool x, unsigned rd, unsigned rn, unsigned rm) { rrr(0x0A000000U, x, rd, rn, rm); }
++  void bic(bool x, unsigned rd, unsigned rn, unsigned rm) { rrr(0x0A200000U, x, rd, rn, rm); }
++  void orr(bool x, unsigned rd, unsigned rn, unsigned rm, unsigned shift = 0, unsigned amount = 0) { rrr(0x2A000000U, x, rd, rn, rm, shift, amount); }
++  void eor(bool x, unsigned rd, unsigned rn, unsigned rm, unsigned shift = 0, unsigned amount = 0) { rrr(0x4A000000U, x, rd, rn, rm, shift, amount); }
++  void mvn(bool x, unsigned rd, unsigned rm) { rrr(0x2A200000U, x, rd, 31, rm); }
++  void mov(bool x, unsigned rd, unsigned rm) { orr(x, rd, 31, rm); }  // 32-bit: zero-extends
++  void add_imm(unsigned rd, unsigned rn, unsigned imm12) { w(0x91000000U | (imm12 << 10) | (rn << 5) | rd); }
++  void cmp_imm(bool x, unsigned rn, unsigned imm12) { w((x ? 0xF1000000U : 0x71000000U) | (imm12 << 10) | (rn << 5) | 31U); }
++  void ubfm(bool x, unsigned rd, unsigned rn, unsigned immr, unsigned imms) {
++    w((x ? 0xD3400000U : 0x53000000U) | (immr << 16) | (imms << 10) | (rn << 5) | rd);
++  }
++  void sbfm(bool x, unsigned rd, unsigned rn, unsigned immr, unsigned imms) {
++    w((x ? 0x93400000U : 0x13000000U) | (immr << 16) | (imms << 10) | (rn << 5) | rd);
++  }
++  void lsl(bool x, unsigned rd, unsigned rn, unsigned s) { const unsigned n = x ? 64 : 32; ubfm(x, rd, rn, (n - s) % n, n - 1 - s); }
++  void lsr(bool x, unsigned rd, unsigned rn, unsigned s) { ubfm(x, rd, rn, s, x ? 63 : 31); }
++  void asr(bool x, unsigned rd, unsigned rn, unsigned s) { sbfm(x, rd, rn, s, x ? 63 : 31); }
++  void ubfx(bool x, unsigned rd, unsigned rn, unsigned lsb, unsigned width) { ubfm(x, rd, rn, lsb, lsb + width - 1); }
++  void sxt(unsigned rd, unsigned rn, unsigned bytes) { sbfm(true, rd, rn, 0, 8 * bytes - 1); }  // to 64 bits
++  void lsrv(bool x, unsigned rd, unsigned rn, unsigned rm) { w((x ? 0x9AC02400U : 0x1AC02400U) | (rm << 16) | (rn << 5) | rd); }
++  void cset(unsigned rd, unsigned cond) { w(0x1A9F07E0U | ((cond ^ 1U) << 12) | rd); }
++  void rev(bool x, unsigned rd, unsigned rn) { w((x ? 0xDAC00C00U : 0x5AC00800U) | (rn << 5) | rd); }
++  void sub_imm(unsigned rd, unsigned rn, unsigned imm12) { w(0xD1000000U | (imm12 << 10) | (rn << 5) | rd); }
++  void lslv(bool x, unsigned rd, unsigned rn, unsigned rm) { w((x ? 0x9AC02000U : 0x1AC02000U) | (rm << 16) | (rn << 5) | rd); }
++  void asrv(bool x, unsigned rd, unsigned rn, unsigned rm) { w((x ? 0x9AC02800U : 0x1AC02800U) | (rm << 16) | (rn << 5) | rd); }
++  void rorv(bool x, unsigned rd, unsigned rn, unsigned rm) { w((x ? 0x9AC02C00U : 0x1AC02C00U) | (rm << 16) | (rn << 5) | rd); }
++  void ror(bool x, unsigned rd, unsigned rn, unsigned s) { w((x ? 0x93C00000U : 0x13800000U) | (rn << 16) | (s << 10) | (rn << 5) | rd); }
++  void mul(unsigned rd, unsigned rn, unsigned rm) { w(0x9B007C00U | (rm << 16) | (rn << 5) | rd); }
++  void smulh(unsigned rd, unsigned rn, unsigned rm) { w(0x9B407C00U | (rm << 16) | (rn << 5) | rd); }
++  void smull(unsigned rd, unsigned rn, unsigned rm) { w(0x9B207C00U | (rm << 16) | (rn << 5) | rd); }
++  void rbit(unsigned rd, unsigned rn) { w(0xDAC00000U | (rn << 5) | rd); }
++  void clz(unsigned rd, unsigned rn) { w(0xDAC01000U | (rn << 5) | rd); }
++  // 128-bit registers (V0-V31)
++  void ldr_q(unsigned vt, unsigned rn) { w(0x3DC00000U | (rn << 5) | vt); }
++  void str_q(unsigned vt, unsigned rn) { w(0x3D800000U | (rn << 5) | vt); }
++  void ldr_q_rr(unsigned vt, unsigned rn, unsigned rm) { w(0x3CE06800U | (rm << 16) | (rn << 5) | vt); }
++  void vec(std::uint32_t base, unsigned rd, unsigned rn, unsigned rm) { w(base | (rm << 16) | (rn << 5) | rd); }
++  void ret() { w(0xD65F03C0U); }
++  void dmb() { w(0xD5033BBFU); }
++  // loads and stores, size: log2 of the bytes
++  static unsigned size_of(unsigned bytes) { return bytes == 8 ? 3U : bytes == 4 ? 2U : bytes == 2 ? 1U : 0U; }
++  void ldr_at(unsigned rt, unsigned rn, unsigned bytes) { w((size_of(bytes) << 30) | 0x39400000U | (rn << 5) | rt); }
++  void str_at(unsigned rt, unsigned rn, unsigned bytes) { w((size_of(bytes) << 30) | 0x39000000U | (rn << 5) | rt); }
++  void ldr_rr(unsigned rt, unsigned rn, unsigned rm, unsigned bytes) { w((size_of(bytes) << 30) | 0x38606800U | (rm << 16) | (rn << 5) | rt); }
++  void str_rr(unsigned rt, unsigned rn, unsigned rm, unsigned bytes) { w((size_of(bytes) << 30) | 0x38206800U | (rm << 16) | (rn << 5) | rt); }
++  void ldp(unsigned rt, unsigned rt2, unsigned rn, unsigned offset) { w(0xA9400000U | ((offset / 8U) << 15) | (rt2 << 10) | (rn << 5) | rt); }
++  // A field of the processor at any offset (x9 holds a large offset).
++  void field(bool load, unsigned rt, std::size_t offset, unsigned bytes) {
++    const unsigned size = size_of(bytes);
++    if (offset % bytes == 0 && offset / bytes < 4096) {
++      w((size << 30) | (load ? 0x39400000U : 0x39000000U) | (std::uint32_t(offset / bytes) << 10) | (0U << 5) | rt);
++    } else {
++      mov_imm(9, offset);
++      if (load) ldr_rr(rt, 0, 9, bytes); else str_rr(rt, 0, 9, bytes);
++    }
++  }
++  // branches to labels
++  void b_cond(unsigned cond, unsigned l) { fixes.push_back({std::uint32_t(code.size()), l, 0}); w(0x54000000U | cond); }
++  void cbz(bool x, unsigned rt, unsigned l) { fixes.push_back({std::uint32_t(code.size()), l, 0}); w((x ? 0xB4000000U : 0x34000000U) | rt); }
++  void cbnz(bool x, unsigned rt, unsigned l) { fixes.push_back({std::uint32_t(code.size()), l, 0}); w((x ? 0xB5000000U : 0x35000000U) | rt); }
++  void tbz(unsigned rt, unsigned bit, bool nonzero, unsigned l) {
++    fixes.push_back({std::uint32_t(code.size()), l, 1});
++    w((nonzero ? 0x37000000U : 0x36000000U) | ((bit >> 5) << 31) | ((bit & 31U) << 19) | rt);
++  }
++  void b(unsigned l) { fixes.push_back({std::uint32_t(code.size()), l, 2}); w(0x14000000U); }
++  bool finish() {
++    for (const auto& f : fixes) {
++      if (labels[f.label] < 0) return false;
++      const auto delta = std::int64_t(labels[f.label]) - std::int64_t(f.at);
++      if (f.kind == 1) {
++        if (delta < -8192 || delta > 8191) return false;
++        code[f.at] |= (std::uint32_t(delta) & 0x3fffU) << 5;
++      } else if (f.kind == 0) {
++        code[f.at] |= (std::uint32_t(delta) & 0x7ffffU) << 5;
++      } else {
++        code[f.at] |= std::uint32_t(delta) & 0x3ffffffU;
++      }
++    }
++    return ok;
++  }
++};
++}  // namespace mxj
++#endif
++
++// Operations the native code emits (the same forms as the direct tier of mx_run; the rest it
++// hands back). An operation that can leave the native code: one with a memory operand, or one
++// that is not emitted.
++inline bool Cpu::mxj_emits(const MxOp& op) noexcept {
++  const unsigned w = op.width;
++  switch (op.kind) {
++    case MxKind::Nop: case MxKind::MovRegImm: case MxKind::MovRmReg: case MxKind::MovRmImm: case MxKind::MovRegRm:
++    case MxKind::Lea: case MxKind::Push: case MxKind::PushImm: case MxKind::Pop: case MxKind::Movsxd:
++    case MxKind::MovExtend: case MxKind::Cmov: case MxKind::Setcc: case MxKind::Leave: case MxKind::PushRm:
++    case MxKind::Cbw: case MxKind::Cwd: case MxKind::Ret: case MxKind::Bswap: case MxKind::TestAccImm:
++    case MxKind::IncDec: case MxKind::TestRmReg: case MxKind::TestRmImm:
++      return true;
++    case MxKind::AluRegRm: case MxKind::AluRmReg: case MxKind::AluRmImm: case MxKind::AluAccImm:
++      return op.alu != 2 && op.alu != 3;
++    case MxKind::Shift:
++      return w >= 4 && op.group != 2 && op.group != 3;
++    case MxKind::Group3:
++      return op.group == 2 || op.group == 3;
++    case MxKind::Imul: case MxKind::ImulImm:
++      return w == 4 || w == 8;
++    case MxKind::BitTest:
++      return !op.mem || op.opcode == 0x0fba;
++    case MxKind::BitScan: case MxKind::Call: case MxKind::CallInd: case MxKind::JmpInd:
++      return true;
++    case MxKind::ScalarOp: {
++      const unsigned x = op.opcode & 0xffU, pre = op.alu;
++      if (pre == 0x66 || pre == 0xf3 || pre == 0) {
++        if ((x == 0x6f && pre != 0) || ((x == 0x10 || (x == 0x28 && op.mem)) && pre != 0xf3)) return true;
++        if ((x == 0x7f && pre != 0) || ((x == 0x11 || x == 0x29) && pre != 0xf3)) return true;
++      }
++      if (pre == 0xf3) return x == 0x7e;
++      if (pre != 0x66) return false;
++      switch (x) {
++        case 0x6e: case 0x7e: case 0xd6: return true;
++        case 0xd7: return !op.mem;
++        case 0xef: case 0xeb: case 0xdb: case 0xdf: case 0x74: case 0x75: case 0x76:
++        case 0xf8: case 0xf9: case 0xfa: case 0xfb: case 0xfc: case 0xfd: case 0xfe: case 0xd4:
++        case 0xda: case 0xde: return true;
++        default: return false;
++      }
++    }
++    default:
++      return false;
++  }
++}
++
++#if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++inline bool Cpu::mxj_compile(const MxPlan& plan) {
++  using mxj::Asm;
++  static_assert(kMxDirect == 256 && sizeof(MxDirect) == 32, "the emitted page lookup indexes 256 entries of 32 bytes");
++  static_assert(offsetof(MxDirect, page) == 0 && offsetof(MxDirect, run) == 8 && offsetof(MxDirect, data) == 16 &&
++                offsetof(MxDirect, mask) == 24, "the emitted page lookup reads the entry by these offsets");
++  const auto off = [this](const void* member) { return std::size_t(static_cast<const char*>(member) - reinterpret_cast<const char*>(this)); };
++  const std::size_t o_regs = off(&regs), o_flags = off(&eflags), o_rip = off(&eip), o_fs = off(&fs_base), o_gs = off(&gs_base);
++  const std::size_t o_lane = off(&ram_lane_), o_run = off(&mx_run_), o_read = off(&mx_dread_), o_write = off(&mx_dwrite_);
++  const std::size_t o_xmm = off(&xmm), o_gate = off(&mxj_gate_);
++  static_assert(sizeof(xmm[0]) == 16 && sizeof(mxj_gate_) == 1);
++  static_assert(sizeof(ram_lane_) == 1 && sizeof(eflags) == 4 && sizeof(eip) == 8);
++
++  // The same plan, emitted before (its slot in the plan table was taken and it was read again)?
++  std::uint64_t hash = 0xcbf29ce484222325ULL ^ plan.count;
++  for (unsigned i = 0; i < plan.size; ++i) hash = (hash ^ plan.bytes[i]) * 0x100000001b3ULL;
++  if (mxj_codes_.empty()) mxj_codes_.resize(kMxjCodes);
++  auto& known = mxj_codes_[unsigned((hash ^ (hash >> 29)) & (kMxjCodes - 1))];
++  if (known.entry && known.hash == hash && known.size == plan.size && known.count == plan.count && mxj_arena_ &&
++      mxj_arena_->valid(known.generation) && std::memcmp(known.bytes.data(), plan.bytes.data(), plan.size) == 0) {
++    plan.native = known.entry;
++    plan.native_generation = known.generation;
++    ++mx_stats_.native_reused;
++    return true;
++  }
++  Asm a;
++  a.code.reserve(96U * plan.count + 64U);
++  enum : unsigned { CPU = 0, A = 1, B = 2, R = 3, T4 = 4, T5 = 5, T6 = 6, T7 = 7, EF = 8, HA = 10, MK = 11, IN = 12, F0 = 13, F1 = 14, F2 = 15, F3 = 16 };
++  constexpr std::uint32_t kArith = CF | PF | AF | ZF | SF | OF;
++
++  // exits[i]: leave before operation i, with everything before it committed
++  std::array<unsigned, kMxOps> exits{};
++  std::array<bool, kMxOps> exit_used{};
++  for (unsigned i = 0; i < plan.count; ++i) exits[i] = a.label();
++
++  // ---- pieces ----
++  const auto reg_offset = [&](unsigned r, unsigned bytes, std::uint8_t rex) {
++    // AH, CH, DH, BH: a byte register 4-7 with no REX is the second byte of registers 0-3.
++    return bytes == 1 && !rex && r >= 4 && r < 8 ? o_regs + 8U * (r - 4U) + 1U : o_regs + 8U * r;
++  };
++  const auto reg_get = [&](unsigned host, unsigned r, unsigned bytes, std::uint8_t rex) {  // zero-extended
++    a.field(true, host, reg_offset(r, bytes, rex), bytes);
++  };
++  const auto reg_put = [&](unsigned host, unsigned r, unsigned bytes, std::uint8_t rex) {
++    if (bytes == 4) { a.mov(false, T7, host); a.field(false, T7, o_regs + 8U * r, 8); }  // zeroes the upper half
++    else a.field(false, host, reg_offset(r, bytes, rex), bytes);
++  };
++  const auto lane_fence = [&] {  // the lane's memory order (lane_after_load, lane_before_store)
++    const auto skip = a.label();
++    a.field(true, T4, o_lane, 1);
++    a.cbz(false, T4, skip);
++    a.dmb();
++    a.bind(skip);
++  };
++  // The address of the operand, as mx_address() and the FS/GS bases: in A.
++  const auto address = [&](const MxOp& op, bool segment) {
++    const auto disp = std::uint64_t(std::int64_t(op.disp));
++    if (op.rip) {
++      a.mov_imm(A, disp + op.begin + op.len);
++      a.field(true, T4, o_rip, 8);  // RIP is still the plan's start
++      a.add(true, A, A, T4);
++    } else {
++      a.mov_imm(A, disp);
++      if (op.base != kMxNone) { a.field(true, T4, o_regs + 8U * op.base, 8); a.add(true, A, A, T4); }
++    }
++    if (op.index != kMxNone) { a.field(true, T4, o_regs + 8U * op.index, 8); a.add(true, A, A, T4, op.scale); }
++    if (segment && (op.seg == FS || op.seg == GS)) { a.field(true, T4, op.seg == FS ? o_fs : o_gs, 8); a.add(true, A, A, T4); }
++  };
++  // mxn_at(): the linear address in A to its stored bytes (HA), their mask (MK, or zero) and the
++  // offset in the page (IN). Leaves to `out` when the page is not already given.
++  const auto resolve = [&](bool write, unsigned bytes, unsigned out) {
++    a.ubfx(true, IN, A, 0, 12);
++    if (bytes > 1) { a.cmp_imm(true, IN, 0x1000U - bytes); a.b_cond(Asm::HI, out); }
++    a.lsr(true, T4, A, 12);
++    a.ubfx(true, T5, A, 12, 8);
++    a.mov_imm(9, write ? o_write : o_read);
++    a.add(true, T6, CPU, 9);
++    a.add(true, T6, T6, T5, 5);
++    a.ldp(T5, T7, T6, 0);            // page, run
++    a.cmp(true, T5, T4);
++    a.b_cond(Asm::NE, out);
++    a.field(true, T5, o_run, 8);
++    a.cmp(true, T7, T5);
++    a.b_cond(Asm::NE, out);
++    a.ldp(HA, MK, T6, 16);           // data, mask
++    a.add(true, HA, HA, IN);
++  };
++  const auto load = [&](unsigned host, unsigned bytes) {  // mxn_load()
++    const auto plain = a.label();
++    a.ldr_at(host, HA, bytes);
++    a.cbz(true, MK, plain);
++    a.ldr_rr(T4, MK, IN, bytes);
++    a.eor(true, host, host, T4);
++    a.bind(plain);
++    lane_fence();
++  };
++  const auto store = [&](unsigned host, unsigned bytes) {  // mxn_store()
++    const auto plain = a.label();
++    lane_fence();
++    a.mov(true, T5, host);
++    a.cbz(true, MK, plain);
++    a.ldr_rr(T4, MK, IN, bytes);
++    a.eor(true, T5, T5, T4);
++    a.bind(plain);
++    a.str_at(T5, HA, bytes);
++  };
++  const auto parity = [&](unsigned value) {  // PF of the low byte of `value` into EF
++    a.eor(false, T4, value, value, 1, 4);
++    a.ubfx(false, T4, T4, 0, 4);
++    a.mov_imm(T5, 0x9669U);
++    a.lsrv(false, T5, T5, T4);
++    a.ubfx(false, T5, T5, 0, 1);
++    a.orr(false, EF, EF, T5, 0, 2);
++  };
++  const auto sign_zero_parity = [&](unsigned value, unsigned bytes) {  // SF, ZF, PF of a result into EF
++    a.ubfx(true, T4, value, 8U * bytes - 1U, 1);
++    a.orr(false, EF, EF, T4, 0, 7);
++    a.cmp_imm(true, value, 0);
++    a.cset(T4, Asm::EQ);
++    a.orr(false, EF, EF, T4, 0, 6);
++    parity(value);
++  };
++  // mxn_alu(): A op B (both zero-extended to the width) into R, zero-extended, with its flags.
++  const auto alu = [&](unsigned operation, unsigned bytes, bool flags, bool keep_carry) {
++    const bool x = bytes == 8;
++    if (operation == 1 || operation == 4 || operation == 6) {
++      if (operation == 1) a.orr(true, R, A, B); else if (operation == 4) a.and_(true, R, A, B); else a.eor(true, R, A, B);
++      if (!flags) return;
++      a.field(true, EF, o_flags, 4);
++      a.mov_imm(T4, CF | PF | ZF | SF | OF);
++      a.bic(false, EF, EF, T4);
++      sign_zero_parity(R, bytes);
++      a.field(false, EF, o_flags, 4);
++      return;
++    }
++    const bool is_add = operation == 0;
++    if (!flags) {
++      if (is_add) a.add(x, R, A, B); else a.sub(x, R, A, B);
++      if (bytes < 4) a.ubfx(false, R, R, 0, 8U * bytes);
++      return;
++    }
++    if (bytes >= 4) {
++      if (is_add) a.adds(x, R, A, B); else a.subs(x, R, A, B);
++    } else {
++      const unsigned up = 32U - 8U * bytes;  // the operand at the top of a word: its carry, sign and overflow are the word's
++      a.lsl(false, T4, A, up);
++      a.lsl(false, T5, B, up);
++      if (is_add) a.adds(false, T6, T4, T5); else a.subs(false, T6, T4, T5);
++    }
++    a.cset(F0, is_add ? Asm::CS : Asm::CC);  // x86 CF of a subtraction is the borrow
++    a.cset(F1, Asm::VS);
++    a.cset(F2, Asm::MI);
++    a.cset(F3, Asm::EQ);
++    if (bytes < 4) a.lsr(false, R, T6, 32U - 8U * bytes);
++    a.field(true, EF, o_flags, 4);
++    a.mov_imm(T4, keep_carry ? (kArith & ~std::uint32_t(CF)) : kArith);
++    a.bic(false, EF, EF, T4);
++    if (!keep_carry) a.orr(false, EF, EF, F0);
++    a.orr(false, EF, EF, F1, 0, 11);
++    a.orr(false, EF, EF, F2, 0, 7);
++    a.orr(false, EF, EF, F3, 0, 6);
++    a.eor(false, T4, A, B);
++    a.eor(false, T4, T4, R);
++    a.ubfx(false, T4, T4, 4, 1);
++    a.orr(false, EF, EF, T4, 0, 4);
++    parity(R);
++    a.field(false, EF, o_flags, 4);
++  };
++  // condition(cc): a register and a bit of it that is the condition (inverted for odd cc).
++  struct Bit { unsigned reg, bit; bool inverted; };
++  const auto condition_bit = [&](unsigned cc) -> Bit {
++    a.field(true, EF, o_flags, 4);
++    const bool inverted = cc & 1U;
++    switch (cc >> 1) {
++      case 0: return {EF, 11, inverted};
++      case 1: return {EF, 0, inverted};
++      case 2: return {EF, 6, inverted};
++      case 3: a.orr(false, T4, EF, EF, 1, 6); return {T4, 0, inverted};             // CF | ZF
++      case 4: return {EF, 7, inverted};
++      case 5: return {EF, 2, inverted};
++      case 6: a.eor(false, T4, EF, EF, 1, 4); return {T4, 7, inverted};             // SF ^ OF
++      default: a.eor(false, T4, EF, EF, 1, 4); a.orr(false, T4, T4, EF, 0, 1); return {T4, 7, inverted};  // ZF | (SF ^ OF)
++    }
++  };
++  const auto leave = [&](std::uint32_t code) { a.mov_imm(0, code); a.ret(); };
++
++  // ---- the plan ----
++  unsigned emitted = 0;
++  bool ended = false;
++  for (unsigned i = 0; i < plan.count && !ended; ++i) {
++    const auto& op = plan.ops[i];
++    const unsigned w = op.width;
++    const auto rex = op.rex;
++    const auto here_out = exits[i];
++    exit_used[i] = op.mem || op.kind == MxKind::Call || op.kind == MxKind::CallInd || op.kind == MxKind::JmpInd ||
++                   op.kind == MxKind::ScalarOp || op.kind == MxKind::Push || op.kind == MxKind::PushImm || op.kind == MxKind::PushRm ||
++                   op.kind == MxKind::Pop || op.kind == MxKind::Leave || op.kind == MxKind::Ret;
++    if (op.kind == MxKind::Jcc || op.kind == MxKind::Jmp) {
++      // mx_run commits the transfer (its target, the canonical check, the back edge).
++      if (op.kind == MxKind::Jmp) { leave(i | kMxjBranch | kMxjTaken); }
++      else {
++        const auto bit = condition_bit(op.alu);
++        const auto taken = a.label();
++        a.tbz(bit.reg, bit.bit, !bit.inverted, taken);
++        leave(i | kMxjBranch);
++        a.bind(taken);
++        leave(i | kMxjBranch | kMxjTaken);
++      }
++      ended = true;
++      break;
++    }
++    if (!mxj_emits(op)) { leave(i); ended = true; break; }
++    // An op whose flags a later op overwrites, with only operations that cannot leave in between.
++    bool unobserved = op.flags_by != 0;
++    for (unsigned k = i + 1; unobserved && k <= op.flags_by; ++k)
++      if (k >= plan.count || plan.ops[k].mem || !mxj_emits(plan.ops[k])) unobserved = false;
++    const bool flags = !unobserved;
++    switch (op.kind) {
++      case MxKind::Nop: break;
++      case MxKind::MovRegImm: a.mov_imm(R, op.imm); reg_put(R, op.reg, w, rex); break;
++      case MxKind::MovRmReg:
++      case MxKind::MovRmImm:
++        if (op.mem) { address(op, true); resolve(true, w, here_out); }
++        if (op.kind == MxKind::MovRmReg) reg_get(R, op.reg, w, rex); else a.mov_imm(R, op.imm);
++        if (op.mem) store(R, w); else reg_put(R, op.rm, w, rex);
++        break;
++      case MxKind::MovRegRm:
++        if (op.mem) { address(op, true); resolve(false, w, here_out); load(R, w); }
++        else reg_get(R, op.rm, w, rex);
++        reg_put(R, op.reg, w, rex);
++        break;
++      case MxKind::AluRegRm: case MxKind::AluRmReg: case MxKind::AluRmImm:
++      case MxKind::TestRmReg: case MxKind::TestRmImm: {
++        const bool test = op.kind == MxKind::TestRmReg || op.kind == MxKind::TestRmImm;
++        const unsigned operation = test ? 4U : op.alu;
++        const bool writes_rm = !test && operation != 7 && op.kind != MxKind::AluRegRm;
++        const unsigned rm_host = op.kind == MxKind::AluRegRm ? B : A;
++        if (op.mem) {
++          address(op, true);
++          resolve(writes_rm, w, here_out);
++          load(rm_host, w);  // the address is no longer needed: HA, MK and IN hold the place
++        } else {
++          reg_get(rm_host, op.rm, w, rex);
++        }
++        if (op.kind == MxKind::AluRegRm) reg_get(A, op.reg, w, rex);
++        else if (op.kind == MxKind::AluRmImm || op.kind == MxKind::TestRmImm) a.mov_imm(B, op.imm & mask(w));
++        else reg_get(B, op.reg, w, rex);
++        if (test && !flags) break;
++        alu(operation, w, flags, false);
++        if (op.kind == MxKind::AluRegRm) { if (operation != 7) reg_put(R, op.reg, w, rex); }
++        else if (writes_rm) { if (op.mem) store(R, w); else reg_put(R, op.rm, w, rex); }
++        break;
++      }
++      case MxKind::AluAccImm:
++        reg_get(A, EAX, w, rex);
++        a.mov_imm(B, op.imm & mask(w));
++        alu(op.alu, w, flags, false);
++        if (op.alu != 7) reg_put(R, EAX, w, rex);
++        break;
++      case MxKind::TestAccImm:
++        if (!flags) break;
++        reg_get(A, EAX, w, rex);
++        a.mov_imm(B, op.imm & mask(w));
++        alu(4, w, true, false);
++        break;
++      case MxKind::IncDec:
++        if (op.mem) { address(op, true); resolve(true, w, here_out); load(A, w); }
++        else reg_get(A, op.rm, w, rex);
++        a.mov_imm(B, 1);
++        alu(op.group == 0 ? 0 : 5, w, flags, true);
++        if (op.mem) store(R, w); else reg_put(R, op.rm, w, rex);
++        break;
++      case MxKind::Lea: address(op, false); reg_put(A, op.reg, w, rex); break;
++      case MxKind::Push:
++      case MxKind::PushImm:
++      case MxKind::PushRm: {
++        if (op.kind == MxKind::PushRm && op.mem) {
++          address(op, true); resolve(false, 8, here_out); load(B, 8);
++        } else if (op.kind == MxKind::PushImm) a.mov_imm(B, op.imm);
++        else a.field(true, B, o_regs + 8U * (op.kind == MxKind::Push ? op.reg : op.rm), 8);
++        a.field(true, A, o_regs + 8U * ESP, 8);
++        a.mov_imm(T4, 8);
++        a.sub(true, A, A, T4);
++        a.mov(true, F0, A);  // the new stack pointer
++        resolve(true, 8, here_out);
++        store(B, 8);
++        a.field(false, F0, o_regs + 8U * ESP, 8);
++        break;
++      }
++      case MxKind::Pop:
++        a.field(true, A, o_regs + 8U * ESP, 8);
++        a.mov(true, F0, A);
++        resolve(false, 8, here_out);
++        load(R, 8);
++        a.add_imm(F0, F0, 8);
++        a.field(false, F0, o_regs + 8U * ESP, 8);
++        a.field(false, R, o_regs + 8U * op.reg, 8);
++        break;
++      case MxKind::Movsxd:
++        if (op.mem) { address(op, true); resolve(false, 4, here_out); load(R, 4); }
++        else reg_get(R, op.rm, 4, rex);
++        a.sxt(R, R, 4);
++        a.field(false, R, o_regs + 8U * op.reg, 8);
++        break;
++      case MxKind::MovExtend: {
++        const unsigned source = (op.opcode & 1U) ? 2U : 1U;
++        if (op.mem) { address(op, true); resolve(false, source, here_out); load(R, source); }
++        else reg_get(R, op.rm, source, rex);
++        if (op.opcode & 8U) a.sxt(R, R, source);
++        reg_put(R, op.reg, w, rex);
++        break;
++      }
++      case MxKind::Cmov: {
++        if (op.mem) { address(op, true); resolve(false, w, here_out); load(R, w); }
++        else reg_get(R, op.rm, w, rex);
++        const auto bit = condition_bit(op.alu);
++        const auto yes = a.label(), end = a.label();
++        a.tbz(bit.reg, bit.bit, !bit.inverted, yes);
++        if (w == 4) { a.field(true, T5, o_regs + 8U * op.reg, 4); a.field(false, T5, o_regs + 8U * op.reg, 8); }
++        a.b(end);
++        a.bind(yes);
++        reg_put(R, op.reg, w, rex);
++        a.bind(end);
++        break;
++      }
++      case MxKind::Setcc: {
++        if (op.mem) { address(op, true); resolve(true, 1, here_out); }
++        const auto bit = condition_bit(op.alu);
++        a.ubfx(false, R, bit.reg, bit.bit, 1);
++        if (bit.inverted) { a.mov_imm(T5, 1); a.eor(false, R, R, T5); }
++        if (op.mem) store(R, 1); else reg_put(R, op.rm, 1, rex);
++        break;
++      }
++      case MxKind::Leave:
++        a.field(true, A, o_regs + 8U * EBP, 8);
++        a.mov(true, F0, A);
++        resolve(false, 8, here_out);
++        load(R, 8);
++        a.add_imm(F0, F0, 8);
++        a.field(false, F0, o_regs + 8U * ESP, 8);
++        a.field(false, R, o_regs + 8U * EBP, 8);
++        break;
++      case MxKind::Cbw:
++        reg_get(R, EAX, w / 2, rex);
++        a.sxt(R, R, w / 2);
++        reg_put(R, EAX, w, rex);
++        break;
++      case MxKind::Cwd:
++        reg_get(R, EAX, w, rex);
++        a.sxt(R, R, w);
++        a.asr(true, R, R, 63);
++        reg_put(R, EDX, w, rex);
++        break;
++      case MxKind::Shift: {
++        const bool x = w == 8;
++        const unsigned bits = 8U * w;
++        const bool rotate = op.group < 2, left = op.group == 0 || op.group == 4 || op.group == 6;
++        if (op.mem) { address(op, true); resolve(true, w, here_out); load(A, w); }
++        else reg_get(A, op.rm, w, rex);
++        const auto put = a.label();
++        a.mov(true, R, A);
++        // the count: the immediate, or CL, masked to the width (zero: the value goes back as it was)
++        const unsigned fixed = unsigned(op.imm) & (x ? 63U : 31U);
++        if (op.alu) {
++          a.field(true, B, o_regs + 8U * ECX, 1);
++          a.ubfx(false, B, B, 0, x ? 6 : 5);
++          a.cbz(false, B, put);
++        } else if (!fixed) {
++          a.b(put);
++        } else {
++          a.mov_imm(B, fixed);
++        }
++        if (op.alu || fixed) {
++          if (rotate) {
++            // ROL by n is ROR by (bits - n); CF is the bit that went around
++            if (left) { a.mov_imm(T4, bits); a.sub(false, T4, T4, B); a.rorv(x, R, A, T4); }
++            else a.rorv(x, R, A, B);
++            if (left) a.ubfx(true, F0, R, 0, 1); else a.ubfx(true, F0, R, bits - 1U, 1);
++            a.field(true, EF, o_flags, 4);
++            a.mov_imm(T4, CF);
++            a.bic(false, EF, EF, T4);
++            a.orr(false, EF, EF, F0);
++            const auto no_of = a.label();
++            a.cmp_imm(false, B, 1);
++            a.b_cond(Asm::NE, no_of);
++            a.mov_imm(T4, OF);
++            a.bic(false, EF, EF, T4);
++            a.ubfx(true, T4, R, bits - 1U, 1);
++            if (left) a.eor(false, T4, T4, F0);                       // sign != carry
++            else { a.ubfx(true, T5, R, bits - 2U, 1); a.eor(false, T4, T4, T5); }  // sign != the bit below it
++            a.orr(false, EF, EF, T4, 0, 11);
++            a.bind(no_of);
++            a.field(false, EF, o_flags, 4);
++          } else {
++            if (left) {
++              a.lslv(x, R, A, B);
++              a.mov_imm(T4, bits); a.sub(false, T4, T4, B);
++              a.lsrv(true, F0, A, T4);
++            } else {
++              if (op.group == 7) a.asrv(x, R, A, B); else a.lsrv(x, R, A, B);
++              a.sub_imm(T4, B, 1);
++              a.lsrv(true, F0, A, T4);
++            }
++            a.ubfx(true, F0, F0, 0, 1);  // CF: the last bit out
++            a.field(true, EF, o_flags, 4);
++            a.mov_imm(T4, CF | PF | ZF | SF);
++            a.bic(false, EF, EF, T4);
++            a.orr(false, EF, EF, F0);
++            const auto no_of = a.label();
++            a.cmp_imm(false, B, 1);
++            a.b_cond(Asm::NE, no_of);
++            a.mov_imm(T4, OF);
++            a.bic(false, EF, EF, T4);
++            if (left) { a.ubfx(true, T4, R, bits - 1U, 1); a.eor(false, T4, T4, F0); a.orr(false, EF, EF, T4, 0, 11); }
++            else if (op.group == 5) { a.ubfx(true, T4, A, bits - 1U, 1); a.orr(false, EF, EF, T4, 0, 11); }
++            a.bind(no_of);
++            sign_zero_parity(R, w);
++            a.field(false, EF, o_flags, 4);
++          }
++        }
++        a.bind(put);
++        if (op.mem) store(R, w); else reg_put(R, op.rm, w, rex);
++        break;
++      }
++      case MxKind::Group3:
++        if (op.mem) { address(op, true); resolve(true, w, here_out); load(B, w); }
++        else reg_get(B, op.rm, w, rex);
++        if (op.group == 2) {
++          a.mvn(true, R, B);
++          if (w < 8) a.ubfx(true, R, R, 0, 8U * w);
++        } else {
++          a.mov_imm(A, 0);
++          alu(5, w, true, false);
++        }
++        if (op.mem) store(R, w); else reg_put(R, op.rm, w, rex);
++        break;
++      case MxKind::Bswap:
++        if (w == 8) { a.field(true, R, o_regs + 8U * op.rm, 8); a.rev(true, R, R); a.field(false, R, o_regs + 8U * op.rm, 8); }
++        else if (w == 4) { a.field(true, R, o_regs + 8U * op.rm, 4); a.rev(false, R, R); a.field(false, R, o_regs + 8U * op.rm, 8); }
++        else { a.mov_imm(R, 0); a.field(false, R, o_regs + 8U * op.rm, 2); }
++        break;
++      case MxKind::Imul:
++      case MxKind::ImulImm: {
++        if (op.mem) { address(op, true); resolve(false, w, here_out); load(B, w); }
++        else reg_get(B, op.rm, w, rex);
++        if (op.kind == MxKind::Imul) reg_get(A, op.reg, w, rex); else a.mov_imm(A, op.imm);
++        if (w == 8) {
++          a.mul(R, A, B);
++          a.smulh(T4, A, B);
++          a.asr(true, T5, R, 63);
++          a.cmp(true, T4, T5);
++        } else {
++          a.smull(R, A, B);            // the low words, signed
++          a.sxt(T4, R, 4);
++          a.cmp(true, T4, R);
++        }
++        a.cset(F0, Asm::NE);           // the product does not fit: CF and OF
++        a.field(true, EF, o_flags, 4);
++        a.mov_imm(T4, CF | OF);
++        a.bic(false, EF, EF, T4);
++        a.orr(false, EF, EF, F0);
++        a.orr(false, EF, EF, F0, 0, 11);
++        a.field(false, EF, o_flags, 4);
++        reg_put(R, op.reg, w, rex);
++        break;
++      }
++      case MxKind::BitTest: {
++        const unsigned operation = op.alu;
++        if (op.mem) { address(op, true); resolve(operation != 4, w, here_out); load(A, w); }
++        else reg_get(A, op.rm, w, rex);
++        if (op.opcode == 0x0fba) a.mov_imm(B, op.imm & (8U * w - 1U));
++        else { reg_get(B, op.reg, w, rex); a.ubfx(true, B, B, 0, w == 8 ? 6 : w == 4 ? 5 : 4); }
++        a.lsrv(true, F0, A, B);
++        a.ubfx(true, F0, F0, 0, 1);
++        a.field(true, EF, o_flags, 4);
++        a.mov_imm(T4, CF);
++        a.bic(false, EF, EF, T4);
++        a.orr(false, EF, EF, F0);
++        a.field(false, EF, o_flags, 4);
++        if (operation != 4) {
++          a.mov_imm(T4, 1);
++          a.lslv(true, T4, T4, B);
++          if (operation == 5) a.orr(true, R, A, T4); else if (operation == 6) a.bic(true, R, A, T4); else a.eor(true, R, A, T4);
++          if (op.mem) store(R, w); else reg_put(R, op.rm, w, rex);
++        }
++        break;
++      }
++      case MxKind::BitScan: {
++        if (op.mem) { address(op, true); resolve(false, w, here_out); load(A, w); }
++        else reg_get(A, op.rm, w, rex);
++        a.field(true, EF, o_flags, 4);
++        a.mov_imm(T4, ZF);
++        a.bic(false, EF, EF, T4);
++        const auto found = a.label(), end = a.label();
++        a.cbnz(true, A, found);
++        a.orr(false, EF, EF, T4);      // nothing set: ZF, and the register stays
++        a.field(false, EF, o_flags, 4);
++        a.b(end);
++        a.bind(found);
++        a.field(false, EF, o_flags, 4);
++        if (op.opcode == 0x0fbc) { a.rbit(R, A); a.clz(R, R); }
++        else { a.clz(R, A); a.mov_imm(T4, 63); a.sub(true, R, T4, R); }
++        reg_put(R, op.reg, w, rex);
++        a.bind(end);
++        break;
++      }
++      case MxKind::Call:
++      case MxKind::CallInd:
++      case MxKind::JmpInd: {
++        // A CALL the Laplace codec or the WIM reader watches is mx_run's (gate bit 0).
++        if (op.kind != MxKind::JmpInd) {
++          a.field(true, T4, o_gate, 1);
++          a.tbz(T4, 0, false, here_out);
++        }
++        a.field(true, F1, o_rip, 8);
++        a.mov_imm(T4, std::uint64_t(op.begin) + op.len);
++        a.add(true, F1, F1, T4);       // the return address
++        if (op.kind == MxKind::Call) { a.mov_imm(T4, op.imm); a.add(true, F2, F1, T4); }
++        else if (op.mem) { address(op, true); resolve(false, 8, here_out); load(F2, 8); }
++        else a.field(true, F2, o_regs + 8U * op.rm, 8);
++        a.asr(true, T4, F2, 47);       // canonical target, or mx_run's general tier
++        a.add_imm(T4, T4, 1);
++        a.cmp_imm(true, T4, 1);
++        a.b_cond(Asm::HI, here_out);
++        if (op.kind != MxKind::JmpInd) {
++          a.field(true, A, o_regs + 8U * ESP, 8);
++          a.sub_imm(A, A, 8);
++          a.mov(true, F0, A);
++          resolve(true, 8, here_out);
++          store(F1, 8);
++          a.field(false, F0, o_regs + 8U * ESP, 8);
++        }
++        a.field(false, F2, o_rip, 8);
++        leave((i + 1U) | kMxjRip);
++        ended = true;
++        break;
++      }
++      case MxKind::ScalarOp: {
++        // Integer SSE2 on the 128-bit registers (gate bit 1: SSE on and no task switch pending).
++        const unsigned x = op.opcode & 0xffU, pre = op.alu;
++        const auto xmm_at = [&](unsigned host, unsigned r) { a.mov_imm(9, o_xmm + 16U * r); a.add(true, host, CPU, 9); };
++        const auto load16 = [&](unsigned v, bool aligned) {   // the 16 bytes of the operand into V
++          if (!op.mem) { xmm_at(T4, op.rm); a.ldr_q(v, T4); return; }
++          address(op, true);
++          if (aligned) { a.ubfx(true, T4, A, 0, 4); a.cbnz(true, T4, here_out); }
++          resolve(false, 16, here_out);
++          const auto plain = a.label();
++          a.ldr_q(v, HA);
++          a.cbz(true, MK, plain);
++          a.ldr_q_rr(31, MK, IN);
++          a.vec(0x6E201C00U, v, v, 31);
++          a.bind(plain);
++          lane_fence();
++        };
++        a.field(true, T4, o_gate, 1);
++        a.tbz(T4, 1, false, here_out);
++        const bool is_load = (pre == 0x66 || pre == 0xf3 || pre == 0) &&
++            ((x == 0x6f && pre != 0) || ((x == 0x10 || (x == 0x28 && op.mem)) && pre != 0xf3));
++        const bool is_store = !is_load && (pre == 0x66 || pre == 0xf3 || pre == 0) &&
++            ((x == 0x7f && pre != 0) || ((x == 0x11 || x == 0x29) && pre != 0xf3));
++        if (is_load) {
++          load16(0, x == 0x28 || (x == 0x6f && pre == 0x66));
++          xmm_at(T4, op.reg); a.str_q(0, T4);
++        } else if (is_store) {
++          xmm_at(T4, op.reg); a.ldr_q(0, T4);
++          if (!op.mem) { xmm_at(T4, op.rm); a.str_q(0, T4); }
++          else {
++            address(op, true);
++            if (x == 0x29 || (x == 0x7f && pre == 0x66)) { a.ubfx(true, T4, A, 0, 4); a.cbnz(true, T4, here_out); }
++            resolve(true, 16, here_out);
++            const auto plain = a.label();
++            lane_fence();
++            a.cbz(true, MK, plain);
++            a.ldr_q_rr(31, MK, IN);
++            a.vec(0x6E201C00U, 0, 0, 31);
++            a.bind(plain);
++            a.str_q(0, HA);
++          }
++        } else if (pre == 0xf3 || x == 0x6e) {
++          // MOVQ xmm, xmm/m64 (F3 0F 7E); MOVD/MOVQ xmm, r/m (66 0F 6E): the value, the rest zero
++          const unsigned n = pre == 0xf3 ? 8U : (op.rex & 8U) ? 8U : 4U;
++          if (op.mem) { address(op, true); resolve(false, n, here_out); load(R, n); }
++          else if (pre == 0xf3) a.field(true, R, o_xmm + 16U * op.rm, 8);
++          else a.field(true, R, o_regs + 8U * op.rm, n);
++          a.mov_imm(T5, 0);
++          a.field(false, R, o_xmm + 16U * op.reg, 8);
++          a.field(false, T5, o_xmm + 16U * op.reg + 8U, 8);
++        } else if (x == 0x7e || x == 0xd6) {
++          const unsigned n = x == 0xd6 || (op.rex & 8U) ? 8U : 4U;
++          if (op.mem) { address(op, true); resolve(true, n, here_out); }
++          a.field(true, R, o_xmm + 16U * op.reg, n);
++          if (op.mem) store(R, n);
++          else if (x == 0xd6) {
++            a.mov_imm(T5, 0);
++            a.field(false, R, o_xmm + 16U * op.rm, 8);
++            a.field(false, T5, o_xmm + 16U * op.rm + 8U, 8);
++          } else a.field(false, R, o_regs + 8U * op.rm, 8);
++        } else if (x == 0xd7) {
++          // PMOVMSKB: the top bit of each of the 16 bytes
++          xmm_at(T4, op.rm); a.ldr_q(0, T4);
++          a.w(0x6F090400U | (0U << 5) | 0U);    // ushr v0.16b, v0.16b, #7
++          a.w(0x6F191400U | (0U << 5) | 0U);    // usra v0.8h, v0.8h, #7
++          a.w(0x6F321400U | (0U << 5) | 0U);    // usra v0.4s, v0.4s, #14
++          a.w(0x6F641400U | (0U << 5) | 0U);    // usra v0.2d, v0.2d, #28
++          a.w(0x0E013C00U | (0U << 5) | R);     // umov w3, v0.b[0]
++          a.w(0x0E113C00U | (0U << 5) | T4);    // umov w4, v0.b[8]
++          a.orr(false, R, R, T4, 0, 8);
++          a.field(false, R, o_regs + 8U * op.reg, 8);
++        } else {
++          load16(1, true);                       // the source: a register or aligned RAM
++          xmm_at(T6, op.reg); a.ldr_q(0, T6);
++          switch (x) {
++            case 0xef: a.vec(0x6E201C00U, 0, 0, 1); break;                 // PXOR
++            case 0xeb: a.vec(0x4EA01C00U, 0, 0, 1); break;                 // POR
++            case 0xdb: a.vec(0x4E201C00U, 0, 0, 1); break;                 // PAND
++            case 0xdf: a.vec(0x4E601C00U, 0, 1, 0); break;                 // PANDN: source and not destination
++            case 0x74: a.vec(0x6E208C00U, 0, 0, 1); break;                 // PCMPEQB
++            case 0x75: a.vec(0x6E608C00U, 0, 0, 1); break;                 // PCMPEQW
++            case 0x76: a.vec(0x6EA08C00U, 0, 0, 1); break;                 // PCMPEQD
++            case 0xfc: a.vec(0x4E208400U, 0, 0, 1); break;                 // PADDB
++            case 0xfd: a.vec(0x4E608400U, 0, 0, 1); break;
++            case 0xfe: a.vec(0x4EA08400U, 0, 0, 1); break;
++            case 0xd4: a.vec(0x4EE08400U, 0, 0, 1); break;
++            case 0xf8: a.vec(0x6E208400U, 0, 0, 1); break;                 // PSUBB
++            case 0xf9: a.vec(0x6E608400U, 0, 0, 1); break;
++            case 0xfa: a.vec(0x6EA08400U, 0, 0, 1); break;
++            case 0xfb: a.vec(0x6EE08400U, 0, 0, 1); break;
++            case 0xda: a.vec(0x6E206C00U, 0, 0, 1); break;                 // PMINUB
++            default: a.vec(0x6E206400U, 0, 0, 1); break;                   // PMAXUB (0xde)
++          }
++          a.str_q(0, T6);
++        }
++        break;
++      }
++      case MxKind::Ret: {
++        a.field(true, A, o_regs + 8U * ESP, 8);
++        a.mov(true, F0, A);
++        resolve(false, 8, here_out);
++        load(R, 8);
++        a.asr(true, T4, R, 47);  // canonical: bits 63-47 all equal
++        a.add_imm(T4, T4, 1);
++        a.cmp_imm(true, T4, 1);
++        a.b_cond(Asm::HI, here_out);
++        a.mov_imm(T4, 8U + op.imm);
++        a.add(true, F0, F0, T4);
++        a.field(false, F0, o_regs + 8U * ESP, 8);
++        a.field(false, R, o_rip, 8);
++        leave((i + 1U) | kMxjRip);
++        ended = true;
++        break;
++      }
++      default: return false;
++    }
++    ++emitted;
++    if (ended) break;
++  }
++  if (!ended) leave(plan.count);
++  for (unsigned i = 0; i < plan.count; ++i) {
++    a.bind(exits[i]);
++    if (exit_used[i]) leave(i);
++  }
++  if (!emitted || !a.finish()) return false;
++  try {
++    if (!mxj_arena_) mxj_arena_ = std::make_unique<ether_arm64::CodeArena>();
++    const auto placed = mxj_arena_->publish(a.code.data(), a.code.size(), true);
++    if (!placed.entry) return false;
++    plan.native = placed.entry;
++    plan.native_generation = placed.generation;
++    known.hash = hash;
++    known.generation = placed.generation;
++    known.entry = placed.entry;
++    known.size = plan.size;
++    known.count = plan.count;
++    std::memcpy(known.bytes.data(), plan.bytes.data(), plan.size);
++  } catch (const std::exception&) {
++    mxj_dead_ = true;  // this phone gives no executable memory: the plans keep running as before
++    return false;
++  }
++  ++mx_stats_.native_plans;
++  mx_stats_.native_words += a.code.size();
++  return true;
++}
++#endif
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
 new file mode 100644
-index 0000000..c26e080
+index 0000000..be9fbf1
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
-@@ -0,0 +1,1768 @@
+@@ -0,0 +1,1828 @@
 +// Intérprete Mundo X: lee cada tramo de código una vez, lo guarda como plan y lo
 +// ejecuta sin volver a leer ni descifrar sus bytes y sin el armazón por paso del
 +// intérprete escalar (copia completa de la CPU, oráculos, trazas, clasificación).
@@ -2710,6 +3794,9 @@ index 0000000..c26e080
 +  plan.size = 0;
 +  plan.ended_by = 0;
 +  plan.bus_form = false;
++  plan.native = nullptr;  // other bytes: other code
++  plan.runs = 0;
++  plan.native_refused = false;
 +  {
 +    // HLT at the start: a RAM lane gives this one to the bus. LOCK and XCHG
 +    // now run on the lane as host atomics (vCPU Mundo X), in the scalar step.
@@ -3393,13 +4480,70 @@ index 0000000..c26e080
 +  // The quantum ALU and its counters belong to alu(): with it on, arithmetic takes the general tier.
 +  const bool plain = !quantum_x86_enabled_;
 +  bool general_ran = false;
-+  for (unsigned i = 0; i < plan.count && retired < budget; ++i) {
++  unsigned first = 0;
++#if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++  // ---- Núcleo Mundo X nativo ----
++  // A plan that keeps coming back runs as its own ARM64 code. The code does what the direct tier
++  // below does and returns at the first operation it leaves; the loop goes on from there.
++  if (plain && budget >= plan.count && !plan.native_refused && !mxj_dead_) {
++    if (!plan.native || !mxj_arena_->valid(plan.native_generation)) {
++      plan.native = nullptr;
++      if (++plan.runs > mx_native_after_ && !mxj_compile(plan)) plan.native_refused = true;
++    }
++    if (plan.native) {
++      mxj_gate_ = std::uint8_t((codec_enabled_ && (cpl() == 3 || (wim_source_ && cpl() == 0)) ? 0U : 1U) |
++                               ((cr4 & 0x200U) && !(cr0 & 0xcU) ? 2U : 0U));
++      const auto answer = reinterpret_cast<std::uint32_t (*)(Cpu*)>(plan.native)(this);
++      const unsigned n = answer & 0xffU;
++      ++mx_stats_.native_runs;
++      mx_stats_.native_steps += n;
++      if (n) {
++        eflags |= 2;
++        instructions += n;
++        retired = n;
++        if (!(answer & kMxjRip)) eip = start + plan.ops[n - 1].begin + plan.ops[n - 1].len;
++      }
++      if (answer & kMxjRip) {
++        // RET, an indirect jump or a CALL: the code wrote RIP. A CALL keeps the scalar's records.
++        const auto& last = plan.ops[n - 1];
++        if (last.kind == MxKind::Call || last.kind == MxKind::CallInd) {
++          const auto here = start + last.begin, next = here + last.len;
++          if (last.kind == MxKind::Call) last_relative_call_return_ip_ = next;
++          if ((here >> 63) && cpl() == 0)
++            record_near_call({here, eip, next, regs[ESP], {regs[ECX], regs[EDX], regs[R8], regs[R9]}});
++        }
++        goto done;
++      }
++      if (answer & kMxjBranch) {
++        const auto& op = plan.ops[n];
++        const auto here = start + op.begin, next = here + op.len;
++        const auto target = (answer & kMxjTaken) ? next + op.imm : next;
++        if (!(answer & kMxjTaken) || canonical(target)) {
++          eip = target;
++          mx_back_edge_ = (answer & kMxjTaken) && target <= here;
++          ++instructions;
++          ++retired;
++          ++mx_stats_.native_steps;
++          goto done;
++        }
++      }
++      if (n < plan.count) ++mx_stats_.native_returns;
++      first = n;
++    }
++  }
++#endif
++  for (unsigned i = first; i < plan.count && retired < budget; ++i) {
 +    const auto& op = plan.ops[i];
 +    const auto here = start + op.begin;
 +    const auto next = here + op.len;
 +    rex_ = op.rex;  // byte registers (get_reg, put_reg)
 +    const unsigned w = op.width;
 +    const unsigned seg = op.seg ? op.seg : DS;
++#if defined(MUNDO_X_MEASURE_EMITS)
++    // Measurement builds only: what the ARM64 emitter covers of the operations the plans run.
++    if (mx_measure_emits_)
++      ++(mxj_emits(op) || op.kind == MxKind::Jcc || op.kind == MxKind::Jmp ? mx_stats_.emitted_kinds : mx_stats_.unemitted_kinds)[unsigned(op.kind)];
++#endif
 +    // the op that overwrites these flags runs in this same call: they are never observed
 +    const bool unobserved = op.flags_by && unsigned(op.flags_by - i) < budget - retired;
 +    // On a lane an escalation can still come from RAM in the general tier: its undo.
