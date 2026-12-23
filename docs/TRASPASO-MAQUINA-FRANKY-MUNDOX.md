@@ -184,6 +184,50 @@ arreglo de arriba salió de uno de esos contadores, no de una suposición.
    de veces por arranque). Hace falta validez por página.
 4. Medir en el S22.
 
+## 3c. El disco: QSSD por regla y sistema sin instalar (23 de diciembre)
+
+X pidió: "reworkea el qssd, dale características mundo X, no quiero nada lineal". Lo lineal del disco era
+la instalación: la v12 leía 1,1 GB, los descomprimía y escribía 2,9 GB byte por byte (213 s + 846 s).
+
+- **Cita** (`Media=7` en `src/qssd_disk.hpp`): un bloque que es un pedazo de la ISO se guarda como
+  "ISO, byte N" (72 bytes) y no como 4096 bytes. La RAM ya sabía qué páginas son citas de la ISO
+  (`EtherStateRam::media_citation`); el NVMe (`qssd_nvme_installer.hpp`) las pasa al disco al escribir.
+  El disco compara con la ISO antes de creer la cita y verifica la huella al leer. Abre y compacta sin
+  la ISO. Prueba `tests/qssd_media_citation_test.cpp`.
+- **ISO v13** (`etapa1/terminalx/reverse-linux/iso-v13/`): el sistema va sin comprimir en la ISO y se
+  monta directo desde ella con lectura directa. No hay instalación: 0 s, y el disco queda en 4,2 MB tras
+  el primer arranque. La ISO se verifica en 58 s (antes 213 s) sin que el invitado toque un byte. La ISO
+  tiene que seguir en el teléfono. Números y pruebas en el `LEEME.md` de esa carpeta.
+- Ojo al tocar esto: en cuanto el procesador del invitado **lee** una página citada, la máquina la
+  convierte en página corriente (trae sus bytes). Por eso `reverse-cita` escribe primero y suma después,
+  y la suma no toca las páginas.
+
+## 3d. Lo que todavía es lineal (medido el 23 de diciembre)
+
+Perfil de un arranque completo (tiempo del anfitrión) y contadores de una corrida de 29 700 millones de
+pasos. En orden de peso:
+
+1. **El núcleo ejecuta los planes operación por operación**: `mx_run` + `mx_plan_run` = 46 % del tiempo.
+   Los tramos se traducen una vez, pero cada operación traducida la sigue despachando un bucle. Es lo
+   más grande que queda. El arreglo es emitir código ARM64 por tramo (no está hecho).
+2. **Instrucciones que aún van una por una (escalar)**: 161,6 millones de pasos (0,54 %), pero 50 s de
+   bus. Las que más: LOCK CMPXCHG 32,5 M · CLI 23,1 M · STI 18,5 M · PUSHF 16,4 M · grupo FF 13,8 M ·
+   grupo 80 12,6 M · SHRD 11,3 M · STOS 8,9 M · XADD 7,3 M · XCHG 6,7 M · RDTSC 4,8 M.
+3. **Operaciones dentro de planes que caen al tramo general**: 100 millones (SSE: PCMPEQB-variantes 66:64
+   6,1 M, desplazamientos 66:72 4,8 M; desplazamientos por CL 8,8 M).
+4. **Carriles esperando al bus**: 32,4 s en 2,4 M de veces; cesiones 2,0 M.
+5. **Buscar la página en cada acceso** (`EtherStateRam::find_page`): 3,7 %.
+6. **Páginas directas que se sueltan**: 14,9 M (por el carril 6,8 M, por el mapa 4,8 M, por privilegio
+   1,8 M, por vigilancias 1,9 M): cada una vuelve a resolverse.
+7. **Disco**: el QSSD saca una huella bloque por bloque (4096 bytes) en cada escritura y lectura. La
+   instalación lineal ya no existe (3c).
+8. **Sin medir en esta ronda** (hace falta una corrida con un juego): GPU Mundo X, cartero DirectX, sonido
+   y red.
+
+Pruebas del disco que fallan igual en lo publicado antes de este cambio (esperan el formato de antes del
+índice al cerrar limpio): `qssd_disk_test` ("tampered complete QSSD record was accepted"),
+`qram_qssd_seed_dma_test`, `c08_maintenance_test`. La lectura sigue verificando la huella de cada bloque.
+
 ## 4. Gráficos: el traductor Vulkan Mundo X (`src/puente/mundox`)
 
 - Mesa Venus en el invitado → reverseGPU → `motor_mundox.hpp` → decodificador **generado**
@@ -249,7 +293,7 @@ El detalle completo está en `src/puente/mundox_dx/LEEME.md`. Lo esencial:
   (`SetDescriptorHeaps` y `Close` sobre listas en estados imposibles). No pasan con un juego normal,
   pero son lo siguiente que hay que cerrar.
 
-## 6. Reverse D Linux v12 (la ISO)
+## 6. Reverse D Linux v12 (la ISO; la v13 está en 3c)
 
 - Base Ubuntu 24.04 (kernel 6.8), escritorio propio (`reverse-escritorio`), apagar = dormir
   (`reverse-dormir`), llaves SSH, consola en COM1, pantalla y prueba de GPU.
