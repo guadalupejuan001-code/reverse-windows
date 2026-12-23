@@ -224,7 +224,7 @@ pasos. En orden de peso:
 8. **Sin medir en esta ronda** (hace falta una corrida con un juego): GPU Mundo X, cartero DirectX, sonido
    y red.
 
-Pruebas del disco que fallan igual en lo publicado antes de este cambio (esperan el formato de antes del
+Pruebas del disco que fallan igual en lo publicado antes de este cambio (causa probable, sin confirmar: esperan el formato de antes del
 índice al cerrar limpio): `qssd_disk_test` ("tampered complete QSSD record was accepted"),
 `qram_qssd_seed_dma_test`, `c08_maintenance_test`. La lectura sigue verificando la huella de cada bloque.
 
