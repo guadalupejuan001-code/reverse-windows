@@ -287,6 +287,46 @@ registro 1,4 M.
 - Las formas de la lista de arriba que quedan en el intérprete, y las ~161 M de instrucciones que nunca
   entran en un tramo (LOCK CMPXCHG, CLI/STI, PUSHF…: sección 3d).
 
+## 3f. Éter apagado, salida del paso escalar y origen del código (23 de diciembre, tarde)
+
+X: "el viejo no nos sirve, es lento, no tiene Mundo X"; "crea a mundoX86": un traductor nativo propio,
+x86 natural en ARM64, nada "lento la primera vez". Su idea central: **la identidad del código es su
+origen** (de qué byte de la ISO viene), no su contenido; entonces "ejecutar en esta dirección" puede
+ser "ve a lo nativo del byte N de la ISO", hecho de antemano. InfiniteCore se queda como está.
+
+Hecho en esta entrega:
+
+- **Éter ARM64 apagado** en la máquina (`android_boot_session.hpp`, `c06_motherboard.hpp`): en el
+  teléfono el orden queda leyes → núcleo Mundo X (tramos nativos) → escalar, el mismo del servidor.
+- **Formas que salieron del paso escalar** (ahora van en los tramos, `x86_mundo_x_interpreter.inc`):
+  LOCK sobre ADD/OR/AND/SUB/XOR, INC/DEC, NOT/NEG y BTS/BTR/BTC inmediato (`MxOp::lock`; en un carril,
+  un compare-and-swap del anfitrión como `lane_atomic_rmw`), XCHG, XADD, CMPXCHG, SHLD/SHRD, CLI, STI
+  (con su sombra: la operación siguiente corre y el tramo sale), PUSHF, CLD/STD, RDTSC, SWAPGS, PAUSE.
+  Medido en un arranque: los pasos escalares por "forma fuera de los tramos" bajaron de 31,7 M a 10,6 M.
+  Velocidad en el servidor: igual (182 s contra 184 s). Aún no se emiten como ARM64 (los ejecuta el
+  intérprete del tramo). Quedan fuera: REP de cadenas, 0F 38, CMPXCHG8B/16B, IRET, MOV de segmentos,
+  XCHG corto con RAX, ADC/SBB, y las instrucciones que cruzan el borde de una página.
+- **Origen de una página** (`MemoryFabric::page_origin`): una página que era cita de la ISO y recibe sus
+  bytes para ser leída conserva su origen mientras no se escriba (queda vigilada; una escritura cambia
+  su versión). Antes lo perdía.
+- **ISO v14** (`etapa1/terminalx/reverse-linux/iso-v14/`): el sistema como imagen ext4 de bloques de
+  4096 en la ISO. Con squashfs (v13) Linux copiaba cada página y ninguna de programas conservaba origen.
+  Medido (tramos de programas leídos con origen conocido): v13 0 de 2,7 M; v14 1,80 de 3,15 M (57 %).
+  Núcleo de Linux 4 % (viene comprimido y se parcha: para él, cargar la máquina ya encendida).
+
+Pruebas: diferencial x86 6 000 comparaciones y ARM64 (qemu) 5 280, 0 diferencias, con las formas nuevas
+en el generador; arranque exacto en el servidor (39 archivos, md5 `d9989a46…`) con v12 y v14. La máquina
+entera compilada para ARM64 y corrida bajo qemu-aarch64 (Éter apagado, núcleo nativo, 2 procesadores)
+pasó el núcleo de Linux, el initrd, el disco y llegó a "Welcome to Reverse D Linux"; no se esperó al
+escritorio (la emulación va a menos de 1 M de pasos por segundo). **Nada medido en el teléfono.**
+
+Falta de mundoX86: rastrear el 43 % de programas sin origen; la ISO traducida (tabla byte N → nativo,
+hecha al armar la ISO) y el salto por origen; tramos encadenados entre sí; registros del invitado en
+registros del anfitrión. Dirección de X para el código que nace al correr y los eventos (no construir
+todavía): tres capas, Mundo X arriba guardando reglas, Laplace fuera de la máquina, la máquina abajo;
+Laplace se engancharía en el bus de control de la placa (eventos) y en lo que escribe `save_sleep_image`
+(estado completo).
+
 ## 4. Gráficos: el traductor Vulkan Mundo X (`src/puente/mundox`)
 
 - Mesa Venus en el invitado → reverseGPU → `motor_mundox.hpp` → decodificador **generado**
