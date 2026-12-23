@@ -137,6 +137,9 @@ paso que sigue.
    el bus, que para a todos los carriles, y los programas pierden el reloj sin llamada al sistema. La
    máquina ahora arranca Linux con `tsc=reliable` (`terminal_native.cpp`) y un procesador en su carril
    lee el contador sin pedir el bus (`Cpu::set_lane_timestamps`): 860 mil turnos de bus menos.
+   Un Linux dormido por la APK anterior despierta igual (probado), pero es el kernel de antes, sin
+   `tsc=reliable`: conserva el contador que sincroniza en cada lectura y sus imágenes siguen siendo
+   versión 2. Para que este arreglo valga hay que reiniciar Linux una vez (`sudo reboot`).
 4. **Las páginas que el firmware cargó de la ISO se leían siempre por el bus.** Ahora, la primera vez
    que un carril no puede leer una, el bus la vuelve página normal (`promote_read_page`): 1 millón de
    turnos de bus bajaron a 30 mil.

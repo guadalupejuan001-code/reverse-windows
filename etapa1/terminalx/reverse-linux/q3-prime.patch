@@ -182961,7 +182961,7 @@ index ce2ecb8..4612d7e 100755
  }
  
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index adae8ea..dce00a2 100644
+index adae8ea..692b3bd 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
 @@ -43,7 +43,9 @@
@@ -183018,7 +183018,7 @@ index adae8ea..dce00a2 100644
      if(const auto* snd=board_->attached_sound()){out<<",\"sound\":";snd->write_json(out);}
      write_windows_boot(out,detailed);
      write_pci_config_evidence(out);
-@@ -1705,12 +1723,250 @@ class AndroidBootSession final {
+@@ -1705,12 +1723,258 @@ class AndroidBootSession final {
    // CPUID declares SSE4.1 too (the instructions run either way). Linux and its
    // programs take SSE4.1 for granted next to SSE4.2 and PCLMULQDQ.
    void declare_sse41(){ board_->set_sse41_declared(true); }
@@ -183074,7 +183074,10 @@ index adae8ea..dce00a2 100644
 +    std::uint64_t pages = 0;
 +  };
 +  static constexpr std::array<char,8> kSleepMagic{'R','V','D','S','3','\0','\0','\0'};
-+  static constexpr std::uint32_t kSleepVersion = 2;
++  // Version 3: the sleeping kernel was started with tsc=reliable and takes the counter as it is
++  // (see enable_lane_timestamps). A version 2 image still wakes: its kernel was started before
++  // that, so it keeps the counter that synchronizes on every read, and its next images stay 2.
++  static constexpr std::uint32_t kSleepVersion = 3, kSleepVersionSynchronizedCounter = 2;
 +  static constexpr std::size_t kSleepPage = 4096;
 +  static constexpr std::uint64_t kSleepFill = std::uint64_t(1) << 63;
 +  void press_sleep_button() { if (board_) board_->press_sleep_button(); }
@@ -183085,7 +183088,7 @@ index adae8ea..dce00a2 100644
 +  SleepImageHeader sleep_identity() const {
 +    SleepImageHeader h;
 +    h.magic = kSleepMagic;
-+    h.version = kSleepVersion;
++    h.version = sleep_lineage_;
 +    h.ram_bytes = pc_.cpu.memory.size();
 +    if (iso_) {
 +      h.iso_bytes = iso_->size();
@@ -183199,7 +183202,8 @@ index adae8ea..dce00a2 100644
 +    std::setvbuf(in, buffer.data(), _IOFBF, buffer.size());
 +    SleepImageHeader h;
 +    const auto want = sleep_identity();
-+    const bool valid = std::fread(&h, sizeof h, 1, in) == 1 && h.magic == want.magic && h.version == want.version &&
++    const bool valid = std::fread(&h, sizeof h, 1, in) == 1 && h.magic == want.magic &&
++        (h.version == kSleepVersion || h.version == kSleepVersionSynchronizedCounter) &&
 +        h.ram_bytes == want.ram_bytes &&
 +        (any_medium || (h.iso_bytes == want.iso_bytes && h.iso_digest == want.iso_digest)) &&
 +        h.disk_word == want.disk_word && h.disk_nonzero == want.disk_nonzero && h.wake_vector &&
@@ -183210,6 +183214,10 @@ index adae8ea..dce00a2 100644
 +      last_sleep_error_ = "estado guardado de otra ISO, otro disco u otra RAM: arranque normal";
 +      return false;
 +    }
++    // The kernel that wakes is the one that went to sleep: one started without tsc=reliable
++    // still compares the counter with the HPET, so its counter keeps synchronizing on every read.
++    sleep_lineage_ = h.version;
++    if (h.version < kSleepVersion) board_->set_lane_timestamps(false);
 +    std::uint64_t field_words = 0;
 +    std::vector<std::uint64_t> field;
 +    if (std::fread(&field_words, sizeof field_words, 1, in) != 1 || field_words > (std::uint64_t(1) << 32)) {
@@ -183269,7 +183277,7 @@ index adae8ea..dce00a2 100644
    // Diagnostics: no Éter ARM64 blocks on any processor (see where a fault comes from).
    void disable_ether_blocks(){
      if(guest_step_started_)throw std::invalid_argument("Éter se apaga antes del primer turno.");
-@@ -1736,6 +1992,14 @@ class AndroidBootSession final {
+@@ -1736,6 +2000,14 @@ class AndroidBootSession final {
      if(guest_step_started_)throw std::invalid_argument("Activa la red antes del primer turno del invitado.");
      board_->enable_network(std::make_unique<UserNet>(std::move(options)));
    }
@@ -183284,7 +183292,7 @@ index adae8ea..dce00a2 100644
    // Columns and rows of the host terminal, pushed to the guest (UDP 10.0.2.2:5).
    void set_terminal_size(unsigned columns, unsigned rows){ board_->set_terminal_size(columns, rows); }
    // A virtio-snd card (PCI 00:08) with one output stream; its sound lands in
-@@ -2063,6 +2327,7 @@ class AndroidBootSession final {
+@@ -2063,6 +2335,7 @@ class AndroidBootSession final {
          << ",\"runs\":" << board_->ram_lane_stats().runs
          << ",\"steps\":" << board_->ram_lane_stats().steps
          << ",\"escalations\":" << board_->ram_lane_stats().escalations
@@ -183292,7 +183300,7 @@ index adae8ea..dce00a2 100644
          << ",\"bus_requests\":" << board_->ram_lane_stats().bus_requests
          << ",\"state_stops\":" << board_->ram_lane_stats().state_stops
          << ",\"refusals\":" << board_->ram_lane_stats().refusals
-@@ -2695,6 +2960,8 @@ class AndroidBootSession final {
+@@ -2695,6 +2968,8 @@ class AndroidBootSession final {
      }
      if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
      if(const auto* nic=board_->attached_nic()){out<<",\"network\":";nic->write_json(out);}
@@ -183301,7 +183309,7 @@ index adae8ea..dce00a2 100644
      if(const auto* snd=board_->attached_sound()){out<<",\"sound\":";snd->write_json(out);}
      write_windows_boot(out,detailed);
      write_pci_config_evidence(out);
-@@ -2711,23 +2978,26 @@ class AndroidBootSession final {
+@@ -2711,23 +2986,26 @@ class AndroidBootSession final {
      std::uint64_t pci_write_attempts;
    };
  
@@ -183341,7 +183349,7 @@ index adae8ea..dce00a2 100644
        if (black_box_.enabled()) {
          const auto start=bugcheck_detail::monotonic_ns();
          black_box_.trace(start,BootBlackBox::Kind::Uefi,"uefi",event.runtime?"runtime":"boot",
-@@ -3264,8 +3534,13 @@ class AndroidBootSession final {
+@@ -3264,8 +3542,13 @@ class AndroidBootSession final {
      SpillInfo info;
      auto& memory = pc.cpu.memory;
      // Runtime seed selection has already initialized a fresh fabric before
@@ -183357,7 +183365,7 @@ index adae8ea..dce00a2 100644
      if constexpr (kSeededEtherBuild && !kQramPackedBuild) {
        initialize_ether_boot_field(memory);
        return info;
-@@ -3274,8 +3549,14 @@ class AndroidBootSession final {
+@@ -3274,8 +3557,14 @@ class AndroidBootSession final {
        memory.enable_compact_writes();
        return info;
      }
@@ -183373,11 +183381,12 @@ index adae8ea..dce00a2 100644
      info.limit = std::min(AndroidRamBacking::spill_budget(directory), memory.size());
      if (!info.limit) {
        info.state = "unavailable";
-@@ -4059,10 +4340,48 @@ class AndroidBootSession final {
+@@ -4059,10 +4348,49 @@ class AndroidBootSession final {
    std::uint64_t initial_disk_commits_ = 0;
    bool guest_step_started_=false;
    std::uint64_t restarts_ = 0;
 +  std::uint64_t sleep_resumes_ = 0;
++  std::uint32_t sleep_lineage_ = kSleepVersion;  // the version this session's next sleep image gets
 +  std::string last_sleep_error_;
    std::uint64_t previous_boot_steps_ = 0;
    std::uint64_t engine_requested_ = 0, engine_retired_ = 0, engine_elapsed_ns_ = 0;
@@ -330199,7 +330208,7 @@ index 0000000..14bef51
 +  return 1;
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
-index 3b5e86a..a0b2887 100644
+index 3b5e86a..1226dba 100644
 --- a/tests/linux_boot_probe.cpp
 +++ b/tests/linux_boot_probe.cpp
 @@ -14,6 +14,8 @@
@@ -330230,16 +330239,27 @@ index 3b5e86a..a0b2887 100644
    if (argc < 4 || argc > 7) {
      std::cerr << "Uso: reverse_windows_linux_boot_probe ISO DIRECTORIO_NUEVO SEGUNDOS [ESPERADO] [ENTRADA] [RESPUESTA]\n";
      return 2;
-@@ -78,7 +91,7 @@ int main(int argc, char** argv) try {
+@@ -76,11 +89,15 @@ int main(int argc, char** argv) try {
+   const std::filesystem::path folder(argv[2]);
+   if (!std::filesystem::create_directory(folder)) throw std::invalid_argument("El directorio debe ser nuevo.");
    // PROBE_DISK=FOLDER: start from that folder's disk (qssd.rqvd), as a second boot of the same
-   // phone would. The copy keeps the original untouched.
+-  // phone would. The copy keeps the original untouched.
++  // phone would. The copy keeps the original untouched. PROBE_DISK_MOVE: take the files instead
++  // (a wake test where there is no room for two disks).
    if (const char* disk = std::getenv("PROBE_DISK")) {
 -    for (const char* name : {"qssd.rqvd", "qssd.rqvd.uefi.rqvd"})
+-      if (std::filesystem::exists(std::filesystem::path(disk) / name))
+-        std::filesystem::copy_file(std::filesystem::path(disk) / name, folder / name);
++    const bool take = std::getenv("PROBE_DISK_MOVE") != nullptr;
 +    for (const char* name : {"qssd.rqvd", "qssd.rqvd.uefi.rqvd", "qssd.rqvd.rqix"})
-       if (std::filesystem::exists(std::filesystem::path(disk) / name))
-         std::filesystem::copy_file(std::filesystem::path(disk) / name, folder / name);
++      if (std::filesystem::exists(std::filesystem::path(disk) / name)) {
++        if (take) std::filesystem::rename(std::filesystem::path(disk) / name, folder / name);
++        else std::filesystem::copy_file(std::filesystem::path(disk) / name, folder / name);
++      }
      std::cerr << "[probe] disco de " << disk << "\n";
-@@ -96,7 +109,8 @@ int main(int argc, char** argv) try {
+   }
+   const int iso = ::open(argv[1], O_RDONLY | O_CLOEXEC);
+@@ -96,7 +113,8 @@ int main(int argc, char** argv) try {
    std::size_t ps2_next = 0;
  #if defined(REVERSE_WINDOWS_QRAM_PACKED)
    // Match TerminalNative.open. Simulated Android headroom limits resident pages only.
@@ -330249,7 +330269,7 @@ index 3b5e86a..a0b2887 100644
  #else
    const Session::RamProfile ram{Session::kDefaultRamProfile.physical_bytes, 2560ULL << 20, Session::kPrimeRamBytes,
                                  Session::RamRuleMode::Packed, 0};
-@@ -138,8 +152,9 @@ int main(int argc, char** argv) try {
+@@ -138,8 +156,9 @@ int main(int argc, char** argv) try {
                                                                    : Session::OpticalAccess::Direct;
    std::cerr << "[probe] motor: laplace=" << laplace_name << " ramas=" << branch_name << " identidad=" << identity
              << " optico=" << env("PROBE_OPTICAL", "direct") << "\n";
@@ -330260,7 +330280,7 @@ index 3b5e86a..a0b2887 100644
                    // An existing disk (PROBE_DISK) is opened, not created, as in the app.
                    std::filesystem::exists(folder / "qssd.rqvd") ? 0 : Session::kPrimeQssdBytes, optical, false, {},
                    env("PROBE_THREADS", "on") != "off",
-@@ -149,6 +164,7 @@ int main(int argc, char** argv) try {
+@@ -149,6 +168,7 @@ int main(int argc, char** argv) try {
    session.enable_com1();
    session.enable_open_bus();
    session.declare_sse41();
@@ -330268,7 +330288,7 @@ index 3b5e86a..a0b2887 100644
    session.enable_pc_details();
    // PROBE_MEMCHAIN=on|off: whether memory blocks link into native chains.
    if (const auto chains = env("PROBE_MEMCHAIN", ""); !chains.empty()) {
-@@ -196,6 +212,8 @@ int main(int argc, char** argv) try {
+@@ -196,6 +216,8 @@ int main(int argc, char** argv) try {
      probe_net(net);
      session.enable_network(net);
    }
@@ -330277,7 +330297,7 @@ index 3b5e86a..a0b2887 100644
    if (const char* size = std::getenv("PROBE_SIZE")) {  // "columns rows" of the host terminal
      unsigned columns = 0, rows = 0;
      if (std::sscanf(size, "%u %u", &columns, &rows) == 2) session.set_terminal_size(columns, rows);
-@@ -239,14 +257,58 @@ int main(int argc, char** argv) try {
+@@ -239,14 +261,58 @@ int main(int argc, char** argv) try {
          efi.flush();
        },
        {});
@@ -330336,7 +330356,7 @@ index 3b5e86a..a0b2887 100644
      for (std::size_t n; (n = audio->take(buffer, sizeof buffer)) != 0;)
        sound.write(reinterpret_cast<const char*>(buffer), std::streamsize(n));
      for (std::size_t n; (n = com1.drain(buffer, sizeof buffer)) != 0;) {
-@@ -258,12 +320,21 @@ int main(int argc, char** argv) try {
+@@ -258,12 +324,21 @@ int main(int argc, char** argv) try {
      }
      if (seen.find("TX_ERROR ") != std::string::npos ||
          seen.find("Kernel panic - not syncing") != std::string::npos) break;
@@ -330360,7 +330380,7 @@ index 3b5e86a..a0b2887 100644
        for (auto& c : input) if (c == '|') c = '\r';
        com1.offer(reinterpret_cast<const std::uint8_t*>(input.data()), input.size());
        answer_from = seen.size();
-@@ -276,12 +347,15 @@ int main(int argc, char** argv) try {
+@@ -276,12 +351,15 @@ int main(int argc, char** argv) try {
      // Two PS/2 events per window: the guest drains its keyboard queue meanwhile.
      for (int n = 0; n < 2 && ps2_next < ps2.size(); ++n, ++ps2_next)
        session.key(0, ps2[ps2_next].first, ps2[ps2_next].second);
@@ -330378,7 +330398,7 @@ index 3b5e86a..a0b2887 100644
      }
      const auto now = std::chrono::steady_clock::now();
      if (now - last_report > std::chrono::seconds(30)) {
-@@ -289,7 +363,16 @@ int main(int argc, char** argv) try {
+@@ -289,7 +367,16 @@ int main(int argc, char** argv) try {
        std::cerr << "\n[probe] " << std::chrono::duration_cast<std::chrono::seconds>(now - start).count() << " s, "
                  << session.session_steps() << " pasos\n";
      }
@@ -330396,7 +330416,7 @@ index 3b5e86a..a0b2887 100644
        std::cerr << "\n[probe] la sesion se detuvo (estado " << int(status) << ")\n";
        break;
      }
-@@ -298,6 +381,61 @@ int main(int argc, char** argv) try {
+@@ -298,6 +385,61 @@ int main(int argc, char** argv) try {
    if (oracle) oracle->summary(std::cerr);
  #endif
    std::ofstream(folder / "diagnostic.json") << session.diagnostic(false, true) << '\n';
@@ -330458,7 +330478,7 @@ index 3b5e86a..a0b2887 100644
    // The guest screen (UEFI GOP framebuffer, efifb and fbcon under Linux): the
    // video path Windows uses too. Rectangles are composed into one PPM image.
    {
-@@ -329,7 +467,16 @@ int main(int argc, char** argv) try {
+@@ -329,7 +471,16 @@ int main(int argc, char** argv) try {
        std::cerr << "[probe] pantalla: sin cuadro grafico (texto " << frame.text_bytes << " bytes)\n";
      }
    }
