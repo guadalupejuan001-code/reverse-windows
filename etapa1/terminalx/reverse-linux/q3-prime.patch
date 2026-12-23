@@ -176531,10 +176531,10 @@ index 0000000..f1dec56
 +}  // namespace lab
 diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
 new file mode 100644
-index 0000000..de55a1f
+index 0000000..7ae37cf
 --- /dev/null
 +++ b/android/app/src/main/cpp/terminal_native.cpp
-@@ -0,0 +1,419 @@
+@@ -0,0 +1,427 @@
 +// JNI de Terminal-X. Arranca la ISO de Linux incluida en la APK sobre la placa
 +// completa de Prime (UEFI propio, APIC, HPET, PCI, NVMe) con COM1 encendido, y
 +// mueve bytes entre la terminal de Android y el puerto serie del invitado.
@@ -176667,12 +176667,20 @@ index 0000000..de55a1f
 +    machine->enable_com1();
 +    machine->enable_open_bus();
 +    machine->declare_sse41();
++    machine->enable_lane_timestamps();
 +    machine->enable_pc_details();  // no ACPI or keylock warnings at boot
 +    machine->enable_laplace_stream();  // with worker lanes too: the stream service has its own lock
-+    // Direct EFI entry. Keep the longest command line within the firmware's 79 UTF-16 units.
++    // Direct EFI entry. Keep the longest command line within the firmware's 111 UTF-16 units
++    // (88 with the longest of each part below).
 +    // The 16 processors run on worker lanes (on one host thread the kernel's stop_machine
-+    // waits never finished: soft lockups). COM1 is emulated: no baud rate (79 units max).
-+    std::string options = "initrd=\\initrd quiet console=ttyS0";
++    // waits never finished: soft lockups). COM1 is emulated: no baud rate.
++    // tsc=reliable: this machine's counter is one clock shared by every processor. Linux
++    // otherwise checks it against the HPET, sees guest time move between two of its reads (the
++    // work of the other processors) and drops the counter for the HPET ("Marking TSC unstable",
++    // 4 of 10 boots with two processors on the probe): from then on every clock read of the
++    // guest is a device access that stops every lane, and programs lose the clock without
++    // system calls. With it the counter stays, and a lane reads it without the bus.
++    std::string options = "initrd=\\initrd quiet console=ttyS0 tsc=reliable";
 +    if (boot_options) options += " " + utf8(env, boot_options);
 +    // A brand-new QSSD can be left at its pristine header if Android stopped
 +    // the VM before Linux started. Never infer freshness from a mount error.
@@ -176681,7 +176689,7 @@ index 0000000..de55a1f
 +    // processors than lanes, two of them share a lane and each one waits its turn for whole
 +    // guest seconds: the kernel's watchdog reported soft lockups and stop_machine stalled.
 +    // Measured on the probe: 16 processors on 2 lanes locked up at 60 s of guest time;
-+    // matched to the lanes, no lockups. 10 units ("nr_cpus=8"), still within the 79.
++    // matched to the lanes, no lockups. 10 units ("nr_cpus=8").
 +    const unsigned lanes = std::min(reverse_windows::AndroidBootSession::kPrimeHostWorkers,
 +                                    std::max(1U, std::thread::hardware_concurrency()));
 +    options += " nr_cpus=" + std::to_string(lanes);
@@ -181504,10 +181512,10 @@ index 0000000..c640e17
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
 new file mode 100644
-index 0000000..6130c5e
+index 0000000..b9ea792
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
-@@ -0,0 +1,638 @@
+@@ -0,0 +1,641 @@
 +package com.reversewindows.android;
 +
 +import android.app.ActivityManager;
@@ -181958,10 +181966,11 @@ index 0000000..6130c5e
 +        final byte[] buffer = new byte[4096];
 +        final long start = SystemClock.elapsedRealtime();
 +        long lastStatusAt = 0, lastScreen = 0, lastSteps = 0;
-+        // Medidor: de dónde salen los pasos (Éter traducido, leyes, paso a paso), cuántos van por
-+        // carril y cuánto espera la flash. Cada 10 s, del diagnóstico de la propia máquina.
++        // Medidor: de dónde salen los pasos (Éter traducido, leyes, tramos del núcleo Mundo X,
++        // paso a paso), cuántos van por carril y cuánto espera la flash. Cada 10 s, del
++        // diagnóstico de la propia máquina.
 +        long medidoAt = 0;
-+        long[] antes = new long[6];
++        long[] antes = new long[7];
 +        String medidor = "";
 +        int sentCols = 0, sentRows = 0;
 +        boolean ready = linuxReady;
@@ -182055,12 +182064,14 @@ index 0000000..6130c5e
 +                        org.json.JSONObject diario = d.getJSONObject("storage_io").getJSONObject("qssd_journal");
 +                        long[] ahora = {pasos.optLong("phase"), pasos.optLong("translated"), pasos.optLong("law"),
 +                                topo.getJSONObject("ram_lanes").optLong("steps"), diario.optLong("fsync_ns"),
-+                                topo.optLong("sampled_bus_wait_ns")};
++                                topo.optLong("sampled_bus_wait_ns"), pasos.optLong("plans")};
 +                        long total = Math.max(1, ahora[0] - antes[0]);
 +                        long eter = ahora[1] - antes[1], ley = ahora[2] - antes[2];
++                        long nucleo = Math.min(Math.max(0, total - eter - ley), Math.max(0, ahora[6] - antes[6]));
 +                        medidor = String.format(java.util.Locale.ROOT,
-+                                " · Éter %d%% ley %d%% paso %d%% · carril %d%% · bus %.1fs flash %.1fs",
-+                                eter * 100 / total, ley * 100 / total, Math.max(0, total - eter - ley) * 100 / total,
++                                " · Éter %d%% ley %d%% núcleo %d%% paso %d%% · carril %d%% · bus %.1fs flash %.1fs",
++                                eter * 100 / total, ley * 100 / total, nucleo * 100 / total,
++                                Math.max(0, total - eter - ley - nucleo) * 100 / total,
 +                                Math.min(100, (ahora[3] - antes[3]) * 100 / total),
 +                                (ahora[5] - antes[5]) * 64 / 1e9, (ahora[4] - antes[4]) / 1e9);
 +                        antes = ahora;
@@ -182805,7 +182816,7 @@ index 0000000..406d488
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index 2f4be28..af7b020 100644
+index 2f4be28..9a6d1d0 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -182813,7 +182824,7 @@ index 2f4be28..af7b020 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "02692f62ba16732fba5cd92fca43cb33e5b9a2d4",
-+      "commit": "b65906a9360005f4ddce0e9e06710c3ef3557df7",
++      "commit": "6374f0a0d01a2ae811b3105a8595b6d858da05a6",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-local-132.15-q3-salto-1",
@@ -182950,7 +182961,7 @@ index ce2ecb8..4612d7e 100755
  }
  
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index adae8ea..433bf7b 100644
+index adae8ea..dce00a2 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
 @@ -43,7 +43,9 @@
@@ -182975,7 +182986,16 @@ index adae8ea..433bf7b 100644
      spill_ = configure_spill(pc_, ram_cache, !self_test);
      switch (source) {
        case BootSource::Iso:
-@@ -1406,6 +1413,13 @@ class AndroidBootSession final {
+@@ -869,6 +876,8 @@ class AndroidBootSession final {
+         << ",\"reuse\":" << reused
+         << ",\"codec_fresh\":" << answers - reused
+         << ",\"translated\":" << translated_steps
++        // Núcleo Mundo X: steps its plans retired (part of "interpreted": not one at a time).
++        << ",\"plans\":" << mundo_x_stats().steps
+         << ",\"interpreted\":";
+     if (known <= phase_steps) out << phase_steps - known;
+     else out << "null";
+@@ -1406,6 +1415,13 @@ class AndroidBootSession final {
      if (restarts_ == restarts_before)
        pc_.cpu.laplace_window_result(duration.count(), engine_elapsed_ns_, engine_retired_, early_poll);
      ++engine_windows_;
@@ -182989,7 +183009,7 @@ index adae8ea..433bf7b 100644
      engine_total_retired_ += engine_retired_;
      engine_peak_retired_ = std::max(engine_peak_retired_, engine_retired_);
      if (restarts_ == restarts_before) engine_window_routes_ = engine_routes() - routes_before;
-@@ -1626,6 +1640,8 @@ class AndroidBootSession final {
+@@ -1626,6 +1642,8 @@ class AndroidBootSession final {
          << "\",\"windows_ready\":" << (windows_boot_.ready() ? "true" : "false") << '}';
      if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
      if(const auto* nic=board_->attached_nic()){out<<",\"network\":";nic->write_json(out);}
@@ -182998,7 +183018,20 @@ index adae8ea..433bf7b 100644
      if(const auto* snd=board_->attached_sound()){out<<",\"sound\":";snd->write_json(out);}
      write_windows_boot(out,detailed);
      write_pci_config_evidence(out);
-@@ -1711,6 +1727,228 @@ class AndroidBootSession final {
+@@ -1705,12 +1723,250 @@ class AndroidBootSession final {
+   // CPUID declares SSE4.1 too (the instructions run either way). Linux and its
+   // programs take SSE4.1 for granted next to SSE4.2 and PCLMULQDQ.
+   void declare_sse41(){ board_->set_sse41_declared(true); }
++  // For a guest that takes the timestamp counter as it is (Linux started with tsc=reliable): a
++  // processor on its lane reads the counter of the last synchronization instead of stopping
++  // every lane for the bus. Without tsc=reliable Linux compares the counter with the HPET, finds
++  // guest time moving between two of its reads (the other processors' work) and drops the
++  // counter for the HPET: every clock read is then a device access on the bus.
++  void enable_lane_timestamps(){ board_->set_lane_timestamps(true); }
++  std::uint64_t lane_timestamp_reads() const noexcept { return board_ ? board_->lane_timestamp_reads() : 0; }
+   void press_power_button(){ board_->press_power_button(); }
+   void learn_width(bool on){board_->learn_width(on);}
+   void enable_quantum_x86(bool on) noexcept { board_->enable_quantum_x86(on); }
    void enable_laplace_circuit(bool on){ board_->enable_laplace_circuit(on); }
    void enable_adaptive_bus(bool on){ board_->enable_adaptive_bus(on); }
    void enable_pc_details(){ board_->set_pc_details(true); }
@@ -183011,7 +183044,16 @@ index adae8ea..433bf7b 100644
 +      t.empty += s.empty; t.stops += s.stops; t.lane_steps += s.lane_steps;
 +      t.collisions += s.collisions; t.stale += s.stale; t.unversioned += s.unversioned;
 +      t.chained += s.chained; t.back_edges += s.back_edges; t.loops_through += s.loops_through; t.tlb_hits += s.tlb_hits; t.tlb_misses += s.tlb_misses;
++      t.linked += s.linked; t.followed += s.followed; t.promoted += s.promoted; t.direct += s.direct; t.direct_pages += s.direct_pages; t.direct_refused += s.direct_refused;
++      t.fast_ops += s.fast_ops; t.general_ops += s.general_ops; t.direct_drops += s.direct_drops; t.safepoints += s.safepoints;
++      t.refused_read += s.refused_read; t.refused_watched += s.refused_watched; t.refused_store += s.refused_store; t.refused_device += s.refused_device;
++      for (std::size_t i = 0; i < t.general_kinds.size(); ++i) t.general_kinds[i] += s.general_kinds[i];
 +      for (std::size_t i = 0; i < t.ended_by.size(); ++i) t.ended_by[i] += s.ended_by[i];
++      for (std::size_t i = 0; i < t.empty_by.size(); ++i) t.empty_by[i] += s.empty_by[i];
++      for (std::size_t i = 0; i < t.scalar_forms.size(); ++i) t.scalar_forms[i] += s.scalar_forms[i];
++      for (std::size_t i = 0; i < t.shift_forms.size(); ++i) t.shift_forms[i] += s.shift_forms[i];
++      for (std::size_t i = 0; i < t.refused_why.size(); ++i) t.refused_why[i] += s.refused_why[i];
++      for (std::size_t i = 0; i < t.drop_why.size(); ++i) t.drop_why[i] += s.drop_why[i];
 +    };
 +    if (board_) board_->for_each_processor(add);
 +    else add(pc_.cpu);
@@ -183227,7 +183269,7 @@ index adae8ea..433bf7b 100644
    // Diagnostics: no Éter ARM64 blocks on any processor (see where a fault comes from).
    void disable_ether_blocks(){
      if(guest_step_started_)throw std::invalid_argument("Éter se apaga antes del primer turno.");
-@@ -1736,6 +1974,14 @@ class AndroidBootSession final {
+@@ -1736,6 +1992,14 @@ class AndroidBootSession final {
      if(guest_step_started_)throw std::invalid_argument("Activa la red antes del primer turno del invitado.");
      board_->enable_network(std::make_unique<UserNet>(std::move(options)));
    }
@@ -183242,7 +183284,7 @@ index adae8ea..433bf7b 100644
    // Columns and rows of the host terminal, pushed to the guest (UDP 10.0.2.2:5).
    void set_terminal_size(unsigned columns, unsigned rows){ board_->set_terminal_size(columns, rows); }
    // A virtio-snd card (PCI 00:08) with one output stream; its sound lands in
-@@ -2063,6 +2309,7 @@ class AndroidBootSession final {
+@@ -2063,6 +2327,7 @@ class AndroidBootSession final {
          << ",\"runs\":" << board_->ram_lane_stats().runs
          << ",\"steps\":" << board_->ram_lane_stats().steps
          << ",\"escalations\":" << board_->ram_lane_stats().escalations
@@ -183250,7 +183292,7 @@ index adae8ea..433bf7b 100644
          << ",\"bus_requests\":" << board_->ram_lane_stats().bus_requests
          << ",\"state_stops\":" << board_->ram_lane_stats().state_stops
          << ",\"refusals\":" << board_->ram_lane_stats().refusals
-@@ -2695,6 +2942,8 @@ class AndroidBootSession final {
+@@ -2695,6 +2960,8 @@ class AndroidBootSession final {
      }
      if(const auto* serial=board_->kd_serial()){out<<",\"kd_serial\":";serial->write_json(out);}
      if(const auto* nic=board_->attached_nic()){out<<",\"network\":";nic->write_json(out);}
@@ -183259,7 +183301,7 @@ index adae8ea..433bf7b 100644
      if(const auto* snd=board_->attached_sound()){out<<",\"sound\":";snd->write_json(out);}
      write_windows_boot(out,detailed);
      write_pci_config_evidence(out);
-@@ -2711,23 +2960,26 @@ class AndroidBootSession final {
+@@ -2711,23 +2978,26 @@ class AndroidBootSession final {
      std::uint64_t pci_write_attempts;
    };
  
@@ -183299,7 +183341,7 @@ index adae8ea..433bf7b 100644
        if (black_box_.enabled()) {
          const auto start=bugcheck_detail::monotonic_ns();
          black_box_.trace(start,BootBlackBox::Kind::Uefi,"uefi",event.runtime?"runtime":"boot",
-@@ -3264,8 +3516,13 @@ class AndroidBootSession final {
+@@ -3264,8 +3534,13 @@ class AndroidBootSession final {
      SpillInfo info;
      auto& memory = pc.cpu.memory;
      // Runtime seed selection has already initialized a fresh fabric before
@@ -183315,7 +183357,7 @@ index adae8ea..433bf7b 100644
      if constexpr (kSeededEtherBuild && !kQramPackedBuild) {
        initialize_ether_boot_field(memory);
        return info;
-@@ -3274,8 +3531,14 @@ class AndroidBootSession final {
+@@ -3274,8 +3549,14 @@ class AndroidBootSession final {
        memory.enable_compact_writes();
        return info;
      }
@@ -183331,7 +183373,7 @@ index adae8ea..433bf7b 100644
      info.limit = std::min(AndroidRamBacking::spill_budget(directory), memory.size());
      if (!info.limit) {
        info.state = "unavailable";
-@@ -4059,10 +4322,48 @@ class AndroidBootSession final {
+@@ -4059,10 +4340,48 @@ class AndroidBootSession final {
    std::uint64_t initial_disk_commits_ = 0;
    bool guest_step_started_=false;
    std::uint64_t restarts_ = 0;
@@ -183466,7 +183508,7 @@ index 1109102..6ae45d7 100644
      if(dsdt_pointer==dsdt_address && dsdt.size()>tpm2_address-dsdt_address)
        throw std::length_error("Single-processor ACPI namespace overlaps the TPM table");
 diff --git a/src/c06_motherboard.hpp b/src/c06_motherboard.hpp
-index 7b4b18b..64875b8 100644
+index 7b4b18b..946c13b 100644
 --- a/src/c06_motherboard.hpp
 +++ b/src/c06_motherboard.hpp
 @@ -16,6 +16,9 @@
@@ -183540,7 +183582,15 @@ index 7b4b18b..64875b8 100644
    bool ferr_was_asserted_=false;
    std::uint64_t ticks_=0,irq_delivered_=0,pit_irqs_=0,apic_irqs_=0,sci_irqs_=0;
    std::uint64_t pit_irq_signals_=0,pit_irq_coalesced_=0;
-@@ -664,6 +693,7 @@ class PcMotherboardC06 {
+@@ -611,6 +640,7 @@ class PcMotherboardC06 {
+   std::array<LapicVectorStats, 256> lapic_vectors_{};
+   std::array<RamViewStats, kMaxProcessors> ram_views_before_init_{};
+   std::array<BusWaitStats, kMaxProcessors> bus_wait_{};
++  std::array<unsigned, kMaxProcessors> bus_turn_{};  // each processor's last short bus turn (see run_threaded_smp)
+   std::array<std::uint64_t, kMaxProcessors> retired_before_init_{};
+   cosmic_pc::retirement::BlockTotals translated_families_before_init_{};
+   std::array<std::uint64_t, kMaxProcessors> ether_steps_before_init_{};
+@@ -664,6 +694,7 @@ class PcMotherboardC06 {
    ThreadedSmpStats threaded_smp_stats_;
    struct alignas(64) RamLaneCounters {
      std::atomic<std::uint64_t> runs{0}, steps{0}, escalations{0}, bus_requests{0}, state_stops{0}, refusals{0};
@@ -183548,7 +183598,7 @@ index 7b4b18b..64875b8 100644
      std::atomic<std::uint64_t> promotions{0}, batch_handoffs{0}, entry_waits{0};
      std::atomic<std::uint64_t> rep_batches{0}, rep_elements{0};
    };
-@@ -810,6 +840,8 @@ class PcMotherboardC06 {
+@@ -810,6 +841,8 @@ class PcMotherboardC06 {
      if(installer_usb3_)installer_usb3_->reset();
      if(nic_)nic_->reset();
      if(snd_)snd_->reset();
@@ -183557,7 +183607,7 @@ index 7b4b18b..64875b8 100644
      if(tpm_crb_)tpm_crb_->reset();
      if(gpu_)gpu_->reset(ticks_);
      pc_.cpu.set_apic_task_priority(0);
-@@ -903,7 +935,7 @@ class PcMotherboardC06 {
+@@ -903,7 +936,7 @@ class PcMotherboardC06 {
             (p>=AcpiC06::pm_event_port&&p<AcpiC06::pm_timer_port+4);
    }
    bool pci_ecam_enabled() const noexcept {
@@ -183566,7 +183616,7 @@ index 7b4b18b..64875b8 100644
    }
    static unsigned selected_pci_device(std::uint32_t selector) noexcept {
      if(!(selector & 0x80000000U) ||
-@@ -936,6 +968,13 @@ class PcMotherboardC06 {
+@@ -936,6 +969,13 @@ class PcMotherboardC06 {
        return nic_->config(static_cast<std::uint8_t>(offset), width);
      if (snd_ && dev == VirtioSound::pci_device)
        return snd_->config(static_cast<std::uint8_t>(offset), width);
@@ -183580,7 +183630,7 @@ index 7b4b18b..64875b8 100644
      if (offset >= RW_PRIME_PCI_CLOCK_HZ && offset < RW_PRIME_PCI_CLOCK_CYCLES + 8 &&
          (dev == 0 || (dev == 2 && ide_present()) || (dev == GuestGpuC08::pci_device && gpu_))) {
        if (offset == RW_PRIME_PCI_CLOCK_CYCLES) {
-@@ -1005,6 +1044,8 @@ class PcMotherboardC06 {
+@@ -1005,6 +1045,8 @@ class PcMotherboardC06 {
            (installer_usb3_ && dev == QssdUsb3Installer::pci_device) ||
            (nic_ && dev == VirtioNet::pci_device) ||
            (snd_ && dev == VirtioSound::pci_device) ||
@@ -183589,7 +183639,7 @@ index 7b4b18b..64875b8 100644
            (gpu_ && dev == GuestGpuC08::pci_device)) reject(stats.read_only);
        else reject(stats.absent_function);
        return true;
-@@ -1039,6 +1080,17 @@ class PcMotherboardC06 {
+@@ -1039,6 +1081,17 @@ class PcMotherboardC06 {
        pc_.cpu.memory.invalidate_page_tables();
        return true;
      }
@@ -183607,7 +183657,7 @@ index 7b4b18b..64875b8 100644
      if(gpu_ && dev==GuestGpuC08::pci_device) {
        routed();
        if(gpu_->config_write(offset,width,value))pc_.cpu.memory.invalidate_page_tables();
-@@ -1336,11 +1388,18 @@ class PcMotherboardC06 {
+@@ -1336,11 +1389,18 @@ class PcMotherboardC06 {
          powered_off_=true;
          pc_.power_off();
        }
@@ -183627,7 +183677,7 @@ index 7b4b18b..64875b8 100644
        if (pm_status_ & clear & AcpiC06::power_event) ++power_acks_;
        pm_status_ &= ~clear;
        if(width==4)pm_enable_=std::uint16_t((value>>16)&pm_enable_mask());
-@@ -1421,6 +1480,8 @@ class PcMotherboardC06 {
+@@ -1421,6 +1481,8 @@ class PcMotherboardC06 {
          (installer_usb3_ && installer_usb3_->claims(start,length)) ||
          (nic_ && nic_->claims(start,length)) ||
          (snd_ && snd_->claims(start,length)) ||
@@ -183636,7 +183686,7 @@ index 7b4b18b..64875b8 100644
          (gpu_ && gpu_->claims(start,length)) ||
          (prior_mmio_claim_ && (!prior_mmio_range_claim_ || prior_mmio_range_claim_(start,length))));
    }
-@@ -1521,6 +1582,8 @@ class PcMotherboardC06 {
+@@ -1521,6 +1583,8 @@ class PcMotherboardC06 {
          return true;
        }
        switch(r){
@@ -183645,7 +183695,7 @@ index 7b4b18b..64875b8 100644
          case 0x80:apic.cpu->set_apic_task_priority(std::uint8_t(v));return true;
          case 0xb0:complete_lapic_irq(apic);return true;
          case 0xd0:apic.ldr=v&0xff000000U;resample_inputs();return true;
-@@ -2428,6 +2491,8 @@ class PcMotherboardC06 {
+@@ -2428,6 +2492,8 @@ class PcMotherboardC06 {
               (installer_usb3_ && installer_usb3_->owns(address)) ||
               (nic_ && nic_->owns(address)) ||
               (snd_ && snd_->owns(address)) ||
@@ -183654,7 +183704,7 @@ index 7b4b18b..64875b8 100644
               (gpu_ && gpu_->claims(address)) || pci_mmio_claim(address) ||
               (prior_mmio_claim_ && prior_mmio_claim_(address));
      };
-@@ -2457,6 +2522,10 @@ class PcMotherboardC06 {
+@@ -2457,6 +2523,10 @@ class PcMotherboardC06 {
          return std::optional<std::uint8_t>(nic_->read_mmio(address, 1));
        if (snd_ && snd_->owns(address))
          return std::optional<std::uint8_t>(snd_->read_mmio(address, 1));
@@ -183665,7 +183715,7 @@ index 7b4b18b..64875b8 100644
        if (gpu_ && gpu_->claims(address)) {
          apic.cpu->note_guest_gpu_access();
          return std::optional<std::uint8_t>(gpu_->read(address));
-@@ -2503,6 +2572,11 @@ class PcMotherboardC06 {
+@@ -2503,6 +2573,11 @@ class PcMotherboardC06 {
          snd_->write_mmio(address, 1, value);
          return true;
        }
@@ -183677,7 +183727,7 @@ index 7b4b18b..64875b8 100644
        if (gpu_ && gpu_->claims(address)) {
          const bool accepted = gpu_->write(address, value);
          if (accepted) apic.cpu->note_guest_gpu_access();
-@@ -2534,6 +2608,10 @@ class PcMotherboardC06 {
+@@ -2534,6 +2609,10 @@ class PcMotherboardC06 {
          return std::optional<std::uint32_t>(std::uint32_t(nic_->read_mmio(address, 4)));
        if (snd_ && snd_->owns(address))
          return std::optional<std::uint32_t>(std::uint32_t(snd_->read_mmio(address, 4)));
@@ -183688,7 +183738,7 @@ index 7b4b18b..64875b8 100644
        if (gpu_ && gpu_->claims(address)) {
          apic.cpu->note_guest_gpu_access();
          return std::optional<std::uint32_t>(gpu_->read32(address));
-@@ -2577,6 +2655,11 @@ class PcMotherboardC06 {
+@@ -2577,6 +2656,11 @@ class PcMotherboardC06 {
          snd_->write_mmio(address, 4, value);
          return true;
        }
@@ -183700,7 +183750,7 @@ index 7b4b18b..64875b8 100644
        if (gpu_ && gpu_->claims(address)) {
          if (gpu_->write32(address, value)) {
            apic.cpu->note_guest_gpu_access();
-@@ -2617,7 +2700,9 @@ class PcMotherboardC06 {
+@@ -2617,7 +2701,9 @@ class PcMotherboardC06 {
             !(qssd_ahci_ && qssd_ahci_->claims(address, 8)) &&
             !(installer_usb3_ && installer_usb3_->claims(address, 8)) &&
             !(nic_ && nic_->claims(address, 8)) &&
@@ -183711,13 +183761,15 @@ index 7b4b18b..64875b8 100644
    }
  
    bool needs_service(const LocalApic& apic) const noexcept {
-@@ -3200,6 +3285,16 @@ class PcMotherboardC06 {
+@@ -3200,6 +3286,18 @@ class PcMotherboardC06 {
            continue;
          }
        }
++      if (codec || remaining <= 1) cosmic_pc::scalar_because(codec ? 17 : 16);
 +      // Intérprete Mundo X: the tramo at RIP from its plan, under the same grant as Éter's blocks.
 +      if (!codec && remaining > 1 && cpu.mundo_x_enabled()) {
 +        const auto limit = cpu.flag(cosmic_pc::Cpu::IF) ? secondary_batch_limit(apic, remaining) : remaining;
++        if (limit <= 1) cosmic_pc::scalar_because(15);
 +        if (limit > 1) {
 +          if (const auto steps = cpu.try_mundo_x_block(limit)) {
 +            used += steps;
@@ -183728,7 +183780,7 @@ index 7b4b18b..64875b8 100644
        const auto result = cpu.step();
        if (result == cosmic_pc::StepResult::Faulted) faulted_processor_ = id;
        if (result != cosmic_pc::StepResult::Executed) return;
-@@ -3627,6 +3722,10 @@ class PcMotherboardC06 {
+@@ -3627,6 +3725,10 @@ class PcMotherboardC06 {
      const auto& apic = apics_[id];
      const auto& cpu = *apic.cpu;
      if (!ram_lanes_ || !cpu.ram_lane_capable() || !pc_.boot_acceleration_enabled()) return false;
@@ -183739,24 +183791,56 @@ index 7b4b18b..64875b8 100644
      if (id && (!apic.started || apic.init_pending || apic.startup_vector)) return false;
      if (parked_processors_[id] || wake_pending_.any() || deliverable_nmi(apic)) return false;
      if (cpu.flag(cosmic_pc::Cpu::IF) && deliverable_lapic_vector(apic)) return false;
-@@ -3662,7 +3761,7 @@ class PcMotherboardC06 {
+@@ -3652,17 +3754,28 @@ class PcMotherboardC06 {
+   // at the first instruction that needs it (undone and left for the bus path),
+   // when another processor asks for the bus, or at anything the scheduler must
+   // see: HLT, PAUSE, a change of IF, a fault. Returns the steps retired.
++  // Why a lane run ended: its limit, an instruction that needs the bus, a state the scheduler
++  // must see, a loop handed to the bus path, or another processor's bus work.
++  enum : unsigned { kLaneLimit, kLaneEscalated, kLaneState, kLaneHandoff, kLaneGaveWay };
+   unsigned run_ram_lane(unsigned id, unsigned budget, Clock::time_point deadline,
+-                        const cosmic_pc::BusMutex& bus, std::uint64_t& lane_miss, bool& gave_way) {
++                        const cosmic_pc::BusMutex& bus, std::uint64_t& lane_miss, bool& gave_way,
++                        unsigned& ended) {
+     lane_miss = 0;
+     gave_way = false;
++    ended = kLaneLimit;
+     auto& cpu = *apics_[id].cpu;
+     // Native blocks run as on a worker that holds its bus: no serial-only
+     // chains or reused page views. Safety comes from the lane itself.
      cosmic_pc::BusMutex own;
      std::unique_lock<cosmic_pc::BusMutex> held(own);
++    // The plans give way to the shared bus between one plan and the next (safepoint).
++    struct LaneBus {
++      cosmic_pc::Cpu& cpu;
++      LaneBus(cosmic_pc::Cpu& c, const cosmic_pc::BusMutex& shared) noexcept : cpu(c) { cpu.set_lane_bus(&shared); }
++      ~LaneBus() { cpu.set_lane_bus(nullptr); }
++    } lane_bus(cpu, bus);
      const auto start = processor_steps(id);
 -    const bool interrupts = cpu.flag(cosmic_pc::Cpu::IF);
 +    bool interrupts = cpu.flag(cosmic_pc::Cpu::IF);
      auto& counters = ram_lane_counters_;
      using Machine = cosmic_pc::PcMachine;
      using D = cosmic_pc::LaplaceDispatch;
-@@ -3674,6 +3773,7 @@ class PcMotherboardC06 {
+@@ -3674,7 +3787,9 @@ class PcMotherboardC06 {
        for (unsigned done = 0; done < budget;) {
          if (bus.held()) {
            counters.bus_requests.fetch_add(1, std::memory_order_relaxed);
 +          cosmic_pc::lane_causes[39].fetch_add(1, std::memory_order_relaxed);
            gave_way = true;
++          ended = kLaneGaveWay;
            break;
          }
-@@ -3714,6 +3814,18 @@ class PcMotherboardC06 {
+         const auto before = processor_steps(id);
+@@ -3684,6 +3799,7 @@ class PcMotherboardC06 {
+           const bool codec = cpu.laplace_codec_stop(cpu.eip);
+           if (!codec && bus_batch_candidate(cpu) && cpu.laplace_request_bus()) {
+             counters.batch_handoffs.fetch_add(1, std::memory_order_relaxed);
++            ended = kLaneHandoff;
+             break;
+           }
+           // A REP string over lane pages moves a page at a time here, as on
+@@ -3714,6 +3830,19 @@ class PcMotherboardC06 {
            if (!ran && accelerate && !codec && budget-done>1 && cpu.series_candidate() &&
                !(off & (Machine::kOffSeries|Machine::kOffMulx|Machine::kOffPacked|Machine::kOffSha256|Machine::kOffMovntdq)))
              ran=cpu.try_laplace_series(D::Lane,budget-done,deadline);
@@ -183769,22 +183853,31 @@ index 7b4b18b..64875b8 100644
 +              counters.escalations.fetch_add(1, std::memory_order_relaxed);
 +              counters.bus_forms.fetch_add(1, std::memory_order_relaxed);
 +              lane_miss = 0;
++              ended = kLaneEscalated;
 +              break;
 +            }
 +          }
            if (!ran) {
              const auto result = cpu.step();
              stop = result != cosmic_pc::StepResult::Executed;
-@@ -3725,11 +3837,34 @@ class PcMotherboardC06 {
+@@ -3721,15 +3850,43 @@ class PcMotherboardC06 {
+         } catch (const cosmic_pc::LaneEscalation&) {
+           counters.escalations.fetch_add(1, std::memory_order_relaxed);
+           lane_miss = cosmic_pc::tls_lane_miss;
++          ended = kLaneEscalated;
+           break;
          }
          const auto ran = processor_steps(id) - before;
          done += unsigned(ran);
 -        if (stop || !ran || cpu.halted || cpu.fault || cpu.flag(cosmic_pc::Cpu::IF) != interrupts ||
 -            cpu.last_step_was_pause()) {
-+        if (stop || !ran || cpu.halted || cpu.fault || cpu.last_step_was_pause()) {
-+          cosmic_pc::lane_causes[stop ? 40 : !ran ? 41 : cpu.halted ? 42 : cpu.fault ? 43 : 45]
++        // Not capable any more: the return to ring 3 armed the identity read, which belongs to
++        // the bus (see Cpu::user_probe_needs_step).
++        if (stop || !ran || cpu.halted || cpu.fault || cpu.last_step_was_pause() || !cpu.ram_lane_capable()) {
++          cosmic_pc::lane_causes[stop ? 40 : !ran ? 41 : cpu.halted ? 42 : cpu.fault ? 43 : cpu.last_step_was_pause() ? 45 : 44]
 +              .fetch_add(1, std::memory_order_relaxed);
            counters.state_stops.fetch_add(1, std::memory_order_relaxed);
++          ended = kLaneState;
            break;
          }
 +        // IF changed (CLI, STI, POPF, IRET: every spin_lock_irqsave of the guest kernel).
@@ -183801,6 +183894,7 @@ index 7b4b18b..64875b8 100644
 +            if (limit < 2 || !ram_lane_ready(id)) {
 +              cosmic_pc::lane_causes[47].fetch_add(1, std::memory_order_relaxed);
 +              counters.state_stops.fetch_add(1, std::memory_order_relaxed);
++              ended = kLaneState;
 +              break;
 +            }
 +            budget = done + limit;
@@ -183812,7 +183906,69 @@ index 7b4b18b..64875b8 100644
        }
      }
      const auto retired = processor_steps(id) - start;
-@@ -4061,6 +4196,48 @@ class PcMotherboardC06 {
+@@ -3784,6 +3941,13 @@ class PcMotherboardC06 {
+           // on its lane nobody holds the bus, so nothing below can change.
+           std::uint64_t lane_miss = 0;
+           bool gave_way = false;
++          // The bus turn that follows a lane run. A lane that stopped on one instruction (a
++          // device, an MSR, the clock) or at its limit needs the bus for that and little more:
++          // measured on RDL, each such turn kept the bus for a whole 512-step turn (71 us) while
++          // every other processor waited. It starts at 16 steps and doubles while the lane keeps
++          // coming back at once. A loop handed to the bus, or a lane that is not ready, keeps
++          // the whole turn.
++          unsigned bus_turn = 0;
+           // The bus is held by another processor's bus work. Wait for it and
+           // enter the lane, instead of queuing for the bus behind it: a queue
+           // keeps the bus held, every lane then gives way and joins it, and
+@@ -3812,7 +3976,13 @@ class PcMotherboardC06 {
+               auto& apic = apics_[id];
+               const auto want = std::min(grant - used, kRamLaneSteps);
+               const auto limit = id ? secondary_batch_limit(apic, want) : batch_limit(want);
+-              if (limit > 1) lane_steps = run_ram_lane(id, limit, deadline, bus, lane_miss, gave_way);
++              unsigned ended = kLaneLimit;
++              if (limit > 1) {
++                lane_steps = run_ram_lane(id, limit, deadline, bus, lane_miss, gave_way, ended);
++                if (ended == kLaneHandoff) bus_turn_[id] = 0;
++                else if (ended != kLaneGaveWay)
++                  bus_turn = bus_turn_[id] = lane_steps < 64 ? std::min(turn_steps(bus_steps), std::max(16U, bus_turn_[id] * 2U)) : 16U;
++              }
+             } else {
+               ram_lane_counters_.refusals.fetch_add(1, std::memory_order_relaxed);
+             }
+@@ -3862,6 +4032,7 @@ class PcMotherboardC06 {
+           } else {
+             lock.lock();
+           }
++          cosmic_pc::BusHold hold;
+           if (faulted_processor_ || !pc_.guest_execution_available() ||
+               (deadline != Clock::time_point::max() && Clock::now() >= deadline)) return;
+           if (retried && !entered) apics_[id].cpu->laplace_lane_retry(false);
+@@ -3890,6 +4061,7 @@ class PcMotherboardC06 {
+             bulk = run_shared_loop(*apic.cpu, remaining, deadline, zero_fill_ceiling);
+           }
+           if (bulk) {
++            hold.kind = 0; hold.steps = bulk;
+             if (bulk > remaining) {
+               const auto extra = bulk - remaining;
+               fill_credit -= extra;
+@@ -3906,7 +4078,7 @@ class PcMotherboardC06 {
+           }
+           if (wake_pending_.any()) return;
+           const auto before = processor_steps(id);
+-          const auto offer = std::min(turn_steps(short_grant ? kSmpQuantum : bus_steps),remaining);
++          const auto offer = std::min(short_grant ? turn_steps(kSmpQuantum) : bus_turn ? bus_turn : turn_steps(bus_steps),remaining);
+           const auto slice = short_grant ? offer : apic.cpu->laplace_bus_limit(offer);
+           const auto steps=adaptive_bus_ && !short_grant ? apic.cpu->laplace_boundary(slice) : slice;
+           if(steps<slice) ++aligned_turns_;
+@@ -3914,6 +4086,7 @@ class PcMotherboardC06 {
+           if (id) run_secondary(id, steps, deadline, &lock, &pause_yielded, worker, short_grant);
+           else run_bsp_grant(steps, deadline, &lock, &pause_yielded, worker);
+           const auto retired = processor_steps(id) - before;
++          hold.kind = 1; hold.steps = retired;
+           paused_at_steps_[id] = pause_yielded ? processor_steps(id) : 0;
+           progress[worker].steps += retired;
+           if (retired) record_infinite_core_worker(id, worker);
+@@ -4061,6 +4234,48 @@ class PcMotherboardC06 {
      if(!graphics_vram.empty())gpu_=std::make_unique<GuestGpuC08>(
          pc_,graphics_vram,[this](auto address,auto data){return signal_pci_msi(address,data);},workers_,
          [this]{return device_clock_cycles(RW_PRIME_COMPONENT_HZ);});
@@ -183861,7 +184017,7 @@ index 7b4b18b..64875b8 100644
      if(gpu_ && joint_dma_) {
        gpu_->bind_laplace_dma(joint_dma_.get());
        const auto pattern=[this](std::uint64_t address,std::size_t bytes)
-@@ -4185,6 +4362,7 @@ class PcMotherboardC06 {
+@@ -4185,6 +4400,7 @@ class PcMotherboardC06 {
        pc_.cpu.after_timestamp_write_hook = std::move(prior_timestamp_write_);
      }
      pc_.reserve_pci_mmio(prior_pci_reservation_);
@@ -183869,7 +184025,7 @@ index 7b4b18b..64875b8 100644
      pc_.cpu.set_x87_ignne(false);
      pc_.cpu.in_hook=std::move(prior_in_);
      pc_.cpu.out_hook=std::move(prior_out_);
-@@ -4318,6 +4496,20 @@ class PcMotherboardC06 {
+@@ -4318,6 +4534,20 @@ class PcMotherboardC06 {
      pc_details_=enabled;
      install_firmware_input();
    }
@@ -183890,7 +184046,24 @@ index 7b4b18b..64875b8 100644
    void press_power_button() {
      if (!pc_details_ || powered_off_) return;
      ++power_presses_;
-@@ -4556,6 +4748,8 @@ class PcMotherboardC06 {
+@@ -4341,6 +4571,16 @@ class PcMotherboardC06 {
+     pc_.cpu.set_sse41_declared(declared);
+     for(auto& ap:secondary_cpus_) if(ap) ap->set_sse41_declared(declared);
+   }
++  // RDTSC on a lane reads the clock of the last synchronization (see Cpu::set_lane_timestamps).
++  void set_lane_timestamps(bool enabled){
++    pc_.cpu.set_lane_timestamps(enabled);
++    for(auto& ap:secondary_cpus_) if(ap) ap->set_lane_timestamps(enabled);
++  }
++  std::uint64_t lane_timestamp_reads() const noexcept {
++    auto total = pc_.cpu.lane_timestamp_reads();
++    for(const auto& ap:secondary_cpus_) if(ap) total += ap->lane_timestamp_reads();
++    return total;
++  }
+   void enable_kd_serial(){
+     if(kd_serial_) return;
+     kd_serial_=std::make_unique<KdSerial>();
+@@ -4556,6 +4796,8 @@ class PcMotherboardC06 {
      for (unsigned i=0;i<processor_count_;++i) apics_[i].cpu->enable_private_laws(on);
      bus_only_streak_=bus_retry_rounds_=0;
    }
@@ -183899,7 +184072,7 @@ index 7b4b18b..64875b8 100644
    void enable_threaded_smp(unsigned worker_limit = kMaxProcessors) {
      if (threaded_smp_enabled_) return;
      if (!workers_ || workers_->size() == 1) worker_limit_ = std::clamp(worker_limit, 1U, kMaxProcessors);
-@@ -4953,7 +5147,8 @@ class PcMotherboardC06 {
+@@ -4953,7 +5195,8 @@ class PcMotherboardC06 {
      const auto& c = ram_lane_counters_;
      return {c.runs.load(), c.steps.load(), c.escalations.load(), c.bus_requests.load(),
              c.state_stops.load(), c.refusals.load(), ram_lane_bus_waits_, c.promotions.load(),
@@ -183909,7 +184082,7 @@ index 7b4b18b..64875b8 100644
    }
    std::uint64_t pause_yields() const noexcept { return threaded_smp_stats_.pause_yields; }
    void configure_ether_x86_sessions(unsigned workers, unsigned max_sessions_per_vcpu) {
-@@ -5625,9 +5820,10 @@ class PcMotherboardC06 {
+@@ -5625,9 +5868,10 @@ class PcMotherboardC06 {
    }
    void enable_ps2_keyboard(){keyboard_.emplace();install_firmware_input();}
    void install_firmware_input() {
@@ -183922,7 +184095,7 @@ index 7b4b18b..64875b8 100644
    }
    const TpmCrb* attached_tpm_crb() const noexcept { return tpm_crb_.get(); }
    void pointer(int dx,int dy,unsigned buttons){if(keyboard_)mouse_.input(dx,dy,buttons);}
-@@ -5642,6 +5838,7 @@ class PcMotherboardC06 {
+@@ -5642,6 +5886,7 @@ class PcMotherboardC06 {
      return joint_dma_?joint_dma_->stats():LaplaceDma::Stats{};
    }
    const GuestGpuC08* attached_gpu() const noexcept {return gpu_.get();}
@@ -183930,7 +184103,7 @@ index 7b4b18b..64875b8 100644
    GuestGpuC08* attached_gpu() noexcept {return gpu_.get();}
    void set_gpu_cache_enabled(bool enabled) noexcept {
      if (gpu_) gpu_->set_vram_cache_enabled(enabled);
-@@ -5734,7 +5931,38 @@ class PcMotherboardC06 {
+@@ -5734,7 +5979,38 @@ class PcMotherboardC06 {
      pc_.reserve_pci_mmio(true);
      install_firmware_input();
    }
@@ -330026,7 +330199,7 @@ index 0000000..14bef51
 +  return 1;
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
-index 3b5e86a..d794428 100644
+index 3b5e86a..a0b2887 100644
 --- a/tests/linux_boot_probe.cpp
 +++ b/tests/linux_boot_probe.cpp
 @@ -14,6 +14,8 @@
@@ -330038,17 +330211,26 @@ index 3b5e86a..d794428 100644
  #include <array>
  #include <chrono>
  #include <cstdio>
-@@ -67,7 +69,9 @@ std::vector<std::pair<unsigned, bool>> ps2_events(const char* text) {
+@@ -67,7 +69,18 @@ std::vector<std::pair<unsigned, bool>> ps2_events(const char* text) {
  }
  }  // namespace
  
-+static void print_lane_causes(){ for(unsigned i=0;i<cosmic_pc::lane_causes.size();++i){ auto v=cosmic_pc::lane_causes[i].load(); if(v) std::fprintf(stderr,"[causa] %u %llu\n",i,(unsigned long long)v);} }
++static void print_lane_causes(){
++  for (unsigned i = 0; i < cosmic_pc::lane_mmio_megabytes.size(); ++i) { auto v = cosmic_pc::lane_mmio_megabytes[i].load(); if (v) std::fprintf(stderr, "[mmio] MiB %x: %llu\n", i, (unsigned long long)v); }
++  for (unsigned i = 0; i < cosmic_pc::lane_apic_registers.size(); ++i) { auto v = cosmic_pc::lane_apic_registers[i].load(); if (v) std::fprintf(stderr, "[mmio] APIC registro %x: %llu\n", i << 4, (unsigned long long)v); }
++  std::fprintf(stderr,"[escalar]");
++  for(unsigned i=0;i<cosmic_pc::scalar_why.size();++i) if(auto v=cosmic_pc::scalar_why[i].load()) std::fprintf(stderr," %u=%llu",i,(unsigned long long)v);
++  std::fprintf(stderr,"\n");
++  for(unsigned i=0;i<3;++i) std::fprintf(stderr,"[bus] %s: %.1f s en %llu veces, %llu pasos\n", i==0?"bucle por lote":i==1?"tramo de instrucciones":"otro",
++      cosmic_pc::bus_hold_ns[i].load()/1e9,(unsigned long long)cosmic_pc::bus_hold_count[i].load(),(unsigned long long)cosmic_pc::bus_hold_steps[i].load());
++  for(unsigned i=0;i<3;++i) std::fprintf(stderr,"[espera] %s %.1f s en %llu veces\n", i==2?"cola del bus":i?"carril espera al bus":"bus espera a los carriles",
++      cosmic_pc::lane_wait_ns[i].load()/1e9,(unsigned long long)cosmic_pc::lane_wait_count[i].load()); for(unsigned i=0;i<cosmic_pc::lane_causes.size();++i){ auto v=cosmic_pc::lane_causes[i].load(); if(v) std::fprintf(stderr,"[causa] %u %llu\n",i,(unsigned long long)v);} }
  int main(int argc, char** argv) try {
 +  std::atexit(print_lane_causes);
    if (argc < 4 || argc > 7) {
      std::cerr << "Uso: reverse_windows_linux_boot_probe ISO DIRECTORIO_NUEVO SEGUNDOS [ESPERADO] [ENTRADA] [RESPUESTA]\n";
      return 2;
-@@ -78,7 +82,7 @@ int main(int argc, char** argv) try {
+@@ -78,7 +91,7 @@ int main(int argc, char** argv) try {
    // PROBE_DISK=FOLDER: start from that folder's disk (qssd.rqvd), as a second boot of the same
    // phone would. The copy keeps the original untouched.
    if (const char* disk = std::getenv("PROBE_DISK")) {
@@ -330057,7 +330239,7 @@ index 3b5e86a..d794428 100644
        if (std::filesystem::exists(std::filesystem::path(disk) / name))
          std::filesystem::copy_file(std::filesystem::path(disk) / name, folder / name);
      std::cerr << "[probe] disco de " << disk << "\n";
-@@ -96,7 +100,8 @@ int main(int argc, char** argv) try {
+@@ -96,7 +109,8 @@ int main(int argc, char** argv) try {
    std::size_t ps2_next = 0;
  #if defined(REVERSE_WINDOWS_QRAM_PACKED)
    // Match TerminalNative.open. Simulated Android headroom limits resident pages only.
@@ -330067,7 +330249,7 @@ index 3b5e86a..d794428 100644
  #else
    const Session::RamProfile ram{Session::kDefaultRamProfile.physical_bytes, 2560ULL << 20, Session::kPrimeRamBytes,
                                  Session::RamRuleMode::Packed, 0};
-@@ -138,8 +143,9 @@ int main(int argc, char** argv) try {
+@@ -138,8 +152,9 @@ int main(int argc, char** argv) try {
                                                                    : Session::OpticalAccess::Direct;
    std::cerr << "[probe] motor: laplace=" << laplace_name << " ramas=" << branch_name << " identidad=" << identity
              << " optico=" << env("PROBE_OPTICAL", "direct") << "\n";
@@ -330078,7 +330260,15 @@ index 3b5e86a..d794428 100644
                    // An existing disk (PROBE_DISK) is opened, not created, as in the app.
                    std::filesystem::exists(folder / "qssd.rqvd") ? 0 : Session::kPrimeQssdBytes, optical, false, {},
                    env("PROBE_THREADS", "on") != "off",
-@@ -196,6 +202,8 @@ int main(int argc, char** argv) try {
+@@ -149,6 +164,7 @@ int main(int argc, char** argv) try {
+   session.enable_com1();
+   session.enable_open_bus();
+   session.declare_sse41();
++  if (env("PROBE_LANE_TSC", "on") != "off") session.enable_lane_timestamps();  // the app does: see terminal_native.cpp
+   session.enable_pc_details();
+   // PROBE_MEMCHAIN=on|off: whether memory blocks link into native chains.
+   if (const auto chains = env("PROBE_MEMCHAIN", ""); !chains.empty()) {
+@@ -196,6 +212,8 @@ int main(int argc, char** argv) try {
      probe_net(net);
      session.enable_network(net);
    }
@@ -330087,7 +330277,7 @@ index 3b5e86a..d794428 100644
    if (const char* size = std::getenv("PROBE_SIZE")) {  // "columns rows" of the host terminal
      unsigned columns = 0, rows = 0;
      if (std::sscanf(size, "%u %u", &columns, &rows) == 2) session.set_terminal_size(columns, rows);
-@@ -239,14 +247,58 @@ int main(int argc, char** argv) try {
+@@ -239,14 +257,58 @@ int main(int argc, char** argv) try {
          efi.flush();
        },
        {});
@@ -330146,7 +330336,7 @@ index 3b5e86a..d794428 100644
      for (std::size_t n; (n = audio->take(buffer, sizeof buffer)) != 0;)
        sound.write(reinterpret_cast<const char*>(buffer), std::streamsize(n));
      for (std::size_t n; (n = com1.drain(buffer, sizeof buffer)) != 0;) {
-@@ -258,12 +310,21 @@ int main(int argc, char** argv) try {
+@@ -258,12 +320,21 @@ int main(int argc, char** argv) try {
      }
      if (seen.find("TX_ERROR ") != std::string::npos ||
          seen.find("Kernel panic - not syncing") != std::string::npos) break;
@@ -330170,7 +330360,7 @@ index 3b5e86a..d794428 100644
        for (auto& c : input) if (c == '|') c = '\r';
        com1.offer(reinterpret_cast<const std::uint8_t*>(input.data()), input.size());
        answer_from = seen.size();
-@@ -276,12 +337,15 @@ int main(int argc, char** argv) try {
+@@ -276,12 +347,15 @@ int main(int argc, char** argv) try {
      // Two PS/2 events per window: the guest drains its keyboard queue meanwhile.
      for (int n = 0; n < 2 && ps2_next < ps2.size(); ++n, ++ps2_next)
        session.key(0, ps2[ps2_next].first, ps2[ps2_next].second);
@@ -330188,7 +330378,7 @@ index 3b5e86a..d794428 100644
      }
      const auto now = std::chrono::steady_clock::now();
      if (now - last_report > std::chrono::seconds(30)) {
-@@ -289,7 +353,16 @@ int main(int argc, char** argv) try {
+@@ -289,7 +363,16 @@ int main(int argc, char** argv) try {
        std::cerr << "\n[probe] " << std::chrono::duration_cast<std::chrono::seconds>(now - start).count() << " s, "
                  << session.session_steps() << " pasos\n";
      }
@@ -330206,7 +330396,7 @@ index 3b5e86a..d794428 100644
        std::cerr << "\n[probe] la sesion se detuvo (estado " << int(status) << ")\n";
        break;
      }
-@@ -298,6 +371,22 @@ int main(int argc, char** argv) try {
+@@ -298,6 +381,61 @@ int main(int argc, char** argv) try {
    if (oracle) oracle->summary(std::cerr);
  #endif
    std::ofstream(folder / "diagnostic.json") << session.diagnostic(false, true) << '\n';
@@ -330217,6 +330407,14 @@ index 3b5e86a..d794428 100644
 +              << " (choques " << mx.collisions << ", codigo cambiado " << mx.stale << ", sin version " << mx.unversioned << ")"
 +              << " encadenados " << mx.chained << " cabezas de bucle " << mx.back_edges
 +              << " bucles seguidos " << mx.loops_through << " TLB " << mx.tlb_hits << "/" << mx.tlb_misses
++              << "\n[mx] nucleo: seguidos " << mx.followed << " enlazados " << mx.linked << " paginas " << mx.direct_pages
++              << " negadas " << mx.direct_refused << " soltadas " << mx.direct_drops << " promovidas " << mx.promoted
++              << " generales " << mx.general_ops << " cesiones " << mx.safepoints
++              << "\n[mx] negadas: lectura no densa " << mx.refused_read << " escritura vigilada " << mx.refused_watched
++              << " escritura no en sitio " << mx.refused_store << " posible dispositivo " << mx.refused_device
++              << "\n[mx] generales por tipo:";
++    for (unsigned i = 0; i < mx.general_kinds.size(); ++i) if (mx.general_kinds[i]) std::cerr << " " << i << "=" << mx.general_kinds[i];
++    std::cerr << "" 
 +              << "\n[probe] Mundo X, formas que cortan planes:";
 +    std::vector<std::pair<std::uint64_t, unsigned>> ends;
 +    for (unsigned i = 0; i < mx.ended_by.size(); ++i) if (mx.ended_by[i]) ends.push_back({mx.ended_by[i], i});
@@ -330224,12 +330422,43 @@ index 3b5e86a..d794428 100644
 +    for (std::size_t i = 0; i < ends.size() && i < 24; ++i)
 +      std::cerr << ' ' << (ends[i].second >= 0x100 ? "0f" : "") << std::hex << (ends[i].second & 0xff) << std::dec
 +                << '=' << ends[i].first;
++    std::cerr << "\n[mx] SSE en el tramo general (prefijo:codigo):";
++    ends.clear();
++    for (unsigned i = 0; i < mx.scalar_forms.size(); ++i) if (mx.scalar_forms[i]) ends.push_back({mx.scalar_forms[i], i});
++    std::sort(ends.rbegin(), ends.rend());
++    for (std::size_t i = 0; i < ends.size() && i < 40; ++i)
++      std::cerr << ' ' << (ends[i].second >> 8 == 0 ? "np" : ends[i].second >> 8 == 1 ? "66" : ends[i].second >> 8 == 2 ? "f3" : "f2")
++                << ':' << std::hex << (ends[i].second & 0xff) << std::dec << '=' << ends[i].first;
++    std::cerr << "\n[mx] desplazamientos generales (grupo.ancho.mem):";
++    for (unsigned i = 0; i < mx.shift_forms.size(); ++i)
++      if (mx.shift_forms[i]) std::cerr << ' ' << (i >> 3) << '.' << (1U << ((i >> 1) & 3U)) << '.' << (i & 1U) << '=' << mx.shift_forms[i];
++    {
++      const auto& pt = cosmic_pc::pt_stats;
++      std::cerr << "\n[pt] traducciones soltadas " << pt.drops << " (por escritura " << pt.by_write << ": falsas " << pt.false_hits
++                << ", entrada nueva " << pt.new_entry << ", entrada cambiada " << pt.changed << ", otras " << pt.other
++                << ") tablas vigiladas al soltar " << (pt.drops ? pt.watched_at_drop / pt.drops : 0);
++    }
++    std::cerr << "\n[reloj] RDTSC servidos en el carril " << session.lane_timestamp_reads()
++              << "\n[carril] lecturas negadas (0 cuantica, 1 fragmento comprimido, 2 conector, 3 volcada, 4 medio, 5 regla):";
++    for (unsigned i = 0; i < cosmic_pc::lane_read_refused.size(); ++i)
++      if (const auto v = cosmic_pc::lane_read_refused[i].load()) std::cerr << ' ' << i << '=' << v;
++    std::cerr << "\n[mx] pagina directa negada por:";
++    for (unsigned i = 0; i < mx.refused_why.size(); ++i) if (mx.refused_why[i]) std::cerr << ' ' << i << '=' << mx.refused_why[i];
++    std::cerr << "\n[mx] paginas directas soltadas por (0 carril 1 tablas 2 codigo 3 ventana 4 CR3 5 privilegio 6 mapa 7 vigilancias):";
++    for (unsigned i = 0; i < mx.drop_why.size(); ++i) std::cerr << ' ' << i << '=' << mx.drop_why[i];
++    std::cerr << "\n[probe] Mundo X, formas que corren escalar (por veces):";
++    ends.clear();
++    for (unsigned i = 0; i < mx.empty_by.size(); ++i) if (mx.empty_by[i]) ends.push_back({mx.empty_by[i], i});
++    std::sort(ends.rbegin(), ends.rend());
++    for (std::size_t i = 0; i < ends.size() && i < 40; ++i)
++      std::cerr << ' ' << (ends[i].second >= 0x100 ? "0f" : "") << std::hex << (ends[i].second & 0xff) << std::dec
++                << '=' << ends[i].first;
 +    std::cerr << "\n";
 +  }
    // The guest screen (UEFI GOP framebuffer, efifb and fbcon under Linux): the
    // video path Windows uses too. Rectangles are composed into one PPM image.
    {
-@@ -329,7 +418,16 @@ int main(int argc, char** argv) try {
+@@ -329,7 +467,16 @@ int main(int argc, char** argv) try {
        std::cerr << "[probe] pantalla: sin cuadro grafico (texto " << frame.text_bytes << " bytes)\n";
      }
    }

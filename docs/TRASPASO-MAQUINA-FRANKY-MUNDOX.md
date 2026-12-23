@@ -95,6 +95,92 @@ decirle qué se espera exactamente. Cuando escribe "(thinking)", hay que soltarl
 - **Apagar = dormir (S3):** "Apagar" guarda el estado y la próxima vez despierta ahí mismo. Una vez
   instalado, el sistema no necesita la ISO completa: solo para instalar o actualizar.
 
+## 3b. El procesador: Núcleo Mundo X (23 de diciembre)
+
+X pidió cambiar el procesador entero: que siga siendo x86 por fuera, pero sin ir instrucción por
+instrucción. Esto es lo que hay hoy y lo que todavía no.
+
+**Qué hace el núcleo** (`deps/mundo-X/pc-android/native/x86_mundo_x_interpreter.inc`, `x86_cpu.hpp`):
+
+- **Traduce cada tramo una sola vez** a un plan de operaciones propias (hasta 16 por tramo). No vuelve
+  a leer ni a decodificar x86 mientras la página de código no cambie.
+- **Memoria directa:** cada página que toca queda como un puntero a sus bytes (`MxDirect`, 256 de
+  lectura y 256 de escritura por procesador). Las cargas y guardados van ahí sin traducir la dirección
+  otra vez. Valen mientras no cambien las tablas de páginas, CR3, el privilegio ni el mapa de páginas.
+- **Tramos encadenados:** cada plan recuerda sus dos sucesores (`MxPlan::next`). 9 de cada 10 pasos de
+  un tramo al siguiente no buscan nada.
+- **Nivel directo:** MOV, ALU, TEST, LEA, PUSH/POP, CALL/RET, saltos, CMOV, SETcc, desplazamientos y
+  rotaciones, IMUL, BSWAP, bits, y el SSE2 entero que más corre (MOVDQA/MOVDQU/MOVUPS, PXOR, POR, PAND,
+  PCMPEQ, PMOVMSKB, PADD/PSUB, PSHUFD, PUNPCKL, MOVD/MOVQ). Todo lo que puede fallar se pide antes de
+  cambiar nada; si no se da, la operación pasa intacta al nivel general (las funciones del escalar).
+- **Reglas de Mundo X dentro:** banderas que nadie observa no se calculan; los bucles que una ley
+  resuelve siguen yendo a Laplace.
+
+**Lo que todavía no es:** no emite código ARM64 por tramo. Es un motor de tramos ya traducidos, no un
+generador de código máquina. Éter sigue en el teléfono mientras tanto. El emisor ARM64 del núcleo es el
+paso que sigue.
+
+**Cuatro frenos del sistema que encontré midiendo** (valen para cualquier motor, también para Éter):
+
+1. **La sonda de Windows corría en Linux.** `WindowsBootReadiness` busca la identidad de Windows 10 en
+   cada vuelta a modo usuario. En Linux nunca la encuentra, así que cada llamada al sistema sacaba al
+   procesador de su carril, tomaba el bus y daba un paso escalar. Ahora, si no la encuentra, pregunta
+   cada vez más espaciado (4096 instrucciones, doblando hasta 16 millones). En Windows no cambia nada:
+   la primera lectura nunca se retrasa.
+2. **La vigilancia de tablas de páginas era una cubeta de 4096 bits.** Una página normal que compartía
+   cubeta con una tabla tiraba todas las traducciones de todos los procesadores: 997 mil de 1,01
+   millones de veces por arranque eran falsas. Ahora hay un conjunto exacto detrás de las cubetas
+   (`MemoryFabric::page_table_member`): 1,12 millones de descartes bajaron a 124 mil.
+3. **Linux tiraba el reloj.** Compara el TSC con el HPET, ve que el tiempo avanza entre dos lecturas
+   suyas (el trabajo de los otros procesadores) y marca el TSC como inestable. Pasó en 4 de 11 arranques
+   con 2 procesadores; con 8 debería pasar más (no lo medí). Desde ahí cada lectura de reloj es un acceso al HPET por
+   el bus, que para a todos los carriles, y los programas pierden el reloj sin llamada al sistema. La
+   máquina ahora arranca Linux con `tsc=reliable` (`terminal_native.cpp`) y un procesador en su carril
+   lee el contador sin pedir el bus (`Cpu::set_lane_timestamps`): 860 mil turnos de bus menos.
+4. **Las páginas que el firmware cargó de la ISO se leían siempre por el bus.** Ahora, la primera vez
+   que un carril no puede leer una, el bus la vuelve página normal (`promote_read_page`): 1 millón de
+   turnos de bus bajaron a 30 mil.
+
+También: turnos de bus cortos (16 pasos, doblando hasta 512, en vez de 512 fijos).
+
+**Números.** Servidor x86 de 2 hilos, 2 procesadores del invitado, arranque de Reverse D Linux v12 hasta
+el prompt más una copia de archivos. Es el `linux_boot_probe` de la sección 8 con
+`PROBE_CMDLINE='initrd=\initrd quiet console=ttyS0 tsc=reliable nr_cpus=2'` y esta entrada:
+`cp -a /usr/share/doc/[a-c]* $B/; sync; find $B -type f -printf . > /tmp/n; stat -c ARCHIVOS-%s /tmp/n;
+cat $B/*/copyright > /tmp/c; md5sum /tmp/c`. La entrada no puede llevar `|`: el probe lo toma como Enter.
+Antes y después medidos uno detrás del otro, porque la velocidad de este servidor cambia hasta 40 %
+de una hora a otra:
+
+| | Hasta el prompt | Total | CPU usada |
+| --- | --- | --- | --- |
+| Motor anterior | 317 s | 361 s | 489 s |
+| Núcleo Mundo X | 131 s | 160 s | 198 s |
+
+Son 2,2 a 2,5 veces. El resultado es idéntico (39 archivos, md5 `d9989a46…`); la prueba larga también
+(974 archivos, md5 `bc5fb332…`). Turnos de bus por arranque: 2,1 millones → 0,76 millones.
+**En el teléfono no está medido.** El medidor de la APK (segunda línea verde) ahora separa `núcleo` de
+`paso`.
+
+**Pruebas.** El fuzz diferencial (`x86_ether_fuzz_test`) cubre las formas nuevas: 33 mil comparaciones
+contra el paso a paso, 0 diferencias. Pasan 40 pruebas de CPU, carriles, memoria y reloj. Cinco fallaban
+ya antes de este trabajo, con el mismo mensaje en el código anterior: `smp_guest_test`,
+`pc_memory_fabric_test`, `ci_mulsub32_smp_test`, `x86_memory_law_test` y `x86_laplace_cycle_test` (este
+no compila). `x86_laplace_user_page_test` la cambié: describía la cubeta compartida, que ya no existe.
+
+**Cómo medir.** `linux_boot_probe` imprime al final contadores por causa: `[causa]` (por qué un
+procesador deja su carril), `[bus]`, `[espera]`, `[escalar]` (por qué un paso fue escalar), `[pt]`
+(qué tira las traducciones), `[mx]` (formas que siguen en el nivel general o en el escalar). Cada
+arreglo de arriba salió de uno de esos contadores, no de una suposición.
+
+**Lo que falta en el procesador:**
+
+1. El emisor ARM64 por tramo.
+2. Las formas que todavía corren paso a paso (unos 32 millones de pasos por arranque): `LOCK CMPXCHG`,
+   `CLI`/`STI`, `PUSHF`, `LOCK INC/DEC`, `XADD`, `SHRD`, `STOS`/`MOVS` sueltos, `SWAPGS`, `STAC`/`CLAC`.
+3. Las páginas directas se sueltan cuando cambia el mapa de páginas de cualquier página (3,8 millones
+   de veces por arranque). Hace falta validez por página.
+4. Medir en el S22.
+
 ## 4. Gráficos: el traductor Vulkan Mundo X (`src/puente/mundox`)
 
 - Mesa Venus en el invitado → reverseGPU → `motor_mundox.hpp` → decodificador **generado**
