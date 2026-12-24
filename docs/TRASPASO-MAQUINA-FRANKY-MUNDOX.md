@@ -553,3 +553,26 @@ Comprobado en servidor: reproductor io_uring 0 malas (8 CPUs), `node -e` sale 0,
 correcto; md5 de python3.12/bash/libc exactos con 8; ARCHIVOS-39 y md5 d9989a46 con 2.
 `PROBE_PRUEBA` (bits 1,2,4,8,16,32) queda sólo como diagnóstico de la sonda; apagado en la app.
 Sin probar en el teléfono.
+
+### 3i. Bus Mundo X, quinta ronda: ordenar sólo cuando hay choque real (24 dic)
+
+Regla: no se pide permiso antes; sólo se ordena quien toca la misma cosa en el mismo instante.
+
+- `LOCK CMPXCHG16B` en el carril (`lane_atomic_cas16`, `lane_cas128` en `x86_cpu.hpp`): un
+  compare-and-swap del anfitrión sobre las dos palabras. Era el motivo más frecuente (causa 17,
+  107 mil turnos de 386 mil con 8 CPUs): ahora 0. En ARM64 lo emite el compilador
+  (`__atomic_compare_exchange_n` de 128 bits); en el servidor x86 es `lock cmpxchg16b`.
+  **La ruta ARM64 no se ha ejecutado nunca: sólo compila.**
+- Escrituras a la zona vigilada (la pantalla) en el carril (`lane_watched_write`,
+  `lane_watched_writable` en `memory_fabric.hpp`): los bytes van a su página; sólo la nota de
+  "qué cambió" se ordena entre quienes anotan a la vez (`watch_note_busy_`).
+- Las "tandas" de páginas (preparar varias en un turno) se quitaron: Milthon las rechazó por lineales.
+
+Medido con 8 CPUs en el servidor, por arranque: pedir el bus 444 mil -> 290 mil; esperas
+368 mil -> 241 mil. Exacto con 8 (md5 de python3.12/bash/libc) y con 2 (ARCHIVOS-39, d9989a46);
+node y 4 worker_threads bien; pantalla correcta. Sin probar en el teléfono.
+
+Queda (8 CPUs): forma de la página ~90 mil, HLT del vigía ~40 mil, envíos IPI ~54 mil,
+causa 13 ~27 mil, bits A/D de tablas ~17 mil, lecturas de páginas en otra forma ~10 mil.
+Medición nueva en la sonda: `[choque]` (si otro procesador pidió la misma página) y `[qram]`
+(búsquedas por la lista ordenada: 5.7 M por arranque, ~1 s; no es el cuello).

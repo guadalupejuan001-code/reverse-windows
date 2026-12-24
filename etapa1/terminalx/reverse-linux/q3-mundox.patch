@@ -65,7 +65,7 @@ index c95152a..0c69553 100644
    std::size_t range_bytes() const noexcept {
      return overrides_.size() * kBoundaryBytes + repetitions_.size() * kRepetitionBytes;
 diff --git a/pc-android/native/ether_state_ram.hpp b/pc-android/native/ether_state_ram.hpp
-index 2361d74..2100331 100644
+index 2361d74..74e5b2a 100644
 --- a/pc-android/native/ether_state_ram.hpp
 +++ b/pc-android/native/ether_state_ram.hpp
 @@ -73,6 +73,7 @@ class EtherStateRam {
@@ -447,7 +447,15 @@ index 2361d74..2100331 100644
      if (result.second) grow_page_lookup();
      return result;
    }
-@@ -2436,6 +2603,7 @@ class EtherStateRam {
+@@ -2248,6 +2415,7 @@ class EtherStateRam {
+     auto& slot = data.page_lookup[page_lookup_slot(index)].entry;
+     if (const auto* entry = slot.load(std::memory_order_relaxed))
+       if (entry->first == index) return &entry->second;
++    (tls_ram_lane ? qram_tree_walks_lane : qram_tree_walks).fetch_add(1, std::memory_order_relaxed);
+     const auto it = data.pages.find(index);
+     if (it == data.pages.end()) return nullptr;
+     slot.store(&*it, std::memory_order_relaxed);
+@@ -2436,6 +2604,7 @@ class EtherStateRam {
    void copy_rule(std::uint64_t index, const BasisPage* page, std::size_t inside,
                   std::uint8_t* destination, std::size_t count) const {
      if (page && page->connector) {
@@ -455,7 +463,7 @@ index 2361d74..2100331 100644
        read_connector<Synchronized>(index, *page->connector, inside, destination, count);
        return;
      }
-@@ -2630,7 +2798,9 @@ class EtherStateRam {
+@@ -2630,7 +2799,9 @@ class EtherStateRam {
  #endif
      return value;
    }
@@ -465,7 +473,7 @@ index 2361d74..2100331 100644
      state().payload += page.released_payload();
      if (page.from_media()) ++state().media_pages;
      if (page.connector) {
-@@ -2644,6 +2814,7 @@ class EtherStateRam {
+@@ -2644,6 +2815,7 @@ class EtherStateRam {
      else if (page.payload()) ++state().rule_pages;
    }
    void remove_accounting(const BasisPage& page) noexcept {
@@ -473,7 +481,7 @@ index 2361d74..2100331 100644
      state().payload -= page.released_payload();
      if (page.from_media()) --state().media_pages;
      if (page.connector) {
-@@ -2800,11 +2971,13 @@ class EtherStateRam {
+@@ -2800,11 +2972,13 @@ class EtherStateRam {
    // Preparation and promotion reserve capacity before publishing page state.
    void mark_clean(PageMap::value_type& entry) noexcept {
      auto& clean = state().clean_pages;
@@ -487,7 +495,7 @@ index 2361d74..2100331 100644
      auto& clean = state().clean_pages;
      auto* last = clean.back();
      clean[page.clean_slot] = last;
-@@ -2871,6 +3044,7 @@ class EtherStateRam {
+@@ -2871,6 +3045,7 @@ class EtherStateRam {
      if (slot.load(std::memory_order_relaxed) == &*it)
        slot.store(nullptr, std::memory_order_relaxed);
      state().pages.erase(it);
@@ -495,7 +503,7 @@ index 2361d74..2100331 100644
    }
    void set_rule(std::uint64_t index, std::uint64_t pattern) noexcept {
      install_rule(index, CoordinateRule{pattern}, {});
-@@ -3284,7 +3458,8 @@ class EtherStateRam {
+@@ -3284,7 +3459,8 @@ class EtherStateRam {
        if (page.clean()) mark_spilled(candidate, page);
        else if (!compact_page(candidate)) {
          if (!state().backing) break;
@@ -505,7 +513,7 @@ index 2361d74..2100331 100644
            writes[count++] = {candidate, page.packed->data()};
            continue;
          }
-@@ -3337,8 +3512,11 @@ class EtherStateRam {
+@@ -3337,8 +3513,11 @@ class EtherStateRam {
      const bool clean = page.clean();
      if (!clean) {
        Bytes expanded;
@@ -520,7 +528,7 @@ index 2361d74..2100331 100644
        if (state().backing->supports_grouped_writes()) {
          const PageBacking::PageWrite write{index, bytes};
 diff --git a/pc-android/native/lane_bus.hpp b/pc-android/native/lane_bus.hpp
-index 1d426f1..67a6b92 100644
+index 1d426f1..1e1fd33 100644
 --- a/pc-android/native/lane_bus.hpp
 +++ b/pc-android/native/lane_bus.hpp
 @@ -23,6 +23,9 @@
@@ -533,7 +541,7 @@ index 1d426f1..67a6b92 100644
  
  namespace cosmic_pc {
  
-@@ -32,6 +35,34 @@ namespace cosmic_pc {
+@@ -32,6 +35,64 @@ namespace cosmic_pc {
  struct LaneEscalation : std::exception {
    const char* what() const noexcept override { return "RAM lane needs the control bus"; }
  };
@@ -551,6 +559,36 @@ index 1d426f1..67a6b92 100644
 +inline std::array<std::atomic<std::uint64_t>, 4> lane_halts{};
 +// Measurement only: why a processor took a turn of the bus (see run_threaded_smp).
 +inline std::array<std::atomic<std::uint64_t>, 16> bus_turn_why{};
++// Measurement: what a processor asked the bus for (a guest page, 0 unknown), and whether another
++// processor asked for that same thing lately. 0 no address, 1 nobody else ever, 2 another one
++// earlier, 3 another one within the last 64 turns, 4 another one within the last 8.
++inline std::atomic<std::uint64_t> lane_watched_writes{0};
++inline thread_local std::uint64_t tls_bus_thing = 0;
++inline std::array<std::atomic<std::uint64_t>, 8> bus_thing_class{};
++struct BusThing { std::atomic<std::uint64_t> key{0}, who{0}, when{0}; };
++inline std::array<BusThing, 1 << 16> bus_things{};
++inline std::atomic<std::uint64_t> bus_thing_clock{0};
++inline void bus_note_thing(unsigned who) noexcept {
++  const auto key = tls_bus_thing;
++  tls_bus_thing = 0;
++  const auto now = bus_thing_clock.fetch_add(1, std::memory_order_relaxed);
++  if (!key) { bus_thing_class[0].fetch_add(1, std::memory_order_relaxed); return; }
++  auto& slot = bus_things[(key ^ (key >> 16)) & 0xffffU];
++  unsigned kind = 1;
++  if (slot.key.load(std::memory_order_relaxed) == key) {
++    const auto mask = slot.who.load(std::memory_order_relaxed);
++    const auto age = now - slot.when.load(std::memory_order_relaxed);
++    if (mask & ~(std::uint64_t{1} << (who & 63U))) kind = age <= 8 ? 4 : age <= 64 ? 3 : 2;
++    slot.who.store(mask | (std::uint64_t{1} << (who & 63U)), std::memory_order_relaxed);
++  } else {
++    slot.key.store(key, std::memory_order_relaxed);
++    slot.who.store(std::uint64_t{1} << (who & 63U), std::memory_order_relaxed);
++  }
++  slot.when.store(now, std::memory_order_relaxed);
++  bus_thing_class[kind].fetch_add(1, std::memory_order_relaxed);
++}
++// QRAM measurement: searches that had to walk the ordered list of pages.
++inline std::atomic<std::uint64_t> qram_tree_walks{0}, qram_tree_walks_lane{0};
 +// Measurement only: why a lane write needed the bus (see MemoryFabric::lane_write_refusal).
 +inline std::array<std::atomic<std::uint64_t>, 8> lane_write_refusals{};
 +// Measurement only (tests turn it on): which limit ended a lane that then took the bus.
@@ -568,7 +606,7 @@ index 1d426f1..67a6b92 100644
  
  // True while this host thread runs a processor on its RAM lane.
  inline thread_local bool tls_ram_lane = false;
-@@ -73,18 +104,49 @@ inline void cpu_relax() noexcept {
+@@ -73,18 +134,49 @@ inline void cpu_relax() noexcept {
  // Waits while busy() holds. A bus turn lasts microseconds: spin on the core
  // first, and only then give the host core away. Each sched_yield is a system
  // call; the profile on ARM64 showed a third of the time in them.
@@ -620,7 +658,7 @@ index 1d426f1..67a6b92 100644
      held_.store(true, std::memory_order_seq_cst);
      wait_for_lanes();
    }
-@@ -118,7 +180,7 @@ class BusMutex {
+@@ -118,7 +210,7 @@ class BusMutex {
    void wait_for_lanes() noexcept {
      if (lanes_.load(std::memory_order_seq_cst) == 0) return;
      lane_waits_.fetch_add(1, std::memory_order_relaxed);
@@ -630,7 +668,7 @@ index 1d426f1..67a6b92 100644
    std::mutex mutex_;
    std::atomic<bool> held_{false};
 diff --git a/pc-android/native/memory_fabric.hpp b/pc-android/native/memory_fabric.hpp
-index f62496e..2ffa38f 100644
+index f62496e..79aa29c 100644
 --- a/pc-android/native/memory_fabric.hpp
 +++ b/pc-android/native/memory_fabric.hpp
 @@ -28,6 +28,18 @@ namespace cosmic_pc {
@@ -801,7 +839,7 @@ index f62496e..2ffa38f 100644
      if (tls_ram_lane) {
        // Nothing to materialize on a lane: every target must already be lane-writable.
 -      if (!lane_writable(offset, count)) throw LaneEscalation{};
-+      if (!lane_writable(offset, count)) throw lane_escalation(4);
++      if (!lane_writable(offset, count) && !lane_watched_writable(offset, count)) { tls_bus_thing = (offset >> 12) + 1; throw lane_escalation(4); }
        return;
      }
      if (!overlaps_window(offset, count)) {
@@ -1051,7 +1089,62 @@ index f62496e..2ffa38f 100644
    bool lane_writable(std::uint64_t offset, std::size_t count) const noexcept {
  #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
      if (!lane_write_permitted(offset, count)) return false;
-@@ -1155,14 +1391,21 @@ class MemoryFabric {
+@@ -1149,20 +1385,78 @@ class MemoryFabric {
+     (void)offset;
+     (void)count;
+     return false;
++#endif
++  }
++  bool lane_watched_writable(std::uint64_t offset, std::size_t count) const noexcept {
++#if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
++    if (!write_watch_ || !count || lane_write_refusal(offset, count) != 3) return false;
++    for (const auto& watch : device_watches_)
++      if (offset < watch->end_ && offset + count > watch->base_) return false;
++    if (code_page_versions_)
++      for (auto page = offset / kPageSize; page <= (offset + count - 1) / kPageSize; ++page)
++        if (code_page_versions_->get(page)) return false;
++    for (auto at = offset, left = std::uint64_t(count); left;) {
++      const auto chunk = std::min<std::uint64_t>(left, kPageSize - at % kPageSize);
++      if (!ram_.lane_writable(at, std::size_t(chunk))) return false;
++      at += chunk;
++      left -= chunk;
++    }
++    return true;
++#else
++    (void)offset; (void)count;
++    return false;
++#endif
++  }
++  // Bus Mundo X: a store into the watched zone (the screen the guest draws on) from a lane.
++  // Each one asked for the bus, and a turn stops every processor, though two processors that
++  // draw touch different bytes. The bytes go straight to their page; only the note of what
++  // changed is one shared thing, so only two processors noting at the same instant are
++  // ordered, between themselves. The reader of the notes holds the bus: no lane runs then.
++  bool lane_watched_write(std::uint64_t offset, const std::uint8_t* source, std::size_t count,
++                          std::uint8_t* previous) noexcept {
++#if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
++    if (!lane_watched_writable(offset, count)) return false;
++    const auto first = offset;
++    const auto total = count;
++    while (count) {
++      const auto chunk = std::min<std::size_t>(count, kPageSize - offset % kPageSize);
++      if (!ram_.lane_write(offset, source, chunk, previous)) break;  // checked above
++      offset += chunk;
++      source += chunk;
++      if (previous) previous += chunk;
++      count -= chunk;
++    }
++    while (watch_note_busy_.test_and_set(std::memory_order_acquire)) {}
++    write_watch_->note(first, total);
++    watch_note_busy_.clear(std::memory_order_release);
++    lane_watched_writes.fetch_add(1, std::memory_order_relaxed);
++    return true;
++#else
++    (void)offset; (void)source; (void)count; (void)previous;
++    return false;
+ #endif
+   }
+   // Check every page first: a lane write is all or nothing.
    void lane_write(std::uint64_t offset, const std::uint8_t* source, std::size_t count,
                    std::uint8_t* previous = nullptr) {
  #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
@@ -1062,10 +1155,12 @@ index f62496e..2ffa38f 100644
 +    // aborted with lanes on and ran with one processor or with lanes off.
 +    if (tls_lane_violation) throw lane_escalation(13);
      if (!lane_writable(offset, count)) {
++      if (lane_watched_write(offset, source, count, previous)) return;
        // Only the page's representation stood in the way: the bus can fix that.
        if (lane_write_permitted(offset, count)) tls_lane_miss = offset + 1;
 -      throw LaneEscalation{};
 +      lane_write_refusals[lane_write_refusal(offset, count)].fetch_add(1, std::memory_order_relaxed);
++      tls_bus_thing = (offset >> 12) + 1;
 +      throw lane_escalation(5);
      }
      while (count) {
@@ -1075,7 +1170,7 @@ index f62496e..2ffa38f 100644
        offset += chunk;
        source += chunk;
        if (previous) previous += chunk;
-@@ -1173,15 +1416,22 @@ class MemoryFabric {
+@@ -1173,15 +1467,23 @@ class MemoryFabric {
      (void)source;
      (void)count;
      (void)previous;
@@ -1096,12 +1191,13 @@ index f62496e..2ffa38f 100644
 +        // every read of such a page was a turn of the bus (1 million in a Reverse D Linux boot,
 +        // nearly all of them the kernel unpacking the image the firmware loaded from the ISO).
 +        tls_lane_miss = offset + 1;
++        tls_bus_thing = (offset >> 12) + 1;
 +        throw lane_escalation(9);
 +      }
        offset += chunk;
        destination += chunk;
        count -= chunk;
-@@ -1190,12 +1440,28 @@ class MemoryFabric {
+@@ -1190,12 +1492,28 @@ class MemoryFabric {
      (void)offset;
      (void)destination;
      (void)count;
@@ -1132,9 +1228,11 @@ index f62496e..2ffa38f 100644
      if (code_page_versions_ && count) code_page_versions_->note(offset, count);
    }
    RamAuthority ram_;
-@@ -1206,6 +1472,7 @@ class MemoryFabric {
+@@ -1205,7 +1523,9 @@ class MemoryFabric {
+   bool quantum_attached_ = false;
  #endif
    std::uint64_t observed_quantum_revision_ = 0;
++  std::atomic_flag watch_note_busy_ = ATOMIC_FLAG_INIT;
    std::unique_ptr<WriteWatch> write_watch_;
 +  std::vector<std::unique_ptr<WriteWatch>> device_watches_;
    std::unique_ptr<CodePageVersions> code_page_versions_;
@@ -1700,7 +1798,7 @@ index 8f04e21..e411e5c 100644
      check(page && *page == kOutput, "a read was refused for a page-table watch");
      std::cout << "X86_LAPLACE_USER_PAGE_PASS checks=" << checks << "\n";
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index 96f4171..3976be7 100644
+index 96f4171..a67e251 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -401,6 +401,64 @@ class Cpu {
@@ -2347,7 +2445,7 @@ index 96f4171..3976be7 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto written = hook(bus_address(address), value);
-@@ -4417,7 +4845,59 @@ class Cpu {
+@@ -4417,7 +4845,123 @@ class Cpu {
      if (lock_prefix_ && (operand.is_register || !modifies_memory))
        fail("LOCK requires a writable memory destination", FaultCode::InvalidInstruction);
    }
@@ -2376,6 +2474,7 @@ index 96f4171..3976be7 100644
 +    if (mmio_at(physical) || bytes > 8) return false;
 +    const auto index = physical_index(physical);
 +    const auto word = index & ~std::uint64_t{7};
++    tls_bus_thing = (index >> 12) + 1;  // measurement: cleared when the atomic stays on the lane
 +    const unsigned shift = unsigned(index - word) * 8U;
 +    if ((index - word) + bytes > 8) return false;  // a split lock keeps the bus
 +    std::uint64_t basis = 0;
@@ -2397,9 +2496,72 @@ index 96f4171..3976be7 100644
 +          journal_.push_back(entry);
 +        }
 +        ++lane_atomics_;
++        tls_bus_thing = 0;
 +        return true;
 +      }
 +    }
++  }
++  // Bus Mundo X: one host compare-and-swap of two stored words (16 bytes, 16-aligned). On a
++  // mismatch the words found come back in low/high.
++  static bool lane_cas128(std::uint64_t* cell, std::uint64_t& low, std::uint64_t& high,
++                          std::uint64_t new_low, std::uint64_t new_high) noexcept {
++#if defined(__x86_64__)
++    unsigned char swapped;
++    __asm__ __volatile__("lock; cmpxchg16b (%[cell]); setz %[swapped]"
++                         : "+a"(low), "+d"(high), [swapped] "=q"(swapped)
++                         : [cell] "r"(cell), "b"(new_low), "c"(new_high)
++                         : "memory", "cc");
++    return swapped;
++#else
++    using Wide = unsigned __int128 __attribute__((may_alias));
++    Wide expected = (Wide(high) << 64) | low;
++    const Wide desired = (Wide(new_high) << 64) | new_low;
++    const bool swapped = __atomic_compare_exchange_n(reinterpret_cast<Wide*>(cell), &expected, desired, false,
++                                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++    low = std::uint64_t(expected);
++    high = std::uint64_t(expected >> 64);
++    return swapped;
++#endif
++  }
++  // LOCK CMPXCHG16B on the lane (the kernel's allocator takes and returns objects with it).
++  // It asked for the bus every time, and each turn stopped every processor: the most frequent
++  // reason of all in a boot with 8 (107 thousand turns of 386 thousand). The two words are
++  // one thing: only a processor that touches those same words at the same instant is ordered
++  // against this one, by the host's own compare-and-swap. -1: needs the bus (not aligned, the
++  // page is in another form). 0: different, low/high hold what was found. 1: swapped.
++  int lane_atomic_cas16(std::uint64_t linear, std::uint64_t& low, std::uint64_t& high,
++                        std::uint64_t new_low, std::uint64_t new_high) {
++    std::uint64_t physical;
++    try { physical = translate(linear, Access::Write); } catch (const Trap&) { return -1; }
++    if (tls_lane_violation || (lane_test_ & 1U)) return -1;
++    if (mmio_at(physical)) return -1;
++    const auto index = physical_index(physical);
++    if (index & 15U) return -1;
++    tls_bus_thing = (index >> 12) + 1;  // measurement
++    std::uint64_t basis_low = 0, basis_high = 0;
++    auto* cell = memory.lane_atomic_word(index, basis_low);
++    auto* upper = cell ? memory.lane_atomic_word(index + 8, basis_high) : nullptr;
++    if (!cell || upper != cell + 1 || (reinterpret_cast<std::uintptr_t>(cell) & 15U)) return -1;
++    const auto old_low = low, old_high = high;
++    auto found_low = low ^ basis_low, found_high = high ^ basis_high;
++    const bool swapped = lane_cas128(cell, found_low, found_high, new_low ^ basis_low, new_high ^ basis_high);
++    tls_bus_thing = 0;
++    if (!swapped) {
++      low = found_low ^ basis_low;
++      high = found_high ^ basis_high;
++      return 0;
++    }
++    if (transaction_) {
++      WordUndo first{index, {}, 8}, second{index + 8, {}, 8};
++      for (unsigned i = 0; i < 8; ++i) {
++        first.previous[i] = std::uint8_t(old_low >> (8U * i));
++        second.previous[i] = std::uint8_t(old_high >> (8U * i));
++      }
++      journal_.push_back(first);
++      journal_.push_back(second);
++    }
++    ++lane_atomics_;
++    return 1;
 +  }
    AtomicRam atomic_ram(std::uint64_t address, unsigned bytes) {
 +    // A lane's atomics go through lane_atomic_rmw; anything else takes the bus.
@@ -2407,7 +2569,7 @@ index 96f4171..3976be7 100644
      AtomicRam indices{};
      // The single-vCPU board ticks between instructions. Resolve all page and
      // bus addresses before reading the operand, using write-sense access for RMW.
-@@ -4460,6 +4940,10 @@ class Cpu {
+@@ -4460,6 +5004,10 @@ class Cpu {
                        bool implicit_atomic = false) {
      if (!operand.is_register && (lock_prefix_ || implicit_atomic)) {
        const auto address = segment_linear(operand.segment, operand_offset(operand), bytes, Access::Write);
@@ -2418,7 +2580,7 @@ index 96f4171..3976be7 100644
        const auto indices = atomic_ram(address, bytes);
        write_atomic_ram(indices, 0, bytes, update(read_atomic_ram(indices, 0, bytes)));
      } else {
-@@ -5689,6 +6173,20 @@ class Cpu {
+@@ -5689,6 +6237,20 @@ class Cpu {
      set_flag(PF, (parity & 1U) == 0);
    }
    // Group 1: ADD, OR, ADC, SBB, AND, SUB, XOR, CMP.
@@ -2439,7 +2601,7 @@ index 96f4171..3976be7 100644
    std::uint64_t alu(unsigned operation, std::uint64_t a, std::uint64_t b, unsigned bytes) {
      const auto m = mask(bytes), sign = sign_bit(bytes);
      a &= m; b &= m;
-@@ -5829,7 +6327,7 @@ class Cpu {
+@@ -5829,7 +6391,7 @@ class Cpu {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for IN (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
      if (!in_hook) fail("IN has no port backend", FaultCode::UnsupportedPort);
@@ -2448,7 +2610,7 @@ index 96f4171..3976be7 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto value = in_hook(port, bytes);
-@@ -5846,7 +6344,7 @@ class Cpu {
+@@ -5846,7 +6408,7 @@ class Cpu {
    void port_out(std::uint16_t port, unsigned bytes, std::uint32_t value) {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for OUT (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
@@ -2457,7 +2619,7 @@ index 96f4171..3976be7 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto payload = std::uint32_t(value & mask(bytes));
-@@ -5888,7 +6386,7 @@ class Cpu {
+@@ -5888,7 +6450,7 @@ class Cpu {
      }
      eip = cursor_ & code_mask(); ip_written_ = true;
      if (interrupt_hook) {
@@ -2466,7 +2628,7 @@ index 96f4171..3976be7 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (interrupt_hook(*this, vector)) return;
-@@ -6455,7 +6953,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
+@@ -6455,7 +7017,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
  }
  
  inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
@@ -2475,7 +2637,7 @@ index 96f4171..3976be7 100644
    if (number == kTscMsr) return timestamp_counter();
    if (number == kTscDeadlineMsr) {
      if (!tsc_deadline_available()) fail("IA32_TSC_DEADLINE is unavailable", FaultCode::ProtectionFault);
-@@ -6486,7 +6984,23 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
+@@ -6486,7 +7048,23 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
  }
  
  inline void Cpu::write_msr(std::uint32_t number, std::uint64_t value) {
@@ -2500,7 +2662,7 @@ index 96f4171..3976be7 100644
    if (number == kTscMsr) {
      tsc_offset_ += value - timestamp_counter();
      if (after_timestamp_write_hook) after_timestamp_write_hook();
-@@ -6715,7 +7229,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -6715,7 +7293,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
        if constexpr (!ParallelRead)
          if (marked != entry) {
            // A/D updates are atomic on a real walker: the control bus does them.
@@ -2509,7 +2671,7 @@ index 96f4171..3976be7 100644
            write64(entry_address, marked);
          }
      }
-@@ -6859,7 +7373,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+@@ -6859,7 +7437,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
        elements = LaplaceDispatch::lane_elements(elements, width_bytes, memory.lane_write_limit());
      const auto port=reg16(EDX);
      if (pio) {
@@ -2518,7 +2680,7 @@ index 96f4171..3976be7 100644
        if (io_breakpoint_mask(port, width_bytes)) return refuse(RepRefusal::PortIo);
        elements = std::min(elements, pio_batch_limit_hook(port, width_bytes, input, elements));
      }
-@@ -6997,6 +7511,8 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+@@ -6997,6 +7575,8 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
  }
  
  #include "x86_ether_arm64.inc"
@@ -2527,7 +2689,7 @@ index 96f4171..3976be7 100644
  #include "x86_shift_loop.inc"
  #include "x86_counted_call_loop.inc"
  #include "x86_sse_copy_loop.inc"
-@@ -8671,8 +9187,25 @@ inline void Cpu::extended() {
+@@ -8671,8 +9251,34 @@ inline void Cpu::extended() {
        if(large && (address&15U))
          fail("CMPXCHG16B requires 16-byte aligned address",
               FaultCode::ProtectionFault);
@@ -2550,11 +2712,20 @@ index 96f4171..3976be7 100644
 +        set_flag(ZF,equal);
 +        return;
 +      }
++      if(ram_lane_ && lock_prefix_ && half==8) {
++        auto found_low=get_reg(EAX,8), found_high=get_reg(EDX,8);
++        const int swapped=lane_atomic_cas16(address,found_low,found_high,get_reg(EBX,8),get_reg(ECX,8));
++        if(swapped>=0) {
++          if(!swapped) { put_reg(EAX,8,found_low); put_reg(EDX,8,found_high); }
++          set_flag(ZF,swapped==1);
++          return;
++        }
++      }
 +      const auto indices=atomic_ram(address,amount);
        const auto low=read_atomic_ram(indices,0,half);
        const auto high=read_atomic_ram(indices,half,half);
        const auto rax=get_reg(EAX,half);
-@@ -9042,7 +9575,7 @@ inline void Cpu::extended() {
+@@ -9042,7 +9648,7 @@ inline void Cpu::extended() {
        };
        if (requested_leaf==0x4c505831U && laplace_request && laplace_mode_==LaplaceCycleMode::Act &&
            cpl()==3 && is_long_mode() && !supervisor_internal_ && (cr0 & 0x80000000U)) {
