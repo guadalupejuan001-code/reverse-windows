@@ -576,3 +576,35 @@ Queda (8 CPUs): forma de la página ~90 mil, HLT del vigía ~40 mil, envíos IPI
 causa 13 ~27 mil, bits A/D de tablas ~17 mil, lecturas de páginas en otra forma ~10 mil.
 Medición nueva en la sonda: `[choque]` (si otro procesador pidió la misma página) y `[qram]`
 (búsquedas por la lista ordenada: 5.7 M por arranque, ~1 s; no es el cuello).
+
+### 3j. Estado al 24 dic por la tarde: mediciones nuevas y obra decidida
+
+Mediciones (servidor, 8 CPUs, ISO v14, sonda `probe_y1` = commit de la quinta ronda):
+- Escritorio: aparece (openbox, tint2, pcmanfm) a los ~430 s de máquina; systemd: núcleo 1:46 + servicios 4:20.
+  En reposo Xorg 13 % y tint2 11 % de CPU. Abrir lxterminal 94.7 s; mover la ventana ~1 s; redimensionar ~2 s;
+  Xorg gastó 72 s de CPU en 120 s de prueba (`/tmp/qt/m.sh`, `/tmp/qt/m1.py`).
+- OpenGL: `glxinfo` -> "DRI3 not available", sin visual GLX. Xorg cae a swrast. La tarjeta
+  (`src/puente/motor_mundox.hpp`, `create_context`) sólo acepta los capsets Venus y Mundo X DX y rechaza
+  virgl (errores 0x1205/0x1204 de virtio_gpu en el invitado). La ISO trae `virtio_gpu_dri.so` (virgl) y Zink.
+- Estado guardado (S3): dormir con 8 CPUs guarda 1.39 GB en 1.4 s; despertar en carpeta nueva carga en 7.8 s,
+  8 CPUs vivos, md5 exactos; primera orden tras despertar 47.7 s (25.4 s en arranque normal). Arranque normal
+  ~205 s hasta el prompt (`/tmp/qt/s3a.sh`, `/tmp/qt/s3b.sh`). La app ya despierta de `estado.s3` si existe
+  (`terminal_native.cpp` 181-185).
+- Repeticiones: 1,723 M ops en vueltas largas, 1,533 M (89 %) en vueltas "regulares" (los 16 registros
+  avanzan lo mismo que en la vuelta anterior). Sólo registros; falta comprobar la memoria. `[vuelta]` con PROBE_EMITS=1.
+- ISO v14: 3,296 ejecutables x86-64, 1,185 MB de código.
+- `lane_cas128` en ARM64 (clang emite LDXP/STXP en línea): prueba de 5 hilos bajo qemu-aarch64 correcta (`/tmp/qt/cas`).
+
+Obra decidida por Milthon (construir todo, luego fuzzing, luego arreglar; sin frenar por pruebas pequeñas):
+1. mundoX86: traducir TODO Linux (todo el código de la ISO, toda instrucción que use) por reglas; no se guarda
+   la traducción sino la regla + origen en la ISO; salto por origen; el código que nace al correr (node) se
+   traduce con las mismas reglas al nacer.
+2. Campo (no lista) para mundoX86 y para las páginas de la QRAM (quita la lista única `std::map`, ~90 mil turnos
+   del bus); lo "neuronal" sólo como predictor de qué armar antes, nunca como verdad.
+3. Campo de estados completos exactos: llegar a la terminal/escritorio desde un estado que va con la ISO.
+4. Repeticiones regulares resueltas de un golpe.
+5. Conexión OpenGL -> Mundo X -> Vulkan, propia y sin cadenas (no Zink). Diseño: la tarjeta acepta el capset
+   virgl y traduce su flujo de órdenes (estado Gallium, sombreadores TGSI, dibujos) a Vulkan dentro del motor
+   Mundo X; el lado Linux ya existe y se reconoce solo (`virtio_gpu_dri.so`). Primer paso: grabar en la sonda
+   qué órdenes virgl emiten Xorg/glamor y los programas del escritorio (esa es la familia a cubrir).
+Sin subir desde la quinta ronda: sólo medición (`[choque]`, `[qram]`, `[vuelta]`, `tls_bus_thing`).
