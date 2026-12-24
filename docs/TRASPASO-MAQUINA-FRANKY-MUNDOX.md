@@ -616,3 +616,16 @@ sombreador TGSI, capacidades en `struct virgl_caps_v2`. Referencia de comportami
 `vrend_decode.c` 2,027 líneas, `vrend_renderer.c` 13,193, `vrend_shader.c` 8,528. La tarjeta hoy no anuncia
 virgl (`MotorMundoX::capsets`). Siguiente: anunciar virgl2 en la sonda y grabar qué órdenes y qué operaciones
 TGSI emiten Xorg/glamor, tint2, pcmanfm, lxterminal y Bucanero.
+
+Conexión OpenGL, paso 1 hecho (24 dic, sin subir; sólo sonda): `src/puente/virgl_graba.hpp` (grabadora; se
+compila sólo si existe la definición en `/home/claude/work/virgl/...`), ganchos en `reverse_gpu.hpp`
+(`RESOURCE_CREATE_3D`, `TRANSFER_*_3D`, `Motor3D::graba_virgl`) y `motor_mundox.hpp`; `PROBE_VIRGL=CARPETA`.
+Grabado del escritorio v14 (Xorg/glamor, abrir/mover/redimensionar lxterminal; copia en
+`/home/claude/work/virgl/grabado`): 1,793 envíos, 3,364 dibujos, 0 errores de virtio_gpu.
+Familia real: 18 órdenes de 53 (1 CREATE_OBJECT, 2 BIND_OBJECT, 3 DESTROY_OBJECT, 4 SET_VIEWPORT,
+5 SET_FRAMEBUFFER, 6 SET_VERTEX_BUFFERS, 8 DRAW_VBO, 10 SET_SAMPLER_VIEWS, 11 SET_INDEX_BUFFER,
+12 SET_CONSTANT_BUFFER, 14 SET_BLEND_COLOR, 15 SET_SCISSOR, 18 BIND_SAMPLER_STATES, 22 SET_POLYGON_STIPPLE,
+28 SET_SUB_CTX, 29 CREATE_SUB_CTX, 31 BIND_SHADER, 52 LINK_SHADER); objetos: blend, rasterizer, dsa, shader,
+vertex elements, sampler view, sampler state, surface; 16 sombreadores (10 FRAG, 6 VERT) con 23 operaciones
+TGSI: MUL ADD MOV END UIF ENDIF ELSE UCMP NOT FSLT I2F USEQ DIV MAX ISGE FRC AND LRP ISHR TEX OR USNE FSNE.
+Superficies: casi todas 2D formato 1 (B8G8R8A8) y 64. Los programas (GLX) siguen sin DRI3: sólo habla Xorg.
