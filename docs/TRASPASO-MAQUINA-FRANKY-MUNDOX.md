@@ -354,6 +354,20 @@ Resultado con 8 procesadores (por mil millones de pasos): turnos 248 mil → 109
 4,2 s. Archivos del sistema exactos (md5 de python3.12, bash y libc iguales a los del árbol).
 Con 2 procesadores y la v12: ARCHIVOS-39 y md5 `d9989a46…` exactos, 290,7 s contra 285,7 s (igual).
 
+Segunda ronda (misma noche), las tres juntas:
+
+3. **El vigilante solo mira a los dormidos** (`lane_running_mask_`): los plazos de los procesadores
+   que corren a su lado ya no lo cortan.
+4. **Dormirse en el carril** (`Cpu::lane_halt_hook`): HLT con interrupciones abiertas y nada que
+   recibir no toma el bus; la parte del reparto de ese procesador termina ahí. El procesador de
+   arranque y el vigilante siguen por el bus (llevan los aparatos).
+5. **Viaje corto para recibir la propia interrupción**: 16 pasos en vez del turno entero.
+
+Con 8 procesadores: 83 mil turnos por mil millones de pasos (eran 248 mil), HLT por el bus 180 mil →
+56 mil. El tiempo de pared en el servidor (2 núcleos para 8 hilos) varía ±10 % entre corridas
+iguales: ahí solo valen las cuentas de veces. Con 2 procesadores y la v12: exacto, 37,8 contra
+37,4 s por mil millones de pasos (igual).
+
 Queda en la fila (turnos de un arranque con 8): el carril que llega a su límite 662 mil, dormirse
 (HLT) 187 mil, preparar páginas 172 mil, atómicas 104 mil, recibir la propia interrupción 126 mil,
 fallos propios 64 mil. El JSON del teléfono trae `cpu_topology.bus_mundo_x`.
