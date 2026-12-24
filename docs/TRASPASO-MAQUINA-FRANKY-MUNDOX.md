@@ -368,9 +368,26 @@ Con 8 procesadores: 83 mil turnos por mil millones de pasos (eran 248 mil), HLT 
 iguales: ahí solo valen las cuentas de veces. Con 2 procesadores y la v12: exacto, 37,8 contra
 37,4 s por mil millones de pasos (igual).
 
-Queda en la fila (turnos de un arranque con 8): el carril que llega a su límite 662 mil, dormirse
-(HLT) 187 mil, preparar páginas 172 mil, atómicas 104 mil, recibir la propia interrupción 126 mil,
-fallos propios 64 mil. El JSON del teléfono trae `cpu_topology.bus_mundo_x`.
+Tercera ronda (madrugada del 24):
+
+6. **El fallo de página propio se entrega en el carril** (`Cpu::step`, rama `lane_delivery`): el
+   marco del manejador se escribe con las reglas del carril; si un byte no es del carril, o el
+   recorrido de tablas marcó una violación, se deshace todo y el bus repite la instrucción.
+7. **La interrupción propia se recibe en el carril** (`lane_deliver_irq`,
+   `Cpu::raise_external_irq_on_lane`): solo el caso simple; línea de nivel, líneas de aparato
+   (ATA, SCI, RTC) y el vigilante del reloj siguen por el bus. Solo procesadores secundarios.
+
+Con 8 procesadores: 72 mil turnos por mil millones de pasos (eran 248 mil) y 2,4 s de espera (eran
+9,1 s); archivos exactos. Con 2 procesadores y la v12: exacto; 190 a 199 s de pared en tres corridas
+contra 191,6 s de la versión anterior al bus (igual). Ojo al medir con `b4.sh`: la primera corrida
+tras una pausa paga la copia en frío del disco p16 (5,6 GB), unos 60 s que no son de la máquina.
+
+Queda en la fila (un arranque con 8, 845 mil turnos): el carril que llega a su límite 383 mil (el
+vigilante y el plazo propio de cada uno); pedidos al bus 433 mil, de ellos: primera escritura en una
+página que hay que preparar 91 mil, atómicas sobre esas páginas 100 mil, mandar un aviso a otro
+procesador 51 mil, escritura en la zona con vigilancia de escritura 39 mil, HLT del procesador de
+arranque y del vigilante 40 mil. Y la regla de fondo sigue: quien toma el bus saca a los demás de
+su carril (`BusMutex::lock`). `[escribe]` y `[turno]` en la salida de la sonda dan el desglose.
 
 ## 4. Gráficos: el traductor Vulkan Mundo X (`src/puente/mundox`)
 
