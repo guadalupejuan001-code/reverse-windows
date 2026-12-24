@@ -538,3 +538,18 @@ El detalle completo está en `src/puente/mundox_dx/LEEME.md`. Lo esencial:
 4. `OpenExistingHeapFromAddress`, recursos compartidos entre procesos, DRED y vídeo de D3D11. No cruzan
    del invitado a la tarjeta tal como están.
 5. Medir en el S22 con un juego DX11 o DX12 real (meta de X: Hogwarts Legacy).
+
+### 3h. node con 2 o más procesadores (24 dic)
+
+Fallo: node abortaba o se colgaba con 2+ procesadores en carriles (con 1 funcionaba). Causa: en el
+núcleo Mundo X los registros vectoriales (XMM) se guardaban para el deshacer del carril **después**
+de resolver el operando; si el primer toque de una página pedía el bus antes, el deshacer reponía
+una copia vieja de XMM0 y un memset con MOVUPS escribía basura (io_uring leía un pedido corrupto:
+EINVAL / ECANCELED). Arreglo: guardar XMM y MXCSR al entrar en la operación (`mx_run`,
+`x86_mundo_x_interpreter.inc`). Segundo arreglo: `MemoryFabric::lane_write` no escribe si la
+instrucción ya está marcada para repetirse bajo el bus.
+
+Comprobado en servidor: reproductor io_uring 0 malas (8 CPUs), `node -e` sale 0, 4 worker_threads
+correcto; md5 de python3.12/bash/libc exactos con 8; ARCHIVOS-39 y md5 d9989a46 con 2.
+`PROBE_PRUEBA` (bits 1,2,4,8,16,32) queda sólo como diagnóstico de la sonda; apagado en la app.
+Sin probar en el teléfono.
