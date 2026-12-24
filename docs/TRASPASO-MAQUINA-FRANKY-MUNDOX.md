@@ -608,3 +608,11 @@ Obra decidida por Milthon (construir todo, luego fuzzing, luego arreglar; sin fr
    Mundo X; el lado Linux ya existe y se reconoce solo (`virtio_gpu_dri.so`). Primer paso: grabar en la sonda
    qué órdenes virgl emiten Xorg/glamor y los programas del escritorio (esa es la familia a cubrir).
 Sin subir desde la quinta ronda: sólo medición (`[choque]`, `[qram]`, `[vuelta]`, `tls_bus_thing`).
+
+Conexión OpenGL, plano (24 dic): el idioma que Linux ya habla es virgl (Mesa 25.2.8, `virtio_gpu_dri.so`).
+Definición oficial bajada con `apt-get source virglrenderer` a `/home/claude/work/virgl/virglrenderer-1.0.0/src`
+(`virgl_protocol.h`, `virgl_hw.h`; licencia MIT): 62 órdenes (9 de vídeo, 53 a cubrir), 237 operaciones de
+sombreador TGSI, capacidades en `struct virgl_caps_v2`. Referencia de comportamiento (no para copiar):
+`vrend_decode.c` 2,027 líneas, `vrend_renderer.c` 13,193, `vrend_shader.c` 8,528. La tarjeta hoy no anuncia
+virgl (`MotorMundoX::capsets`). Siguiente: anunciar virgl2 en la sonda y grabar qué órdenes y qué operaciones
+TGSI emiten Xorg/glamor, tint2, pcmanfm, lxterminal y Bucanero.
