@@ -382,7 +382,24 @@ Con 8 procesadores: 72 mil turnos por mil millones de pasos (eran 248 mil) y 2,4
 contra 191,6 s de la versión anterior al bus (igual). Ojo al medir con `b4.sh`: la primera corrida
 tras una pausa paga la copia en frío del disco p16 (5,6 GB), unos 60 s que no son de la máquina.
 
-Queda en la fila (un arranque con 8, 845 mil turnos): el carril que llega a su límite 383 mil (el
+Cuarta ronda (madrugada del 24):
+
+8. **Los plazos de reloj no cortan ningún carril** (`lane_batch_limit_`). Medido: de 405 mil carriles
+   que llegaban a su límite, 218 mil era por su propio plazo y 115 mil por el de un dormido (el resto,
+   sin atribuir). Con el reloj activo un plazo vence por el reloj, y el reloj se pone al día (y vence
+   todo plazo, dormido o despierto) en cada reparto, a lo sumo a un tramo de 4096 pasos, y en cada
+   turno del bus. El reloj sigue siendo uno solo (`sync_active_clock`): el tiempo del invitado se
+   paga con los pasos de todos los procesadores, y eso no se tocó.
+
+Con 8 procesadores: 41 mil turnos por mil millones de pasos (eran 248 mil) y 2,2 s de espera (eran
+9,1 s); archivos exactos; Linux no se queja del reloj (sin "clocksource", "rcu stall" ni "soft
+lockup" en la consola). Con 2 procesadores y la v12: exacto, 198 s en dos corridas.
+
+Medición aparte (`[mx] repeticion`, sonda con `PROBE_EMITS=1`): de 11.330 millones de operaciones de
+plan de un arranque con 8, el 79,5 % no repite un ciclo corto de planes (hasta 8), el 15,2 % va en
+repeticiones de 16 vueltas o más y el 5,4 % en 128 o más.
+
+Antes de la cuarta ronda quedaba en la fila (un arranque con 8, 845 mil turnos): el carril que llega a su límite 383 mil (el
 vigilante y el plazo propio de cada uno); pedidos al bus 433 mil, de ellos: primera escritura en una
 página que hay que preparar 91 mil, atómicas sobre esas páginas 100 mil, mandar un aviso a otro
 procesador 51 mil, escritura en la zona con vigilancia de escritura 39 mil, HLT del procesador de
