@@ -327,6 +327,37 @@ todavía): tres capas, Mundo X arriba guardando reglas, Laplace fuera de la máq
 Laplace se engancharía en el bus de control de la placa (eventos) y en lo que escribe `save_sleep_image`
 (estado completo).
 
+## 3g. Bus Mundo X: fila solo donde el orden cambia el resultado (23 de diciembre, noche)
+
+El teléfono (Galaxy S22) corre la máquina con 8 procesadores; las pruebas del servidor eran con 2.
+Su JSON mostró el ahogo: 1 de cada 4 pedidos del bus lo encontraba ocupado, 643 µs de espera media,
+y la velocidad caía de 19,5 a 3,3 M pasos/s cuando despertaban los 8. Tomar el bus
+(`BusMutex::lock`, `lane_bus.hpp`) saca a todos los demás de su carril.
+
+Medido en el servidor con `nr_cpus=8` y la ISO v14 (`/tmp/qt/r8.sh`): 2.958.334 turnos del bus y
+108 s de espera en un arranque de 11,9 mil millones de pasos.
+
+Dos reglas, las dos en `src/c06_motherboard.hpp` y `x86_cpu.hpp`:
+
+1. **Lo que es de un solo procesador no entra a la fila** (`Cpu::lane_apic_write_hook`,
+   `lane_apic_read_hook`, `lane_deadline_write_hook`): el fin de su interrupción (EOI de una línea
+   que no es de nivel), el plazo de su temporizador (MSR 0x6E0, si no está vencido), el destino del
+   próximo aviso (ICR alto), la lectura de sus registros APIC sin reloj y las bases FS/GS. Lo que sí
+   concierne a otros (línea de nivel, plazo vencido, mandar el aviso) sigue por el bus.
+   Tras un EOI en el carril se vuelve a tomar el límite (`take_lane_board_event`).
+2. **A cada procesador solo lo corta su propio temporizador** (`lane_batch_limit`): antes el plazo
+   más cercano de cualquiera de los 8 cortaba los 8 carriles y cada uno tomaba un turno (68 de cada
+   100 turnos). El primer procesador listo de cada reparto (`lane_watch_id_`) sigue mirando la placa
+   entera: aparatos y plazos de los que duermen. Solo con el reloj activo.
+
+Resultado con 8 procesadores (por mil millones de pasos): turnos 248 mil → 109 mil; espera 9,1 s →
+4,2 s. Archivos del sistema exactos (md5 de python3.12, bash y libc iguales a los del árbol).
+Con 2 procesadores y la v12: ARCHIVOS-39 y md5 `d9989a46…` exactos, 290,7 s contra 285,7 s (igual).
+
+Queda en la fila (turnos de un arranque con 8): el carril que llega a su límite 662 mil, dormirse
+(HLT) 187 mil, preparar páginas 172 mil, atómicas 104 mil, recibir la propia interrupción 126 mil,
+fallos propios 64 mil. El JSON del teléfono trae `cpu_topology.bus_mundo_x`.
+
 ## 4. Gráficos: el traductor Vulkan Mundo X (`src/puente/mundox`)
 
 - Mesa Venus en el invitado → reverseGPU → `motor_mundox.hpp` → decodificador **generado**
