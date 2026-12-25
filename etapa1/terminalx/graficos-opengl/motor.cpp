@@ -136,6 +136,7 @@ static std::map<VkFramebuffer, std::uint64_t> draws_on;
 static VkShaderModule module(int index, bool vert) {
   auto it = modules.find(index); if (it != modules.end()) return it->second;
   char name[512]; std::snprintf(name, sizeof name, "%s/s%02d.%s.spv", spv_dir.c_str(), index, vert ? "vert" : "frag");
+  if (const char* rj = std::getenv("MOTOR_ROJO")) if (!vert && index == std::atoi(rj)) std::snprintf(name, sizeof name, "%s/rojo.frag.spv", spv_dir.c_str());
   std::ifstream f(name, std::ios::binary); std::vector<char> d((std::istreambuf_iterator<char>(f)), {});
   if (d.empty()) { std::fprintf(stderr, "falta %s\n", name); std::exit(4); }
   VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; ci.codeSize = d.size(); ci.pCode = reinterpret_cast<const u32*>(d.data());
@@ -262,6 +263,23 @@ static void run_submit(Ctx& c, const std::vector<u32>& w) {
           sc.extent = {std::min(maxx, target->w) > minx ? std::min(maxx, target->w) - minx : 0, std::min(maxy, target->h) > miny ? std::min(maxy, target->h) - miny : 0};
         }
         vkCmdSetScissor(cmd, 0, 1, &sc); vkCmdSetBlendConstants(cmd, c.blend_color);
+        if (const char* tr = std::getenv("MOTOR_TRAZA")) {
+          static long left = 3; u32 id = 0; for (auto& [k, x] : res) if (&x == target) id = k;
+          if (id == u32(std::atol(tr)) && left-- > 0) {
+            const auto& bl = c.obj[VIRGL_OBJECT_BLEND][c.bound[VIRGL_OBJECT_BLEND]];
+            std::fprintf(stderr, "traza: vs %d fs %d modo %u idx %u cuenta %u inst %u | visor %.1f %.1f %.1f %.1f | tijera %d %d %u %u | mezcla %x | vistas %zu:%u muestr %zu | const v %zu f %zu | vb",
+                         vs, fs, mode, indexed, count, instances, v.x, v.y, v.width, v.height, sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height, bl.size() > 3 ? bl[3] : 0,
+                         c.views[1].size(), c.views[1].empty() ? 0 : c.views[1][0], c.samplers[1].size(), c.consts[0].size(), c.consts[1].size());
+            for (size_t i = 0; i + 2 < c.vb.size(); i += 3) std::fprintf(stderr, " (%u,%u,%u)", c.vb[i], c.vb[i + 1], c.vb[i + 2]);
+            const auto& ve = c.obj[VIRGL_OBJECT_VERTEX_ELEMENTS][c.bound[VIRGL_OBJECT_VERTEX_ELEMENTS]];
+            std::fprintf(stderr, " ve"); for (size_t i = 1; i < ve.size(); ++i) std::fprintf(stderr, " %u", ve[i]);
+            std::fprintf(stderr, "\n");
+            if (c.vb.size() >= 3) { auto r = res.find(c.vb[2]); if (r != res.end() && r->second.buf.p) { std::fprintf(stderr, "   bufer %u tam %llu, datos en %u:", c.vb[2], (unsigned long long)r->second.buf.size, c.vb[1]);
+              for (int k = 0; k < 16 && c.vb[1] + (k + 1) * 4 <= r->second.buf.size; ++k) { float fv; std::memcpy(&fv, r->second.buf.p + c.vb[1] + k * 4, 4); std::fprintf(stderr, " %.3f", fv); } std::fprintf(stderr, "\n"); } }
+            if (indexed && c.ib.size() >= 3) { auto r = res.find(c.ib[0]); if (r != res.end() && r->second.buf.p) { std::fprintf(stderr, "   indices (bufer %u tam %llu, en %u, inicio %u):", c.ib[0], (unsigned long long)r->second.buf.size, c.ib[2], start);
+              for (u32 k = 0; k < 6; ++k) { std::uint16_t iv = 0; if (c.ib[2] + (start + k + 1) * 2 <= r->second.buf.size) std::memcpy(&iv, r->second.buf.p + c.ib[2] + (start + k) * 2, 2); std::fprintf(stderr, " %u", iv); } std::fprintf(stderr, " sesgo %d\n", int(bias)); } }
+          }
+        }
         // datos de este dibujo: constantes y texturas
         VkDescriptorSetLayout ls[2] = {layout0, layout1}; VkDescriptorSet ds[2];
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = dpool; ai.descriptorSetCount = 2; ai.pSetLayouts = ls;
@@ -293,7 +311,7 @@ static void run_submit(Ctx& c, const std::vector<u32>& w) {
         if (ok && indexed) {
           auto r = c.ib.size() >= 3 ? res.find(c.ib[0]) : res.end();
           if (r == res.end() || !r->second.buf.b) ok = false;
-          else { vkCmdBindIndexBuffer(cmd, r->second.buf.b, c.ib[2], c.ib[1] == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16); vkCmdDrawIndexed(cmd, count, instances, start, int(bias), first_instance); }
+          else { vkCmdBindIndexBuffer(cmd, r->second.buf.b, c.ib[2], c.ib[1] == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16); vkCmdDrawIndexed(cmd, count, instances, 0, int(bias), first_instance); }  // con índices, el inicio ya va en el desplazamiento del búfer (así lo hace la referencia)
         } else if (ok) vkCmdDraw(cmd, count, instances, start, first_instance);
         if (!ok) ++skipped;
         break;
@@ -353,8 +371,12 @@ int main(int argc, char** argv) {
       auto it = res.find(rid); if (it == res.end()) continue; Res& x = it->second; ++uploads;
       if (x.target == 0) { if (box[0] < x.buf.size) std::memcpy(x.buf.p + box[0], dat.data(), std::min(std::min(size_t(box[3]), dat.size()), size_t(x.buf.size - box[0]))); }
       else if (box[3] && box[4] && box[0] + box[3] <= x.w && box[1] + box[4] <= x.h) {
-        const size_t need = size_t(box[3]) * box[4] * bpp(x.format); if (dat.size() < need) continue;
-        Buf st = make_buf(need, VK_BUFFER_USAGE_TRANSFER_SRC_BIT); std::memcpy(st.p, dat.data(), need);
+        // Las filas vienen con el paso del recurso entero (o el que diga la orden).
+        u32 paso; std::memcpy(&paso, cab.data() + 40, 4);
+        const size_t punto = bpp(x.format), fila = size_t(box[3]) * punto, salto = paso ? paso : size_t(x.w) * punto;
+        const size_t need = fila * box[4]; if (dat.size() < (size_t(box[4]) - 1) * salto + fila) continue;
+        Buf st = make_buf(need, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        for (u32 row = 0; row < box[4]; ++row) std::memcpy(st.p + row * fila, dat.data() + row * salto, fila);
         auto c = begin_cmd(); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rg.imageOffset = {int(box[0]), int(box[1]), 0}; rg.imageExtent = {box[3], box[4], 1};
         vkCmdCopyBufferToImage(c, st.b, x.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg); end_cmd(c);
         vkDestroyBuffer(dev, st.b, nullptr); vkFreeMemory(dev, st.m, nullptr);

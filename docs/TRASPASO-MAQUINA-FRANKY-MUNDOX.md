@@ -790,3 +790,13 @@ quedan con 0 bytes no cero), la barra de tareas negra y faltan los iconos. Sospe
 sombreador grande / texto (texturas R8 con swizzle), atributos R16 *SCALED con instancias, o subidas con
 desplazamiento. Prototipo: todo en layout GENERAL, un envío = un búfer de órdenes con espera, SPIR-V hechos
 con glslang en el servidor. Error ya corregido: S2 de la mezcla está en la palabra 3 del cuerpo, no en la 4.
+
+Motor OpenGL (camino A), segunda imagen (25 dic): ya salen la ventana de lxterminal (marco, botones, cursor)
+y la barra de tareas con sus iconos. Causa del negro: en DRAW_VBO indexado el `start` NO se suma; el inicio
+va sólo en el desplazamiento del búfer de índices (así lo hace virglrenderer: `glDrawElements*(..., ib.offset)`).
+Fallos que quedan: (1) el texto sale ilegible: las subidas parciales de textura sin paso explícito llevan las
+filas con el paso del recurso entero (ancho del recurso x bytes por punto) y la grabadora las leía seguidas ->
+arreglado en `reverse_gpu.hpp` (grabadora) y en `motor.cpp`; la grabación vieja no sirve para el texto, se
+vuelve a grabar (`/tmp/qt/vg3`, sonda `probe_v3`); (2) franja negra a la derecha y abajo de la ventana;
+(3) no se ven iconos del escritorio (por confirmar si la sesión grabada los tenía). Además falta en el motor:
+`RESOURCE_UNREF` no se graba (los ids de recurso se reutilizan y las vistas viejas quedan colgando).
