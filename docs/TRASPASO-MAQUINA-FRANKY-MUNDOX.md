@@ -656,3 +656,21 @@ Riesgo: más tramos emitidos = la arena de 48 MiB se llena antes. Pendiente del 
 olvidar sólo lo poco usado en vez de vaciar todo; una red compartida por los 8 procesadores; conservar lo
 aprendido entre encendidos; aprender formas (plantillas) y no sólo tramos idénticos.
 También va en este commit, inactivo en la app: la grabadora virgl (sólo sonda) y sus ganchos.
+
+### 3l. Por qué el código pierde su origen (24 dic, noche) — sin subir todavía
+
+Medido con `PROBE_SIN_ORIGEN=archivo` (lista de páginas de código de usuario sin origen, por hash FNV de sus
+4096 bytes) y `/tmp/qt/isoidx` (busca cada hash en la ISO v14 a pasos de 2048):
+- Arranque a terminal, 649 páginas sin origen: **587 están tal cual en la ISO, pero en un desplazamiento
+  +2048 (no múltiplo de 4096)**; 62 no están en la ISO (nacen o cambian al correr). Ninguna estaba alineada a 4096.
+  => la causa principal es de la ISO/lectura: archivos cuyo contenido cae en sector impar de 2048; Linux arma
+  la página con dos lecturas de 2048 y la cita por página no aplica. Arreglos posibles: alinear TODO a 4096 al
+  armar la ISO (v15), y/o que la máquina acepte como origen una página hecha de dos medias citas contiguas.
+- Escritorio (sesión larga): usuario con origen 8.6 M tramos; sin origen: escrita 2.59 M, casilla ocupada
+  1.65 M, nunca anotada 0.16 M. "Casilla ocupada" era la tabla `kPageOrigins` de 65,536: subida a 1<<20
+  (`memory_fabric.hpp`) -> 0 en el arranque de prueba, md5 exactos con 8. "Escrita" queda por investigar.
+- Programa de 32 bits (lo que usa Steam): un ELF i386 estático con `int 0x80` corre dentro de la máquina con
+  8 CPUs y da el mismo resultado que en el servidor (`/tmp/qt/x32/h.s`, "TREINTAYDOS 29ae3d00"). La ISO no
+  trae bibliotecas i386: Steam necesitará multiarch i386 en la ISO, el camino Proton -> Mundo X DX y red.
+- Pedido de Milthon: el código que nace al correr no es sólo node: todos los programas (JIT de cualquiera,
+  Steam); preparar el camino para Steam.
