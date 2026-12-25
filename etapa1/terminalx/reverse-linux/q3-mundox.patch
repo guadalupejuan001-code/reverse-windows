@@ -1848,7 +1848,7 @@ index 8f04e21..e411e5c 100644
      check(page && *page == kOutput, "a read was refused for a page-table watch");
      std::cout << "X86_LAPLACE_USER_PAGE_PASS checks=" << checks << "\n";
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index 96f4171..0a77e5f 100644
+index 96f4171..05c911b 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -401,6 +401,65 @@ class Cpu {
@@ -2841,7 +2841,40 @@ index 96f4171..0a77e5f 100644
        const auto low=read_atomic_ram(indices,0,half);
        const auto high=read_atomic_ram(indices,half,half);
        const auto rax=get_reg(EAX,half);
-@@ -9042,7 +9714,7 @@ inline void Cpu::extended() {
+@@ -9007,6 +9679,32 @@ inline void Cpu::extended() {
+       if (cpl() != 0) fail("WRMSR requires CPL0", FaultCode::ProtectionFault);
+       write_msr(std::uint32_t(regs[ECX]), (std::uint64_t(std::uint32_t(regs[EDX])) << 32) | std::uint32_t(regs[EAX])); return;
+     case 0x05: case 0x07: system_call(op == 0x07); return;
++    case 0x34: {
++      // SYSENTER: la puerta rápida con la que los programas de 32 bits (Wine, Steam, cualquier i386) llaman
++      // al sistema. Destino y pila salen de los registros IA32_SYSENTER_*; se entra en anillo 0 con las
++      // interrupciones cerradas. En modo IA-32e el destino es código de 64 bits.
++      const auto selector = std::uint16_t(platform_msrs_.sysenter_cs & 0xfffcU);
++      if (is_real_mode() || !selector) fail("SYSENTER without IA32_SYSENTER_CS", FaultCode::ProtectionFault);
++      const bool ia32e = (efer & 0x400U) != 0;
++      eflags &= ~(0x20000U | 0x10000U | 0x200U);   // VM, RF, IF
++      system_call_segments(selector, std::uint16_t(selector + 8U), ia32e);
++      regs[ESP] = ia32e ? platform_msrs_.sysenter_esp : std::uint64_t(std::uint32_t(platform_msrs_.sysenter_esp));
++      jump(ia32e ? platform_msrs_.sysenter_eip : std::uint64_t(std::uint32_t(platform_msrs_.sysenter_eip)), ia32e ? 8 : 4);
++      return;
++    }
++    case 0x35: {
++      // SYSEXIT: la vuelta de SYSENTER (anillo 0 -> anillo 3). RDX = destino, RCX = pila.
++      const auto base = std::uint16_t(platform_msrs_.sysenter_cs & 0xfffcU);
++      if (is_real_mode() || cpl() != 0 || !base) fail("SYSEXIT requires CPL0 and IA32_SYSENTER_CS", FaultCode::ProtectionFault);
++      const bool code64 = (rex_ & 8U) != 0;
++      const auto target = code64 ? regs[EDX] : std::uint64_t(std::uint32_t(regs[EDX]));
++      const auto stack = code64 ? regs[ECX] : std::uint64_t(std::uint32_t(regs[ECX]));
++      if (code64 && (!canonical(target) || !canonical(stack))) fail("SYSEXIT noncanonical target", FaultCode::ProtectionFault);
++      system_call_segments(std::uint16_t((base + (code64 ? 32U : 16U)) | 3U), std::uint16_t((base + (code64 ? 40U : 24U)) | 3U), code64);
++      regs[ESP] = stack;
++      jump(target, code64 ? 8 : 4);
++      return;
++    }
+     case 0x32: {
+       if (cpl() != 0) fail("RDMSR requires CPL0", FaultCode::ProtectionFault);
+       const auto value = read_msr(std::uint32_t(regs[ECX]));
+@@ -9042,7 +9740,7 @@ inline void Cpu::extended() {
        };
        if (requested_leaf==0x4c505831U && laplace_request && laplace_mode_==LaplaceCycleMode::Act &&
            cpl()==3 && is_long_mode() && !supervisor_internal_ && (cr0 & 0x80000000U)) {

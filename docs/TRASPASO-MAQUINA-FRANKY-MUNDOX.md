@@ -877,3 +877,16 @@ Gráficos y ISO v15 (25 dic, 06:35-07:35) — el usuario dio 3 h para "terminar 
   escritorio, grupo render, sin pam_lastlog, OpenGL por el motor si la tarjeta anuncia virgl si no Zink), `armar-v15.sh` (-iso-level 3:
   rootfs.ext4 = 6.7 GB). ISO: /home/claude/work/v8/reverse-d-linux-v15.iso, 7,138,283,520 bytes. Se borraron v12, v14, entrega14, p16
   y carpetas de pruebas viejas (qssd-a, prueba-v6c, prueba-maquina) para tener disco. OJO: ISO > 4 GB por primera vez.
+
+Prueba de la ISO v15 en la máquina con el motor (g11, 25 dic 07:32-08:12, probe_app4, PROBE_GL_VIVO=1):
+- Arranca (ISO > 4 GB funciona): terminal a los 552 s de pared. `REVERSE_GPU_OPENGL=motor`, usuario en el grupo render.
+- Programas: clang 18.1.3, rustc 1.75, go 1.22.2, node v24.24.0, ffmpeg 6.1.1, mpv 0.37, git 2.43, python 3.12.3 responden.
+- glxinfo: direct rendering Yes, "virgl (Mundo X)", OpenGL 2.1. glxgears 42-51 FPS; glmark2 build 49, texture 67, shading 54 (puntuación 55).
+- `[gl]`: draws 19,184, skipped 0, ms_submit 714, ms_read 19,623 (2,060 lecturas, 18.1 GB): la lectura de pantalla sigue siendo el cuello.
+- Steam: el lanzador (steam-installer) abre su ventana de confirmación (zenity) y espera un clic; no se pasó de ahí
+  (y el cliente real se descarga de Valve al abrirse: red del servidor limitada).
+- WINE: `wine --version` -> "Illegal instruction" (W=132). dmesg: `trap invalid opcode ip:f2d70575` (sin archivo: es el vDSO de 32 bits,
+  __kernel_vsyscall). Causa: el procesador de la máquina NO tenía SYSENTER (0F 34) ni SYSEXIT (0F 35); los registros IA32_SYSENTER_*
+  ya existían. Cualquier programa i386 enlazado con glibc cae ahí (mi prueba de 32 bits anterior usaba int 0x80 a mano y por eso pasó).
+  ARREGLO: `x86_cpu.hpp` case 0x34 / 0x35 junto a SYSCALL (mundo-X). Nota: `wine64` no está en el PATH (está en /usr/lib/wine/wine64).
+- ISO v15 comprimida: /home/claude/work/v8/entrega15/reverse-d-linux-v15-iso.7z.001..006 (1.5 GB), sha256 de la ISO 63ac0794...9b18.
