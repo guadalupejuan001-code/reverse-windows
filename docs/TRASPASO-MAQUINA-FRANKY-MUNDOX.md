@@ -826,3 +826,10 @@ Motor OpenGL Mundo X DENTRO de la tarjeta (25 dic, 05:40):
 - Prueba en vivo g5 (motor lineal, lavapipe): escritorio completo pintado por el motor, texto legible; 0 dibujos saltados.
   Tiempos en servidor (la "gráfica" es el mismo procesador): abrir 162 s, mover 23 s, tamaño 44 s. NO medido en teléfono.
   Los iconos del escritorio no salían: el fondo llegó en el envío 816 de 1,758 (pcmanfm aún no los había pintado).
+
+Pendiente para la ISO v15 (pedido por el usuario el 25 dic, 05:58; NO antes, primero gráficos):
+- Mejorar los iconos del escritorio (los ve "simples"): Papelera, Editor de código, Instalar programas (marcó esos tres).
+- Nombres menos genéricos y que diga qué programa es cada uno (hoy: Editor de código = geany; Instalar programas =
+  `reverse-panel programas`; franky = `reverse-panel franky`; Bucanero = `reverse-navegador`; Terminal = lxterminal).
+- "Un buen hábitat de programas": que la ISO sea un sistema operativo completo (junto con la lista ya apuntada:
+  Wine, ffmpeg/códecs, Rust, Go, clang, git, fuentes Noto, gamemode, mangohud, i386/Steam).
