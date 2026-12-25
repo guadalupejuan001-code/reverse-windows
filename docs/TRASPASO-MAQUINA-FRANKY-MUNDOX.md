@@ -740,3 +740,15 @@ del escritorio (abrir, mover y redimensionar lxterminal) en `/home/claude/work/v
 Siguiente: `tests/virgl_reproduce` que lea `flujo.bin` -> decodificador de las 18 órdenes + tablas de objetos ->
 Vulkan (lavapipe en el servidor) -> imagen; oráculo para comparar: virglrenderer del servidor sobre GL por
 software reproduciendo el mismo `flujo.bin`. Después integrarlo en `MotorMundoX` y quitar `GSK_RENDERER=cairo`.
+
+Motor OpenGL (camino A), paso 1 hecho (25 dic): `etapa1/terminalx/graficos-opengl/lector.cpp` (trabajo en
+`/home/claude/work/virgl/motor/`; compila con `g++ -O2 -std=c++20`, necesita los `.h` de virglrenderer en
+`../virglrenderer-1.0.0/src`). Lee `flujo.bin` entero con una máquina de estado por contexto:
+34,236 órdenes en 1,744 envíos, 3,199 dibujos, 0 órdenes fuera de las 18. Medido sobre la sesión del escritorio:
+- órdenes de estado que repiten el valor ya puesto: 1,957 (5.7 %; casi todo BIND_SAMPLER_STATES 1,445 de 2,127);
+- superficies de dibujo creadas 1,969, distintas 378 (se recrean igual el 81 %);
+- **pipelines distintos de verdad: 8** (sombreadores, mezcla, rasterizado, profundidad, elementos de vértice,
+  modo, formato del marco) para los 3,199 dibujos; una sola combinación de formato de marco; 303 destinos.
+=> en Vulkan bastan 8 pipelines aprendidos una vez; lo que cambia de dibujo a dibujo es destino, texturas,
+constantes y vértices. Siguiente: paso 2, las reglas a Vulkan sobre lavapipe (TGSI -> SPIR-V para los 16
+sombreadores, 8 pipelines, subidas, dibujo, lectura del resultado a imagen).
