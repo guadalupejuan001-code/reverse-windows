@@ -1848,7 +1848,7 @@ index 8f04e21..e411e5c 100644
      check(page && *page == kOutput, "a read was refused for a page-table watch");
      std::cout << "X86_LAPLACE_USER_PAGE_PASS checks=" << checks << "\n";
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index 96f4171..0de1e58 100644
+index 96f4171..a7e7950 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -165,6 +165,7 @@ struct CpuTopology {
@@ -2295,7 +2295,7 @@ index 96f4171..0de1e58 100644
 +    return part && part->valid(generation >> 3);
 +  }
 +  struct MxjRegion {
-+    std::uint64_t version = 0, generation = 0;
++    std::uint64_t version = 0, generation = 0, page = ~std::uint64_t{0};
 +    std::uint8_t grown = 0;                 // veces que se rearmó para admitir otra entrada
 +    std::vector<unsigned> offsets;          // desplazamiento en la página de cada tramo
 +    std::vector<MxPlan> plans;
@@ -3578,10 +3578,10 @@ index 0df3bdc..cfab46b 100644
      wim_stop_=0;
 diff --git a/pc-android/native/x86_mundo_x_arm64.inc b/pc-android/native/x86_mundo_x_arm64.inc
 new file mode 100644
-index 0000000..30f21c8
+index 0000000..7df9e20
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_arm64.inc
-@@ -0,0 +1,1012 @@
+@@ -0,0 +1,1019 @@
 +// Núcleo Mundo X nativo: a plan that keeps coming back is emitted once as ARM64 code and from
 +// then on runs on the phone's processor itself, with nothing dispatching its operations one by one.
 +//
@@ -4508,10 +4508,13 @@ index 0000000..30f21c8
 +inline const Cpu::MxjRegion* Cpu::mxj_region_of(const MxPlan& plan) {
 +  using mxj::Asm;
 +  if (plan.region_refused || !plan.count) return nullptr;
-+  if (plan.region && mxj_valid(plan.region->generation) && plan.region->version == plan.version) return plan.region;
-+  plan.region = nullptr;
 +  const std::uint64_t page = plan.physical & ~std::uint64_t{0xfff};
 +  const unsigned entry_off = unsigned(plan.physical & 0xfffU);
++  // La página nativa de este tramo sólo vale si sigue siendo la de SU página, su versión y su entrada
++  // (un tramo guardado se reutiliza para otro código: lo que recordaba de antes no cuenta).
++  if (plan.region && plan.region->page == page && plan.region->version == plan.version && mxj_valid(plan.region->generation) &&
++      plan.region_index < plan.region->offsets.size() && plan.region->offsets[plan.region_index] == entry_off) return plan.region;
++  plan.region = nullptr;
 +  auto found = mxj_regions_.find(page);
 +  if (found != mxj_regions_.end() && found->second->version == plan.version && mxj_valid(found->second->generation)) {
 +    auto& rg = *found->second;
@@ -4521,10 +4524,14 @@ index 0000000..30f21c8
 +  }
 +  if (!plan.version) { plan.region_refused = true; return nullptr; }
 +  auto rg = std::make_unique<MxjRegion>();
-+  rg->version = plan.version;
++  rg->version = plan.version; rg->page = page;
 +  rg->grown = found != mxj_regions_.end() && found->second->version == plan.version ? std::uint8_t(found->second->grown + 1) : std::uint8_t(0);
 +  std::array<std::uint8_t, 0x1000> bytes{};
-+  memory.read_block(bus_address(page), bytes.data(), bytes.size());
++  // La página entera tiene que ser RAM corriente (no un dispositivo ni una ROM con efectos): si no, no hay página nativa.
++  try {
++    if (!bulk_memory_range(page, 0x1000U, false)) { plan.region_refused = true; return nullptr; }
++    memory.read_block(bus_address(page), bytes.data(), bytes.size());
++  } catch (...) { plan.region_refused = true; return nullptr; }
 +  if (std::memcmp(bytes.data() + entry_off, plan.bytes.data(), plan.size) != 0) { plan.region_refused = true; return nullptr; }
 +  // Las entradas: ésta, las que la página ya tenía, y todo lo que se alcanza por saltos hacia delante dentro de ella.
 +  std::vector<unsigned> work{entry_off};
@@ -4596,10 +4603,10 @@ index 0000000..30f21c8
 +#endif
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
 new file mode 100644
-index 0000000..82e23a7
+index 0000000..eef8525
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
-@@ -0,0 +1,2216 @@
+@@ -0,0 +1,2217 @@
 +// Intérprete Mundo X: lee cada tramo de código una vez, lo guarda como plan y lo
 +// ejecuta sin volver a leer ni descifrar sus bytes y sin el armazón por paso del
 +// intérprete escalar (copia completa de la CPU, oráculos, trazas, clasificación).
@@ -4637,6 +4644,7 @@ index 0000000..82e23a7
 +  plan.ended_by = 0;
 +  plan.bus_form = false;
 +  plan.native = nullptr;  // other bytes: other code
++  plan.region = nullptr; plan.region_refused = false; plan.region_index = 0;
 +  plan.runs = 0;
 +  plan.native_refused = false;
 +  {
