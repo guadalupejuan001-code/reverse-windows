@@ -1,0 +1,55 @@
+name: Maquina - medir el procesador con el traductor nativo (ARM64) y sin el (x86)
+'on':
+  push:
+    branches: [franky/app-1]
+    paths: [.github/workflows/maquina-medir-arm64.yml]
+  workflow_dispatch: null
+permissions:
+  contents: read
+jobs:
+  medir:
+    name: Medir en ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      RL: ${{ github.workspace }}/etapa1/terminalx/reverse-linux
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Preparar las fuentes de la maquina (Q3 + Salto con los parches de esta rama)
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y cmake ninja-build zlib1g-dev autoconf automake libtool perl pkg-config unzip zip
+        bash "$RL/restaurar-q3.sh"
+    - name: Compilar la sonda de la maquina para este procesador
+      shell: bash
+      run: |
+        set -euo pipefail
+        cmake -S "$PRIME" -B "$RUNNER_TEMP/host" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+          -DREVERSE_WINDOWS_RAM_BUS_BITS=256 -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 \
+          -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512
+        cmake --build "$RUNNER_TEMP/host" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu
+    - name: Arrancar Linux (ISO publica de prueba) y medir
+      shell: bash
+      run: |
+        set -uo pipefail
+        nproc; uname -m; grep -m1 -i "model name\|CPU part" /proc/cpuinfo || true
+        iso="$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso"
+        for v in 1 2; do
+          d="$RUNNER_TEMP/m$v"
+          s=$(date +%s)
+          PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether timeout 2400 \
+            "$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_ubuntu" "$iso" "$d" 2300 "root@mundo-x" \
+            'cat /proc/uptime; i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done; cat /proc/uptime; dd if=/dev/zero bs=1M count=64 of=/dev/null; md5sum /bin/busybox; cat /proc/uptime; echo BENCH-$((6*7))|' BENCH-42 \
+            > "$d.txt" 2> "$d.err" || echo "la sonda salio con $?"
+          echo "=== vuelta $v: pared $(( $(date +%s) - s )) s"
+          grep -a "encontrado\|respuesta\|nativo\|Mundo X: pasos\|nucleo:" "$d.err" | cut -c1-400 || true
+          tr -d "\r" < "$d.txt" | grep -a "^[0-9.]* [0-9.]*$\|copied\|busybox" | tail -8 || true
+          tail -c 600 "$d.err" || true
+        done
