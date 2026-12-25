@@ -1,6 +1,7 @@
 // Reproduce una grabación virgl (flujo.bin) con el motor OpenGL Mundo X y saca la pantalla a una imagen.
 //   motor flujo.bin sombreadores.txt carpeta_spv|- salida.ppm [hasta_envio]   ("-" = traductor propio de sombreadores)
 #include "motor_gl.hpp"
+#include <random>
 using namespace mundox_gl::motor;
 int main(int argc, char** argv) {
   if (argc < 5) { std::fprintf(stderr, "uso: motor flujo.bin sombreadores.txt carpeta_spv|- salida.ppm [hasta_envio]\n"); return 1; }
@@ -12,6 +13,7 @@ int main(int argc, char** argv) {
   lineal = std::getenv("MOTOR_LINEAL") != nullptr;
   if (!start()) { std::fprintf(stderr, "sin Vulkan\n"); return 2; }
   std::FILE* f = std::fopen(argv[1], "rb"); if (!f) return 1;
+  const bool fuzz = std::getenv("MOTOR_FUZZ") != nullptr; const unsigned fuzz_rate = std::getenv("MOTOR_FUZZ_CADA") ? std::atoi(std::getenv("MOTOR_FUZZ_CADA")) : 40; std::mt19937 rng(fuzz ? std::atoi(std::getenv("MOTOR_FUZZ")) : 0);
   u32 scanout = 0; long submits = 0; std::uint64_t uploads = 0, downloads = 0, freed = 0;
   for (;;) {
     int tipo = std::fgetc(f); u32 ncab, ndat;
@@ -24,12 +26,19 @@ int main(int argc, char** argv) {
     else if (tipo == 'T') { u32 box[6]; std::memcpy(box, cab.data(), 24); u32 rid, paso; std::memcpy(&rid, cab.data() + 32, 4); std::memcpy(&paso, cab.data() + 40, 4); upload(rid, box, paso, dat.data(), dat.size()); ++uploads; }
     else if (tipo == 'F') ++downloads;
     else if (tipo == 'O') { u32 r[6] = {}; std::memcpy(r, cab.data(), std::min<size_t>(24, ncab)); if (r[5]) scanout = r[5]; }
+    if (fuzz && (tipo == 'S' || tipo == 'T' || tipo == 'R') && (rng() % fuzz_rate) == 0) {
+      // fuzzing: Linux puede mandar cualquier cosa; el motor no debe caerse nunca
+      auto& v = (tipo == 'S' && !dat.empty()) ? dat : cab;
+      for (int k = 0, n = 1 + rng() % 4; k < n && v.size() >= 4; ++k) { const size_t at = (rng() % (v.size() / 4)) * 4; u32 x = (rng() % 3 == 0) ? 0xffffffffu : (rng() % 3 == 0 ? 0u : u32(rng())); std::memcpy(v.data() + at, &x, 4); }
+      if (tipo == 'S' && (rng() % 5) == 0 && dat.size() > 8) dat.resize((rng() % (dat.size() / 4)) * 4);
+    }
     else if (tipo == 'S') { u32 ctx; std::memcpy(&ctx, cab.data(), 4); submit(ctx, dat.data(), dat.size()); if (until >= 0 && ++submits >= until) break; }
   }
   if (spv_dir == "-") std::fprintf(stderr, "sombreadores traducidos aqui %llu, reconocidos sin traducir %llu\n", (unsigned long long)own_translated, (unsigned long long)own_recalled);
   std::fprintf(stderr, "dibujos %llu, saltados %llu, recetas aprendidas %zu, subidas %llu, bajadas %llu, recursos soltados %llu, pantalla = recurso %u\n", (unsigned long long)draws, (unsigned long long)skipped, pipelines.size(), (unsigned long long)uploads, (unsigned long long)downloads, (unsigned long long)freed, scanout);
   std::fprintf(stderr, "esperas a la grafica: por leer %llu, por bufer en uso %llu, por corriente llena %llu, modo lineal %llu; versiones de bufer %llu (reutilizadas %llu)\n", (unsigned long long)waits_read, (unsigned long long)waits_buffer, (unsigned long long)waits_full, (unsigned long long)waits_lineal, (unsigned long long)versions, (unsigned long long)versions_reused);
   std::fprintf(stderr, "cache: superficies por forma %llu reconocidas / %llu nuevas; contenido de dibujo %llu reconocidos / %llu nuevos; subidas por el tramo unico %llu (grandes aparte %llu)\n", (unsigned long long)shape_hits, (unsigned long long)shape_new, (unsigned long long)content_hits, (unsigned long long)content_new, (unsigned long long)stage_uses, (unsigned long long)stage_big);
+  if (broken) std::fprintf(stderr, "motor detenido: %s\n", broken_why.c_str());
   u32 w = 0, h = 0; std::vector<std::uint8_t> px;
   if (!size_of(scanout, w, h) || !read_box(scanout, 0, 0, w, h, px)) { std::fprintf(stderr, "sin pantalla\n"); return 6; }
   std::FILE* o = std::fopen(argv[4], "wb"); std::fprintf(o, "P6\n%u %u\n255\n", w, h);

@@ -13,7 +13,7 @@
 
 namespace mundox_gl {
 using W = std::uint32_t;
-struct Shader { std::vector<W> spirv; bool vertex = false; unsigned consts = 0; std::set<unsigned> samplers; };
+struct Shader { std::vector<W> spirv; bool vertex = false; unsigned consts = 0; std::set<unsigned> samplers, inputs; };
 
 class TgsiSpirv {
  public:
@@ -345,7 +345,7 @@ class TgsiSpirv {
     // 4) módulo
     { std::vector<W> a = {vertex ? 0u : 4u, main_fn}; const char n[] = "main"; std::vector<W> sv((sizeof n + 3) / 4, 0); std::memcpy(sv.data(), n, sizeof n); a.insert(a.end(), sv.begin(), sv.end()); a.insert(a.end(), iface.begin(), iface.end()); put(entry, OpEntryPoint, a); }
     if (!vertex) put(modes, OpExecutionMode, {main_fn, 7});
-    Shader out; out.vertex = vertex; out.consts = consts; for (auto& [i, v] : samp_var) out.samplers.insert(i);
+    Shader out; out.vertex = vertex; out.consts = consts; if (vertex) for (auto& in : ins) out.inputs.insert(in.idx); for (auto& [i, v] : samp_var) out.samplers.insert(i);
     std::vector<W> body; put(body, OpFunction, {t_void, main_fn, 0, t_fnv}); put(body, OpLabel, {id()});
     body.insert(body.end(), head.begin(), head.end()); body.insert(body.end(), pre.begin(), pre.end()); body.insert(body.end(), fn.begin(), fn.end());
     if (terminated) put(body, OpLabel, {id()});

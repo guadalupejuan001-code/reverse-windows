@@ -833,3 +833,13 @@ Pendiente para la ISO v15 (pedido por el usuario el 25 dic, 05:58; NO antes, pri
   `reverse-panel programas`; franky = `reverse-panel franky`; Bucanero = `reverse-navegador`; Terminal = lxterminal).
 - "Un buen hábitat de programas": que la ISO sea un sistema operativo completo (junto con la lista ya apuntada:
   Wine, ffmpeg/códecs, Rust, Go, clang, git, fuentes Noto, gamemode, mangohud, i386/Steam).
+
+Motor OpenGL, pruebas a fondo (25 dic, ~06:05):
+- g6: escritorio en vivo con el motor INTEGRADO (probe_app, PROBE_GL_VIVO=1, espera 520 s): iconos con sus nombres, ventana,
+  texto; 4,205 dibujos, 0 saltados; lo visto en vivo = la repetición (0 diferencias). Tiempos servidor: abrir 112 s, mover 17 s,
+  tamaño 29 s (con dibujo por procesador eran ~95-138 / 1 / 2 s; en el servidor la "gráfica" es el mismo procesador).
+- Fuzzing del motor (`MOTOR_FUZZ=semilla MOTOR_FUZZ_CADA=n ./motor ...`: corrompe órdenes, cajas y superficies): 38 sesiones, 0 caídas.
+- Validación oficial de Vulkan (`VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`): sesión real 0 avisos. Con fuzzing salieron 4
+  (07904, 04007, 02721, 09000) y se cerraron: receta nula si faltan entradas del sombreador, datos de punto dentro del búfer,
+  índices dentro del búfer, no leer la superficie en la que se pinta, robustBufferAccess. Repetido: 0 avisos.
+- Riesgo conocido: despertar (S3) con escritorio: las superficies de la gráfica no se guardan en el estado.

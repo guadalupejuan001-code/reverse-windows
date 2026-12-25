@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 #include <sstream>
@@ -230,6 +231,11 @@ inline VkPipeline recipe(Ctx& c, u32 mode) {
   key.insert(key.end(), ve.begin() + (ve.empty() ? 0 : 1), ve.end());
   for (size_t i = 0; i + 2 < c.vb.size(); i += 3) key.push_back(c.vb[i]);
   auto it = pipelines.find(key); if (it != pipelines.end()) return it->second;
+  // el sombreador de puntos pide entradas que este dibujo no trae: no hay receta (no se manda a la gráfica)
+  if (spv_dir == "-" && vs >= 0 && vs < int(own.size())) {
+    std::set<u32> given; for (size_t i = 1, loc = 0; i + 3 < ve.size(); i += 4, ++loc) given.insert(u32(loc));
+    for (unsigned in : own[vs].inputs) if (!given.count(in)) return pipelines[key] = VK_NULL_HANDLE;
+  }
 
   VkPipelineShaderStageCreateInfo st[2]{};
   st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; st[0].pName = st[1].pName = "main";
@@ -323,6 +329,7 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
         if (!target || !target->fb || vs < 0 || fs < 0 || len < 7) { ++skipped; break; }
         const u32 start = p[1], count = p[2], mode = p[3], indexed = p[4], instances = p[5] ? p[5] : 1, bias = p[6], first_instance = p[7];
         VkPipeline pipe = recipe(c, mode);
+        if (!pipe) { ++skipped; break; }
         if (flow_sets + 2 > 4000 || uniform_at + 2048 > uniforms.size) { flow_close(waits_full); cmd = stream(false); }
         if (in_pass != target->fb) {
           leave();
@@ -367,7 +374,7 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
           im[s_] = {VK_NULL_HANDLE, white.view, VK_IMAGE_LAYOUT_GENERAL};
           const u32 vh = s_ < c.views[1].size() ? c.views[1][s_] : 0, sh = s_ < c.samplers[1].size() ? c.samplers[1][s_] : 0;
           auto vo = c.obj[VIRGL_OBJECT_SAMPLER_VIEW].find(vh);
-          if (vh && vo != c.obj[VIRGL_OBJECT_SAMPLER_VIEW].end()) { auto r = res.find(vo->second[1]); if (r != res.end() && r->second.img) im[s_].imageView = swizzled_view(r->second, vo->second.size() > 5 ? vo->second[5] : 0x688); }
+          if (vh && vo != c.obj[VIRGL_OBJECT_SAMPLER_VIEW].end()) { auto r = res.find(vo->second[1]); if (r != res.end() && r->second.img && &r->second != target) im[s_].imageView = swizzled_view(r->second, vo->second.size() > 5 ? vo->second[5] : 0x688); }  // leer la misma superficie en la que se pinta no está definido: se da blanco
           im[s_].sampler = sampler_for(c, sh);
         }
         std::string key; key.reserve(2100);
@@ -404,7 +411,15 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
             first_index_ok = count != 0;
           }
         }
-        for (size_t i = 0; i + 2 < c.vb.size(); i += 3) {
+        { // cada dato de punto que la receta espera tiene que existir entero dentro de su búfer
+          const auto& ve = c.obj[VIRGL_OBJECT_VERTEX_ELEMENTS][c.bound[VIRGL_OBJECT_VERTEX_ELEMENTS]];
+          for (size_t e = 1; e + 3 < ve.size(); e += 4) {
+            const size_t b = size_t(ve[e + 2]) * 3; if (b + 2 >= c.vb.size()) { ok = false; break; }
+            auto r = res.find(c.vb[b + 2]); if (r == res.end() || !r->second.buf.b) { ok = false; break; }
+            if (VkDeviceSize(c.vb[b + 1]) + ve[e] + 16 > r->second.buf.size) { ok = false; break; }
+          }
+        }
+        for (size_t i = 0; ok && i + 2 < c.vb.size(); i += 3) {
           auto r = res.find(c.vb[i + 2]); if (r == res.end() || !r->second.buf.b) { ok = false; break; }
           VkDeviceSize off = c.vb[i + 1]; vkCmdBindVertexBuffers(cmd, u32(i / 3), 1, &r->second.buf.b, &off);
           // tramo exacto que usa este dibujo: por punto (del primero al último) o por copia (instancias)
@@ -416,11 +431,13 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
             else if (!indexed) { lo = off + VkDeviceSize(start) * stride; hi = off + (VkDeviceSize(start) + count) * stride + 64; }
             else if (first_index_ok) { lo = off + VkDeviceSize(std::int64_t(min_index) + int(bias)) * stride; hi = off + VkDeviceSize(std::int64_t(max_index) + int(bias) + 1) * stride + 64; }
           }
+          if (stride && lo > r->second.buf.size) { ok = false; break; }  // el dibujo pide puntos que no existen: no se manda a la gráfica
+          if (stride && !per_instance && (!indexed || first_index_ok) && hi - 64 > r->second.buf.size) { ok = false; break; }
           use_range(r->first, r->second, lo, std::min(hi, r->second.buf.size));
         }
         if (ok && indexed) {
           auto r = c.ib.size() >= 3 ? res.find(c.ib[0]) : res.end();
-          if (r == res.end() || !r->second.buf.b) ok = false;
+          if (r == res.end() || !r->second.buf.b || !first_index_ok) ok = false;  // índices fuera del búfer: no se dibuja
           else { use_range(r->first, r->second, c.ib[2], std::min<VkDeviceSize>(r->second.buf.size, VkDeviceSize(c.ib[2]) + VkDeviceSize(count) * (c.ib[1] == 4 ? 4 : 2))); vkCmdBindIndexBuffer(cmd, r->second.buf.b, c.ib[2], c.ib[1] == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16); vkCmdDrawIndexed(cmd, count, instances, 0, int(bias), first_instance); }  // con índices, el inicio ya va en el desplazamiento del búfer (así lo hace la referencia)
         } else if (ok) vkCmdDraw(cmd, count, instances, start, first_instance);
         if (!ok) ++skipped;
@@ -464,7 +481,7 @@ inline bool start_raw() {
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) || !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) { broken_why = "sin superficie BGRA pintable"; return false; } }
   float prio = 1; VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qi.queueFamilyIndex = qfam; qi.queueCount = 1; qi.pQueuePriorities = &prio;
   VkPhysicalDeviceFeatures have{}; vkGetPhysicalDeviceFeatures(phys, &have);
-  VkPhysicalDeviceFeatures feat{}; feat.depthClamp = have.depthClamp; feat.dualSrcBlend = have.dualSrcBlend;
+  VkPhysicalDeviceFeatures feat{}; feat.depthClamp = have.depthClamp; feat.dualSrcBlend = have.dualSrcBlend; feat.robustBufferAccess = have.robustBufferAccess;  // leer fuera de un búfer nunca es un fallo de la gráfica
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qi; dci.pEnabledFeatures = &feat;
   if (vkCreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) { broken_why = "la grafica no abre"; return false; }
   vkGetDeviceQueue(dev, qfam, 0, &queue);
