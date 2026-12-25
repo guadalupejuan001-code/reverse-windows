@@ -25,8 +25,8 @@ int main(int argc, char** argv) {
       if (cmd == 8) { std::vector<char> name(len); if (len && !rd(fd, name.data(), len)) break; }                       // CREATE_RENDERER (largo en bytes)
       else if (cmd == 10) { }                                                                                           // PING: sin respuesta = protocolo básico
       else if (cmd == 1 || cmd == 9) { const u32 n = cmd == 1 ? mundox_gl::kCapsV1 : mundox_gl::kCapsV2; u32 r[2] = {n + 1, cmd == 1 ? 1u : 2u}; if (!wr(fd, r, 8) || !wr(fd, caps.data(), n)) break; }
-      else if (cmd == 2) { u32 r[10]; if (!rd(fd, r, 40)) break; next_levels = r[8] + 1; resource_create(r[0], r[1], r[2], r[3], r[4], r[5]); mine.insert(r[0]); }
-      else if (cmd == 3) { u32 id; if (!rd(fd, &id, 4)) break; resource_destroy(id); mine.erase(id); }
+      else if (cmd == 2) { u32 r[10]; if (!rd(fd, r, 40)) break; next_levels = r[8] + 1; if (std::getenv("PUENTE_TRAZA")) std::fprintf(stderr, "crea %u destino %u formato %u bind %x %ux%u prof %u capas %u niveles %u\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8] + 1); resource_create(r[0], r[1], r[2], r[3], r[4], r[5]); mine.insert(r[0]); }
+      else if (cmd == 3) { u32 id; if (!rd(fd, &id, 4)) break; if (std::getenv("PUENTE_TRAZA")) { auto it = res.find(id); if (it != res.end() && it->second.img && !it->second.depth) { std::vector<std::uint8_t> px; const u32 w_ = it->second.w, h_ = it->second.h, fm = it->second.format, lv = it->second.levels; if (read_box(id, 0, 0, w_, h_, px) && !px.empty()) { double sum = 0; std::uint8_t mn = 255, mx = 0; for (auto b : px) { sum += b; mn = std::min(mn, b); mx = std::max(mx, b); } std::fprintf(stderr, "textura %u %ux%u formato %u niveles %u: media %.1f min %u max %u\n", id, w_, h_, fm, lv, sum / px.size(), mn, mx); } } } resource_destroy(id); mine.erase(id); }
       else if (cmd == 5 || cmd == 4) {
         u32 t[11]; if (!rd(fd, t, 44)) break; const u32 box[6] = {t[4], t[5], t[6], t[7], t[8], t[9]}; std::vector<std::uint8_t> data(t[10]);
         auto it = res.find(t[0]); const u32 punto = it != res.end() && it->second.target ? bpp(it->second.format) : 1;
@@ -50,6 +50,8 @@ int main(int argc, char** argv) {
                  (unsigned long long)(draws - d0), (unsigned long long)subs, (unsigned long long)puts, (unsigned long long)gets, (unsigned long long)clears, (unsigned long long)blits, (unsigned long long)copies,
                  (unsigned long long)skipped, pipelines.size(), broken ? " | DETENIDO: " : "", broken ? broken_why.c_str() : "");
     if (!skip_at.empty()) { std::fprintf(stderr, "   saltos por linea:"); for (auto& [l, n] : skip_at) std::fprintf(stderr, " %d=%llu", l, (unsigned long long)n); std::fprintf(stderr, "\n"); skip_at.clear(); }
+    if (const char* out = std::getenv("PUENTE_SOMBREADORES")) { std::ofstream o(out); for (size_t i = 0; i < own.size(); ++i) o << "=== " << i << (own[i].vertex ? " VERT" : " FRAG") << "\n" << own[i].text << "\n"; }
+    if (std::getenv("PUENTE_TRAZA")) for (u32 id : mine) { auto it = res.find(id); if (it == res.end() || !it->second.img || it->second.depth) continue; std::vector<std::uint8_t> px; const u32 w_ = it->second.w, h_ = it->second.h, fm = it->second.format, lv = it->second.levels; if (read_box(id, 0, 0, w_, h_, px) && !px.empty()) { double sum = 0; std::uint8_t mn = 255, mx = 0; for (auto b : px) { sum += b; mn = std::min(mn, b); mx = std::max(mx, b); } std::fprintf(stderr, "textura %u %ux%u formato %u niveles %u: media %.1f min %u max %u\n", id, w_, h_, fm, lv, sum / px.size(), mn, mx); } }
     for (u32 id : mine) resource_destroy(id);
     context_destroy(ctx);
     if (std::getenv("PUENTE_UNA")) break;

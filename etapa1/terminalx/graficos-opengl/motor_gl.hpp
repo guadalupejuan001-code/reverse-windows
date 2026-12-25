@@ -753,15 +753,22 @@ inline void upload_raw(u32 id, const u32 box[6], u32 paso, const std::uint8_t* d
   if (lineal) flow_close(waits_lineal); else if (flow_staging > (96u << 20)) flow_close(waits_full);
 }
 // Lee una caja de una textura (para la pantalla y para TRANSFER_FROM_HOST_3D): filas seguidas, bytes del formato.
+inline Buf read_stage;  // un solo tramo para todas las lecturas (sin pedir memoria cada vez)
 inline bool read_box_raw(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::uint8_t>& out) {
   auto it = res.find(id); if (it == res.end()) return false; Res& x = it->second;
+  if (x.target == 0) { flow_close(waits_read); if (bx >= x.buf.size) return false; out.assign(x.buf.p + bx, x.buf.p + std::min<VkDeviceSize>(x.buf.size, VkDeviceSize(bx) + bw)); return true; }
+  if (!x.img || x.depth || !bw || !bh || bx + bw > x.w || by + bh > x.h) return false;
+  const size_t bytes = size_t(bw) * bh * bpp(x.format);
+  if (read_stage.size < bytes) {
+    flow_close(waits_read);
+    if (read_stage.b) { vkDestroyBuffer(dev, read_stage.b, nullptr); vkFreeMemory(dev, read_stage.m, nullptr); }
+    read_stage = make_buf(std::max<size_t>(bytes, 4u << 20), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+  }
+  // la copia de vuelta va al final de la misma corriente: una sola espera para lo pintado y para la lectura
+  auto c = stream(true); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rg.imageOffset = {int(bx), int(by), 0}; rg.imageExtent = {bw, bh, 1};
+  vkCmdCopyImageToBuffer(c, x.img, VK_IMAGE_LAYOUT_GENERAL, read_stage.b, 1, &rg);
   flow_close(waits_read);  // quien lee necesita lo pintado: aquí, y sólo aquí, se espera
-  if (x.target == 0) { if (bx >= x.buf.size) return false; out.assign(x.buf.p + bx, x.buf.p + std::min<VkDeviceSize>(x.buf.size, VkDeviceSize(bx) + bw)); return true; }
-  if (!x.img || !bw || !bh || bx + bw > x.w || by + bh > x.h) return false;
-  const size_t bytes = size_t(bw) * bh * bpp(x.format); Buf o = make_buf(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-  auto c = begin_cmd(); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rg.imageOffset = {int(bx), int(by), 0}; rg.imageExtent = {bw, bh, 1};
-  vkCmdCopyImageToBuffer(c, x.img, VK_IMAGE_LAYOUT_GENERAL, o.b, 1, &rg); end_cmd(c);
-  out.assign(o.p, o.p + bytes); vkDestroyBuffer(dev, o.b, nullptr); vkFreeMemory(dev, o.m, nullptr);
+  out.assign(read_stage.p, read_stage.p + bytes);
   return true;
 }
 inline void submit_raw(u32 ctx, const std::uint8_t* data, std::size_t bytes) {
