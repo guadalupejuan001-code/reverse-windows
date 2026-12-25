@@ -16,6 +16,7 @@ extern "C" {
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <tuple>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -101,7 +102,20 @@ inline void flow_close(std::uint64_t& why);
 // Versiones de un búfer: si Linux escribe donde un dibujo pendiente todavía lee, no se espera: la
 // escritura va a una versión nueva y el dibujo pendiente se queda con la suya. Las versiones viejas
 // se reutilizan cuando la gráfica termina.
-inline std::vector<Buf> retired; inline std::multimap<VkDeviceSize, Buf> spare; inline std::uint64_t versions = 0, versions_reused = 0; inline VkDeviceSize retired_bytes = 0;
+inline std::vector<Buf> retired; inline std::multimap<VkDeviceSize, Buf> spare; // Caché Mundo X del motor, en varias dimensiones a la vez. Cada cosa se reconoce por lo que ES, no por
+// el nombre que Linux le puso esta vez:
+//   forma     (formato, ancho, alto) -> superficie ya hecha en la gráfica (Linux las crea y suelta sin parar)
+//   contenido (constantes + texturas + muestreadores de un dibujo) -> sus datos ya preparados
+//   receta    (sombreadores + modo + mezcla + formato de puntos) -> pipeline          [recipe()]
+//   texto     (el sombreador tal como llega) -> SPIR-V ya traducido                 [own_index]
+//   tamaño    -> versión de búfer libre                                              [spare]
+// y un solo tramo de memoria para todas las subidas (sin pedir memoria por cada una).
+struct Shape { u32 format, w, h; bool operator<(const Shape& o) const { return std::tie(format, w, h) < std::tie(o.format, o.w, o.h); } };
+inline std::multimap<Shape, Res> shapes; inline VkDeviceSize shapes_bytes = 0;
+inline std::map<std::string, std::array<VkDescriptorSet, 2>> contents;
+inline Buf stage; inline VkDeviceSize stage_at = 0;
+inline std::uint64_t shape_hits = 0, shape_new = 0, content_hits = 0, content_new = 0, stage_uses = 0, stage_big = 0;
+inline std::uint64_t versions = 0, versions_reused = 0; inline VkDeviceSize retired_bytes = 0;
 inline void use_range(u32 id, Res& r, VkDeviceSize lo, VkDeviceSize hi) {
   if (!r.pending) { r.pending = true; r.used_lo = lo; r.used_hi = hi; flow_buffers.push_back(id); }
   else { r.used_lo = std::min(r.used_lo, lo); r.used_hi = std::max(r.used_hi, hi); }
@@ -296,7 +310,6 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
         const u32 start = p[1], count = p[2], mode = p[3], indexed = p[4], instances = p[5] ? p[5] : 1, bias = p[6], first_instance = p[7];
         VkPipeline pipe = recipe(c, mode);
         if (flow_sets + 2 > 4000 || uniform_at + 2048 > uniforms.size) { flow_close(waits_full); cmd = stream(false); }
-        flow_sets += 2;
         if (in_pass != target->fb) {
           leave();
           VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; bi.renderPass = pass; bi.framebuffer = target->fb; bi.renderArea = {{0, 0}, {target->w, target->h}};
@@ -334,27 +347,37 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
           }
         }
         // datos de este dibujo: constantes y texturas
-        VkDescriptorSetLayout ls[2] = {layout0, layout1}; VkDescriptorSet ds[2];
-        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = dpool; ai.descriptorSetCount = 2; ai.pSetLayouts = ls;
-        VK(vkAllocateDescriptorSets(dev, &ai, ds));
-        VkDescriptorBufferInfo ub[2]; VkWriteDescriptorSet wr[6]{}; u32 nw = 0;
-        for (u32 stage = 0; stage < 2; ++stage) {
-          const VkDeviceSize at_u = uniform_at; uniform_at += 1024; if (uniform_at > uniforms.size) { std::fprintf(stderr, "sin sitio de constantes\n"); std::exit(5); }
-          std::memset(uniforms.p + at_u, 0, 1024);
-          if (!c.consts[stage].empty()) std::memcpy(uniforms.p + at_u, c.consts[stage].data(), std::min<size_t>(1024, c.consts[stage].size() * 4));
-          ub[stage] = {uniforms.b, at_u, 1024};
-          wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr[nw].dstSet = ds[0]; wr[nw].dstBinding = stage; wr[nw].descriptorCount = 1; wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; wr[nw].pBufferInfo = &ub[stage]; ++nw;
-        }
-        VkDescriptorImageInfo im[4];
-        for (u32 s = 0; s < 4; ++s) {
-          im[s] = {VK_NULL_HANDLE, white.view, VK_IMAGE_LAYOUT_GENERAL};
-          const u32 vh = s < c.views[1].size() ? c.views[1][s] : 0, sh = s < c.samplers[1].size() ? c.samplers[1][s] : 0;
+        // contenido del dibujo: si otro dibujo de la corriente ya trajo exactamente lo mismo, se usan sus datos
+        VkDescriptorSet ds[2]; VkDescriptorImageInfo im[4];
+        for (u32 s_ = 0; s_ < 4; ++s_) {
+          im[s_] = {VK_NULL_HANDLE, white.view, VK_IMAGE_LAYOUT_GENERAL};
+          const u32 vh = s_ < c.views[1].size() ? c.views[1][s_] : 0, sh = s_ < c.samplers[1].size() ? c.samplers[1][s_] : 0;
           auto vo = c.obj[VIRGL_OBJECT_SAMPLER_VIEW].find(vh);
-          if (vh && vo != c.obj[VIRGL_OBJECT_SAMPLER_VIEW].end()) { auto r = res.find(vo->second[1]); if (r != res.end() && r->second.img) im[s].imageView = swizzled_view(r->second, vo->second.size() > 5 ? vo->second[5] : 0x688); }
-          im[s].sampler = sampler_for(c, sh);
-          wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr[nw].dstSet = ds[1]; wr[nw].dstBinding = 16 + s; wr[nw].descriptorCount = 1; wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wr[nw].pImageInfo = &im[s]; ++nw;
+          if (vh && vo != c.obj[VIRGL_OBJECT_SAMPLER_VIEW].end()) { auto r = res.find(vo->second[1]); if (r != res.end() && r->second.img) im[s_].imageView = swizzled_view(r->second, vo->second.size() > 5 ? vo->second[5] : 0x688); }
+          im[s_].sampler = sampler_for(c, sh);
         }
-        vkUpdateDescriptorSets(dev, nw, wr, 0, nullptr);
+        std::string key; key.reserve(2100);
+        for (u32 stage_i = 0; stage_i < 2; ++stage_i) { const u32 n = u32(std::min<size_t>(1024, c.consts[stage_i].size() * 4)); key.append(reinterpret_cast<const char*>(&n), 4); if (n) key.append(reinterpret_cast<const char*>(c.consts[stage_i].data()), n); }
+        for (u32 s_ = 0; s_ < 4; ++s_) { key.append(reinterpret_cast<const char*>(&im[s_].imageView), sizeof(VkImageView)); key.append(reinterpret_cast<const char*>(&im[s_].sampler), sizeof(VkSampler)); }
+        auto known = contents.find(key);
+        if (known != contents.end()) { ds[0] = known->second[0]; ds[1] = known->second[1]; ++content_hits; }
+        else {
+          ++content_new; flow_sets += 2;
+          VkDescriptorSetLayout ls[2] = {layout0, layout1};
+          VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = dpool; ai.descriptorSetCount = 2; ai.pSetLayouts = ls;
+          VK(vkAllocateDescriptorSets(dev, &ai, ds));
+          VkDescriptorBufferInfo ub[2]; VkWriteDescriptorSet wr[6]{}; u32 nw = 0;
+          for (u32 stage_i = 0; stage_i < 2; ++stage_i) {
+            const VkDeviceSize at_u = uniform_at; uniform_at += 1024;
+            std::memset(uniforms.p + at_u, 0, 1024);
+            if (!c.consts[stage_i].empty()) std::memcpy(uniforms.p + at_u, c.consts[stage_i].data(), std::min<size_t>(1024, c.consts[stage_i].size() * 4));
+            ub[stage_i] = {uniforms.b, at_u, 1024};
+            wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr[nw].dstSet = ds[0]; wr[nw].dstBinding = stage_i; wr[nw].descriptorCount = 1; wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; wr[nw].pBufferInfo = &ub[stage_i]; ++nw;
+          }
+          for (u32 s_ = 0; s_ < 4; ++s_) { wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr[nw].dstSet = ds[1]; wr[nw].dstBinding = 16 + s_; wr[nw].descriptorCount = 1; wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wr[nw].pImageInfo = &im[s_]; ++nw; }
+          vkUpdateDescriptorSets(dev, nw, wr, 0, nullptr);
+          contents.emplace(std::move(key), std::array<VkDescriptorSet, 2>{ds[0], ds[1]});
+        }
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 2, ds, 0, nullptr);
         bool ok = true;
         // con índices: el primero y el último punto que de verdad se usan (se leen del búfer de índices)
@@ -399,7 +422,7 @@ inline void flow_close(std::uint64_t& why) {
   if (!flow) return;
   if (flow_pass) { vkCmdEndRenderPass(flow); flow_pass = VK_NULL_HANDLE; }
   end_cmd(flow); flow = VK_NULL_HANDLE; ++why;
-  VK(vkResetDescriptorPool(dev, dpool, 0)); uniform_at = 0; flow_sets = 0; flow_staging = 0;
+  VK(vkResetDescriptorPool(dev, dpool, 0)); uniform_at = 0; flow_sets = 0; flow_staging = 0; contents.clear(); stage_at = 0;
   for (u32 id : flow_buffers) { auto it = res.find(id); if (it != res.end()) it->second.pending = false; }
   flow_buffers.clear();
   drop_garbage();
@@ -439,6 +462,10 @@ inline bool start() {
   return started = true;
 }
 inline void free_resource(Res& x) {
+  if (x.img && shapes_bytes < (192u << 20)) {  // la superficie se guarda por su forma: la próxima igual ya está hecha
+    shapes_bytes += VkDeviceSize(x.w) * x.h * bpp(x.format); shapes.emplace(Shape{x.format, x.w, x.h}, x); x = Res{}; return;
+  }
+  if (x.buf.b && !x.img) { retired.push_back(x.buf); retired_bytes += x.buf.size; x = Res{}; if (!flow) { std::uint64_t none = 0; (void)none; for (auto& b : retired) { if (spare.size() < 64) spare.emplace(b.size, b); else { vkDestroyBuffer(dev, b.b, nullptr); vkFreeMemory(dev, b.m, nullptr); } } retired.clear(); retired_bytes = 0; } return; }
   Garbage g; g.fb = x.fb; for (auto& [k, v] : x.swizzled) g.views.push_back(v); if (x.view) g.views.push_back(x.view);
   g.img = x.img; g.mem = x.mem; g.buf = x.buf.b; g.bmem = x.buf.m;
   garbage.push_back(std::move(g)); x = Res{};
@@ -448,8 +475,21 @@ inline void free_resource(Res& x) {
 inline void resource_create(u32 id, u32 target, u32 format, u32 bind, u32 w, u32 h) {
   auto old = res.find(id); if (old != res.end()) free_resource(old->second);  // el id se reutiliza: lo viejo se suelta entero
   Res& x = res[id]; x.target = target; x.format = format; x.bind = bind; x.w = std::max<u32>(1, w); x.h = std::max<u32>(1, h);
-  if (x.target == 0) x.buf = make_buf(std::max<u32>(x.w, 16), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-  else make_texture(x);
+  if (x.target == 0) {
+    const VkDeviceSize size = std::max<u32>(x.w, 16); auto sp = spare.find(size);
+    if (sp != spare.end()) { x.buf = sp->second; spare.erase(sp); std::memset(x.buf.p, 0, size); ++versions_reused; }
+    else x.buf = make_buf(size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+  } else {
+    auto known = shapes.find(Shape{x.format, x.w, x.h});
+    if (known != shapes.end()) {
+      // misma forma: la superficie ya existe; sólo se limpia (en orden, dentro de la corriente)
+      const u32 target_ = x.target, bind_ = x.bind; x = known->second; x.target = target_; x.bind = bind_; shapes.erase(known);
+      shapes_bytes -= VkDeviceSize(x.w) * x.h * bpp(x.format); ++shape_hits;
+      auto cb = stream(true); VkClearColorValue zero{}; VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      vkCmdClearColorImage(cb, x.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
+      if (lineal) flow_close(waits_lineal);
+    } else { make_texture(x); ++shape_new; }
+  }
 }
 inline void resource_destroy(u32 id) { auto it = res.find(id); if (it != res.end()) { free_resource(it->second); res.erase(it); } }
 // TRANSFER_TO_HOST_3D: caja x,y,z,w,h,d; paso de fila (0 = el del recurso entero); datos = filas con ese paso.
@@ -467,11 +507,17 @@ inline void upload(u32 id, const u32 box[6], u32 paso, const std::uint8_t* dat, 
   if (!box[3] || !box[4] || box[0] + box[3] > x.w || box[1] + box[4] > x.h) return;
   const size_t punto = bpp(x.format), fila = size_t(box[3]) * punto, salto = paso ? paso : size_t(x.w) * punto;
   const size_t need = fila * box[4]; if (bytes < (size_t(box[4]) - 1) * salto + fila) return;
-  Buf st = make_buf(need, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-  for (u32 row = 0; row < box[4]; ++row) std::memcpy(st.p + row * fila, dat + row * salto, fila);
-  auto c = stream(true); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rg.imageOffset = {int(box[0]), int(box[1]), 0}; rg.imageExtent = {box[3], box[4], 1};
+  Buf st; VkDeviceSize st_at = 0; const bool big = need > (8u << 20);
+  if (big) { st = make_buf(need, VK_BUFFER_USAGE_TRANSFER_SRC_BIT); ++stage_big; }
+  else {
+    if (!stage.b) stage = make_buf(32u << 20, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    if (stage_at + need > stage.size) flow_close(waits_full);
+    st = stage; st_at = stage_at; stage_at += (need + 15) & ~VkDeviceSize(15); ++stage_uses;
+  }
+  for (u32 row = 0; row < box[4]; ++row) std::memcpy(st.p + st_at + row * fila, dat + row * salto, fila);
+  auto c = stream(true); VkBufferImageCopy rg{}; rg.bufferOffset = st_at; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rg.imageOffset = {int(box[0]), int(box[1]), 0}; rg.imageExtent = {box[3], box[4], 1};
   vkCmdCopyBufferToImage(c, st.b, x.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
-  Garbage g; g.buf = st.b; g.bmem = st.m; garbage.push_back(std::move(g)); flow_staging += need;
+  if (big) { Garbage g; g.buf = st.b; g.bmem = st.m; garbage.push_back(std::move(g)); flow_staging += need; }
   if (lineal) flow_close(waits_lineal); else if (flow_staging > (96u << 20)) flow_close(waits_full);
 }
 // Lee una caja de una textura (para la pantalla y para TRANSFER_FROM_HOST_3D): filas seguidas, bytes del formato.
