@@ -729,3 +729,14 @@ Queda como valor por omisión `MUNDO_X_CODE_WATCH_SLOTS 1048576`. Exacto: md5 co
 NO explica la lentitud del escritorio: abrir lxterminal 137.7 s, mover 1.58 s, redimensionar 4.49 s con la
 tabla grande (servidor ~2x más lento ese día; la corrida con 32,768 no llegó a terminar la prueba: sin
 comparación válida de tiempo). Sigue "nunca anotada" ~184 mil tramos.
+
+Gráficos (25 dic, madrugada): decidido con Milthon el camino A = motor propio virgl -> Vulkan dentro de la
+tarjeta, no lineal (la B, virglrenderer nativo, queda descartada por ser lineal y ajena). Grabación completa
+para reproducir sin arrancar: `PROBE_VIRGL=CARPETA` escribe `flujo.bin` (registros [tipo u8][n cabecera u32]
+[n datos u32][cabecera][datos]: 'R' RESOURCE_CREATE_3D, 'T' TRANSFER_TO_HOST_3D con sus bytes leídos del
+respaldo, 'F' TRANSFER_FROM_HOST_3D, 'S' SUBMIT_3D (cabecera = contexto), 'O' SET_SCANOUT). Copia de la sesión
+del escritorio (abrir, mover y redimensionar lxterminal) en `/home/claude/work/virgl/grabado/`: 13.5 MB,
+1,537 envíos, 2,681 dibujos, 2,351 subidas, 16 sombreadores. Sin subir (sólo sonda).
+Siguiente: `tests/virgl_reproduce` que lea `flujo.bin` -> decodificador de las 18 órdenes + tablas de objetos ->
+Vulkan (lavapipe en el servidor) -> imagen; oráculo para comparar: virglrenderer del servidor sobre GL por
+software reproduciendo el mismo `flujo.bin`. Después integrarlo en `MotorMundoX` y quitar `GSK_RENDERER=cairo`.
