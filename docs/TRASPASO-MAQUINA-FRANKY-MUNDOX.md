@@ -955,3 +955,15 @@ Flujo `.github/workflows/maquina-medir-arm64.yml`, ISO pública terminal-x (Alpi
 Conclusión: el traductor nativo cubre el 90 % de los pasos pero no da velocidad: cada corrida nativa ejecuta ~3.8 instrucciones y vuelve al repartidor (una corrida por bloque: 1,834 M corridas ≈ 1,904 M bloques). El coste está en entrar y salir, no en traducir. La máquina va a ~30–36 M instrucciones x86 por segundo en ambos. Lo que hay que atacar: que las corridas nativas se encadenen entre sí sin volver al repartidor.
 
 Motor gráfico: pantalla directa construida (`present_direct`, superficie Android o "sin monitor"); probada sin monitor: 1,741 / 3,794 / 6,001 cuadros presentados, 0 fallidos, 0 avisos, imagen idéntica. Sin conectar a la app (falta el puntero por encima y la lectura bajo demanda para el visor de Franky).
+
+## Revisión del procesador: por qué el traductor nativo no acelera (perfil del 25-dic)
+
+Perfil (perf, servidor x86, arranque de la ISO pública terminal-x, 2,607 M pasos en 104 s = 25 M pasos/s):
+
+- `Cpu::mx_run` 35.3 % — ejecutar las operaciones del trozo (esto es lo ÚNICO que el traductor nativo reemplaza).
+- `Cpu::mx_plan_run` 17.3 % — el repartidor: validar el enlace al siguiente trozo (7 comparaciones: rip, sello, cr3, política, página física, versión, tamaño) y llamar.
+- `try_mundo_x_block` 4.2 %; el resto (~43 %) repartido: placa (plazos, relojes, APIC, carriles), memoria (find_page, translate, bulk_memory_range), Laplace (apply_series, series_candidate).
+
+Con bloques de ~4 instrucciones, cada bloque paga: validar enlace + prólogo de `mx_run` (materializar banderas, poner a cero 8 campos, calcular la puerta) + llamada nativa + descifrar la respuesta + vuelta al bucle de la placa. Aunque el código nativo costara cero, el techo es 1/(1−0.35) = 1.5x. Por eso ARM con nativo ≈ x86 sin nativo.
+
+Qué construir (sin empezar): que el código nativo de un trozo salte directo al código nativo del siguiente (ranura de enlace parcheable por salida, con una guarda barata: un contador de presupuesto y un sello de validez global), dejando contabilidad (instrucciones, registros de CALL, banderas) dentro del propio código o diferida. Probar con a64fuzz (diferencial) y con el flujo maquina-medir-arm64.
