@@ -713,3 +713,19 @@ nativo en la tarjeta. Dos caminos, por decidir con él: (A) motor propio virgl -
 tarjeta sobre GLES/EGL de Android (como DXVK en el camino DX: motor ajeno nativo; días; cubre las 53 órdenes y
 237 ops; sale por GLES, no por Vulkan). El servidor tiene lavapipe (llvmpipe, Vulkan 1.4), glslangValidator y
 spirv-tools: el dibujo Vulkan SÍ se puede probar aquí comparando contra el X por software.
+
+### 3n. Por qué se perdía el origen: el vigía de páginas de código se quedaba sin lugar (25 dic)
+
+`MemoryFabric::CodePageVersions` es una tabla de casillas directas; vigilar una página cuya casilla tiene otra
+la expulsa (pierde su versión: sus tramos se releen y retraducen, su origen se pierde, `code_revision` sube).
+Medido en el escritorio v14 con 8 CPUs (`[vigia]` en la sonda, `code_watch_evictions`/`code_watch_new`):
+
+| casillas | vigiladas | expulsadas | revisión de código | tramos de usuario "escrita" | con origen |
+|---|---|---|---|---|---|
+| 32,768 | 41,934 | 16,460 | 19,354 | 2,329,834 | 8.7 M |
+| 1,048,576 (16 MiB) | 35,742 | 661 | 3,687 | 20,718 | 11.87 M (98.3 %) |
+
+Queda como valor por omisión `MUNDO_X_CODE_WATCH_SLOTS 1048576`. Exacto: md5 con 8, ARCHIVOS-39/d9989a46 con 2.
+NO explica la lentitud del escritorio: abrir lxterminal 137.7 s, mover 1.58 s, redimensionar 4.49 s con la
+tabla grande (servidor ~2x más lento ese día; la corrida con 32,768 no llegó a terminar la prueba: sin
+comparación válida de tiempo). Sigue "nunca anotada" ~184 mil tramos.
