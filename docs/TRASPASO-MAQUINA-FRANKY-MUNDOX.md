@@ -763,3 +763,18 @@ Y / rango Z de Vulkan frente a GL, y un emisor TGSI -> SPIR-V dentro de la tarje
 glslang); mientras tanto los SPIR-V de sombreadores conocidos pueden ir aprendidos por el hash de su texto.
 Siguiente: paso 2b, el motor en Vulkan sobre lavapipe reproduciendo `flujo.bin` (recursos, subidas, los 8
 pipelines, dibujo, lectura a imagen).
+
+Motor OpenGL (camino A), ficha exacta de lo que pide el escritorio (25 dic; sacado de `flujo.bin`):
+- Pantalla: 2336x1080. Recursos: texturas 2D B8G8R8A8_UNORM (1) x522, R8_UNORM (64) x27, R8G8B8A8_UNORM (67) x1,
+  R8_UINT (177) x1; búferes (destino 0): vértices (bind 0x10), índices (0x20) y uno más (0xa).
+- Subidas: 2,324 al búfer de vértices; 310 a texturas BGRA; 27 a R8; sin paso de fila explícito, nivel 0.
+- Dibujos: modo 4 (TRIANGLES) indexado con índices de 16 bits x1,836; modo 5 (TRIANGLE_STRIP) sin índices, con
+  1..11 instancias x1,363. Sin profundidad ni plantilla (DSA 0). Un rasterizado (0x20014002: recorte por
+  tijera, half_pixel_center). 3 mezclas (S2: 0x78000000 = sin mezcla, máscara 0xf; 0x7cc22611; 0x7e423211).
+- Elementos de vértice (desplazamiento, divisor, búfer, formato): R32G32_FLOAT (29), R16G16_SSCALED (61),
+  R16G16B16A16_SSCALED (63), R16G16_USCALED (53); pasos 4, 8, 12, 16.
+- Superficies de destino: siempre textura 2D formato 1, nivel 0. Vistas de muestreo: formato 1 (swizzle 0x688)
+  y 64 (0x124). Muestreadores: S0 0x31000 y 0x3101b. Constantes: etapa VERT 0/4/12 palabras, FRAG 0/4/8/12
+  (el sombreador grande declara CONST[0..25]). Visores: 81 distintos (escala/traslación = medio tamaño).
+- Sombreadores: 12 VERT + 12 FRAG creados (16 textos distintos).
+El motor en Vulkan (reproduciendo `flujo.bin` sobre lavapipe) aún NO está escrito: es lo siguiente.
