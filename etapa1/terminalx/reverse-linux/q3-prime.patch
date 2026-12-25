@@ -330210,10 +330210,10 @@ index 0000000..fa0826c
 +}  // namespace mundox_gl
 diff --git a/src/puente/reverse_gpu.hpp b/src/puente/reverse_gpu.hpp
 new file mode 100644
-index 0000000..59a0b0f
+index 0000000..8d8ea42
 --- /dev/null
 +++ b/src/puente/reverse_gpu.hpp
-@@ -0,0 +1,844 @@
+@@ -0,0 +1,893 @@
 +#pragma once
 +// reverseGPU · paso 2 del puente gráfico.
 +// La tarjeta de la máquina con puerta virtio-gpu: el kernel de Reverse Linux la reconoce con su
@@ -330325,7 +330325,7 @@ index 0000000..59a0b0f
 +
 +  struct Stats {
 +    std::uint64_t synced_to_gpu = 0, synced_to_guest = 0, sync_pages_checked = 0;
-+    std::uint64_t commands = 0, fences = 0, flushed_pixels = 0, skipped_pixels = 0, copied_bytes = 0,
++    std::uint64_t cursor_presents = 0, commands = 0, fences = 0, flushed_pixels = 0, skipped_pixels = 0, copied_bytes = 0,
 +                  submits = 0, submit_bytes = 0, interrupts = 0, errors = 0;
 +    std::array<std::uint64_t, vgpu::kMaxRings> ring_fences{};
 +  };
@@ -330658,8 +330658,53 @@ index 0000000..59a0b0f
 +  }
 +  template <class T> static void put(std::vector<std::uint8_t>& out, std::size_t at, T v) { std::memcpy(out.data() + at, &v, sizeof v); }
 +
++  // Puntero: lo pinta la TARJETA, encima de la pantalla, sin que Linux tenga que redibujar nada al moverlo.
++  // Linux manda su imagen (UPDATE_CURSOR) y su posición (MOVE_CURSOR); aquí se guarda lo que había debajo,
++  // se mezcla la imagen y se entrega solo ese rectángulo. Antes de cualquier cambio de la pantalla se retira.
++  struct Cursor {
++    std::vector<std::uint8_t> px, under; std::uint32_t w = 0, h = 0, hot_x = 0, hot_y = 0; std::int64_t x = 0, y = 0;
++    bool drawn = false; std::uint32_t dx = 0, dy = 0, dw = 0, dh = 0;   // rectángulo pintado ahora mismo
++  };
++  Cursor cursor_;
++  Resource* screen() { auto* s = find(scanout_.resource); return (s && s->width && s->host.size() == std::size_t(s->width) * s->height * 4) ? s : nullptr; }
++  void cursor_hide() {
++    if (!cursor_.drawn) return; cursor_.drawn = false; auto* s = screen();
++    if (!s || cursor_.dx + cursor_.dw > s->width || cursor_.dy + cursor_.dh > s->height) return;
++    for (std::uint32_t r = 0; r < cursor_.dh; ++r) std::memcpy(s->host.data() + (std::size_t(cursor_.dy + r) * s->width + cursor_.dx) * 4, cursor_.under.data() + std::size_t(r) * cursor_.dw * 4, std::size_t(cursor_.dw) * 4);
++  }
++  void cursor_show() {
++    if (cursor_.drawn || cursor_.px.empty()) return; auto* s = screen(); if (!s) return;
++    const std::int64_t x0 = cursor_.x - cursor_.hot_x, y0 = cursor_.y - cursor_.hot_y;
++    const std::int64_t cx0 = std::max<std::int64_t>(0, x0), cy0 = std::max<std::int64_t>(0, y0), cx1 = std::min<std::int64_t>(s->width, x0 + cursor_.w), cy1 = std::min<std::int64_t>(s->height, y0 + cursor_.h);
++    if (cx1 <= cx0 || cy1 <= cy0) return;
++    cursor_.dx = std::uint32_t(cx0); cursor_.dy = std::uint32_t(cy0); cursor_.dw = std::uint32_t(cx1 - cx0); cursor_.dh = std::uint32_t(cy1 - cy0);
++    cursor_.under.resize(std::size_t(cursor_.dw) * cursor_.dh * 4);
++    for (std::uint32_t r = 0; r < cursor_.dh; ++r) {
++      std::uint8_t* d = s->host.data() + (std::size_t(cursor_.dy + r) * s->width + cursor_.dx) * 4;
++      std::memcpy(cursor_.under.data() + std::size_t(r) * cursor_.dw * 4, d, std::size_t(cursor_.dw) * 4);
++      const std::uint8_t* p = cursor_.px.data() + (std::size_t(cy0 - y0 + r) * cursor_.w + std::size_t(cx0 - x0)) * 4;
++      for (std::uint32_t c = 0; c < cursor_.dw; ++c, d += 4, p += 4) {   // BGRA con el color ya multiplicado por su transparencia
++        const std::uint32_t inv = 255u - p[3]; if (inv == 255u && !p[0] && !p[1] && !p[2]) continue;
++        d[0] = std::uint8_t(std::min<std::uint32_t>(255, p[0] + (d[0] * inv + 127) / 255)); d[1] = std::uint8_t(std::min<std::uint32_t>(255, p[1] + (d[1] * inv + 127) / 255)); d[2] = std::uint8_t(std::min<std::uint32_t>(255, p[2] + (d[2] * inv + 127) / 255));
++      }
++    }
++    cursor_.drawn = true;
++  }
++  void cursor_present() { auto* s = screen(); if (s && present_ && cursor_.dw && cursor_.dh && cursor_.dx + cursor_.dw <= s->width && cursor_.dy + cursor_.dh <= s->height) { present_(s->host.data(), s->width * 4, cursor_.dx, cursor_.dy, cursor_.dw, cursor_.dh); ++stats_.cursor_presents; } }
 +  std::vector<std::uint8_t> cursor(const std::vector<std::uint8_t>& r) {
-+    return reply(get<Hdr>(r, 0), vgpu::OK_NODATA);
++    constexpr std::size_t B = sizeof(Hdr); const auto h = get<Hdr>(r, 0);
++    if (r.size() < B + 28 || (h.type != vgpu::UPDATE_CURSOR && h.type != vgpu::MOVE_CURSOR)) return reply(h, vgpu::OK_NODATA);
++    const bool was = cursor_.drawn; cursor_hide(); if (was) cursor_present();   // donde estaba: vuelve lo de debajo
++    if (h.type == vgpu::UPDATE_CURSOR) {
++      const auto id = get<std::uint32_t>(r, B + 16); auto* c = id ? find(id) : nullptr;
++      if (c && c->width && c->height && c->width <= 256 && c->height <= 256 && c->host.size() >= std::size_t(c->width) * c->height * 4) {
++        cursor_.w = c->width; cursor_.h = c->height; cursor_.px.assign(c->host.begin(), c->host.begin() + std::size_t(c->width) * c->height * 4);
++        cursor_.hot_x = std::min(get<std::uint32_t>(r, B + 20), c->width); cursor_.hot_y = std::min(get<std::uint32_t>(r, B + 24), c->height);
++      } else cursor_.px.clear();   // sin imagen: puntero oculto
++    }
++    cursor_.x = get<std::uint32_t>(r, B + 4); cursor_.y = get<std::uint32_t>(r, B + 8);
++    cursor_show(); if (cursor_.drawn) cursor_present();
++    return reply(h, vgpu::OK_NODATA);
 +  }
 +
 +  std::vector<std::uint8_t> control(const std::vector<std::uint8_t>& r) {
@@ -330773,7 +330818,7 @@ index 0000000..59a0b0f
 +          if (id && !find(id)) return reply(h, vgpu::ERR_INVALID_RESOURCE_ID);
 +          if (motor_ && motor_->graba_virgl()) motor_->virgl_registro('O', r.data() + B, std::min<std::size_t>(r.size() - B, 24), nullptr, 0);
 +          if (motor_ && id != scanout_.resource) motor_->gl_toca_todo(id);   // otra superficie pasa a ser la pantalla: entera la primera vez
-+          scanout_.resource = id; return reply(h, vgpu::OK_NODATA);
++          cursor_hide(); scanout_.resource = id; return reply(h, vgpu::OK_NODATA);
 +        }
 +        case vgpu::RESOURCE_FLUSH: return flush(h, r);
 +        case vgpu::GET_CAPSET_INFO: {
@@ -330962,6 +331007,7 @@ index 0000000..59a0b0f
 +    if (!res) return reply(h, vgpu::ERR_INVALID_RESOURCE_ID);
 +    if (x + w > res->width || y + hh > res->height || res->backing.empty()) return reply(h, vgpu::ERR_INVALID_PARAMETER);
 +    const std::size_t stride = std::size_t(res->width) * 4;
++    if (get<std::uint32_t>(r, B + 24) == scanout_.resource) cursor_hide();   // Linux escribe la pantalla: el puntero se retira antes
 +    for (std::uint32_t row = 0; row < hh; ++row) {
 +      const std::uint64_t src = offset + std::uint64_t(row) * stride;
 +      read_backing(*res, src, res->host.data() + (std::size_t(y) + row) * stride + std::size_t(x) * 4, std::size_t(w) * 4);
@@ -330995,18 +331041,21 @@ index 0000000..59a0b0f
 +    if (!res) return reply(h, vgpu::ERR_INVALID_RESOURCE_ID);
 +    if (x + w > res->width || y + hh > res->height) return reply(h, vgpu::ERR_INVALID_PARAMETER);
 +    if (scanout_.resource == get<std::uint32_t>(r, B + 16) && present_ && w && hh) {
++      cursor_hide();   // la pantalla va a cambiar: el puntero se retira y se vuelve a poner encima de lo nuevo
 +      if (res->gl && motor_ && motor_->gl_vivo() && res->host.size() == std::size_t(res->width) * res->height * 4) {
 +        // La pantalla la pintó la gráfica: de la caja que pide Linux sólo se trae (y sólo se muestra) lo que cambió.
 +        std::uint32_t caja[4] = {0, 0, 0, 0};
 +        if (!motor_->gl_lee_cambios(scanout_.resource, x, y, w, hh, res->host.data(), std::size_t(res->width) * 4, caja)) {
-+          stats_.skipped_pixels += std::uint64_t(res->width) * res->height;
++          stats_.skipped_pixels += std::uint64_t(res->width) * res->height; cursor_show();
 +          return reply(h, vgpu::OK_NODATA);   // nada nuevo en esa caja: la pantalla ya lo tiene
 +        }
++        cursor_show();
 +        present_(res->host.data(), res->width * 4, caja[0], caja[1], caja[2], caja[3]);
 +        stats_.flushed_pixels += std::uint64_t(caja[2]) * caja[3];
 +        stats_.skipped_pixels += std::uint64_t(res->width) * res->height - std::uint64_t(caja[2]) * caja[3];
 +        return reply(h, vgpu::OK_NODATA);
 +      }
++      cursor_show();
 +      present_(res->host.data(), res->width * 4, x, y, w, hh);
 +      stats_.flushed_pixels += std::uint64_t(w) * hh;
 +      stats_.skipped_pixels += std::uint64_t(res->width) * res->height - std::uint64_t(w) * hh;

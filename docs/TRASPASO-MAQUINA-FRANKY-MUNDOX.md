@@ -930,3 +930,11 @@ Falta (no construido): texturas cubo y 3D, planos de recorte del usuario, línea
 - **Hallazgo:** en la ISO v15 el escritorio (servidor de ventanas) NO pinta por el motor: en una sesión de solo escritorio el motor hizo 1 dibujo y tradujo 7 sombreadores (el servidor de ventanas probó su modo acelerado y lo dejó). Falta leer su registro para saber por qué.
 - La ISO v15 no trae tema de puntero propio (solo el de Adwaita).
 - Sin construir: OpenGL 3, presentar sin traer la pantalla de vuelta, modo alambre exacto de cuadriláteros, líneas punteadas cerradas/con factor, GL_CLAMP lineal. Sin probar en teléfono.
+
+## Escritorio y puntero: hallazgos del 25-dic (tarde)
+
+- **Puntero en la tarjeta (hecho):** `reverse_gpu.hpp` atiende UPDATE_CURSOR / MOVE_CURSOR: guarda lo de debajo, mezcla la imagen y entrega solo ese rectángulo; se retira antes de cada cambio de pantalla. Comprobado dentro de la máquina: puntero en (500,360) tras `xdotool mousemove`.
+- **El servidor de ventanas SÍ va por el motor:** su registro dice "glamor X acceleration enabled on virgl (Mundo X)". La segunda pantalla "G0" (/dev/dri/card0) intenta llvmpipe y la rechaza: ~10 s perdidos; hay que quitarla.
+- **El escritorio de la v15 tarda mucho en aparecer en el servidor de pruebas** (no está colgado): en tiempo del invitado, startx→Xorg 73 s, Xorg→openbox 64 s, openbox aún cargando 22 s después. Las pruebas que miraron la pantalla a los 5 min la vieron negra.
+- Gasto de procesador en reposo/arranque (tiempo de CPU acumulado a los 623 s del invitado): init 3:30, udevd 1:49, journald 1:05, Xorg 0:54, wireplumber 0:42, pipewire x3 1:10. xrdb llama al compilador (cc1) al entrar.
+- La ISO v15 no trae tema de puntero propio. Pendiente v16: tema Reverse (arpón al clic, ancla al doble clic, reloj de arena al cargar) + programa de clics; quitar la pantalla G0; xrdb -nocpp; revisar pipewire/wireplumber; quitar GSK_RENDERER=cairo.
