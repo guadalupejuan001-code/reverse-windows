@@ -752,3 +752,14 @@ Motor OpenGL (camino A), paso 1 hecho (25 dic): `etapa1/terminalx/graficos-openg
 => en Vulkan bastan 8 pipelines aprendidos una vez; lo que cambia de dibujo a dibujo es destino, texturas,
 constantes y vértices. Siguiente: paso 2, las reglas a Vulkan sobre lavapipe (TGSI -> SPIR-V para los 16
 sombreadores, 8 pipelines, subidas, dibujo, lectura del resultado a imagen).
+
+Motor OpenGL (camino A), paso 2a hecho (25 dic): `etapa1/terminalx/graficos-opengl/tgsi2glsl.py` traduce el
+texto TGSI a GLSL 450 de Vulkan (registros como uvec4 de bits exactos; constantes en un bloque `cb.c[]` set 0
+binding 0 VERT / 1 FRAG; muestreadores set 1; GENERIC[k] -> location k; POSITION -> gl_Position). Cubre las 36
+operaciones de la grabación nueva (incluye BGNLOOP/ENDLOOP/BRK, UARL y CONST[ADDR[0].x+N]). Los 16 sombreadores
+del escritorio (`grabado/sombreadores.txt`) compilan con `glslangValidator -V` y pasan `spirv-val`
+(221,632 bytes de SPIR-V). SIN comprobar todavía que pinten igual (falta el dibujo). Pendiente aquí: el flip de
+Y / rango Z de Vulkan frente a GL, y un emisor TGSI -> SPIR-V dentro de la tarjeta (el teléfono no tiene
+glslang); mientras tanto los SPIR-V de sombreadores conocidos pueden ir aprendidos por el hash de su texto.
+Siguiente: paso 2b, el motor en Vulkan sobre lavapipe reproduciendo `flujo.bin` (recursos, subidas, los 8
+pipelines, dibujo, lectura a imagen).
