@@ -328483,10 +328483,10 @@ index 0000000..4499967
 +}  // namespace mundox_gl
 diff --git a/src/puente/mundox_gl/motor_gl.hpp b/src/puente/mundox_gl/motor_gl.hpp
 new file mode 100644
-index 0000000..ac6c865
+index 0000000..35cb9d5
 --- /dev/null
 +++ b/src/puente/mundox_gl/motor_gl.hpp
-@@ -0,0 +1,596 @@
+@@ -0,0 +1,600 @@
 +// Motor OpenGL Mundo X (camino A): las órdenes de dibujo que manda Linux (virgl) -> estado -> receta
 +// (pipeline) aprendida una vez -> dibujo en la gráfica por Vulkan. Lo usan la herramienta que reproduce
 +// grabaciones (motor.cpp) y la tarjeta. Un motor por proceso.
@@ -328501,6 +328501,7 @@ index 0000000..ac6c865
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
++#include <chrono>
 +#include <fstream>
 +#include <map>
 +#include <set>
@@ -329065,21 +329066,24 @@ index 0000000..ac6c865
 +  std::vector<u32> w(bytes / 4); std::memcpy(w.data(), data, w.size() * 4); run_submit(ctxs[ctx], w);
 +}
 +inline bool size_of(u32 id, u32& w, u32& h) { auto it = res.find(id); if (it == res.end() || !it->second.img) return false; w = it->second.w; h = it->second.h; return true; }
++// Reloj del motor: tiempo real que se pasa dentro de cada puerta (para saber dónde se va el tiempo).
++inline std::uint64_t ns_submit = 0, ns_upload = 0, ns_read = 0, ns_create = 0, n_read = 0, read_bytes = 0;
++struct Clock { std::uint64_t& into; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now(); ~Clock() { into += std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()); } };
 +// Puertas del motor: nada de lo que pase dentro sale como caída de la máquina.
 +inline void fail(const std::exception& e) { if (!broken) { broken = true; broken_why = e.what(); std::fprintf(stderr, "motor OpenGL Mundo X detenido: %s\n", e.what()); } }
 +inline bool start() { if (broken) return false; try { if (start_raw()) return true; } catch (const std::exception& e) { broken_why = e.what(); } broken = true; std::fprintf(stderr, "motor OpenGL Mundo X no arranca: %s\n", broken_why.c_str()); return false; }
-+inline void resource_create(u32 id, u32 target, u32 format, u32 bind, u32 w, u32 h) { if (broken) return; try { resource_create_raw(id, target, format, bind, w, h); } catch (const std::exception& e) { res.erase(id); std::fprintf(stderr, "superficie %u sin hacer: %s\n", id, e.what()); ++unmade; } }
++inline void resource_create(u32 id, u32 target, u32 format, u32 bind, u32 w, u32 h) { if (broken) return; Clock k{ns_create}; try { resource_create_raw(id, target, format, bind, w, h); } catch (const std::exception& e) { res.erase(id); std::fprintf(stderr, "superficie %u sin hacer: %s\n", id, e.what()); ++unmade; } }
 +inline void resource_destroy(u32 id) { if (broken) return; try { resource_destroy_raw(id); } catch (const std::exception& e) { fail(e); } }
-+inline void upload(u32 id, const u32 box[6], u32 paso, const std::uint8_t* dat, std::size_t bytes) { if (broken) return; try { upload_raw(id, box, paso, dat, bytes); } catch (const std::exception& e) { fail(e); } }
-+inline bool read_box(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::uint8_t>& out) { if (broken) return false; try { return read_box_raw(id, bx, by, bw, bh, out); } catch (const std::exception& e) { fail(e); return false; } }
-+inline void submit(u32 ctx, const std::uint8_t* data, std::size_t bytes) { if (broken) return; try { submit_raw(ctx, data, bytes); } catch (const std::exception& e) { fail(e); } }
++inline void upload(u32 id, const u32 box[6], u32 paso, const std::uint8_t* dat, std::size_t bytes) { if (broken) return; Clock k{ns_upload}; try { upload_raw(id, box, paso, dat, bytes); } catch (const std::exception& e) { fail(e); } }
++inline bool read_box(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::uint8_t>& out) { if (broken) return false; Clock k{ns_read}; ++n_read; read_bytes += std::uint64_t(bw) * bh * 4; try { return read_box_raw(id, bx, by, bw, bh, out); } catch (const std::exception& e) { fail(e); return false; } }
++inline void submit(u32 ctx, const std::uint8_t* data, std::size_t bytes) { if (broken) return; Clock k{ns_submit}; try { submit_raw(ctx, data, bytes); } catch (const std::exception& e) { fail(e); } }
 +inline void context_destroy(u32 ctx) { ctxs.erase(ctx); }
 +// Para el informe de la app: qué hizo el motor.
 +inline std::string stats_json() {
 +  std::string why; for (char ch : broken_why) why.push_back(ch == '"' || ch == '\\' || ch < 32 ? ' ' : ch);
-+  char b[900]; std::snprintf(b, sizeof b, "{\"on\":%d,\"broken\":%d,\"why\":\"%s\",\"draws\":%llu,\"skipped\":%llu,\"recipes\":%zu,\"shaders_translated\":%llu,\"shaders_known\":%llu,\"unmade\":%llu,\"waits_read\":%llu,\"waits_full\":%llu,\"versions\":%llu,\"shape_hits\":%llu,\"shape_new\":%llu,\"content_hits\":%llu,\"content_new\":%llu}",
++  char b[1400]; std::snprintf(b, sizeof b, "{\"on\":%d,\"broken\":%d,\"why\":\"%s\",\"draws\":%llu,\"skipped\":%llu,\"recipes\":%zu,\"shaders_translated\":%llu,\"shaders_known\":%llu,\"unmade\":%llu,\"waits_read\":%llu,\"waits_full\":%llu,\"versions\":%llu,\"shape_hits\":%llu,\"shape_new\":%llu,\"content_hits\":%llu,\"content_new\":%llu,\"ms_submit\":%llu,\"ms_upload\":%llu,\"ms_read\":%llu,\"ms_create\":%llu,\"reads\":%llu,\"read_mb\":%llu}",
 +    int(started), int(broken), why.c_str(), (unsigned long long)draws, (unsigned long long)skipped, pipelines.size(), (unsigned long long)own_translated, (unsigned long long)own_recalled, (unsigned long long)unmade,
-+    (unsigned long long)waits_read, (unsigned long long)waits_full, (unsigned long long)versions, (unsigned long long)shape_hits, (unsigned long long)shape_new, (unsigned long long)content_hits, (unsigned long long)content_new);
++    (unsigned long long)waits_read, (unsigned long long)waits_full, (unsigned long long)versions, (unsigned long long)shape_hits, (unsigned long long)shape_new, (unsigned long long)content_hits, (unsigned long long)content_new, (unsigned long long)(ns_submit / 1000000), (unsigned long long)(ns_upload / 1000000), (unsigned long long)(ns_read / 1000000), (unsigned long long)(ns_create / 1000000), (unsigned long long)n_read, (unsigned long long)(read_bytes >> 20));
 +  return b;
 +}
 +}  // namespace mundox_gl::motor
@@ -332152,7 +332156,7 @@ index 0000000..14bef51
 +  return 1;
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
-index 3b5e86a..0e1054e 100644
+index 3b5e86a..aebecb0 100644
 --- a/tests/linux_boot_probe.cpp
 +++ b/tests/linux_boot_probe.cpp
 @@ -14,6 +14,8 @@
@@ -332164,7 +332168,7 @@ index 3b5e86a..0e1054e 100644
  #include <array>
  #include <chrono>
  #include <cstdio>
-@@ -67,7 +69,33 @@ std::vector<std::pair<unsigned, bool>> ps2_events(const char* text) {
+@@ -67,7 +69,34 @@ std::vector<std::pair<unsigned, bool>> ps2_events(const char* text) {
  }
  }  // namespace
  
@@ -332181,6 +332185,7 @@ index 3b5e86a..0e1054e 100644
 +  std::fprintf(stderr, "[vuelta] operaciones en vueltas largas %llu, de ellas en vueltas regulares %llu\n", (unsigned long long)cosmic_pc::mx_lap_ops.load(), (unsigned long long)cosmic_pc::mx_lap_regular_ops.load());
 +  if (const char* out = std::getenv("PROBE_SIN_ORIGEN")) { if (auto* f = std::fopen(out, "w")) { const std::lock_guard<std::mutex> lock(cosmic_pc::Cpu::mx_repeat_mutex()); for (auto& [h, v] : cosmic_pc::Cpu::mx_missing_pages()) std::fprintf(f, "%016llx %llu %u\n", (unsigned long long)h, (unsigned long long)v.first, v.second); std::fclose(f); } }
 +  { static const char* const w[] = {"sin medio","escrituras fijadas","traslado que no es de paginas enteras (llamadas)","sin pagina","derramada","ya citada","otra forma","bytes distintos","citada"}; for (unsigned i = 0; i < 9; ++i) std::fprintf(stderr, "[cita] %s: %llu\n", w[i], (unsigned long long)cosmic_pc::media_cite_why[i].load()); }
++  std::fprintf(stderr, "[gl] %s\n", mundox_gl::motor::stats_json().c_str());
 +  std::fprintf(stderr, "[vigia] paginas de codigo vigiladas %llu, expulsadas por otra %llu, revision de codigo %llu\n", (unsigned long long)cosmic_pc::code_watch_new.load(), (unsigned long long)cosmic_pc::code_watch_evictions.load(), (unsigned long long)cosmic_pc::code_revision.load());
 +  std::fprintf(stderr, "[pantalla] escrituras a la zona vigilada sin bus: %llu\n", (unsigned long long)cosmic_pc::lane_watched_writes.load());
 +  std::fprintf(stderr, "[hlt] HLT %llu, LOCK sin camino %llu\n", (unsigned long long)cosmic_pc::lane_halts[0].load(), (unsigned long long)cosmic_pc::lane_halts[1].load());
@@ -332198,7 +332203,7 @@ index 3b5e86a..0e1054e 100644
    if (argc < 4 || argc > 7) {
      std::cerr << "Uso: reverse_windows_linux_boot_probe ISO DIRECTORIO_NUEVO SEGUNDOS [ESPERADO] [ENTRADA] [RESPUESTA]\n";
      return 2;
-@@ -76,11 +104,15 @@ int main(int argc, char** argv) try {
+@@ -76,11 +105,15 @@ int main(int argc, char** argv) try {
    const std::filesystem::path folder(argv[2]);
    if (!std::filesystem::create_directory(folder)) throw std::invalid_argument("El directorio debe ser nuevo.");
    // PROBE_DISK=FOLDER: start from that folder's disk (qssd.rqvd), as a second boot of the same
@@ -332218,7 +332223,7 @@ index 3b5e86a..0e1054e 100644
      std::cerr << "[probe] disco de " << disk << "\n";
    }
    const int iso = ::open(argv[1], O_RDONLY | O_CLOEXEC);
-@@ -96,7 +128,8 @@ int main(int argc, char** argv) try {
+@@ -96,7 +129,8 @@ int main(int argc, char** argv) try {
    std::size_t ps2_next = 0;
  #if defined(REVERSE_WINDOWS_QRAM_PACKED)
    // Match TerminalNative.open. Simulated Android headroom limits resident pages only.
@@ -332228,7 +332233,7 @@ index 3b5e86a..0e1054e 100644
  #else
    const Session::RamProfile ram{Session::kDefaultRamProfile.physical_bytes, 2560ULL << 20, Session::kPrimeRamBytes,
                                  Session::RamRuleMode::Packed, 0};
-@@ -138,8 +171,9 @@ int main(int argc, char** argv) try {
+@@ -138,8 +172,9 @@ int main(int argc, char** argv) try {
                                                                    : Session::OpticalAccess::Direct;
    std::cerr << "[probe] motor: laplace=" << laplace_name << " ramas=" << branch_name << " identidad=" << identity
              << " optico=" << env("PROBE_OPTICAL", "direct") << "\n";
@@ -332239,7 +332244,7 @@ index 3b5e86a..0e1054e 100644
                    // An existing disk (PROBE_DISK) is opened, not created, as in the app.
                    std::filesystem::exists(folder / "qssd.rqvd") ? 0 : Session::kPrimeQssdBytes, optical, false, {},
                    env("PROBE_THREADS", "on") != "off",
-@@ -149,6 +183,10 @@ int main(int argc, char** argv) try {
+@@ -149,6 +184,10 @@ int main(int argc, char** argv) try {
    session.enable_com1();
    session.enable_open_bus();
    session.declare_sse41();
@@ -332250,7 +332255,7 @@ index 3b5e86a..0e1054e 100644
    session.enable_pc_details();
    // PROBE_MEMCHAIN=on|off: whether memory blocks link into native chains.
    if (const auto chains = env("PROBE_MEMCHAIN", ""); !chains.empty()) {
-@@ -196,6 +234,8 @@ int main(int argc, char** argv) try {
+@@ -196,6 +235,8 @@ int main(int argc, char** argv) try {
      probe_net(net);
      session.enable_network(net);
    }
@@ -332259,7 +332264,7 @@ index 3b5e86a..0e1054e 100644
    if (const char* size = std::getenv("PROBE_SIZE")) {  // "columns rows" of the host terminal
      unsigned columns = 0, rows = 0;
      if (std::sscanf(size, "%u %u", &columns, &rows) == 2) session.set_terminal_size(columns, rows);
-@@ -239,14 +279,63 @@ int main(int argc, char** argv) try {
+@@ -239,14 +280,63 @@ int main(int argc, char** argv) try {
          efi.flush();
        },
        {});
@@ -332323,7 +332328,7 @@ index 3b5e86a..0e1054e 100644
      for (std::size_t n; (n = audio->take(buffer, sizeof buffer)) != 0;)
        sound.write(reinterpret_cast<const char*>(buffer), std::streamsize(n));
      for (std::size_t n; (n = com1.drain(buffer, sizeof buffer)) != 0;) {
-@@ -258,12 +347,21 @@ int main(int argc, char** argv) try {
+@@ -258,12 +348,21 @@ int main(int argc, char** argv) try {
      }
      if (seen.find("TX_ERROR ") != std::string::npos ||
          seen.find("Kernel panic - not syncing") != std::string::npos) break;
@@ -332347,7 +332352,7 @@ index 3b5e86a..0e1054e 100644
        for (auto& c : input) if (c == '|') c = '\r';
        com1.offer(reinterpret_cast<const std::uint8_t*>(input.data()), input.size());
        answer_from = seen.size();
-@@ -276,12 +374,15 @@ int main(int argc, char** argv) try {
+@@ -276,12 +375,15 @@ int main(int argc, char** argv) try {
      // Two PS/2 events per window: the guest drains its keyboard queue meanwhile.
      for (int n = 0; n < 2 && ps2_next < ps2.size(); ++n, ++ps2_next)
        session.key(0, ps2[ps2_next].first, ps2[ps2_next].second);
@@ -332365,7 +332370,7 @@ index 3b5e86a..0e1054e 100644
      }
      const auto now = std::chrono::steady_clock::now();
      if (now - last_report > std::chrono::seconds(30)) {
-@@ -289,7 +390,16 @@ int main(int argc, char** argv) try {
+@@ -289,7 +391,16 @@ int main(int argc, char** argv) try {
        std::cerr << "\n[probe] " << std::chrono::duration_cast<std::chrono::seconds>(now - start).count() << " s, "
                  << session.session_steps() << " pasos\n";
      }
@@ -332383,7 +332388,7 @@ index 3b5e86a..0e1054e 100644
        std::cerr << "\n[probe] la sesion se detuvo (estado " << int(status) << ")\n";
        break;
      }
-@@ -298,6 +408,88 @@ int main(int argc, char** argv) try {
+@@ -298,6 +409,88 @@ int main(int argc, char** argv) try {
    if (oracle) oracle->summary(std::cerr);
  #endif
    std::ofstream(folder / "diagnostic.json") << session.diagnostic(false, true) << '\n';
@@ -332472,7 +332477,7 @@ index 3b5e86a..0e1054e 100644
    // The guest screen (UEFI GOP framebuffer, efifb and fbcon under Linux): the
    // video path Windows uses too. Rectangles are composed into one PPM image.
    {
-@@ -329,7 +521,16 @@ int main(int argc, char** argv) try {
+@@ -329,7 +522,16 @@ int main(int argc, char** argv) try {
        std::cerr << "[probe] pantalla: sin cuadro grafico (texto " << frame.text_bytes << " bytes)\n";
      }
    }

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <fstream>
 #include <map>
 #include <set>
@@ -576,21 +577,24 @@ inline void submit_raw(u32 ctx, const std::uint8_t* data, std::size_t bytes) {
   std::vector<u32> w(bytes / 4); std::memcpy(w.data(), data, w.size() * 4); run_submit(ctxs[ctx], w);
 }
 inline bool size_of(u32 id, u32& w, u32& h) { auto it = res.find(id); if (it == res.end() || !it->second.img) return false; w = it->second.w; h = it->second.h; return true; }
+// Reloj del motor: tiempo real que se pasa dentro de cada puerta (para saber dónde se va el tiempo).
+inline std::uint64_t ns_submit = 0, ns_upload = 0, ns_read = 0, ns_create = 0, n_read = 0, read_bytes = 0;
+struct Clock { std::uint64_t& into; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now(); ~Clock() { into += std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()); } };
 // Puertas del motor: nada de lo que pase dentro sale como caída de la máquina.
 inline void fail(const std::exception& e) { if (!broken) { broken = true; broken_why = e.what(); std::fprintf(stderr, "motor OpenGL Mundo X detenido: %s\n", e.what()); } }
 inline bool start() { if (broken) return false; try { if (start_raw()) return true; } catch (const std::exception& e) { broken_why = e.what(); } broken = true; std::fprintf(stderr, "motor OpenGL Mundo X no arranca: %s\n", broken_why.c_str()); return false; }
-inline void resource_create(u32 id, u32 target, u32 format, u32 bind, u32 w, u32 h) { if (broken) return; try { resource_create_raw(id, target, format, bind, w, h); } catch (const std::exception& e) { res.erase(id); std::fprintf(stderr, "superficie %u sin hacer: %s\n", id, e.what()); ++unmade; } }
+inline void resource_create(u32 id, u32 target, u32 format, u32 bind, u32 w, u32 h) { if (broken) return; Clock k{ns_create}; try { resource_create_raw(id, target, format, bind, w, h); } catch (const std::exception& e) { res.erase(id); std::fprintf(stderr, "superficie %u sin hacer: %s\n", id, e.what()); ++unmade; } }
 inline void resource_destroy(u32 id) { if (broken) return; try { resource_destroy_raw(id); } catch (const std::exception& e) { fail(e); } }
-inline void upload(u32 id, const u32 box[6], u32 paso, const std::uint8_t* dat, std::size_t bytes) { if (broken) return; try { upload_raw(id, box, paso, dat, bytes); } catch (const std::exception& e) { fail(e); } }
-inline bool read_box(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::uint8_t>& out) { if (broken) return false; try { return read_box_raw(id, bx, by, bw, bh, out); } catch (const std::exception& e) { fail(e); return false; } }
-inline void submit(u32 ctx, const std::uint8_t* data, std::size_t bytes) { if (broken) return; try { submit_raw(ctx, data, bytes); } catch (const std::exception& e) { fail(e); } }
+inline void upload(u32 id, const u32 box[6], u32 paso, const std::uint8_t* dat, std::size_t bytes) { if (broken) return; Clock k{ns_upload}; try { upload_raw(id, box, paso, dat, bytes); } catch (const std::exception& e) { fail(e); } }
+inline bool read_box(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::uint8_t>& out) { if (broken) return false; Clock k{ns_read}; ++n_read; read_bytes += std::uint64_t(bw) * bh * 4; try { return read_box_raw(id, bx, by, bw, bh, out); } catch (const std::exception& e) { fail(e); return false; } }
+inline void submit(u32 ctx, const std::uint8_t* data, std::size_t bytes) { if (broken) return; Clock k{ns_submit}; try { submit_raw(ctx, data, bytes); } catch (const std::exception& e) { fail(e); } }
 inline void context_destroy(u32 ctx) { ctxs.erase(ctx); }
 // Para el informe de la app: qué hizo el motor.
 inline std::string stats_json() {
   std::string why; for (char ch : broken_why) why.push_back(ch == '"' || ch == '\\' || ch < 32 ? ' ' : ch);
-  char b[900]; std::snprintf(b, sizeof b, "{\"on\":%d,\"broken\":%d,\"why\":\"%s\",\"draws\":%llu,\"skipped\":%llu,\"recipes\":%zu,\"shaders_translated\":%llu,\"shaders_known\":%llu,\"unmade\":%llu,\"waits_read\":%llu,\"waits_full\":%llu,\"versions\":%llu,\"shape_hits\":%llu,\"shape_new\":%llu,\"content_hits\":%llu,\"content_new\":%llu}",
+  char b[1400]; std::snprintf(b, sizeof b, "{\"on\":%d,\"broken\":%d,\"why\":\"%s\",\"draws\":%llu,\"skipped\":%llu,\"recipes\":%zu,\"shaders_translated\":%llu,\"shaders_known\":%llu,\"unmade\":%llu,\"waits_read\":%llu,\"waits_full\":%llu,\"versions\":%llu,\"shape_hits\":%llu,\"shape_new\":%llu,\"content_hits\":%llu,\"content_new\":%llu,\"ms_submit\":%llu,\"ms_upload\":%llu,\"ms_read\":%llu,\"ms_create\":%llu,\"reads\":%llu,\"read_mb\":%llu}",
     int(started), int(broken), why.c_str(), (unsigned long long)draws, (unsigned long long)skipped, pipelines.size(), (unsigned long long)own_translated, (unsigned long long)own_recalled, (unsigned long long)unmade,
-    (unsigned long long)waits_read, (unsigned long long)waits_full, (unsigned long long)versions, (unsigned long long)shape_hits, (unsigned long long)shape_new, (unsigned long long)content_hits, (unsigned long long)content_new);
+    (unsigned long long)waits_read, (unsigned long long)waits_full, (unsigned long long)versions, (unsigned long long)shape_hits, (unsigned long long)shape_new, (unsigned long long)content_hits, (unsigned long long)content_new, (unsigned long long)(ns_submit / 1000000), (unsigned long long)(ns_upload / 1000000), (unsigned long long)(ns_read / 1000000), (unsigned long long)(ns_create / 1000000), (unsigned long long)n_read, (unsigned long long)(read_bytes >> 20));
   return b;
 }
 }  // namespace mundox_gl::motor

@@ -843,3 +843,11 @@ Motor OpenGL, pruebas a fondo (25 dic, ~06:05):
   (07904, 04007, 02721, 09000) y se cerraron: receta nula si faltan entradas del sombreador, datos de punto dentro del búfer,
   índices dentro del búfer, no leer la superficie en la que se pinta, robustBufferAccess. Repetido: 0 avisos.
 - Riesgo conocido: despertar (S3) con escritorio: las superficies de la gráfica no se guardan en el estado.
+- g7 (uso real, motor integrado): terminal con comando, pcmanfm /usr/share con carpetas y menús, barra; 6,437 dibujos, 0 saltados,
+  vivo = repetición. La escritura con xdotool repitió letras (autorrepetición por lentitud del servidor, no del dibujo).
+  El guion movió la ventana de ESCRITORIO de pcmanfm (por eso los iconos salen corridos 900,300): error del guion.
+- Comparación de tiempos en servidor (abrir/mover x10/tamaño x5, s): sin motor o1 129/15/18, o2 107/15/17, w2 138/16/22;
+  con motor en vivo g5 162/23/44 (lineal), g6 112/17/29, g7 116/18/26. Es decir: igual que sin motor (aquí la gráfica es el procesador).
+  Corrección: el "mover ~1 s, tamaño ~2 s" apuntado antes era por operación, no el total.
+- Datos que mueve Linux en una sesión (vg5): 471 subidas de textura (24.9 MB), 3,150 de búfer (0.2 MB), 2,197 envíos (1.0 MB).
+- Reloj del motor en el JSON/sonda: ms_submit, ms_upload, ms_read, ms_create, reads, read_mb (`[gl] {...}` al salir de la sonda).
