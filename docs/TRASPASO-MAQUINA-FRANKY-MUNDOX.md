@@ -703,3 +703,13 @@ conclusión de velocidad. SIN MEDIR en el teléfono.
 Sigue pendiente de la lista de Milthon: por qué se pierde el origen de páginas idénticas a la ISO; una red de
 código compartida por los 8 procesadores; conservar lo aprendido entre encendidos; aprender formas; traducción
 más corta (~14 palabras ARM por instrucción); gráficos (la tarjeta sólo graba virgl, no pinta).
+
+Gráficos, prioridad fijada por Milthon (25 dic 01:34): primero el escritorio/gráficos.
+Entendido lo que decía de DirectX: en su camino DX "en Linux no se traduce nada": el invitado sólo lleva un
+cartero y el motor (DXVK / VKD3D-Proton) corre NATIVO dentro de la tarjeta (`src/puente/mundox_dx/LEEME.md`).
+Para OpenGL la misma forma ya casi existe: el cartero es `virtio_gpu_dri.so` (virgl) de la ISO; falta el motor
+nativo en la tarjeta. Dos caminos, por decidir con él: (A) motor propio virgl -> Vulkan dentro de Mundo X
+(18 órdenes + 23 ops TGSI para el escritorio; semanas; control total); (B) virglrenderer compilado nativo en la
+tarjeta sobre GLES/EGL de Android (como DXVK en el camino DX: motor ajeno nativo; días; cubre las 53 órdenes y
+237 ops; sale por GLES, no por Vulkan). El servidor tiene lavapipe (llvmpipe, Vulkan 1.4), glslangValidator y
+spirv-tools: el dibujo Vulkan SÍ se puede probar aquí comparando contra el X por software.
