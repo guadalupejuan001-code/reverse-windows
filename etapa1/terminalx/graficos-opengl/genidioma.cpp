@@ -33,7 +33,7 @@ int main() {
   // Interruptores: SOLO lo que el motor hace de verdad hoy (nivel OpenGL 2.1). Lo demás queda apagado para que los
   // programas no pidan cosas que saldrían mal; se irán encendiendo según se construyan.
   std::memset(&a.bset, 0, sizeof a.bset);
-  a.bset.blend_eq_sep = 1; a.bset.occlusion_query = 1; a.bset.vertex_element_instance_divisor = 1; a.bset.start_instance = 1;
+  a.bset.blend_eq_sep = 1; a.bset.occlusion_query = 1; a.bset.poly_stipple = 1; a.bset.vertex_element_instance_divisor = 1; a.bset.start_instance = 1;
   a.bset.depth_clip_disable = 1; a.bset.polygon_offset_clamp = 1; a.bset.fragment_coord_conventions = 1;
   a.glsl_level = 120; a.max_texture_array_layers = 0; a.max_streamout_buffers = 0; a.max_dual_source_render_targets = 0; a.max_render_targets = 1; a.max_samples = 1;
   a.prim_mask = 0x7bU;   // puntos, líneas, tira de líneas, triángulos, tira y abanico; el lazo de líneas lo convierte Linux

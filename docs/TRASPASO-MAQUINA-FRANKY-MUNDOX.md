@@ -921,3 +921,12 @@ Medido, no estimado:
 - Regresión: escritorio grabado idéntico; sesiones de uso real 0 avisos de validación; glmark2 16 escenas 0 avisos, 0 saltados; fuzz 8 sesiones 0 caídas.
 
 Falta (no construido): texturas cubo y 3D, planos de recorte del usuario, líneas punteadas, modo alambre exacto para cuadriláteros, GL_CLAMP con filtro lineal, texturas de enteros, varios destinos de color, y presentar la pantalla sin traerla de vuelta. Sin probar en teléfono.
+
+## Gráficos: añadido el 25-dic por la tarde (segunda tanda)
+
+- Motor: texturas cubo y 3D (5 de 5 pruebas oficiales), planos de recorte del usuario (constantes de empuje), punteado de polígonos, líneas punteadas (si la gráfica trae VK_EXT_line_rasterization), tabla completa de formatos de vértices (un formato sin regla ya no detiene el motor: el dibujo se salta y se cuenta).
+- Batería oficial: grupo 1.1 = 101 de 205; grupo 1.2–2.1 = 90 de 117. 0 caídas.
+- Dentro de la máquina (ISO v15): 11,648 dibujos, 0 saltados; mover ventana 3 veces: 10.3/10.2/12.1 s (igual que el motor de la mañana: 10.3/10.3/11.8 s).
+- **Hallazgo:** en la ISO v15 el escritorio (servidor de ventanas) NO pinta por el motor: en una sesión de solo escritorio el motor hizo 1 dibujo y tradujo 7 sombreadores (el servidor de ventanas probó su modo acelerado y lo dejó). Falta leer su registro para saber por qué.
+- La ISO v15 no trae tema de puntero propio (solo el de Adwaita).
+- Sin construir: OpenGL 3, presentar sin traer la pantalla de vuelta, modo alambre exacto de cuadriláteros, líneas punteadas cerradas/con factor, GL_CLAMP lineal. Sin probar en teléfono.

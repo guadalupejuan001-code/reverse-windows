@@ -26,7 +26,7 @@
 namespace mundox_gl::motor {
 using u32 = std::uint32_t;
 // Vulkan se abre en marcha (igual que el motor Venus de la tarjeta): sin enlazar nada al compilar.
-#define MXGL_VK(X) X(vkGetQueryPoolResults) X(vkCmdEndQuery) X(vkCmdBeginQuery) X(vkCmdResetQueryPool) X(vkCreateQueryPool) X(vkAllocateCommandBuffers) X(vkAllocateDescriptorSets) X(vkAllocateMemory) X(vkBeginCommandBuffer) X(vkBindBufferMemory) X(vkBindImageMemory) X(vkCmdBeginRenderPass) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers) X(vkCmdBlitImage) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdEndRenderPass) X(vkCmdPipelineBarrier) X(vkCmdSetBlendConstants) X(vkCmdSetScissor) X(vkCmdSetStencilReference) X(vkCmdSetViewport) X(vkCreateBuffer) X(vkCreateCommandPool) X(vkCreateDescriptorPool) X(vkCreateDescriptorSetLayout) X(vkCreateDevice) X(vkCreateFramebuffer) X(vkCreateGraphicsPipelines) X(vkCreateImage) X(vkCreateImageView) X(vkCreateInstance) X(vkCreatePipelineLayout) X(vkCreateRenderPass) X(vkCreateSampler) X(vkCreateShaderModule) X(vkDestroyBuffer) X(vkDestroyFramebuffer) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroyPipeline) X(vkDestroyShaderModule) X(vkEndCommandBuffer) X(vkEnumerateDeviceExtensionProperties) X(vkEnumeratePhysicalDevices) X(vkFreeCommandBuffers) X(vkFreeMemory) X(vkGetBufferMemoryRequirements) X(vkGetDeviceQueue) X(vkGetImageMemoryRequirements) X(vkGetPhysicalDeviceFeatures) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkMapMemory) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkResetDescriptorPool) X(vkUpdateDescriptorSets)
+#define MXGL_VK(X) X(vkCmdPushConstants) X(vkGetQueryPoolResults) X(vkCmdEndQuery) X(vkCmdBeginQuery) X(vkCmdResetQueryPool) X(vkCreateQueryPool) X(vkAllocateCommandBuffers) X(vkAllocateDescriptorSets) X(vkAllocateMemory) X(vkBeginCommandBuffer) X(vkBindBufferMemory) X(vkBindImageMemory) X(vkCmdBeginRenderPass) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers) X(vkCmdBlitImage) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdEndRenderPass) X(vkCmdPipelineBarrier) X(vkCmdSetBlendConstants) X(vkCmdSetScissor) X(vkCmdSetStencilReference) X(vkCmdSetViewport) X(vkCreateBuffer) X(vkCreateCommandPool) X(vkCreateDescriptorPool) X(vkCreateDescriptorSetLayout) X(vkCreateDevice) X(vkCreateFramebuffer) X(vkCreateGraphicsPipelines) X(vkCreateImage) X(vkCreateImageView) X(vkCreateInstance) X(vkCreatePipelineLayout) X(vkCreateRenderPass) X(vkCreateSampler) X(vkCreateShaderModule) X(vkDestroyBuffer) X(vkDestroyFramebuffer) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroyPipeline) X(vkDestroyShaderModule) X(vkEndCommandBuffer) X(vkEnumerateDeviceExtensionProperties) X(vkEnumeratePhysicalDevices) X(vkFreeCommandBuffers) X(vkFreeMemory) X(vkGetBufferMemoryRequirements) X(vkGetDeviceQueue) X(vkGetImageMemoryRequirements) X(vkGetPhysicalDeviceFeatures) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkMapMemory) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkResetDescriptorPool) X(vkUpdateDescriptorSets)
 #define X(n) inline PFN_##n n = nullptr;
 MXGL_VK(X)
 #undef X
@@ -69,6 +69,7 @@ struct Res {
   u32 target = 0, format = 0, bind = 0, w = 0, h = 0;
   Buf buf;                                  // destino 0: búfer
   VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; VkFramebuffer fb = VK_NULL_HANDLE;
+  u32 kind = 0, dz = 1, layers = 1;  // clase: 0 plana, 1 cubo (6 caras), 2 con volumen (3D)
   bool depth = false; bool paintable = false; u32 levels = 1;  // niveles de detalle (la misma imagen a la mitad, al cuarto...)
   VkImageView view_all = VK_NULL_HANDLE;
   std::map<VkImage, VkFramebuffer> fbs;  // este color con esa profundidad (nula = sin profundidad)
@@ -122,17 +123,88 @@ inline VkFormat vkfmt(u32 f) {
   }
 }
 // bytes que ocupa un dato de punto de ese formato
-inline u32 vertex_bytes(u32 f) {
+// Formatos de vértices: tabla completa del idioma (número -> formato de la gráfica y bytes por punto).
+// BGRA de 8 bits (color en el orden de Windows) va aparte. 0 = sin regla.
+inline VkFormat vertex_fmt(u32 f, u32& b) {
+  b = 0;
   switch (f) {
-    case VIRGL_FORMAT_R32_FLOAT: case VIRGL_FORMAT_R32_UINT: case VIRGL_FORMAT_R32_SINT: case VIRGL_FORMAT_R8G8B8A8_UNORM: case VIRGL_FORMAT_B8G8R8A8_UNORM: case VIRGL_FORMAT_R8G8B8A8_USCALED:
-    case VIRGL_FORMAT_R8G8B8A8_SSCALED: case VIRGL_FORMAT_R8G8B8A8_SNORM: case VIRGL_FORMAT_R16G16_SSCALED: case VIRGL_FORMAT_R16G16_USCALED: case VIRGL_FORMAT_R16G16_SNORM: case VIRGL_FORMAT_R16G16_UNORM: return 4;
-    case VIRGL_FORMAT_R16_SSCALED: return 2;
-    case VIRGL_FORMAT_R16G16B16_SSCALED: return 6;
-    case VIRGL_FORMAT_R32G32_FLOAT: case VIRGL_FORMAT_R32G32_SINT: case VIRGL_FORMAT_R16G16B16A16_SSCALED: case VIRGL_FORMAT_R16G16B16A16_SNORM: case VIRGL_FORMAT_R16G16B16A16_UNORM: return 8;
-    case VIRGL_FORMAT_R32G32B32_FLOAT: return 12;
-    default: return 16;
+    case VIRGL_FORMAT_B8G8R8A8_UNORM: b = 4; return VK_FORMAT_B8G8R8A8_UNORM;
+    case 64: b = 1; return VK_FORMAT_R8_UNORM;  // R8_UNORM
+    case 65: b = 2; return VK_FORMAT_R8G8_UNORM;  // R8G8_UNORM
+    case 66: b = 3; return VK_FORMAT_R8G8B8_UNORM;  // R8G8B8_UNORM
+    case 67: b = 4; return VK_FORMAT_R8G8B8A8_UNORM;  // R8G8B8A8_UNORM
+    case 74: b = 1; return VK_FORMAT_R8_SNORM;  // R8_SNORM
+    case 75: b = 2; return VK_FORMAT_R8G8_SNORM;  // R8G8_SNORM
+    case 76: b = 3; return VK_FORMAT_R8G8B8_SNORM;  // R8G8B8_SNORM
+    case 77: b = 4; return VK_FORMAT_R8G8B8A8_SNORM;  // R8G8B8A8_SNORM
+    case 69: b = 1; return VK_FORMAT_R8_USCALED;  // R8_USCALED
+    case 70: b = 2; return VK_FORMAT_R8G8_USCALED;  // R8G8_USCALED
+    case 71: b = 3; return VK_FORMAT_R8G8B8_USCALED;  // R8G8B8_USCALED
+    case 72: b = 4; return VK_FORMAT_R8G8B8A8_USCALED;  // R8G8B8A8_USCALED
+    case 82: b = 1; return VK_FORMAT_R8_SSCALED;  // R8_SSCALED
+    case 83: b = 2; return VK_FORMAT_R8G8_SSCALED;  // R8G8_SSCALED
+    case 84: b = 3; return VK_FORMAT_R8G8B8_SSCALED;  // R8G8B8_SSCALED
+    case 85: b = 4; return VK_FORMAT_R8G8B8A8_SSCALED;  // R8G8B8A8_SSCALED
+    case 177: b = 1; return VK_FORMAT_R8_UINT;  // R8_UINT
+    case 178: b = 2; return VK_FORMAT_R8G8_UINT;  // R8G8_UINT
+    case 179: b = 3; return VK_FORMAT_R8G8B8_UINT;  // R8G8B8_UINT
+    case 180: b = 4; return VK_FORMAT_R8G8B8A8_UINT;  // R8G8B8A8_UINT
+    case 181: b = 1; return VK_FORMAT_R8_SINT;  // R8_SINT
+    case 182: b = 2; return VK_FORMAT_R8G8_SINT;  // R8G8_SINT
+    case 183: b = 3; return VK_FORMAT_R8G8B8_SINT;  // R8G8B8_SINT
+    case 184: b = 4; return VK_FORMAT_R8G8B8A8_SINT;  // R8G8B8A8_SINT
+    case 48: b = 2; return VK_FORMAT_R16_UNORM;  // R16_UNORM
+    case 49: b = 4; return VK_FORMAT_R16G16_UNORM;  // R16G16_UNORM
+    case 50: b = 6; return VK_FORMAT_R16G16B16_UNORM;  // R16G16B16_UNORM
+    case 51: b = 8; return VK_FORMAT_R16G16B16A16_UNORM;  // R16G16B16A16_UNORM
+    case 56: b = 2; return VK_FORMAT_R16_SNORM;  // R16_SNORM
+    case 57: b = 4; return VK_FORMAT_R16G16_SNORM;  // R16G16_SNORM
+    case 58: b = 6; return VK_FORMAT_R16G16B16_SNORM;  // R16G16B16_SNORM
+    case 59: b = 8; return VK_FORMAT_R16G16B16A16_SNORM;  // R16G16B16A16_SNORM
+    case 52: b = 2; return VK_FORMAT_R16_USCALED;  // R16_USCALED
+    case 53: b = 4; return VK_FORMAT_R16G16_USCALED;  // R16G16_USCALED
+    case 54: b = 6; return VK_FORMAT_R16G16B16_USCALED;  // R16G16B16_USCALED
+    case 55: b = 8; return VK_FORMAT_R16G16B16A16_USCALED;  // R16G16B16A16_USCALED
+    case 60: b = 2; return VK_FORMAT_R16_SSCALED;  // R16_SSCALED
+    case 61: b = 4; return VK_FORMAT_R16G16_SSCALED;  // R16G16_SSCALED
+    case 62: b = 6; return VK_FORMAT_R16G16B16_SSCALED;  // R16G16B16_SSCALED
+    case 63: b = 8; return VK_FORMAT_R16G16B16A16_SSCALED;  // R16G16B16A16_SSCALED
+    case 185: b = 2; return VK_FORMAT_R16_UINT;  // R16_UINT
+    case 186: b = 4; return VK_FORMAT_R16G16_UINT;  // R16G16_UINT
+    case 187: b = 6; return VK_FORMAT_R16G16B16_UINT;  // R16G16B16_UINT
+    case 188: b = 8; return VK_FORMAT_R16G16B16A16_UINT;  // R16G16B16A16_UINT
+    case 189: b = 2; return VK_FORMAT_R16_SINT;  // R16_SINT
+    case 190: b = 4; return VK_FORMAT_R16G16_SINT;  // R16G16_SINT
+    case 191: b = 6; return VK_FORMAT_R16G16B16_SINT;  // R16G16B16_SINT
+    case 192: b = 8; return VK_FORMAT_R16G16B16A16_SINT;  // R16G16B16A16_SINT
+    case 91: b = 2; return VK_FORMAT_R16_SFLOAT;  // R16_FLOAT
+    case 92: b = 4; return VK_FORMAT_R16G16_SFLOAT;  // R16G16_FLOAT
+    case 93: b = 6; return VK_FORMAT_R16G16B16_SFLOAT;  // R16G16B16_FLOAT
+    case 94: b = 8; return VK_FORMAT_R16G16B16A16_SFLOAT;  // R16G16B16A16_FLOAT
+    case 193: b = 4; return VK_FORMAT_R32_UINT;  // R32_UINT
+    case 194: b = 8; return VK_FORMAT_R32G32_UINT;  // R32G32_UINT
+    case 195: b = 12; return VK_FORMAT_R32G32B32_UINT;  // R32G32B32_UINT
+    case 196: b = 16; return VK_FORMAT_R32G32B32A32_UINT;  // R32G32B32A32_UINT
+    case 197: b = 4; return VK_FORMAT_R32_SINT;  // R32_SINT
+    case 198: b = 8; return VK_FORMAT_R32G32_SINT;  // R32G32_SINT
+    case 199: b = 12; return VK_FORMAT_R32G32B32_SINT;  // R32G32B32_SINT
+    case 200: b = 16; return VK_FORMAT_R32G32B32A32_SINT;  // R32G32B32A32_SINT
+    case 28: b = 4; return VK_FORMAT_R32_SFLOAT;  // R32_FLOAT
+    case 29: b = 8; return VK_FORMAT_R32G32_SFLOAT;  // R32G32_FLOAT
+    case 30: b = 12; return VK_FORMAT_R32G32B32_SFLOAT;  // R32G32B32_FLOAT
+    case 31: b = 16; return VK_FORMAT_R32G32B32A32_SFLOAT;  // R32G32B32A32_FLOAT
+    case 8: b = 4; return VK_FORMAT_A2B10G10R10_UNORM_PACK32;  // R10G10B10A2_UNORM
+    case 173: b = 4; return VK_FORMAT_A2B10G10R10_SNORM_PACK32;  // R10G10B10A2_SNORM
+    case 123: b = 4; return VK_FORMAT_A2B10G10R10_USCALED_PACK32;  // R10G10B10A2_USCALED
+    case 172: b = 4; return VK_FORMAT_A2B10G10R10_SSCALED_PACK32;  // R10G10B10A2_SSCALED
+    case 131: b = 4; return VK_FORMAT_A2R10G10B10_UNORM_PACK32;  // B10G10R10A2_UNORM
+    case 176: b = 4; return VK_FORMAT_A2R10G10B10_SNORM_PACK32;  // B10G10R10A2_SNORM
+    case 124: b = 4; return VK_FORMAT_B10G11R11_UFLOAT_PACK32;  // R11G11B10_FLOAT
+    default: return VK_FORMAT_UNDEFINED;
   }
 }
+inline std::map<u32, bool> vertex_fmt_ok;  // ¿esta gráfica acepta ese formato en un búfer de vértices?
+inline u32 vertex_bytes(u32 f) { u32 b; vertex_fmt(f, b); return b ? b : 16; }
 // bytes por punto tal como Linux los sube
 inline u32 bpp(u32 f) {
   switch (f) {
@@ -198,6 +270,7 @@ inline std::map<int, std::uint64_t> skip_at;  // línea del motor -> cuántos di
 inline VkDeviceSize retired_bytes = 0;
 inline u32 res_base = 0;  // se suma a cada número de superficie (banco de pruebas: cada programa numera las suyas desde 1)
 inline u32 rid(u32 x) { return x ? x + res_base : 0; }
+inline u32 next_layer_stride = 0;  // bytes entre rebanadas de la próxima subida (0 = filas de la caja seguidas)
 inline u32 next_depth = 1, next_layers = 1;  // profundidad y capas de la siguiente creación (texturas 3D, cúbicas, arreglos)
 inline u32 next_levels = 1, next_level = 0;  // datos extra de la siguiente creación / subida (niveles de detalle)
 
@@ -233,22 +306,23 @@ inline VkRenderPass pass_for(VkFormat color, VkFormat depth) {
 inline VkImageAspectFlags aspect_of(const Res& r) { if (!r.depth) return VK_IMAGE_ASPECT_COLOR_BIT; const VkFormat f = vkfmt(r.format); return (f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT) ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_DEPTH_BIT; }
 inline void make_texture(Res& r) {
   r.depth = is_depth(r.format);
-  VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO}; ci.imageType = VK_IMAGE_TYPE_2D; ci.format = vkfmt(r.format);
+  VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO}; ci.imageType = r.kind == 2 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D; ci.format = vkfmt(r.format); if (r.kind == 1) ci.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+  if (r.kind && r.depth) throw std::runtime_error("profundidad en cubo o volumen: sin construir"); if (r.kind == 1) r.h = r.w;
   r.levels = std::max<u32>(1, std::min<u32>(r.levels, 15)); while (r.levels > 1 && (std::max(r.w, r.h) >> (r.levels - 1)) == 0) --r.levels;
-  ci.extent = {r.w, r.h, 1}; ci.mipLevels = r.levels; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+  ci.extent = {r.w, r.h, r.dz}; ci.mipLevels = r.levels; ci.arrayLayers = r.layers; ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
   ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   VkFormatProperties fp{}; vkGetPhysicalDeviceFormatProperties(phys, ci.format, &fp);
   if (r.depth) { if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) throw std::runtime_error("profundidad sin soporte"); ci.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT; r.paintable = true; }
-  else if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) { ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT; r.paintable = true; }
+  else if (!r.kind && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) { ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT; r.paintable = true; }
   if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) throw std::runtime_error("formato sin soporte en esta grafica");
   VK(vkCreateImage(dev, &ci, nullptr, &r.img));
   VkMemoryRequirements mr; vkGetImageMemoryRequirements(dev, r.img, &mr);
   VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ai.allocationSize = mr.size; ai.memoryTypeIndex = mem_type(mr.memoryTypeBits, 0);
   VK(vkAllocateMemory(dev, &ai, nullptr, &r.mem)); VK(vkBindImageMemory(dev, r.img, r.mem, 0));
-  VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; vi.image = r.img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = ci.format;
+  VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; vi.image = r.img; vi.viewType = r.kind == 2 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D; vi.format = ci.format;
   vi.subresourceRange = {aspect_of(r), 0, 1, 0, 1};
   VK(vkCreateImageView(dev, &vi, nullptr, &r.view));
-  vi.subresourceRange.levelCount = r.levels;  // de aquí en adelante: todos los niveles
+  vi.subresourceRange.levelCount = r.levels; vi.subresourceRange.layerCount = r.layers;  // de aquí en adelante: todos los niveles
   auto c = stream(true);  // todo vive en GENERAL: vale para pintar, muestrear y copiar
   VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}; b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
   b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = r.img; b.subresourceRange = vi.subresourceRange; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -277,9 +351,9 @@ inline VkImageView swizzled_view(Res& r, u32 swz, u32 first_level = 0, u32 last_
   first_level = std::min(first_level, r.levels - 1); last_level = std::max(first_level, std::min(last_level, r.levels - 1));
   const std::uint64_t key = swz | (std::uint64_t(first_level) << 16) | (std::uint64_t(last_level) << 24);
   auto it = r.swizzled.find(key); if (it != r.swizzled.end()) return it->second;
-  VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; vi.image = r.img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = vkfmt(r.format);
+  VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; vi.image = r.img; vi.viewType = r.kind == 1 ? VK_IMAGE_VIEW_TYPE_CUBE : r.kind == 2 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D; vi.format = vkfmt(r.format);
   vi.components = {sw(swz & 7), sw((swz >> 3) & 7), sw((swz >> 6) & 7), sw((swz >> 9) & 7)};
-  vi.subresourceRange = {r.depth ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT), first_level, last_level - first_level + 1, 0, 1};
+  vi.subresourceRange = {r.depth ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT), first_level, last_level - first_level + 1, 0, r.layers};
   if (r.depth) vi.components = {};
   VkImageView v; VK(vkCreateImageView(dev, &vi, nullptr, &v)); return r.swizzled[key] = v;
 }
@@ -289,7 +363,7 @@ struct Ctx {
   std::map<u32, std::vector<u32>> obj[16];
   u32 bound[16] = {}; u32 shader[6] = {};
   std::vector<u32> fb, vb, ib, viewport, scissor; float blend_color[4] = {};
-  std::vector<u32> consts[2], views[2], samplers[2];
+  std::vector<u32> consts[2], views[2], samplers[2]; float clip[32] = {}; u32 stipple[32] = {};  // planos de recorte del usuario (8 x 4)
   std::map<u32, int> shader_of;   // nombre que este programa le dio al sombreador -> sombreador traducido
   u32 stencil_ref = 0;            // referencia de plantilla: delante en el byte bajo, atrás en el siguiente
 };
@@ -300,7 +374,7 @@ inline std::vector<mundox_gl::Shader> own; inline std::map<std::string, int> own
 inline std::map<std::vector<u32>, VkPipeline> pipelines;  // lo aprendido: una receta por forma de pintar
 inline std::map<std::vector<u32>, VkSampler> vk_samplers;   // por contenido: el mismo estado da el mismo muestreador, lo pida quien lo pida
 inline Buf uniforms; inline VkDeviceSize uniform_at = 0;
-inline Res white;
+inline Res white, white_cube, white_3d;  // relleno blanco para muestreadores sin textura (plano, cubo, volumen)
 inline std::uint64_t draws = 0, skipped = 0;
 inline std::map<VkFramebuffer, std::uint64_t> draws_on;
 
@@ -313,27 +387,29 @@ inline u32 eff_fill(u32 r0) { u32 fill = (r0 >> 10) & 3; const u32 back = (r0 >>
 // variante del sombreador de vértices para este dibujo: tamaño de punto (si se dibujan puntos) y rellenos para lo que
 // el sombreador de color lee y este no escribe. Se traduce una vez por combinación y se recuerda.
 inline std::map<std::string, VkShaderModule> modules_vs;
-inline VkShaderModule module_vertex(int vs, int fs, bool points, float point_size, bool twoside) {
+inline bool can_line_stipple = false;  // la gráfica sabe pintar líneas punteadas
+inline bool can_clip = false;  // la gráfica deja recortar por planos del usuario
+inline VkShaderModule module_vertex(int vs, int fs, bool points, float point_size, bool twoside, u32 clip_mask) {
   if (spv_dir != "-" || vs < 0 || vs >= int(own.size()) || fs < 0 || fs >= int(own.size())) return module(vs, true);
   std::set<unsigned> fill; for (unsigned loc : own[fs].locations) if (!own[vs].locations.count(loc)) fill.insert(loc);
   if (twoside && own[fs].color_in) for (unsigned loc : own[fs].locations) if ((loc == 20 || loc == 21) && !own[vs].locations.count(loc + 2)) fill.insert(loc + 2);
-  if (!points && fill.empty()) return module(vs, true);
-  std::string key = std::to_string(vs) + (points ? "p" : "n"); if (points) { u32 b; std::memcpy(&b, &point_size, 4); key += std::to_string(b); } for (unsigned l : fill) key += "," + std::to_string(l);
+  if (!points && fill.empty() && !clip_mask) return module(vs, true);
+  std::string key = std::to_string(vs) + (points ? "p" : "n"); if (points) { u32 b; std::memcpy(&b, &point_size, 4); key += std::to_string(b); } for (unsigned l : fill) key += "," + std::to_string(l); key += "c" + std::to_string(clip_mask);
   auto it = modules_vs.find(key); if (it != modules_vs.end()) return it->second;
-  auto sh = mundox_gl::TgsiSpirv::translate_vertex(own[vs].text, points, point_size, fill);
+  auto sh = mundox_gl::TgsiSpirv::translate_vertex(own[vs].text, points, point_size, fill, clip_mask);
   VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; ci.codeSize = sh.spirv.size() * 4; ci.pCode = sh.spirv.data();
   VkShaderModule m; VK(vkCreateShaderModule(dev, &ci, nullptr, &m)); return modules_vs[key] = m;
 }
 // variante de sombreado plano de un sombreador de puntos de color: se traduce una vez y se recuerda
 // variante del sombreador de color para este dibujo (plano, prueba de transparencia, dos caras): se traduce una vez
-inline VkShaderModule module_fragment(int index, bool flat, u32 alpha_func, u32 alpha_ref_bits, bool twoside) {
+inline VkShaderModule module_fragment(int index, bool flat, u32 alpha_func, u32 alpha_ref_bits, bool twoside, bool stipple) {
   if (spv_dir != "-" || index < 0 || index >= int(own.size())) return module(index, false);
   if (!own[index].color_in) flat = false, twoside = false;
-  if (!flat && alpha_func == 7 && !twoside) return module(index, false);
-  const std::string key = std::to_string(index) + (flat ? "f" : "-") + (twoside ? "t" : "-") + std::to_string(alpha_func) + ":" + (alpha_func == 7 ? std::string() : std::to_string(alpha_ref_bits));
+  if (!flat && alpha_func == 7 && !twoside && !stipple) return module(index, false);
+  const std::string key = std::to_string(index) + (flat ? "f" : "-") + (twoside ? "t" : "-") + (stipple ? "s" : "-") + std::to_string(alpha_func) + ":" + (alpha_func == 7 ? std::string() : std::to_string(alpha_ref_bits));
   auto it = modules_fs.find(key); if (it != modules_fs.end()) return it->second;
   float ref; std::memcpy(&ref, &alpha_ref_bits, 4);
-  auto sh = mundox_gl::TgsiSpirv::translate_fragment(own[index].text, flat, alpha_func, ref, twoside);
+  auto sh = mundox_gl::TgsiSpirv::translate_fragment(own[index].text, flat, alpha_func, ref, twoside, stipple);
   VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; ci.codeSize = sh.spirv.size() * 4; ci.pCode = sh.spirv.data();
   VkShaderModule m; VK(vkCreateShaderModule(dev, &ci, nullptr, &m)); return modules_fs[key] = m;
 }
@@ -370,8 +446,11 @@ inline VkPipeline recipe(Ctx& c, u32 mode, VkFormat color_fmt, VkFormat depth_fm
   const bool has_stencil = depth_fmt == VK_FORMAT_D24_UNORM_S8_UINT || depth_fmt == VK_FORMAT_D32_SFLOAT_S8_UINT;
   const u32 st_front = (has_stencil && dsa.size() > 2) ? dsa[2] : 0, st_back = (has_stencil && dsa.size() > 3) ? dsa[3] : 0;
   const u32 b0 = bl.size() > 1 ? bl[1] : 0, b1 = bl.size() > 2 ? bl[2] : 0;
+  const bool poly_stipple = (r0 & (1u << 22)) && mode >= 4 && eff_fill(r0) == 0;  // solo triángulos llenos
+  const bool line_stipple = can_line_stipple && rs.size() > 4 && (r0 & (1u << 27)) && ((mode >= 1 && mode <= 3) || (mode >= 4 && eff_fill(r0) == 1));
+  const u32 clip_mask = (can_clip && rs.size() > 4) ? (rs[4] >> 24) & 0xff : 0;
   const u32 alpha_func = (dsa.size() > 4 && (dsa[1] & (1u << 8))) ? (dsa[1] >> 9) & 7 : 7, alpha_bits = alpha_func == 7 ? 0 : dsa[4];
-  std::vector<u32> key = {u32(vs), u32(fs), mode, alpha_func, alpha_bits, bl.size() > 3 ? bl[3] : 0, r0, u32(color_fmt), u32(depth_fmt), d0 & 0x1f, st_front, st_back, b0 & 2, (b0 & 2) ? (b1 & 15) : 0,
+  std::vector<u32> key = {u32(vs), u32(fs), mode, alpha_func, alpha_bits, clip_mask, line_stipple ? (rs[4] & 0xffffff) | (1u << 31) : 0, bl.size() > 3 ? bl[3] : 0, r0, u32(color_fmt), u32(depth_fmt), d0 & 0x1f, st_front, st_back, b0 & 2, (b0 & 2) ? (b1 & 15) : 0,
                           (mode == 0 || eff_fill(r0) == 2) && rs.size() > 2 ? rs[2] : 0, rs.size() > 5 ? rs[5] : 0, (r0 & (7u << 18)) && rs.size() > 8 ? rs[6] : 0, (r0 & (7u << 18)) && rs.size() > 8 ? rs[7] : 0, (r0 & (7u << 18)) && rs.size() > 8 ? rs[8] : 0};
   key.insert(key.end(), ve.begin() + (ve.empty() ? 0 : 1), ve.end());
   for (size_t i = 0; i + 2 < c.vb.size(); i += 3) key.push_back(c.vb[i]);
@@ -387,12 +466,14 @@ inline VkPipeline recipe(Ctx& c, u32 mode, VkFormat color_fmt, VkFormat depth_fm
   VkPipelineShaderStageCreateInfo st[2]{};
   st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; st[0].pName = st[1].pName = "main";
   float psize = 1.0f; if (rs.size() > 2) std::memcpy(&psize, &rs[2], 4); if (!(psize >= 1.0f && psize <= 256.0f)) psize = 1.0f;
-  st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = module_vertex(vs, fs, mode == 0 || eff_fill(r0) == 2, psize, (r0 >> 5) & 1); st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = module_fragment(fs, r0 & 1, alpha_func, alpha_bits, (r0 >> 5) & 1);
+  st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = module_vertex(vs, fs, mode == 0 || eff_fill(r0) == 2, psize, (r0 >> 5) & 1, clip_mask); st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = module_fragment(fs, r0 & 1, alpha_func, alpha_bits, (r0 >> 5) & 1, poly_stipple);
   std::vector<VkVertexInputAttributeDescription> at; std::map<u32, VkVertexInputBindingDescription> bd;
   for (size_t i = 1; i + 3 < ve.size() + 0 && i + 3 <= ve.size() - 0; i += 4) {
     if (i + 3 >= ve.size()) break;
     const u32 off = ve[i], div = ve[i + 1], vbi = ve[i + 2], fmt = ve[i + 3];
-    at.push_back({u32((i - 1) / 4), vbi, vkfmt(fmt), off});
+    u32 fb_; const VkFormat vf_ = vertex_fmt(fmt, fb_); if (vf_ == VK_FORMAT_UNDEFINED) return pipelines[key] = VK_NULL_HANDLE;  // formato de vértice sin regla: no hay receta
+    { auto ok_ = vertex_fmt_ok.find(fmt); if (ok_ == vertex_fmt_ok.end()) { VkFormatProperties fp_{}; vkGetPhysicalDeviceFormatProperties(phys, vf_, &fp_); ok_ = vertex_fmt_ok.emplace(fmt, (fp_.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0).first; } if (!ok_->second) return pipelines[key] = VK_NULL_HANDLE; }
+    at.push_back({u32((i - 1) / 4), vbi, vf_, off});
     bd[vbi] = {vbi, vbi * 3 < c.vb.size() ? c.vb[vbi * 3] : 0, div ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
   }
   std::vector<VkVertexInputBindingDescription> bds; for (auto& [k, v] : bd) bds.push_back(v);
@@ -417,6 +498,9 @@ inline VkPipeline recipe(Ctx& c, u32 mode, VkFormat color_fmt, VkFormat depth_fm
   if (offset_on) { float units, scale, clamp; std::memcpy(&units, &rs[6], 4); std::memcpy(&scale, &rs[7], 4); std::memcpy(&clamp, &rs[8], 4); ra.depthBiasEnable = VK_TRUE; ra.depthBiasConstantFactor = units; ra.depthBiasSlopeFactor = scale; ra.depthBiasClamp = can_bias_clamp ? clamp : 0.0f; }
   VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pv{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT};
   if (can_last_vertex && !(r0 & (1u << 4))) { pv.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT; ra.pNext = &pv; }  // OpenGL: el color plano lo da el último punto
+  // líneas punteadas: patrón de 16 bits y factor de repetición, tal como los pide OpenGL
+  VkPipelineRasterizationLineStateCreateInfoEXT lst{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT};
+  if (line_stipple) { lst.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT; lst.stippledLineEnable = VK_TRUE; lst.lineStippleFactor = ((rs[4] >> 16) & 0xff) + 1; lst.lineStipplePattern = std::uint16_t(rs[4] & 0xffff); lst.pNext = ra.pNext; ra.pNext = &lst; }
   VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
   dss.depthTestEnable = d0 & 1; dss.depthWriteEnable = (d0 >> 1) & 1; dss.depthCompareOp = VkCompareOp((d0 >> 2) & 7); dss.maxDepthBounds = 1;
   // plantilla: bit 0 activa; 1-3 comparación; 4-6 si falla; 7-9 si pasa; 10-12 si falla la profundidad; 13-20 máscara de lectura; 21-28 de escritura
@@ -537,6 +621,8 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
         if (br != res.end() && br->second.buf.p && VkDeviceSize(qoff) + 16 <= br->second.buf.size) { const u32 head[2] = {1, 8}; std::memcpy(br->second.buf.p + qoff, head, 8); std::memcpy(br->second.buf.p + qoff + 8, &total, 8); }
         ++queries_done;
       } break;
+      case VIRGL_CCMD_SET_POLYGON_STIPPLE: if (len >= 32) std::memcpy(c.stipple, &p[1], 128); break;
+      case VIRGL_CCMD_SET_CLIP_STATE: if (len >= 32) std::memcpy(c.clip, &p[1], 128); break;
       case VIRGL_CCMD_SET_STENCIL_REF: if (len >= 1) c.stencil_ref = p[1]; break;
       case VIRGL_CCMD_SET_BLEND_COLOR: if (len >= 4) std::memcpy(c.blend_color, p + 1, 16); break;
       case VIRGL_CCMD_SET_CONSTANT_BUFFER: if (len >= 2 && p[1] < 2) c.consts[p[1]].assign(p + 3, p + 1 + len); break;
@@ -587,6 +673,10 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
         corner(int(p[7]), int(p[10]), dw_, a, b); bl.dstOffsets[0].x = a; bl.dstOffsets[1].x = b;
         corner(int(p[8]), int(p[11]), dh_, a, b); bl.dstOffsets[0].y = a; bl.dstOffsets[1].y = b; bl.dstOffsets[1].z = 1;
         if (bl.srcOffsets[0].x == bl.srcOffsets[1].x || bl.srcOffsets[0].y == bl.srcOffsets[1].y || bl.dstOffsets[0].x == bl.dstOffsets[1].x || bl.dstOffsets[0].y == bl.dstOffsets[1].y) break;
+        // cubo: la cara va como capa; volumen: la rebanada va como profundidad
+        if (S.kind == 1) { if (p[18] >= 6) break; bl.srcSubresource.baseArrayLayer = p[18]; } else if (S.kind == 2) { if (p[18] >= std::max<u32>(1, S.dz >> sl)) break; bl.srcOffsets[0].z = int(p[18]); bl.srcOffsets[1].z = int(p[18]) + 1; }
+        if (D.kind == 1) { if (p[9] >= 6) break; bl.dstSubresource.baseArrayLayer = p[9]; } else if (D.kind == 2) { if (p[9] >= std::max<u32>(1, D.dz >> dl)) break; bl.dstOffsets[0].z = int(p[9]); bl.dstOffsets[1].z = int(p[9]) + 1; }
+        if ((S.kind || D.kind) && &D == &S && sl == dl) { ++skipped, ++skip_at[__LINE__]; break; }
         leave();
         if (&D == &S && sl == dl) {   // el mismo nivel sobre sí mismo: por una superficie de paso
           const u32 x0 = u32(std::min(bl.srcOffsets[0].x, bl.srcOffsets[1].x)), y0 = u32(std::min(bl.srcOffsets[0].y, bl.srcOffsets[1].y));
@@ -616,7 +706,7 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
           if (so + n <= S.buf.size && dof + n <= D.buf.size && S.buf.p && D.buf.p) { if (D.pending) flow_close(waits_buffer), cmd = stream(false); std::memmove(D.buf.p + dof, S.buf.p + so, n); }
           break;
         }
-        if (!D.img || !S.img || D.depth != S.depth) { ++skipped, ++skip_at[__LINE__]; break; }
+        if (!D.img || !S.img || D.depth != S.depth || D.kind || S.kind) { ++skipped, ++skip_at[__LINE__]; break; }
         const u32 w = std::min({p[11], S.w > p[8] ? S.w - p[8] : 0, D.w > p[3] ? D.w - p[3] : 0}), h = std::min({p[12], S.h > p[9] ? S.h - p[9] : 0, D.h > p[4] ? D.h - p[4] : 0});
         if (!w || !h) break;
         leave();
@@ -660,6 +750,9 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
           q_before_pass(cmd); vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE); in_pass = frame; q_after_begin(cmd);
         }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        { const auto& rs_ = c.obj[VIRGL_OBJECT_RASTERIZER][c.bound[VIRGL_OBJECT_RASTERIZER]]; if (can_clip && rs_.size() > 4 && (rs_[4] >> 24) & 0xff) vkCmdPushConstants(cmd, playout, VK_SHADER_STAGE_VERTEX_BIT, 0, 128, c.clip);
+          if (rs_.size() > 1 && (rs_[1] & (1u << 22))) vkCmdPushConstants(cmd, playout, VK_SHADER_STAGE_FRAGMENT_BIT, 128, 128, c.stipple);
+          if (std::getenv("MOTOR_DEPURA")) std::fprintf(stderr, "[dibujo] modo %u r0 %08x punteado %08x %08x\n", mode, rs_.size() > 1 ? rs_[1] : 0, c.stipple[0], c.stipple[1]); }
         ++draws_on[frame];
         float vp[6] = {float(fw) / 2, float(fh) / 2, 0.5f, float(fw) / 2, float(fh) / 2, 0.5f};
         if (c.viewport.size() >= 7) std::memcpy(vp, &c.viewport[1], 24);
@@ -704,10 +797,11 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
         VkDescriptorSet ds[2]; VkDescriptorImageInfo im[12];
         for (u32 s_ = 0; s_ < 12; ++s_) {
           const u32 st_ = s_ < 4 ? 0 : 1, k_ = s_ < 4 ? s_ : s_ - 4;
-          im[s_] = {VK_NULL_HANDLE, white.view, VK_IMAGE_LAYOUT_GENERAL};
+          const int sh_i = st_ == 0 ? vs : fs; u32 want = 0; if (spv_dir == "-" && sh_i >= 0 && sh_i < int(own.size())) { auto dm = own[sh_i].dims.find(k_); if (dm != own[sh_i].dims.end()) want = dm->second; }
+          im[s_] = {VK_NULL_HANDLE, want == 1 ? swizzled_view(white_cube, 0x688) : want == 2 ? swizzled_view(white_3d, 0x688) : white.view, VK_IMAGE_LAYOUT_GENERAL};
           const u32 vh = k_ < c.views[st_].size() ? c.views[st_][k_] : 0, sh = k_ < c.samplers[st_].size() ? c.samplers[st_][k_] : 0;
           auto vo = c.obj[VIRGL_OBJECT_SAMPLER_VIEW].find(vh);
-          if (vh && vo != c.obj[VIRGL_OBJECT_SAMPLER_VIEW].end()) { auto r = res.find(rid(vo->second[1])); if (r != res.end() && r->second.img && &r->second != target && &r->second != zs) im[s_].imageView = swizzled_view(r->second, vo->second.size() > 5 ? vo->second[5] : 0x688, vo->second.size() > 4 ? (vo->second[4] & 0xff) : 0, vo->second.size() > 4 ? ((vo->second[4] >> 8) & 0xff) : 255); }  // leer la misma superficie en la que se pinta no está definido: se da blanco
+          if (vh && vo != c.obj[VIRGL_OBJECT_SAMPLER_VIEW].end()) { auto r = res.find(rid(vo->second[1])); if (r != res.end() && r->second.img && r->second.kind == want && &r->second != target && &r->second != zs) im[s_].imageView = swizzled_view(r->second, vo->second.size() > 5 ? vo->second[5] : 0x688, vo->second.size() > 4 ? (vo->second[4] & 0xff) : 0, vo->second.size() > 4 ? ((vo->second[4] >> 8) & 0xff) : 255); }  // leer la misma superficie en la que se pinta no está definido: se da blanco
           im[s_].sampler = sampler_for(c, sh);
         }
         std::string key; key.reserve(2100);
@@ -828,19 +922,24 @@ inline bool start_raw() {
     for (auto& e : ep) {
       if (!std::strcmp(e.extensionName, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME)) { can_last_vertex = true; exts.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME); }
       if (!std::strcmp(e.extensionName, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME)) { can_border = true; exts.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME); }
+      if (!std::strcmp(e.extensionName, VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME)) can_line_stipple = true;
       if (!std::strcmp(e.extensionName, VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME)) { can_mirror_clamp = true; exts.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME); }
     } }
   VkPhysicalDeviceCustomBorderColorFeaturesEXT cbf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+  VkPhysicalDeviceLineRasterizationFeaturesEXT lrf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT};
   { VkPhysicalDeviceProvokingVertexFeaturesEXT q1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT}; VkPhysicalDeviceCustomBorderColorFeaturesEXT q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; void** tail = &f2.pNext; if (can_last_vertex) { *tail = &q1; tail = &q1.pNext; } if (can_border) { *tail = &q2; tail = &q2.pNext; }
+    VkPhysicalDeviceLineRasterizationFeaturesEXT q3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT}; if (can_line_stipple) { *tail = &q3; tail = &q3.pNext; }
     vkGetPhysicalDeviceFeatures2(phys, &f2);
+    if (can_line_stipple && !(q3.bresenhamLines && q3.stippledBresenhamLines)) can_line_stipple = false;
+    lrf.bresenhamLines = VK_TRUE; lrf.stippledBresenhamLines = VK_TRUE;
     if (can_last_vertex && !q1.provokingVertexLast) can_last_vertex = false;
     if (can_border && !(q2.customBorderColors && q2.customBorderColorWithoutFormat)) can_border = false;
     cbf.customBorderColors = VK_TRUE; cbf.customBorderColorWithoutFormat = VK_TRUE;
-    exts.clear(); if (can_last_vertex) exts.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME); if (can_border) exts.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME); if (can_mirror_clamp) exts.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME); }
+    exts.clear(); if (can_last_vertex) exts.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME); if (can_border) exts.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME); if (can_mirror_clamp) exts.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME); if (can_line_stipple) exts.push_back(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME); }
   VkPhysicalDeviceProvokingVertexFeaturesEXT pvf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT}; pvf.provokingVertexLast = VK_TRUE;
-  VkPhysicalDeviceFeatures feat{}; feat.fillModeNonSolid = have.fillModeNonSolid; feat.wideLines = have.wideLines; feat.depthBiasClamp = have.depthBiasClamp; feat.logicOp = have.logicOp; feat.depthClamp = have.depthClamp; feat.dualSrcBlend = have.dualSrcBlend; feat.robustBufferAccess = have.robustBufferAccess; feat.occlusionQueryPrecise = have.occlusionQueryPrecise; q_precise = have.occlusionQueryPrecise;  // leer fuera de un búfer nunca es un fallo de la gráfica
-  VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qi; dci.pEnabledFeatures = &feat; dci.enabledExtensionCount = u32(exts.size()); dci.ppEnabledExtensionNames = exts.data(); { void** tail = const_cast<void**>(&dci.pNext); if (can_last_vertex) { *tail = &pvf; tail = &pvf.pNext; } if (can_border) { *tail = &cbf; tail = &cbf.pNext; } }
+  VkPhysicalDeviceFeatures feat{}; feat.fillModeNonSolid = have.fillModeNonSolid; feat.wideLines = have.wideLines; feat.depthBiasClamp = have.depthBiasClamp; feat.logicOp = have.logicOp; feat.depthClamp = have.depthClamp; feat.dualSrcBlend = have.dualSrcBlend; feat.robustBufferAccess = have.robustBufferAccess; feat.occlusionQueryPrecise = have.occlusionQueryPrecise; feat.shaderClipDistance = have.shaderClipDistance; can_clip = have.shaderClipDistance; q_precise = have.occlusionQueryPrecise;  // leer fuera de un búfer nunca es un fallo de la gráfica
+  VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qi; dci.pEnabledFeatures = &feat; dci.enabledExtensionCount = u32(exts.size()); dci.ppEnabledExtensionNames = exts.data(); { void** tail = const_cast<void**>(&dci.pNext); if (can_last_vertex) { *tail = &pvf; tail = &pvf.pNext; } if (can_border) { *tail = &cbf; tail = &cbf.pNext; } if (can_line_stipple) { *tail = &lrf; tail = &lrf.pNext; } }
   if (vkCreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) { broken_why = "la grafica no abre"; return false; }
   { VkQueryPoolCreateInfo qi2{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi2.queryType = VK_QUERY_TYPE_OCCLUSION; qi2.queryCount = q_size; if (vkCreateQueryPool(dev, &qi2, nullptr, &q_pool) != VK_SUCCESS) q_pool = VK_NULL_HANDLE; }
   vkGetDeviceQueue(dev, qfam, 0, &queue);
@@ -853,15 +952,17 @@ inline bool start_raw() {
   VkDescriptorSetLayoutCreateInfo l0{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; l0.bindingCount = 2; l0.pBindings = b0; VK(vkCreateDescriptorSetLayout(dev, &l0, nullptr, &layout0));
   VkDescriptorSetLayoutBinding b1[12]; for (u32 i = 0; i < 12; ++i) b1[i] = {i < 4 ? i : 12 + i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VkShaderStageFlags(i < 4 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT), nullptr};
   VkDescriptorSetLayoutCreateInfo l1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; l1.bindingCount = 12; l1.pBindings = b1; VK(vkCreateDescriptorSetLayout(dev, &l1, nullptr, &layout1));
-  VkDescriptorSetLayout ls[2] = {layout0, layout1}; VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pli.setLayoutCount = 2; pli.pSetLayouts = ls; VK(vkCreatePipelineLayout(dev, &pli, nullptr, &playout));
+  VkDescriptorSetLayout ls[2] = {layout0, layout1}; VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pli.setLayoutCount = 2; pli.pSetLayouts = ls; VkPushConstantRange pcr[2] = {{VK_SHADER_STAGE_VERTEX_BIT, 0, 128}, {VK_SHADER_STAGE_FRAGMENT_BIT, 128, 128}}; pli.pushConstantRangeCount = 2; pli.pPushConstantRanges = pcr;  // 8 planos de recorte
+  VK(vkCreatePipelineLayout(dev, &pli, nullptr, &playout));
   VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 24576}};
   VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 4096; dpi.poolSizeCount = 2; dpi.pPoolSizes = ps; VK(vkCreateDescriptorPool(dev, &dpi, nullptr, &dpool));
   uniforms = make_buf(4u << 20, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
   white.format = VIRGL_FORMAT_R8G8B8A8_UNORM; white.w = white.h = 1; make_texture(white);
+  white_cube.format = white_3d.format = VIRGL_FORMAT_R8G8B8A8_UNORM; white_cube.w = white_cube.h = white_3d.w = white_3d.h = 1; white_cube.kind = 1; white_cube.layers = 6; white_3d.kind = 2; make_texture(white_cube); make_texture(white_3d);
   return started = true;
 }
 inline void free_resource(Res& x) {
-  if (x.img && shapes_bytes < shapes_limit) {  // la superficie se guarda por su forma: la próxima igual ya está hecha
+  if (x.img && !x.kind && shapes_bytes < shapes_limit) {  // la superficie se guarda por su forma: la próxima igual ya está hecha
     shapes_bytes += VkDeviceSize(x.w) * x.h * bpp(x.format); shapes.emplace(Shape{x.format, x.w, x.h, x.levels}, x); x = Res{}; return;
   }
   if (x.buf.b && !x.img) { retired.push_back(x.buf); retired_bytes += x.buf.size; x = Res{}; if (!flow) { std::uint64_t none = 0; (void)none; for (auto& b : retired) { if (spare.size() < 64) spare.emplace(b.size, b); else { vkDestroyBuffer(dev, b.b, nullptr); vkFreeMemory(dev, b.m, nullptr); } } retired.clear(); retired_bytes = 0; } return; }
@@ -874,13 +975,15 @@ inline void free_resource(Res& x) {
 inline void resource_create_raw(u32 id, u32 target, u32 format, u32 bind, u32 w, u32 h) {
   auto old = res.find(rid(id)); if (old != res.end()) free_resource(old->second);  // el id se reutiliza: lo viejo se suelta entero
   Res& x = res[id]; x.target = target; x.format = format; x.bind = bind; x.w = std::max<u32>(1, w); x.h = std::max<u32>(1, h); x.levels = std::max<u32>(1, next_levels); next_levels = 1;
+  x.kind = target == 4 ? 1 : target == 3 ? 2 : 0; x.dz = x.kind == 2 ? std::clamp<u32>(next_depth, 1, 2048) : 1; x.layers = x.kind == 1 ? 6 : 1; next_depth = 1; next_layers = 1;
+  if (target == 6 || target == 7 || target == 8) throw std::runtime_error("arreglos de texturas: sin construir");
   if (x.target == 0) {
     const VkDeviceSize size = std::max<u32>(x.w, 16); auto sp = spare.find(size);
     if (sp != spare.end()) { x.buf = sp->second; spare.erase(sp); std::memset(x.buf.p, 0, size); ++versions_reused; }
     else x.buf = make_buf(size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
   } else {
     { u32 lv = std::max<u32>(1, std::min<u32>(x.levels, 15)); while (lv > 1 && (std::max(x.w, x.h) >> (lv - 1)) == 0) --lv; x.levels = lv; }
-    auto known = shapes.find(Shape{x.format, x.w, x.h, x.levels});
+    auto known = x.kind ? shapes.end() : shapes.find(Shape{x.format, x.w, x.h, x.levels});
     if (known != shapes.end()) {
       // misma forma: la superficie ya existe; sólo se limpia (en orden, dentro de la corriente)
       const u32 target_ = x.target, bind_ = x.bind; x = known->second; x.target = target_; x.bind = bind_; shapes.erase(known);
@@ -933,7 +1036,7 @@ inline bool read_depth(Res& x, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::
   return true;
 }
 inline void upload_raw(u32 id, const u32 box[6], u32 paso, const std::uint8_t* dat, std::size_t bytes) {
-  const u32 level_in = next_level; next_level = 0;
+  const u32 level_in = next_level; next_level = 0; const u32 layer_stride_in = next_layer_stride; next_layer_stride = 0;
   auto it = res.find(id); if (it == res.end()) return; Res& x = it->second;
   if (x.target == 0) {
     if (x.pending && box[0] < x.used_hi && VkDeviceSize(box[0]) + box[3] > x.used_lo) {
@@ -946,6 +1049,13 @@ inline void upload_raw(u32 id, const u32 box[6], u32 paso, const std::uint8_t* d
     if (box[0] < x.buf.size) std::memcpy(x.buf.p + box[0], dat, std::min(std::min(size_t(box[3]), bytes), size_t(x.buf.size - box[0]))); return; }
   const u32 level = level_in < x.levels ? level_in : 0; const u32 lw = std::max<u32>(1, x.w >> level), lh = std::max<u32>(1, x.h >> level);
   if (!box[3] || !box[4] || box[0] + box[3] > lw || box[1] + box[4] > lh) return;
+  const u32 lz = x.kind == 1 ? 6 : x.kind == 2 ? std::max<u32>(1, x.dz >> level) : 1;
+  if (x.kind) {  // cubo o volumen: una cara o rebanada por vez
+    if (box[2] >= lz || !box[5] || box[2] + box[5] > lz) return;
+    if (box[5] > 1) { const size_t salto_ = paso ? paso : size_t(lw) * bpp(x.format), capa = layer_stride_in ? size_t(layer_stride_in) : salto_ * box[4];
+      for (u32 k = 0; k < box[5]; ++k) { if (bytes < size_t(k) * capa) break; const u32 b1[6] = {box[0], box[1], box[2] + k, box[3], box[4], 1}; next_level = level_in; upload_raw(id, b1, paso, dat + size_t(k) * capa, bytes - size_t(k) * capa); }
+      return; }
+  }
   if (x.depth) { upload_depth(x, level, box, paso ? paso : size_t(lw) * bpp(x.format), dat, bytes); return; }
   const size_t punto = bpp(x.format), fila = size_t(box[3]) * punto, salto = paso ? paso : size_t(lw) * punto;
   const size_t need = fila * box[4]; if (bytes < (size_t(box[4]) - 1) * salto + fila) return;
@@ -957,7 +1067,7 @@ inline void upload_raw(u32 id, const u32 box[6], u32 paso, const std::uint8_t* d
     st = stage; st_at = stage_at; stage_at += (need + 15) & ~VkDeviceSize(15); ++stage_uses;
   }
   for (u32 row = 0; row < box[4]; ++row) std::memcpy(st.p + st_at + row * fila, dat + row * salto, fila);
-  auto c = stream(true); VkBufferImageCopy rg{}; rg.bufferOffset = st_at; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1}; rg.imageOffset = {int(box[0]), int(box[1]), 0}; rg.imageExtent = {box[3], box[4], 1};
+  auto c = stream(true); VkBufferImageCopy rg{}; rg.bufferOffset = st_at; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, x.kind == 1 ? box[2] : 0, 1}; rg.imageOffset = {int(box[0]), int(box[1]), x.kind == 2 ? int(box[2]) : 0}; rg.imageExtent = {box[3], box[4], 1};
   vkCmdCopyBufferToImage(c, st.b, x.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
   if (level == 0) x.touch(box[0], box[1], box[0] + box[3], box[1] + box[4]);
   if (big) { Garbage g; g.buf = st.b; g.bmem = st.m; garbage.push_back(std::move(g)); flow_staging += need; }

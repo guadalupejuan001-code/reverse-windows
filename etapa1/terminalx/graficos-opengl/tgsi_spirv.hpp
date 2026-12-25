@@ -13,7 +13,7 @@
 
 namespace mundox_gl {
 using W = std::uint32_t;
-struct Shader { std::vector<W> spirv; bool vertex = false; unsigned consts = 0; std::set<unsigned> samplers, inputs, shadow, locations; bool color_in = false, writes_psize = false; std::string text; };
+struct Shader { std::vector<W> spirv; bool vertex = false; unsigned consts = 0; std::set<unsigned> samplers, inputs, shadow, locations; std::map<unsigned, unsigned> dims; bool color_in = false, writes_psize = false; std::string text; };
 
 class TgsiSpirv {
  public:
@@ -21,13 +21,15 @@ class TgsiSpirv {
   static Shader translate(const std::string& text, bool flat = false) { TgsiSpirv t; t.flat = flat; return t.run(text); }
   // Variante del sombreador de color: sombreado plano, prueba de transparencia (función 0-7 de OpenGL y su umbral) y
   // luz de dos caras (el color trasero se usa cuando el triángulo se ve por detrás).
-  static Shader translate_fragment(const std::string& text, bool flat, unsigned alpha_func, float alpha_ref, bool twoside) {
-    TgsiSpirv t; t.flat = flat; t.alpha_func = alpha_func; t.alpha_ref = alpha_ref; t.twoside = twoside; return t.run(text);
+  // stipple: punteado de polígonos (rejilla de 32x32 que llega por constantes de empuje)
+  static Shader translate_fragment(const std::string& text, bool flat, unsigned alpha_func, float alpha_ref, bool twoside, bool stipple = false) {
+    TgsiSpirv t; t.stipple = stipple; t.flat = flat; t.alpha_func = alpha_func; t.alpha_ref = alpha_ref; t.twoside = twoside; return t.run(text);
   }
   // Variante del sombreador de vértices: tamaño de punto fijo (Vulkan lo exige al dibujar puntos) y salidas de
   // relleno (0,0,0,1) para lo que el sombreador de color lee y este no escribe (en OpenGL eso es legal).
-  static Shader translate_vertex(const std::string& text, bool with_point_size, float point_size, const std::set<unsigned>& fill_locations) {
-    TgsiSpirv t; t.emit_point_size = with_point_size; t.point_size = point_size; t.fill = fill_locations; return t.run(text);
+  // clip_mask: planos de recorte del usuario encendidos (bit i = plano i); sus valores llegan por constantes de empuje
+  static Shader translate_vertex(const std::string& text, bool with_point_size, float point_size, const std::set<unsigned>& fill_locations, unsigned clip_mask = 0) {
+    TgsiSpirv t; t.clip_mask = clip_mask & 0xff; t.emit_point_size = with_point_size; t.point_size = point_size; t.fill = fill_locations; return t.run(text);
   }
 
  private:
@@ -58,9 +60,12 @@ class TgsiSpirv {
   std::map<std::string, W> vars;  // "T12", "O0", "I1", "A0", "S0", "M3" (inmediato, constante)
   bool vertex = false; bool terminated = false; bool flat = false; bool has_color_in = false;
   unsigned alpha_func = 7; float alpha_ref = 0; bool twoside = false; W front_facing = 0, depth_local = 0, depth_out = 0, color0_local = 0;
+  bool stipple = false; W fragcoord_var = 0;
+  unsigned clip_mask = 0; W clip_out = 0, clip_pc = 0, clipvertex_local = 0, p_pc_f4 = 0, p_out_float = 0; bool clipvertex_pending = false;
   bool emit_point_size = false; float point_size = 1.0f; std::set<unsigned> fill, io_locations; bool writes_psize = false;
   W ubo = 0, p_ubo_u4 = 0; unsigned consts = 0; std::map<unsigned, W> samp_var; W t_img = 0, t_simg = 0, t_img_shadow = 0, t_simg_shadow = 0;
-  std::set<unsigned> shadow_samplers;
+  std::set<unsigned> shadow_samplers; std::map<unsigned, unsigned> samp_dim;  // 1 = cubo, 2 = 3D (lo demás, plano)
+  W t_img_cube = 0, t_simg_cube = 0, t_img_3d = 0, t_simg_3d = 0, t_i3 = 0;
   static std::string trim(std::string s) { while (!s.empty() && s.front() == ' ') s.erase(s.begin()); while (!s.empty() && s.back() == ' ') s.pop_back(); return s; }
   std::vector<W> iface; std::vector<std::pair<W, W>> out_pairs; W position_out = 0; W psize_local = 0; bool psize_pending = false; W psize_out = 0; std::vector<W> fill_outs;
   void copy_outputs(std::vector<W>& to) {
@@ -75,6 +80,12 @@ class TgsiSpirv {
     if (depth_out) { W u = id(); put(to, OpLoad, {t_u4, u, depth_local}); W f = id(); put(to, OpBitcast, {t_f4, f, u}); W z = id(); put(to, OpCompositeExtract, {t_float, z, f, 2}); put(to, OpStore, {depth_out, z}); }
     for (auto& [l, g] : out_pairs) {
       W u = id(); put(to, OpLoad, {t_u4, u, l}); W f = id(); put(to, OpBitcast, {t_f4, f, u});
+      if (g == position_out && clip_out) {  // distancia a cada plano encendido (negativa = fuera); apagados = 0
+        W src = f; if (clipvertex_local) { W u2 = id(); put(to, OpLoad, {t_u4, u2, clipvertex_local}); src = id(); put(to, OpBitcast, {t_f4, src, u2}); }
+        unsigned n = 0; for (unsigned i = 0; i < 8; ++i) if (clip_mask & (1u << i)) n = i + 1;
+        for (unsigned i = 0; i < n; ++i) { W d = c_f0; if (clip_mask & (1u << i)) { W pp = id(); put(to, OpAccessChain, {p_pc_f4, pp, clip_pc, c_u0, cu(i)}); W pl = id(); put(to, OpLoad, {t_f4, pl, pp}); d = id(); put(to, OpDot, {t_float, d, src, pl}); }
+          W dp = id(); put(to, OpAccessChain, {p_out_float, dp, clip_out, cu(i)}); put(to, OpStore, {dp, d}); }
+      }
       if (g == position_out) {  // OpenGL deja la profundidad en -w..w; Vulkan la quiere en 0..w: z = (z + w) / 2
         W z = id(), w = id(); put(to, OpCompositeExtract, {t_float, z, f, 2}); put(to, OpCompositeExtract, {t_float, w, f, 3});
         W s = id(); put(to, OpFAdd, {t_float, s, z, w}); W h = id(); put(to, OpFMul, {t_float, h, s, c_half});
@@ -233,12 +244,17 @@ class TgsiSpirv {
       const W ps = id(); put(types, OpTypePointer, {ps, 0, t_simg}); const W ps_shadow = id(); put(types, OpTypePointer, {ps_shadow, 0, t_simg_shadow});
       // qué muestreadores comparan profundidad: se mira en las operaciones antes de declararlos
       for (size_t li = first_op; li < lines.size(); ++li) { const auto sp_ = lines[li].find("SAMP["); if (sp_ == std::string::npos || lines[li].find("SHADOW") == std::string::npos) continue; shadow_samplers.insert(unsigned(std::stoul(lines[li].substr(sp_ + 5)))); }
-      for (auto& [i, v] : samp_var) { const bool sh_ = shadow_samplers.count(i) != 0; v = id(); put(types, OpVariable, {sh_ ? ps_shadow : ps, v, 0}); put(decos, OpDecorate, {v, 34, 1}); put(decos, OpDecorate, {v, 33, (vertex ? 0u : 16u) + i}); }
+      t_img_cube = id(); put(types, OpTypeImage, {t_img_cube, t_float, 3, 0, 0, 0, 1, 0}); t_simg_cube = id(); put(types, OpTypeSampledImage, {t_simg_cube, t_img_cube});
+      t_img_3d = id(); put(types, OpTypeImage, {t_img_3d, t_float, 2, 0, 0, 0, 1, 0}); t_simg_3d = id(); put(types, OpTypeSampledImage, {t_simg_3d, t_img_3d});
+      const W ps_cube = id(); put(types, OpTypePointer, {ps_cube, 0, t_simg_cube}); const W ps_3d = id(); put(types, OpTypePointer, {ps_3d, 0, t_simg_3d}); t_i3 = id(); put(types, OpTypeVector, {t_i3, t_int, 3});
+      for (size_t li = first_op; li < lines.size(); ++li) { const auto sp_ = lines[li].find("SAMP["); if (sp_ == std::string::npos) continue; std::string l_ = lines[li]; while (!l_.empty() && l_.back() == ' ') l_.pop_back();
+        const auto cm_ = l_.rfind(','); if (cm_ == std::string::npos) continue; const std::string k_ = trim(l_.substr(cm_ + 1)); if (k_ == "CUBE") samp_dim[unsigned(std::stoul(l_.substr(sp_ + 5)))] = 1; else if (k_ == "3D") samp_dim[unsigned(std::stoul(l_.substr(sp_ + 5)))] = 2; }
+      for (auto& [i, v] : samp_var) { const bool sh_ = shadow_samplers.count(i) != 0; const unsigned dm_ = samp_dim.count(i) ? samp_dim[i] : 0; v = id(); put(types, OpVariable, {sh_ ? ps_shadow : dm_ == 1 ? ps_cube : dm_ == 2 ? ps_3d : ps, v, 0}); put(decos, OpDecorate, {v, 34, 1}); put(decos, OpDecorate, {v, 33, (vertex ? 0u : 16u) + i}); }
     }
     for (auto& in : ins) {
       const W g = id(); put(types, OpVariable, {p_in_f4, g, 1}); iface.push_back(g);
       if (vertex) put(decos, OpDecorate, {g, 30, in.idx});
-      else if (in.sem == "POSITION") put(decos, OpDecorate, {g, 11, 15});
+      else if (in.sem == "POSITION") { put(decos, OpDecorate, {g, 11, 15}); fragcoord_var = g; }
       else {
         put(decos, OpDecorate, {g, 30, location(in.sem, in.sidx)}); io_locations.insert(location(in.sem, in.sidx));
         if (in.interp == "COLOR") has_color_in = true;
@@ -253,9 +269,19 @@ class TgsiSpirv {
       }
       W u = id(); put(pre, OpBitcast, {t_u4, u, f}); put(pre, OpStore, {l, u});
     }
+    if (!vertex && stipple) {  // punto apagado en la rejilla = no se pinta
+      if (!fragcoord_var) { fragcoord_var = id(); put(types, OpVariable, {p_in_f4, fragcoord_var, 1}); iface.push_back(fragcoord_var); put(decos, OpDecorate, {fragcoord_var, 11, 15}); }
+      const W arr = id(); put(types, OpTypeArray, {arr, t_uint, cu(32)}); put(decos, OpDecorate, {arr, 6, 4}); const W st = id(); put(types, OpTypeStruct, {st, arr}); put(decos, OpDecorate, {st, 2}); put(decos, OpMemberDecorate, {st, 0, 35, 128});
+      const W pst = id(); put(types, OpTypePointer, {pst, 9, st}); const W pc = id(); put(types, OpVariable, {pst, pc, 9}); const W p_u = id(); put(types, OpTypePointer, {p_u, 9, t_uint});
+      W fc = id(); put(pre, OpLoad, {t_f4, fc, fragcoord_var}); W fx = id(), fy = id(); put(pre, OpCompositeExtract, {t_float, fx, fc, 0}); put(pre, OpCompositeExtract, {t_float, fy, fc, 1});
+      W ux = id(), uy = id(); put(pre, OpConvertFToU, {t_uint, ux, fx}); put(pre, OpConvertFToU, {t_uint, uy, fy}); W xm = id(), ym = id(); put(pre, OpBitwiseAnd, {t_uint, xm, ux, cu(31)}); put(pre, OpBitwiseAnd, {t_uint, ym, uy, cu(31)});
+      W rp = id(); put(pre, OpAccessChain, {p_u, rp, pc, c_u0, ym}); W row = id(); put(pre, OpLoad, {t_uint, row, rp}); W xb = id(); put(pre, 198 /*OpBitwiseXor*/, {t_uint, xb, xm, cu(31)}); W sh = id(); put(pre, OpShiftRightLogical, {t_uint, sh, row, xb}); W bit = id(); put(pre, OpBitwiseAnd, {t_uint, bit, sh, cu(1)});
+      W off = id(); put(pre, OpIEqual, {t_bool, off, bit, c_u0}); const W kill_l = id(), go = id(); put(pre, OpSelectionMerge, {go, 0}); put(pre, OpBranchConditional, {off, kill_l, go}); put(pre, OpLabel, {kill_l}); put(pre, OpKill, std::initializer_list<W>{}); put(pre, OpLabel, {go});
+    }
     for (auto& o : outs) {
       const W g = id(); put(types, OpVariable, {p_out_f4, g, 3}); iface.push_back(g);
       if (vertex && o.sem == "POSITION") { put(decos, OpDecorate, {g, 11, 0}); position_out = g; }
+      else if (vertex && o.sem == "CLIPVERTEX") { put(decos, OpDecorate, {g, 30, 29}); clipvertex_pending = true; }
       else if (vertex && o.sem == "PSIZE") { put(decos, OpDecorate, {g, 30, 30}); writes_psize = true; psize_local = 0; psize_pending = true; }
       else if (vertex) { put(decos, OpDecorate, {g, 30, location(o.sem, o.sidx)}); io_locations.insert(location(o.sem, o.sidx)); }
       else if (o.sem == "COLOR") put(decos, OpDecorate, {g, 30, o.sidx});
@@ -267,6 +293,7 @@ class TgsiSpirv {
       const W l = local("O" + std::to_string(o.idx), head); put(pre, OpStore, {l, c_zero4});
       if (!vertex && o.sem == "COLOR" && o.sidx == 0) color0_local = l;
       if (psize_pending) { psize_local = l; psize_pending = false; }
+      if (clipvertex_pending) { clipvertex_local = l; clipvertex_pending = false; }
       out_pairs.push_back({l, g});
     }
     for (auto& [i, sem] : svs) {
@@ -277,6 +304,14 @@ class TgsiSpirv {
     }
     if (vertex && emit_point_size) {
       const W p_out_f = id(); put(types, OpTypePointer, {p_out_f, 3, t_float}); psize_out = id(); put(types, OpVariable, {p_out_f, psize_out, 3}); iface.push_back(psize_out); put(decos, OpDecorate, {psize_out, 11, 1});
+    }
+    if (vertex && clip_mask) {
+      unsigned n = 0; for (unsigned i = 0; i < 8; ++i) if (clip_mask & (1u << i)) n = i + 1;
+      put(caps, OpCapability, {32});  // ClipDistance
+      const W arr = id(); put(types, OpTypeArray, {arr, t_float, cu(n)}); const W p_arr = id(); put(types, OpTypePointer, {p_arr, 3, arr}); clip_out = id(); put(types, OpVariable, {p_arr, clip_out, 3}); iface.push_back(clip_out); put(decos, OpDecorate, {clip_out, 11, 3});
+      p_out_float = id(); put(types, OpTypePointer, {p_out_float, 3, t_float});
+      const W parr = id(); put(types, OpTypeArray, {parr, t_f4, cu(8)}); put(decos, OpDecorate, {parr, 6, 16}); const W pst = id(); put(types, OpTypeStruct, {pst, parr}); put(decos, OpDecorate, {pst, 2}); put(decos, OpMemberDecorate, {pst, 0, 35, 0});
+      const W ppst = id(); put(types, OpTypePointer, {ppst, 9, pst}); clip_pc = id(); put(types, OpVariable, {ppst, clip_pc, 9}); p_pc_f4 = id(); put(types, OpTypePointer, {p_pc_f4, 9, t_f4});
     }
     if (vertex) for (unsigned loc : fill) if (!io_locations.count(loc)) { const W g = id(); put(types, OpVariable, {p_out_f4, g, 3}); iface.push_back(g); put(decos, OpDecorate, {g, 30, loc}); fill_outs.push_back(g); }
     for (auto& [i, v] : imms) { const W c = id(); put(types, OpConstantComposite, {t_u4, c, cu(v[0]), cu(v[1]), cu(v[2]), cu(v[3])}); vars["M" + std::to_string(i)] = c; }
@@ -398,16 +433,21 @@ class TgsiSpirv {
         const Reg sr = R(2); auto it = samp_var.find(sr.idx); if (it == samp_var.end()) throw std::runtime_error("muestreador sin declarar");
         const std::string kind = a.size() > 3 ? trim(a[3]) : "2D";
         const bool shadow = kind.rfind("SHADOW", 0) == 0; const std::string base = shadow ? kind.substr(6) : kind;
-        if (base != "1D" && base != "2D" && base != "RECT") throw std::runtime_error("textura sin regla: " + kind);
-        const W t_si = shadow ? t_simg_shadow : t_simg, t_im = shadow ? t_img_shadow : t_img;
+        const unsigned dimk = base == "CUBE" ? 1u : base == "3D" ? 2u : 0u;
+        if ((base != "1D" && base != "2D" && base != "RECT" && !dimk) || (dimk && shadow)) throw std::runtime_error("textura sin regla: " + kind);
+        if (dimk != (samp_dim.count(sr.idx) ? samp_dim[sr.idx] : 0u) || (shadow != (shadow_samplers.count(sr.idx) != 0))) throw std::runtime_error("un muestreador usado con dos clases de textura");
+        const W t_si = shadow ? t_simg_shadow : dimk == 1 ? t_simg_cube : dimk == 2 ? t_simg_3d : t_simg, t_im = shadow ? t_img_shadow : dimk == 1 ? t_img_cube : dimk == 2 ? t_img_3d : t_img;
         W si = id(); put(fn, OpLoad, {t_si, si, it->second});
         if (op == "TXQ") {
           need_query = true; W im = id(); put(fn, OpImage, {t_im, im, si}); W lod = id(); { W v = load_i(R(1)); put(fn, OpCompositeExtract, {t_int, lod, v, 0}); }
-          W sz = id(); put(fn, OpImageQuerySizeLod, {t_i2, sz, im, lod}); W x = id(), y = id(); put(fn, OpCompositeExtract, {t_int, x, sz, 0}); put(fn, OpCompositeExtract, {t_int, y, sz, 1});
-          W one = id(); put(fn, OpBitcast, {t_int, one, cu(1)}); W o = id(); put(fn, OpCompositeConstruct, {t_i4, o, x, y, one, one}); store_i(R(0), o);
+          W sz = id(); put(fn, OpImageQuerySizeLod, {dimk == 2 ? t_i3 : t_i2, sz, im, lod}); W x = id(), y = id(); put(fn, OpCompositeExtract, {t_int, x, sz, 0}); put(fn, OpCompositeExtract, {t_int, y, sz, 1});
+          W one = id(); put(fn, OpBitcast, {t_int, one, cu(1)}); W z = one; if (dimk == 2) { z = id(); put(fn, OpCompositeExtract, {t_int, z, sz, 2}); }
+          W o = id(); put(fn, OpCompositeConstruct, {t_i4, o, x, y, z, one}); store_i(R(0), o);
         } else if (op == "TXF") {
           W v = load_i(R(1)); W lod = id(); put(fn, OpCompositeExtract, {t_int, lod, v, 3}); W c2 = id();
           if (base == "1D") { W x = id(); put(fn, OpCompositeExtract, {t_int, x, v, 0}); W zero = id(); put(fn, OpBitcast, {t_int, zero, c_u0}); put(fn, OpCompositeConstruct, {t_i2, c2, x, zero}); }
+          else if (dimk == 2) put(fn, OpVectorShuffle, {t_i3, c2, v, v, 0, 1, 2});
+          else if (dimk == 1) throw std::runtime_error("TXF sobre un cubo");
           else put(fn, OpVectorShuffle, {t_i2, c2, v, v, 0, 1});
           W im = id(); put(fn, OpImage, {t_im, im, si}); W o = id(); put(fn, OpImageFetch, {t_f4, o, im, c2, 2, lod}); store_f(R(0), o);
         } else {
@@ -415,6 +455,7 @@ class TgsiSpirv {
           if (op == "TXP") { W w4 = id(); put(fn, OpCompositeConstruct, {t_f4, w4, w, w, w, w}); W d = id(); put(fn, OpFDiv, {t_f4, d, cf, w4}); cf = d; }
           W c2 = id();
           if (base == "1D") { W x = id(); put(fn, OpCompositeExtract, {t_float, x, cf, 0}); put(fn, OpCompositeConstruct, {t_f2, c2, x, c_half}); }
+          else if (dimk) put(fn, OpVectorShuffle, {t_f3, c2, cf, cf, 0, 1, 2});
           else put(fn, OpVectorShuffle, {t_f2, c2, cf, cf, 0, 1});
           if (base == "RECT") {  // medidas en puntos -> de 0 a 1
             need_query = true; W im = id(); put(fn, OpImage, {t_im, im, si}); W zero = id(); put(fn, OpBitcast, {t_int, zero, c_u0});
@@ -439,7 +480,7 @@ class TgsiSpirv {
     { std::vector<W> a = {vertex ? 0u : 4u, main_fn}; const char n[] = "main"; std::vector<W> sv((sizeof n + 3) / 4, 0); std::memcpy(sv.data(), n, sizeof n); a.insert(a.end(), sv.begin(), sv.end()); a.insert(a.end(), iface.begin(), iface.end()); put(entry, OpEntryPoint, a); }
     if (!vertex) put(modes, OpExecutionMode, {main_fn, 7});
     if (depth_out) put(modes, OpExecutionMode, {main_fn, 12});
-    Shader out; out.vertex = vertex; out.consts = consts; out.color_in = has_color_in; out.text = text; out.shadow = shadow_samplers; out.locations = io_locations; out.writes_psize = writes_psize; if (vertex) for (auto& in : ins) out.inputs.insert(in.idx); for (auto& [i, v] : samp_var) out.samplers.insert(i);
+    Shader out; out.vertex = vertex; out.consts = consts; out.color_in = has_color_in; out.text = text; out.shadow = shadow_samplers; out.dims = samp_dim; out.locations = io_locations; out.writes_psize = writes_psize; if (vertex) for (auto& in : ins) out.inputs.insert(in.idx); for (auto& [i, v] : samp_var) out.samplers.insert(i);
     std::vector<W> body; put(body, OpFunction, {t_void, main_fn, 0, t_fnv}); put(body, OpLabel, {id()});
     body.insert(body.end(), head.begin(), head.end()); body.insert(body.end(), pre.begin(), pre.end()); body.insert(body.end(), fn.begin(), fn.end());
     if (terminated) put(body, OpLabel, {id()});
