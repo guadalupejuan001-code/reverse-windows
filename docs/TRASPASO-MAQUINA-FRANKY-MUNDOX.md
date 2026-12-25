@@ -938,3 +938,20 @@ Falta (no construido): texturas cubo y 3D, planos de recorte del usuario, línea
 - **El escritorio de la v15 tarda mucho en aparecer en el servidor de pruebas** (no está colgado): en tiempo del invitado, startx→Xorg 73 s, Xorg→openbox 64 s, openbox aún cargando 22 s después. Las pruebas que miraron la pantalla a los 5 min la vieron negra.
 - Gasto de procesador en reposo/arranque (tiempo de CPU acumulado a los 623 s del invitado): init 3:30, udevd 1:49, journald 1:05, Xorg 0:54, wireplumber 0:42, pipewire x3 1:10. xrdb llama al compilador (cc1) al entrar.
 - La ISO v15 no trae tema de puntero propio. Pendiente v16: tema Reverse (arpón al clic, ancla al doble clic, reloj de arena al cargar) + programa de clics; quitar la pantalla G0; xrdb -nocpp; revisar pipewire/wireplumber; quitar GSK_RENDERER=cairo.
+
+## Medición en GitHub, ARM64 con traductor nativo vs x86 sin él (25-dic, run 51852559088)
+
+Flujo `.github/workflows/maquina-medir-arm64.yml`, ISO pública terminal-x (Alpine), misma prueba (bucle de 300 000 vueltas + dd 64 MB + md5):
+
+| | x86 (sin traductor nativo) | ARM64 (traductor nativo) |
+|---|---|---|
+| Arranque hasta el prompt | 51.0 / 50.5 s | 52.2 / 52.5 s |
+| Prueba | 179.8 / 170.7 s | 213.4 / 238.3 s |
+| Pasos por segundo | ~36 M | ~29–32 M |
+| Planes nativos emitidos | 0 | 526,563 |
+| Pasos corridos en nativo | 0 | 6,957 M de 7,670 M (90 %) |
+| Corridas nativas | 0 | 1,834 M → **3.8 pasos por corrida** |
+
+Conclusión: el traductor nativo cubre el 90 % de los pasos pero no da velocidad: cada corrida nativa ejecuta ~3.8 instrucciones y vuelve al repartidor (una corrida por bloque: 1,834 M corridas ≈ 1,904 M bloques). El coste está en entrar y salir, no en traducir. La máquina va a ~30–36 M instrucciones x86 por segundo en ambos. Lo que hay que atacar: que las corridas nativas se encadenen entre sí sin volver al repartidor.
+
+Motor gráfico: pantalla directa construida (`present_direct`, superficie Android o "sin monitor"); probada sin monitor: 1,741 / 3,794 / 6,001 cuadros presentados, 0 fallidos, 0 avisos, imagen idéntica. Sin conectar a la app (falta el puntero por encima y la lectura bajo demanda para el visor de Franky).

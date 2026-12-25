@@ -13,6 +13,7 @@ int main(int argc, char** argv) {
   lineal = std::getenv("MOTOR_LINEAL") != nullptr;
   if (!start()) { std::fprintf(stderr, "sin Vulkan\n"); return 2; }
   std::FILE* f = std::fopen(argv[1], "rb"); if (!f) return 1;
+  const bool directa = std::getenv("MOTOR_PANTALLA") != nullptr; d_test = directa;
   const bool sucio = std::getenv("MOTOR_SUCIO") != nullptr; std::vector<std::uint8_t> pantalla; std::uint64_t puntos_leidos = 0, puntos_enteros = 0;
   const bool fuzz = std::getenv("MOTOR_FUZZ") != nullptr; const unsigned fuzz_rate = std::getenv("MOTOR_FUZZ_CADA") ? std::atoi(std::getenv("MOTOR_FUZZ_CADA")) : 40; std::mt19937 rng(fuzz ? std::atoi(std::getenv("MOTOR_FUZZ")) : 0);
   u32 scanout = 0; long submits = 0; std::uint64_t uploads = 0, downloads = 0, freed = 0;
@@ -35,6 +36,7 @@ int main(int argc, char** argv) {
     }
     else if (tipo == 'S') {
       u32 ctx; std::memcpy(&ctx, cab.data(), 4); submit(ctx, dat.data(), dat.size());
+      if (directa && scanout) present_direct(scanout);   // como en el teléfono: cada cuadro va directo a la pantalla
       if (sucio && scanout) {   // como la tarjeta: tras cada envío, traer a la pantalla sólo lo que cambió
         u32 sw = 0, sh = 0;
         if (size_of(scanout, sw, sh)) { if (pantalla.size() != size_t(sw) * sh * 4) pantalla.assign(size_t(sw) * sh * 4, 0); puntos_leidos += read_changed(scanout, 0, 0, sw, sh, pantalla.data(), size_t(sw) * 4); puntos_enteros += std::uint64_t(sw) * sh; }
@@ -49,6 +51,7 @@ int main(int argc, char** argv) {
   if (broken) std::fprintf(stderr, "motor detenido: %s\n", broken_why.c_str());
   u32 w = 0, h = 0; std::vector<std::uint8_t> px;
   if (!size_of(scanout, w, h) || !read_box(scanout, 0, 0, w, h, px)) { std::fprintf(stderr, "sin pantalla\n"); return 6; }
+  if (directa) std::fprintf(stderr, "pantalla directa: %s\n", direct_json().c_str());
   if (sucio) {
     size_t distintos = 0; if (pantalla.size() == px.size()) { for (size_t i = 0; i < px.size(); i += 4) if (std::memcmp(&px[i], &pantalla[i], 4)) ++distintos; } else distintos = size_t(-1);
     std::fprintf(stderr, "lectura por cambios: %.1f MB traidos en vez de %.1f MB (%.1f %%), lecturas ahorradas %llu; pantalla acumulada vs lectura entera: %zu puntos distintos\n",

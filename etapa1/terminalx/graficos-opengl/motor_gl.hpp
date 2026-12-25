@@ -15,6 +15,7 @@
 #include <cmath>
 #include <chrono>
 #include <fstream>
+#include <atomic>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -26,12 +27,13 @@
 namespace mundox_gl::motor {
 using u32 = std::uint32_t;
 // Vulkan se abre en marcha (igual que el motor Venus de la tarjeta): sin enlazar nada al compilar.
-#define MXGL_VK(X) X(vkCmdPushConstants) X(vkGetQueryPoolResults) X(vkCmdEndQuery) X(vkCmdBeginQuery) X(vkCmdResetQueryPool) X(vkCreateQueryPool) X(vkAllocateCommandBuffers) X(vkAllocateDescriptorSets) X(vkAllocateMemory) X(vkBeginCommandBuffer) X(vkBindBufferMemory) X(vkBindImageMemory) X(vkCmdBeginRenderPass) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers) X(vkCmdBlitImage) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdEndRenderPass) X(vkCmdPipelineBarrier) X(vkCmdSetBlendConstants) X(vkCmdSetScissor) X(vkCmdSetStencilReference) X(vkCmdSetViewport) X(vkCreateBuffer) X(vkCreateCommandPool) X(vkCreateDescriptorPool) X(vkCreateDescriptorSetLayout) X(vkCreateDevice) X(vkCreateFramebuffer) X(vkCreateGraphicsPipelines) X(vkCreateImage) X(vkCreateImageView) X(vkCreateInstance) X(vkCreatePipelineLayout) X(vkCreateRenderPass) X(vkCreateSampler) X(vkCreateShaderModule) X(vkDestroyBuffer) X(vkDestroyFramebuffer) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroyPipeline) X(vkDestroyShaderModule) X(vkEndCommandBuffer) X(vkEnumerateDeviceExtensionProperties) X(vkEnumeratePhysicalDevices) X(vkFreeCommandBuffers) X(vkFreeMemory) X(vkGetBufferMemoryRequirements) X(vkGetDeviceQueue) X(vkGetImageMemoryRequirements) X(vkGetPhysicalDeviceFeatures) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkMapMemory) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkResetDescriptorPool) X(vkUpdateDescriptorSets)
+#define MXGL_VK(X) X(vkDeviceWaitIdle) X(vkWaitForFences) X(vkResetFences) X(vkCreateFence) X(vkCmdPushConstants) X(vkGetQueryPoolResults) X(vkCmdEndQuery) X(vkCmdBeginQuery) X(vkCmdResetQueryPool) X(vkCreateQueryPool) X(vkAllocateCommandBuffers) X(vkAllocateDescriptorSets) X(vkAllocateMemory) X(vkBeginCommandBuffer) X(vkBindBufferMemory) X(vkBindImageMemory) X(vkCmdBeginRenderPass) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers) X(vkCmdBlitImage) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdEndRenderPass) X(vkCmdPipelineBarrier) X(vkCmdSetBlendConstants) X(vkCmdSetScissor) X(vkCmdSetStencilReference) X(vkCmdSetViewport) X(vkCreateBuffer) X(vkCreateCommandPool) X(vkCreateDescriptorPool) X(vkCreateDescriptorSetLayout) X(vkCreateDevice) X(vkCreateFramebuffer) X(vkCreateGraphicsPipelines) X(vkCreateImage) X(vkCreateImageView) X(vkCreateInstance) X(vkCreatePipelineLayout) X(vkCreateRenderPass) X(vkCreateSampler) X(vkCreateShaderModule) X(vkDestroyBuffer) X(vkDestroyFramebuffer) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroyPipeline) X(vkDestroyShaderModule) X(vkEndCommandBuffer) X(vkEnumerateDeviceExtensionProperties) X(vkEnumeratePhysicalDevices) X(vkFreeCommandBuffers) X(vkFreeMemory) X(vkGetBufferMemoryRequirements) X(vkGetDeviceQueue) X(vkGetImageMemoryRequirements) X(vkGetPhysicalDeviceFeatures) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkMapMemory) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkResetDescriptorPool) X(vkUpdateDescriptorSets)
 #define X(n) inline PFN_##n n = nullptr;
 MXGL_VK(X)
 #undef X
+inline void* vk_lib() { static void* lib = [] { void* l = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL); if (!l) l = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL); return l; }(); return lib; }
 inline bool load_vulkan() {
-  void* lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL); if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+  void* lib = vk_lib();
   if (!lib) return false;
 #define X(n) n = reinterpret_cast<PFN_##n>(dlsym(lib, #n)); if (!n) return false;
   MXGL_VK(X)
@@ -387,6 +389,7 @@ inline u32 eff_fill(u32 r0) { u32 fill = (r0 >> 10) & 3; const u32 back = (r0 >>
 // variante del sombreador de vértices para este dibujo: tamaño de punto (si se dibujan puntos) y rellenos para lo que
 // el sombreador de color lee y este no escribe. Se traduce una vez por combinación y se recuerda.
 inline std::map<std::string, VkShaderModule> modules_vs;
+inline bool wsi_android = false, wsi_headless = false, can_swap = false;  // pantalla directa: qué ofrece esta instalación
 inline bool can_line_stipple = false;  // la gráfica sabe pintar líneas punteadas
 inline bool can_clip = false;  // la gráfica deja recortar por planos del usuario
 inline VkShaderModule module_vertex(int vs, int fs, bool points, float point_size, bool twoside, u32 clip_mask) {
@@ -903,6 +906,15 @@ inline bool start_raw() {
   if (!load_vulkan()) { broken_why = "sin Vulkan"; return false; }
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_1;
   VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ici.pApplicationInfo = &app;
+  // Pantalla directa: si la instalación de Vulkan trae superficies, se piden (la de Android en el teléfono; la "sin
+  // monitor" sirve para probar el mismo camino en un servidor).
+  std::vector<const char*> iexts; {
+    auto enum_i = reinterpret_cast<VkResult (*)(const char*, u32*, VkExtensionProperties*)>(dlsym(vk_lib(), "vkEnumerateInstanceExtensionProperties"));
+    u32 ne = 0; if (enum_i) enum_i(nullptr, &ne, nullptr); std::vector<VkExtensionProperties> ie(ne); if (enum_i && ne) enum_i(nullptr, &ne, ie.data());
+    bool s0 = false, sa = false, sh = false; for (auto& e : ie) { if (!std::strcmp(e.extensionName, "VK_KHR_surface")) s0 = true; if (!std::strcmp(e.extensionName, "VK_KHR_android_surface")) sa = true; if (!std::strcmp(e.extensionName, "VK_EXT_headless_surface")) sh = true; }
+    if (s0 && (sa || sh)) { iexts.push_back("VK_KHR_surface"); if (sa) iexts.push_back("VK_KHR_android_surface"); if (sh) iexts.push_back("VK_EXT_headless_surface"); wsi_android = sa; wsi_headless = sh; }
+  }
+  ici.enabledExtensionCount = u32(iexts.size()); ici.ppEnabledExtensionNames = iexts.data();
   if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) { broken_why = "sin Vulkan"; return false; }
   u32 n = 1; vkEnumeratePhysicalDevices(inst, &n, &phys); if (!n) { broken_why = "sin grafica Vulkan"; return false; }
   { u32 nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, nullptr); std::vector<VkQueueFamilyProperties> q(nq); vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, q.data());
@@ -923,6 +935,7 @@ inline bool start_raw() {
       if (!std::strcmp(e.extensionName, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME)) { can_last_vertex = true; exts.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME); }
       if (!std::strcmp(e.extensionName, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME)) { can_border = true; exts.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME); }
       if (!std::strcmp(e.extensionName, VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME)) can_line_stipple = true;
+      if (!std::strcmp(e.extensionName, "VK_KHR_swapchain")) can_swap = wsi_android || wsi_headless;
       if (!std::strcmp(e.extensionName, VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME)) { can_mirror_clamp = true; exts.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME); }
     } }
   VkPhysicalDeviceCustomBorderColorFeaturesEXT cbf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
@@ -936,7 +949,7 @@ inline bool start_raw() {
     if (can_last_vertex && !q1.provokingVertexLast) can_last_vertex = false;
     if (can_border && !(q2.customBorderColors && q2.customBorderColorWithoutFormat)) can_border = false;
     cbf.customBorderColors = VK_TRUE; cbf.customBorderColorWithoutFormat = VK_TRUE;
-    exts.clear(); if (can_last_vertex) exts.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME); if (can_border) exts.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME); if (can_mirror_clamp) exts.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME); if (can_line_stipple) exts.push_back(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME); }
+    exts.clear(); if (can_last_vertex) exts.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME); if (can_border) exts.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME); if (can_mirror_clamp) exts.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME); if (can_line_stipple) exts.push_back(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME); if (can_swap) exts.push_back("VK_KHR_swapchain"); }
   VkPhysicalDeviceProvokingVertexFeaturesEXT pvf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT}; pvf.provokingVertexLast = VK_TRUE;
   VkPhysicalDeviceFeatures feat{}; feat.fillModeNonSolid = have.fillModeNonSolid; feat.wideLines = have.wideLines; feat.depthBiasClamp = have.depthBiasClamp; feat.logicOp = have.logicOp; feat.depthClamp = have.depthClamp; feat.dualSrcBlend = have.dualSrcBlend; feat.robustBufferAccess = have.robustBufferAccess; feat.occlusionQueryPrecise = have.occlusionQueryPrecise; feat.shaderClipDistance = have.shaderClipDistance; can_clip = have.shaderClipDistance; q_precise = have.occlusionQueryPrecise;  // leer fuera de un búfer nunca es un fallo de la gráfica
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qi; dci.pEnabledFeatures = &feat; dci.enabledExtensionCount = u32(exts.size()); dci.ppEnabledExtensionNames = exts.data(); { void** tail = const_cast<void**>(&dci.pNext); if (can_last_vertex) { *tail = &pvf; tail = &pvf.pNext; } if (can_border) { *tail = &cbf; tail = &cbf.pNext; } if (can_line_stipple) { *tail = &lrf; tail = &lrf.pNext; } }
@@ -1147,6 +1160,71 @@ inline void context_destroy(u32 ctx) {
   } catch (const std::exception& e) { fail(e); }
 }
 // Para el informe de la app: qué hizo el motor.
+// ---- Pantalla directa -------------------------------------------------------------------------------------
+// La superficie que Linux usa como pantalla se entrega a la pantalla del teléfono DESDE la gráfica: una copia dentro
+// de la gráfica (con cambio de tamaño si hace falta) y a presentar. Nada vuelve a la memoria del procesador.
+inline VkSurfaceKHR d_surface = VK_NULL_HANDLE; inline VkSwapchainKHR d_swap = VK_NULL_HANDLE; inline std::vector<VkImage> d_images; inline VkExtent2D d_extent{}; inline VkFence d_fence = VK_NULL_HANDLE;
+inline void* d_window_now = nullptr; inline std::atomic<void*> d_window{nullptr}; inline std::atomic<bool> d_window_changed{false};
+inline std::uint64_t presents_direct = 0, presents_failed = 0; inline std::uint64_t waits_present = 0; inline bool d_test = false;
+inline void set_window(void* w) { d_window.store(w); d_window_changed.store(true); }   // la app avisa: hay (o ya no hay) pantalla
+template <class F> inline F wsi(const char* name) { return reinterpret_cast<F>(dlsym(vk_lib(), name)); }
+inline void direct_drop() {
+  if (d_swap) { vkDeviceWaitIdle(dev); wsi<void (*)(VkDevice, VkSwapchainKHR, const VkAllocationCallbacks*)>("vkDestroySwapchainKHR")(dev, d_swap, nullptr); d_swap = VK_NULL_HANDLE; }
+  if (d_surface) { wsi<void (*)(VkInstance, VkSurfaceKHR, const VkAllocationCallbacks*)>("vkDestroySurfaceKHR")(inst, d_surface, nullptr); d_surface = VK_NULL_HANDLE; }
+  d_images.clear(); d_window_now = nullptr;
+}
+inline bool direct_make(u32 want_w, u32 want_h) {
+  if (!can_swap) return false;
+  if (wsi_android && d_window_now) {
+    struct Info { VkStructureType sType; const void* pNext; u32 flags; void* window; } ci{VkStructureType(1000008000), nullptr, 0, d_window_now};
+    auto mk = wsi<VkResult (*)(VkInstance, const Info*, const VkAllocationCallbacks*, VkSurfaceKHR*)>("vkCreateAndroidSurfaceKHR");
+    if (!mk || mk(inst, &ci, nullptr, &d_surface) != VK_SUCCESS) return false;
+  } else if (wsi_headless && d_test) {
+    struct Info { VkStructureType sType; const void* pNext; u32 flags; } ci{VkStructureType(1000256000), nullptr, 0};
+    auto mk = wsi<VkResult (*)(VkInstance, const Info*, const VkAllocationCallbacks*, VkSurfaceKHR*)>("vkCreateHeadlessSurfaceEXT");
+    if (!mk || mk(inst, &ci, nullptr, &d_surface) != VK_SUCCESS) return false;
+  } else return false;
+  VkBool32 ok = VK_FALSE; wsi<VkResult (*)(VkPhysicalDevice, u32, VkSurfaceKHR, VkBool32*)>("vkGetPhysicalDeviceSurfaceSupportKHR")(phys, qfam, d_surface, &ok); if (!ok) { direct_drop(); return false; }
+  VkSurfaceCapabilitiesKHR caps{}; wsi<VkResult (*)(VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR*)>("vkGetPhysicalDeviceSurfaceCapabilitiesKHR")(phys, d_surface, &caps);
+  u32 nf = 0; auto fmts = wsi<VkResult (*)(VkPhysicalDevice, VkSurfaceKHR, u32*, VkSurfaceFormatKHR*)>("vkGetPhysicalDeviceSurfaceFormatsKHR"); fmts(phys, d_surface, &nf, nullptr); std::vector<VkSurfaceFormatKHR> sf(nf); if (nf) fmts(phys, d_surface, &nf, sf.data());
+  if (sf.empty() || !(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) { direct_drop(); return false; }
+  VkSurfaceFormatKHR pick = sf[0]; for (auto& f : sf) if (f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) { pick = f; break; }
+  d_extent = caps.currentExtent; if (d_extent.width == 0xffffffffu || !d_extent.width) d_extent = {std::clamp(want_w, std::max<u32>(1, caps.minImageExtent.width), std::max<u32>(1, caps.maxImageExtent.width)), std::clamp(want_h, std::max<u32>(1, caps.minImageExtent.height), std::max<u32>(1, caps.maxImageExtent.height))};
+  VkSwapchainCreateInfoKHR sc{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR}; sc.surface = d_surface; sc.minImageCount = std::max<u32>(caps.minImageCount, 2); if (caps.maxImageCount && sc.minImageCount > caps.maxImageCount) sc.minImageCount = caps.maxImageCount;
+  sc.imageFormat = pick.format; sc.imageColorSpace = pick.colorSpace; sc.imageExtent = d_extent; sc.imageArrayLayers = 1; sc.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  sc.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE; sc.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
+  sc.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR; sc.presentMode = VK_PRESENT_MODE_FIFO_KHR; sc.clipped = VK_TRUE;
+  if (wsi<VkResult (*)(VkDevice, const VkSwapchainCreateInfoKHR*, const VkAllocationCallbacks*, VkSwapchainKHR*)>("vkCreateSwapchainKHR")(dev, &sc, nullptr, &d_swap) != VK_SUCCESS) { d_swap = VK_NULL_HANDLE; direct_drop(); return false; }
+  u32 ni = 0; auto imgs = wsi<VkResult (*)(VkDevice, VkSwapchainKHR, u32*, VkImage*)>("vkGetSwapchainImagesKHR"); imgs(dev, d_swap, &ni, nullptr); d_images.resize(ni); imgs(dev, d_swap, &ni, d_images.data());
+  if (!d_fence) { VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; VK(vkCreateFence(dev, &fi, nullptr, &d_fence)); }
+  return !d_images.empty();
+}
+// Entrega la superficie `id` a la pantalla. Devuelve false si no hay pantalla directa (entonces sigue el camino de siempre).
+inline bool present_direct_raw(u32 id) {
+  if (d_window_changed.exchange(false)) { void* w = d_window.load(); if (w != d_window_now) { direct_drop(); d_window_now = w; } }
+  auto it = res.find(id); if (it == res.end() || !it->second.img || it->second.depth || it->second.kind) return false; Res& x = it->second;
+  if (!d_swap && !direct_make(x.w, x.h)) return false;
+  u32 index = 0; VK(vkResetFences(dev, 1, &d_fence));
+  const VkResult ar = wsi<VkResult (*)(VkDevice, VkSwapchainKHR, std::uint64_t, VkSemaphore, VkFence, u32*)>("vkAcquireNextImageKHR")(dev, d_swap, 2000000000ull, VK_NULL_HANDLE, d_fence, &index);
+  if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) { direct_drop(); ++presents_failed; return false; }   // la pantalla cambió: se rehace en el siguiente cuadro
+  VK(vkWaitForFences(dev, 1, &d_fence, VK_TRUE, 2000000000ull));
+  auto c = stream(true);
+  VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}; b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = d_images[index]; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+  VkImageBlit bl{}; bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; bl.dstSubresource = bl.srcSubresource; bl.srcOffsets[1] = {int(x.w), int(x.h), 1}; bl.dstOffsets[1] = {int(d_extent.width), int(d_extent.height), 1};
+  vkCmdBlitImage(c, x.img, VK_IMAGE_LAYOUT_GENERAL, d_images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, (x.w == d_extent.width && x.h == d_extent.height) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+  b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = 0;
+  vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+  flow_close(waits_present);
+  VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; pi.swapchainCount = 1; pi.pSwapchains = &d_swap; pi.pImageIndices = &index;
+  const VkResult pr = wsi<VkResult (*)(VkQueue, const VkPresentInfoKHR*)>("vkQueuePresentKHR")(queue, &pi);
+  if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR) { direct_drop(); ++presents_failed; return false; }
+  x.dx0 = x.dy0 = x.dx1 = x.dy1 = 0; ++presents_direct; return true;
+}
+inline bool present_direct(u32 id) { if (broken) return false; Clock k{ns_read}; try { return present_direct_raw(id); } catch (const std::exception& e) { std::fprintf(stderr, "pantalla directa: %s\n", e.what()); direct_drop(); ++presents_failed; return false; } }
+inline bool direct_on() { return d_swap != VK_NULL_HANDLE || (can_swap && ((wsi_android && d_window.load()) || (wsi_headless && d_test))); }
+inline std::string direct_json() { char b[200]; std::snprintf(b, sizeof b, "{\"puede\":%d,\"android\":%d,\"sin_monitor\":%d,\"activa\":%d,\"presentados\":%llu,\"fallidos\":%llu}", int(can_swap), int(wsi_android), int(wsi_headless), int(d_swap != VK_NULL_HANDLE), (unsigned long long)presents_direct, (unsigned long long)presents_failed); return b; }
 inline std::string stats_json() {
   std::string why; for (char ch : broken_why) why.push_back(ch == '"' || ch == '\\' || ch < 32 ? ' ' : ch);
   std::string sk; for (auto& [l, n] : skip_at) sk += std::to_string(l) + ":" + std::to_string(n) + " ";
