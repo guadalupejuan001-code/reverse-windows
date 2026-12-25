@@ -778,3 +778,15 @@ Motor OpenGL (camino A), ficha exacta de lo que pide el escritorio (25 dic; saca
   (el sombreador grande declara CONST[0..25]). Visores: 81 distintos (escala/traslación = medio tamaño).
 - Sombreadores: 12 VERT + 12 FRAG creados (16 textos distintos).
 El motor en Vulkan (reproduciendo `flujo.bin` sobre lavapipe) aún NO está escrito: es lo siguiente.
+
+Motor OpenGL (camino A), paso 2b: PRIMERA IMAGEN (25 dic). `etapa1/terminalx/graficos-opengl/motor.cpp`
+(`g++ -O2 -std=c++20 motor.cpp -lvulkan`; `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json ./motor
+flujo.bin sombreadores.txt sombra salida.ppm [hasta_envio]`, `MOTOR_DEPURA=1` lista destinos y bytes no cero).
+Reproduce la grabación entera sobre Vulkan (lavapipe): 3,199 dibujos, 0 saltados, 8 recetas (pipelines)
+creadas una vez, 2,663 subidas; lee la pantalla (recurso 4, 2336x1080) a PPM. El fondo del escritorio sale
+bien y derecho (no hizo falta voltear Y: el visor de virgl y el de Vulkan dan la misma fila).
+FALLOS ABIERTOS de dibujo: el contenido de la ventana de lxterminal sale negro (los destinos ~WxH de ventana
+quedan con 0 bytes no cero), la barra de tareas negra y faltan los iconos. Sospechas sin comprobar: el
+sombreador grande / texto (texturas R8 con swizzle), atributos R16 *SCALED con instancias, o subidas con
+desplazamiento. Prototipo: todo en layout GENERAL, un envío = un búfer de órdenes con espera, SPIR-V hechos
+con glslang en el servidor. Error ya corregido: S2 de la mezcla está en la palabra 3 del cuerpo, no en la 4.
