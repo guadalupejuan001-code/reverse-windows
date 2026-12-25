@@ -629,3 +629,12 @@ Familia real: 18 órdenes de 53 (1 CREATE_OBJECT, 2 BIND_OBJECT, 3 DESTROY_OBJEC
 vertex elements, sampler view, sampler state, surface; 16 sombreadores (10 FRAG, 6 VERT) con 23 operaciones
 TGSI: MUL ADD MOV END UIF ENDIF ELSE UCMP NOT FSLT I2F USEQ DIV MAX ISGE FRC AND LRP ISHR TEX OR USNE FSNE.
 Superficies: casi todas 2D formato 1 (B8G8R8A8) y 64. Los programas (GLX) siguen sin DRI3: sólo habla Xorg.
+
+Despertar con el escritorio abierto (24 dic, `probe_y1`, `/tmp/qt/s3d.py` y `/tmp/qt/s3w.py`): dormir con
+openbox arriba guarda 1.80 GB en 2.0 s (carpeta `/home/claude/work/v8/h1`, se conserva). Despertar en carpeta
+nueva: carga en 9.3 s, openbox y Xorg vivos, `glxinfo` contesta, se ve el fondo; PERO sin iconos y una
+ventana nueva (lxterminal) no llega a hacerse visible en más de 8 minutos (`xdotool search --sync` no vuelve).
+FALLO ABIERTO: el escritorio no queda usable tras despertar. Sin investigar (sospechas: la pantalla KMS de
+virtio-gpu tras S3, o pcmanfm/openbox esperando un evento que no llega). El despertar a la terminal sí funciona.
+Aviso de Milthon sobre gráficos: el escritorio no debe pintar por software (`GSK_RENDERER=cairo` en `.xinitrc`
+de la ISO lo fuerza); quiere que pinte la gráfica física, mencionó que lo nativo es DirectX 11/12 (por aclarar).
