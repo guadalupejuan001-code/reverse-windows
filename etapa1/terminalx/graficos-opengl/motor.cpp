@@ -9,6 +9,7 @@ int main(int argc, char** argv) {
     auto flush = [&] { if (have) { while (!cur.empty() && cur.back() == '\n') cur.pop_back(); cur += "\n"; shader_index[cur] = n; } };
     while (std::getline(f, line)) { if (line.rfind("=== tipo", 0) == 0) { flush(); ++n; cur.clear(); have = true; } else if (have) cur += line + "\n"; }
     flush(); }
+  lineal = std::getenv("MOTOR_LINEAL") != nullptr;
   if (!start()) { std::fprintf(stderr, "sin Vulkan\n"); return 2; }
   std::FILE* f = std::fopen(argv[1], "rb"); if (!f) return 1;
   u32 scanout = 0; long submits = 0; std::uint64_t uploads = 0, downloads = 0, freed = 0;
@@ -27,6 +28,7 @@ int main(int argc, char** argv) {
   }
   if (spv_dir == "-") std::fprintf(stderr, "sombreadores traducidos aqui %llu, reconocidos sin traducir %llu\n", (unsigned long long)own_translated, (unsigned long long)own_recalled);
   std::fprintf(stderr, "dibujos %llu, saltados %llu, recetas aprendidas %zu, subidas %llu, bajadas %llu, recursos soltados %llu, pantalla = recurso %u\n", (unsigned long long)draws, (unsigned long long)skipped, pipelines.size(), (unsigned long long)uploads, (unsigned long long)downloads, (unsigned long long)freed, scanout);
+  std::fprintf(stderr, "esperas a la grafica: por leer %llu, por bufer en uso %llu, por corriente llena %llu, modo lineal %llu; versiones de bufer %llu (reutilizadas %llu)\n", (unsigned long long)waits_read, (unsigned long long)waits_buffer, (unsigned long long)waits_full, (unsigned long long)waits_lineal, (unsigned long long)versions, (unsigned long long)versions_reused);
   u32 w = 0, h = 0; std::vector<std::uint8_t> px;
   if (!size_of(scanout, w, h) || !read_box(scanout, 0, 0, w, h, px)) { std::fprintf(stderr, "sin pantalla\n"); return 6; }
   std::FILE* o = std::fopen(argv[4], "wb"); std::fprintf(o, "P6\n%u %u\n255\n", w, h);
