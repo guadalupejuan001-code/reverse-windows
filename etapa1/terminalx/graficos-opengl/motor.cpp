@@ -7,6 +7,7 @@ extern "C" {
 #include "../virglrenderer-1.0.0/src/virgl_protocol.h"
 }
 #include <vulkan/vulkan.h>
+#include "tgsi_spirv.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -126,6 +127,7 @@ static std::map<u32, Ctx> ctxs;
 static std::map<std::string, int> shader_index;          // texto TGSI -> número de archivo SPIR-V
 static std::map<u32, int> shader_of;                      // asa -> número
 static std::map<int, VkShaderModule> modules; static std::string spv_dir;
+static std::vector<mundox_gl::Shader> own; static std::map<std::string, int> own_index; static std::uint64_t own_translated = 0, own_recalled = 0;
 static std::map<std::vector<u32>, VkPipeline> pipelines;  // lo aprendido: una receta por forma de pintar
 static std::map<u32, VkSampler> vk_samplers;
 static Buf uniforms; static VkDeviceSize uniform_at = 0;
@@ -135,6 +137,10 @@ static std::map<VkFramebuffer, std::uint64_t> draws_on;
 
 static VkShaderModule module(int index, bool vert) {
   auto it = modules.find(index); if (it != modules.end()) return it->second;
+  if (spv_dir == "-") {
+    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; ci.codeSize = own[index].spirv.size() * 4; ci.pCode = own[index].spirv.data();
+    VkShaderModule m; VK(vkCreateShaderModule(dev, &ci, nullptr, &m)); return modules[index] = m;
+  }
   char name[512]; std::snprintf(name, sizeof name, "%s/s%02d.%s.spv", spv_dir.c_str(), index, vert ? "vert" : "frag");
   if (const char* rj = std::getenv("MOTOR_ROJO")) if (!vert && index == std::atoi(rj)) std::snprintf(name, sizeof name, "%s/rojo.frag.spv", spv_dir.c_str());
   std::ifstream f(name, std::ios::binary); std::vector<char> d((std::istreambuf_iterator<char>(f)), {});
@@ -219,8 +225,18 @@ static void run_submit(Ctx& c, const std::vector<u32>& w) {
         if (kind == VIRGL_OBJECT_SHADER && len > 5) {
           const size_t skip = 5 + (p[5] ? 4 + size_t(p[5]) * 2 : 0);
           const char* text = reinterpret_cast<const char*>(p + 1 + skip); std::string s(text, strnlen(text, (len - skip) * 4));
-          auto it = shader_index.find(s); shader_of[p[1]] = it == shader_index.end() ? -1 : it->second;
-          if (it == shader_index.end()) std::fprintf(stderr, "sombreador desconocido (%zu bytes)\n", s.size());
+          if (spv_dir == "-") {
+            // Traductor propio: el texto que manda Linux -> SPIR-V, aquí mismo. Lo ya traducido se recuerda por su texto.
+            auto it = own_index.find(s);
+            if (it == own_index.end()) {
+              try { own.push_back(mundox_gl::TgsiSpirv::translate(s)); it = own_index.emplace(s, int(own.size()) - 1).first; ++own_translated; }
+              catch (const std::exception& e) { std::fprintf(stderr, "sombreador sin traducir: %s\n", e.what()); }
+            } else ++own_recalled;
+            shader_of[p[1]] = it == own_index.end() ? -1 : it->second;
+          } else {
+            auto it = shader_index.find(s); shader_of[p[1]] = it == shader_index.end() ? -1 : it->second;
+            if (it == shader_index.end()) std::fprintf(stderr, "sombreador desconocido (%zu bytes)\n", s.size());
+          }
         }
         c.obj[kind & 15][p[1]] = std::vector<u32>(p + 1, p + 1 + len); break;
       case VIRGL_CCMD_DESTROY_OBJECT: c.obj[kind & 15].erase(p[1]); break;
@@ -388,6 +404,7 @@ int main(int argc, char** argv) {
       if (until >= 0 && ++submits >= until) break;
     }
   }
+  if (spv_dir == "-") std::fprintf(stderr, "sombreadores traducidos aqui %llu, reconocidos sin traducir %llu\n", (unsigned long long)own_translated, (unsigned long long)own_recalled);
   std::fprintf(stderr, "dibujos %llu, saltados %llu, recetas aprendidas %zu, subidas %llu, pantalla = recurso %u\n", (unsigned long long)draws, (unsigned long long)skipped, pipelines.size(), (unsigned long long)uploads, scanout);
   if (std::getenv("MOTOR_DEPURA")) {
     for (auto& [id, x] : res) if (x.fb && draws_on[x.fb]) {

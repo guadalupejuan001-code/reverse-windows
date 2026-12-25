@@ -1,0 +1,273 @@
+// Motor OpenGL Mundo X: traductor propio de sombreadores TGSI (el texto que manda Linux) a SPIR-V
+// (el binario que entiende Vulkan). Sin herramientas externas: es la pieza que vive en la tarjeta.
+// Cada registro es un uvec4 de bits exactos; cada operación tiene su regla.
+#pragma once
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace mundox_gl {
+using W = std::uint32_t;
+struct Shader { std::vector<W> spirv; bool vertex = false; unsigned consts = 0; std::set<unsigned> samplers; };
+
+class TgsiSpirv {
+ public:
+  static Shader translate(const std::string& text) { TgsiSpirv t; return t.run(text); }
+
+ private:
+  enum : W { OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14, OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17,
+             OpTypeVoid = 19, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeImage = 25, OpTypeSampledImage = 27,
+             OpTypeArray = 28, OpTypeStruct = 30, OpTypePointer = 32, OpTypeFunction = 33, OpConstant = 43, OpConstantComposite = 44,
+             OpFunction = 54, OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpDecorate = 71,
+             OpMemberDecorate = 72, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81, OpImageSampleImplicitLod = 87,
+             OpConvertFToU = 109, OpConvertFToS = 110, OpConvertSToF = 111, OpConvertUToF = 112, OpBitcast = 124, OpSNegate = 126, OpFNegate = 127,
+             OpIAdd = 128, OpFAdd = 129, OpIMul = 132, OpFMul = 133, OpFDiv = 136, OpSelect = 169, OpIEqual = 170, OpINotEqual = 171,
+             OpUGreaterThanEqual = 174, OpSGreaterThanEqual = 175, OpULessThan = 176, OpSLessThan = 177, OpFOrdEqual = 180, OpFUnordNotEqual = 183,
+             OpFOrdLessThan = 184, OpFOrdGreaterThanEqual = 190, OpShiftRightLogical = 194, OpShiftRightArithmetic = 195, OpShiftLeftLogical = 196,
+             OpBitwiseOr = 197, OpBitwiseXor = 198, OpBitwiseAnd = 199, OpNot = 200, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248,
+             OpBranch = 249, OpBranchConditional = 250, OpReturn = 253 };
+  std::vector<W> caps, ext, mem, entry, modes, decos, types, fn; W next = 1;
+  W id() { return next++; }
+  static void put(std::vector<W>& to, W op, std::initializer_list<W> a) { to.push_back(W((a.size() + 1) << 16) | op); to.insert(to.end(), a); }
+  static void put(std::vector<W>& to, W op, const std::vector<W>& a) { to.push_back(W((a.size() + 1) << 16) | op); to.insert(to.end(), a.begin(), a.end()); }
+  W t_void, t_bool, t_uint, t_int, t_float, t_u4, t_i4, t_f4, t_b4, t_f2, p_fn_u4, glsl, c_u0, c_zero4, c_ones4, c_one4f;
+  std::map<W, W> uconst;
+  W cu(W v) { auto it = uconst.find(v); if (it != uconst.end()) return it->second; W i = id(); put(types, OpConstant, {t_uint, i, v}); return uconst[v] = i; }
+  struct Reg { char file; unsigned idx; std::string sw; bool neg, abs, ind; unsigned ind_addr; char ind_comp; };
+  std::map<std::string, W> vars;  // "T12", "O0", "I1", "A0", "S0", "M3" (inmediato, constante)
+  bool vertex = false; bool terminated = false;
+  W ubo = 0, p_ubo_u4 = 0; unsigned consts = 0; std::map<unsigned, W> samp_var; W t_img = 0, t_simg = 0;
+  std::vector<W> iface;
+
+  static Reg parse(std::string t) {
+    Reg r{}; while (!t.empty() && t.front() == ' ') t.erase(t.begin()); while (!t.empty() && t.back() == ' ') t.pop_back();
+    if (!t.empty() && t[0] == '-') { r.neg = true; t.erase(t.begin()); }
+    if (!t.empty() && t[0] == '|') { r.abs = true; t.erase(t.begin()); if (!t.empty() && t.back() == '|') t.pop_back(); }
+    const auto lb = t.find('['); if (lb == std::string::npos) throw std::runtime_error("operando: " + t);
+    const std::string file = t.substr(0, lb);
+    r.file = file == "TEMP" ? 'T' : file == "IMM" ? 'M' : file == "CONST" ? 'C' : file == "IN" ? 'I' : file == "OUT" ? 'O' : file == "SV" ? 'S' : file == "ADDR" ? 'A' : file == "SAMP" ? 'P' : '?';
+    if (r.file == '?') throw std::runtime_error("archivo: " + file);
+    std::string in = t.substr(lb + 1);
+    if (in.rfind("ADDR[", 0) == 0) {  // CONST[ADDR[0].x+N]
+      r.ind = true; r.ind_addr = unsigned(std::stoul(in.substr(5))); const auto dot = in.find("].");
+      r.ind_comp = in[dot + 2]; const auto plus = in.find('+', dot); const auto rb = in.find(']', dot + 2);
+      r.idx = plus != std::string::npos && plus < rb ? unsigned(std::stoul(in.substr(plus + 1))) : 0; in = in.substr(rb + 1);
+    } else { r.idx = unsigned(std::stoul(in)); in = in.substr(in.find(']') + 1); }
+    if (!in.empty() && in[0] == '.') r.sw = in.substr(1);
+    return r;
+  }
+  static unsigned comp(char c) { return c == 'x' ? 0 : c == 'y' ? 1 : c == 'z' ? 2 : 3; }
+  W var(char file, unsigned idx) {
+    const std::string k = std::string(1, file) + std::to_string(idx);
+    auto it = vars.find(k); if (it == vars.end()) throw std::runtime_error("registro sin declarar: " + k);
+    return it->second;
+  }
+  W local(const std::string& k, std::vector<W>& head) { W v = id(); put(head, OpVariable, {p_fn_u4, v, 7}); vars[k] = v; return v; }
+  // uvec4 con el swizzle aplicado
+  W load_u(const Reg& r) {
+    W v;
+    if (r.file == 'M') v = var('M', r.idx);
+    else if (r.file == 'C') {
+      W index;
+      if (r.ind) { W a = id(); put(fn, OpLoad, {t_u4, a, var('A', r.ind_addr)}); W x = id(); put(fn, OpCompositeExtract, {t_uint, x, a, comp(r.ind_comp)}); index = id(); put(fn, OpIAdd, {t_uint, index, x, cu(r.idx)}); }
+      else index = cu(r.idx);
+      W p = id(); put(fn, OpAccessChain, {p_ubo_u4, p, ubo, cu(0), index}); v = id(); put(fn, OpLoad, {t_u4, v, p});
+    } else { v = id(); put(fn, OpLoad, {t_u4, v, var(r.file, r.idx)}); }
+    if (r.sw.empty() || r.sw == "xyzw") return v;
+    std::string s = r.sw; while (s.size() < 4) s.push_back(s.back());
+    W o = id(); put(fn, OpVectorShuffle, {t_u4, o, v, v, comp(s[0]), comp(s[1]), comp(s[2]), comp(s[3])}); return o;
+  }
+  W load_f(const Reg& r) {
+    W f = id(); put(fn, OpBitcast, {t_f4, f, load_u(r)});
+    if (r.abs) { W a = id(); put(fn, OpExtInst, {t_f4, a, glsl, 4, f}); f = a; }
+    if (r.neg) { W n = id(); put(fn, OpFNegate, {t_f4, n, f}); f = n; }
+    return f;
+  }
+  W load_i(const Reg& r) { W i = id(); put(fn, OpBitcast, {t_i4, i, load_u(r)}); if (r.neg) { W n = id(); put(fn, OpSNegate, {t_i4, n, i}); i = n; } return i; }
+  void store_u(const Reg& d, W value) {
+    const W dst = var(d.file, d.idx);
+    if (d.sw.empty() || d.sw == "xyzw") { put(fn, OpStore, {dst, value}); return; }
+    W old = id(); put(fn, OpLoad, {t_u4, old, dst});
+    W sel[4] = {0, 1, 2, 3}; for (char c : d.sw) sel[comp(c)] = 4 + comp(c);
+    W o = id(); put(fn, OpVectorShuffle, {t_u4, o, old, value, sel[0], sel[1], sel[2], sel[3]}); put(fn, OpStore, {dst, o});
+  }
+  void store_f(const Reg& d, W v) { W u = id(); put(fn, OpBitcast, {t_u4, u, v}); store_u(d, u); }
+  void store_i(const Reg& d, W v) { W u = id(); put(fn, OpBitcast, {t_u4, u, v}); store_u(d, u); }
+  W mask(W b4) { W o = id(); put(fn, OpSelect, {t_u4, o, b4, c_ones4, c_zero4}); return o; }
+  void label(W l) { put(fn, OpLabel, {l}); terminated = false; }
+  void branch(W l) { if (!terminated) put(fn, OpBranch, {l}); terminated = true; }
+  void live() { if (terminated) label(id()); }
+
+  static std::vector<std::string> split(const std::string& s) {
+    std::vector<std::string> out; std::string cur; int depth = 0;
+    for (char c : s) { if (c == '[') ++depth; if (c == ']') --depth; if (c == ',' && !depth) { out.push_back(cur); cur.clear(); } else cur.push_back(c); }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+  }
+  static unsigned location(const std::string& sem, unsigned idx) {
+    if (sem == "GENERIC") return idx;
+    return (sem == "COLOR" ? 40 : sem == "BCOLOR" ? 44 : sem == "TEXCOORD" ? 48 : sem == "FOG" ? 60 : sem == "PCOORD" ? 61 : 62) + idx;
+  }
+
+  Shader run(const std::string& text) {
+    std::vector<std::string> lines; { std::istringstream in(text); std::string l; while (std::getline(in, l)) { while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back(); size_t a = 0; while (a < l.size() && l[a] == ' ') ++a; if (a < l.size()) lines.push_back(l.substr(a)); } }
+    if (lines.empty()) throw std::runtime_error("sombreador vacio");
+    vertex = lines[0] == "VERT"; if (!vertex && lines[0] != "FRAG") throw std::runtime_error("etapa sin regla: " + lines[0]);
+    put(caps, OpCapability, {1});
+    glsl = id(); { std::vector<W> a = {glsl}; const char n[] = "GLSL.std.450"; std::vector<W> s((sizeof n + 3) / 4, 0); std::memcpy(s.data(), n, sizeof n); a.insert(a.end(), s.begin(), s.end()); put(ext, OpExtInstImport, a); }
+    put(mem, OpMemoryModel, {0, 1});
+    t_void = id(); put(types, OpTypeVoid, {t_void}); t_bool = id(); put(types, OpTypeBool, {t_bool});
+    t_uint = id(); put(types, OpTypeInt, {t_uint, 32, 0}); t_int = id(); put(types, OpTypeInt, {t_int, 32, 1}); t_float = id(); put(types, OpTypeFloat, {t_float, 32});
+    t_u4 = id(); put(types, OpTypeVector, {t_u4, t_uint, 4}); t_i4 = id(); put(types, OpTypeVector, {t_i4, t_int, 4}); t_f4 = id(); put(types, OpTypeVector, {t_f4, t_float, 4});
+    t_b4 = id(); put(types, OpTypeVector, {t_b4, t_bool, 4}); t_f2 = id(); put(types, OpTypeVector, {t_f2, t_float, 2});
+    p_fn_u4 = id(); put(types, OpTypePointer, {p_fn_u4, 7, t_u4});
+    c_u0 = cu(0); c_zero4 = id(); put(types, OpConstantComposite, {t_u4, c_zero4, c_u0, c_u0, c_u0, c_u0});
+    { W f = cu(0xffffffffu); c_ones4 = id(); put(types, OpConstantComposite, {t_u4, c_ones4, f, f, f, f}); }
+    { W one = id(); put(types, OpConstant, {t_float, one, 0x3f800000u}); c_one4f = id(); put(types, OpConstantComposite, {t_f4, c_one4f, one, one, one, one}); }
+    const W t_fnv = id(); put(types, OpTypeFunction, {t_fnv, t_void});
+    const W p_in_f4 = id(); put(types, OpTypePointer, {p_in_f4, 1, t_f4}); const W p_out_f4 = id(); put(types, OpTypePointer, {p_out_f4, 3, t_f4});
+
+    // 1) declaraciones
+    struct In { unsigned idx; std::string sem; unsigned sidx; }; std::vector<In> ins, outs; std::map<unsigned, std::string> svs; unsigned temps = 0; std::set<unsigned> addrs;
+    std::map<unsigned, std::vector<W>> imms; size_t first_op = lines.size();
+    for (size_t li = 1; li < lines.size(); ++li) {
+      const std::string& s = lines[li];
+      if (s.rfind("PROPERTY", 0) == 0) continue;
+      if (s.rfind("DCL ", 0) == 0) {
+        const auto parts = split(s.substr(4)); std::string head = parts[0]; const auto lb = head.find('['); const std::string file = head.substr(0, lb);
+        const std::string range = head.substr(lb + 1, head.find(']') - lb - 1); const auto dots = range.find("..");
+        const unsigned a = unsigned(std::stoul(range)), b = dots == std::string::npos ? a : unsigned(std::stoul(range.substr(dots + 2)));
+        std::string sem; unsigned sidx = 0;
+        if (parts.size() > 1) { sem = parts[1]; while (!sem.empty() && sem[0] == ' ') sem.erase(sem.begin()); const auto q = sem.find('['); if (q != std::string::npos) { sidx = unsigned(std::stoul(sem.substr(q + 1))); sem = sem.substr(0, q); } }
+        if (file == "IN") ins.push_back({a, sem, sidx}); else if (file == "OUT") outs.push_back({a, sem, sidx});
+        else if (file == "CONST") consts = std::max(consts, b + 1); else if (file == "TEMP") temps = std::max(temps, b + 1);
+        else if (file == "SAMP") { for (unsigned i = a; i <= b; ++i) samp_var[i] = 0; } else if (file == "SV") svs[a] = sem; else if (file == "ADDR") { for (unsigned i = a; i <= b; ++i) addrs.insert(i); }
+        else if (file != "SVIEW") throw std::runtime_error("declaracion sin regla: " + s);
+        continue;
+      }
+      if (s.rfind("IMM[", 0) == 0) {
+        const unsigned n = unsigned(std::stoul(s.substr(4))); const auto lb = s.find('{'), rb = s.find('}'); const bool is_float = s.find("FLT32") != std::string::npos;
+        std::vector<W> v; for (auto& p : split(s.substr(lb + 1, rb - lb - 1))) { if (is_float) { float f = std::stof(p); W w; std::memcpy(&w, &f, 4); v.push_back(w); } else v.push_back(W(std::stoll(p))); }
+        v.resize(4, 0); imms[n] = v; continue;
+      }
+      first_op = li; break;
+    }
+    // 2) variables de interfaz
+    std::vector<W> head, pre, post;  // cabecera de la función (variables), copias de entrada, copias de salida
+    const W main_fn = id();
+    if (consts) {
+      const W arr = id(); put(types, OpTypeArray, {arr, t_u4, cu(consts)}); put(decos, OpDecorate, {arr, 6, 16});
+      const W st = id(); put(types, OpTypeStruct, {st, arr}); put(decos, OpDecorate, {st, 2}); put(decos, OpMemberDecorate, {st, 0, 35, 0});
+      const W pst = id(); put(types, OpTypePointer, {pst, 2, st}); ubo = id(); put(types, OpVariable, {pst, ubo, 2});
+      put(decos, OpDecorate, {ubo, 34, 0}); put(decos, OpDecorate, {ubo, 33, vertex ? 0u : 1u});
+      p_ubo_u4 = id(); put(types, OpTypePointer, {p_ubo_u4, 2, t_u4});
+    }
+    if (!samp_var.empty()) {
+      t_img = id(); put(types, OpTypeImage, {t_img, t_float, 1, 0, 0, 0, 1, 0}); t_simg = id(); put(types, OpTypeSampledImage, {t_simg, t_img});
+      const W ps = id(); put(types, OpTypePointer, {ps, 0, t_simg});
+      for (auto& [i, v] : samp_var) { v = id(); put(types, OpVariable, {ps, v, 0}); put(decos, OpDecorate, {v, 34, 1}); put(decos, OpDecorate, {v, 33, (vertex ? 0u : 16u) + i}); }
+    }
+    for (auto& in : ins) {
+      const W g = id(); put(types, OpVariable, {p_in_f4, g, 1}); iface.push_back(g);
+      if (vertex) put(decos, OpDecorate, {g, 30, in.idx});
+      else if (in.sem == "POSITION") put(decos, OpDecorate, {g, 11, 15});
+      else put(decos, OpDecorate, {g, 30, location(in.sem, in.sidx)});
+      const W l = local("I" + std::to_string(in.idx), head); W f = id(); put(pre, OpLoad, {t_f4, f, g}); W u = id(); put(pre, OpBitcast, {t_u4, u, f}); put(pre, OpStore, {l, u});
+    }
+    for (auto& o : outs) {
+      const W g = id(); put(types, OpVariable, {p_out_f4, g, 3}); iface.push_back(g);
+      if (vertex && o.sem == "POSITION") put(decos, OpDecorate, {g, 11, 0});
+      else if (vertex) put(decos, OpDecorate, {g, 30, location(o.sem, o.sidx)});
+      else if (o.sem == "COLOR") put(decos, OpDecorate, {g, 30, o.sidx});
+      else throw std::runtime_error("salida sin regla: " + o.sem);
+      const W l = local("O" + std::to_string(o.idx), head); put(pre, OpStore, {l, c_zero4});
+      W u = id(); put(post, OpLoad, {t_u4, u, l}); W f = id(); put(post, OpBitcast, {t_f4, f, u}); put(post, OpStore, {g, f});
+    }
+    for (auto& [i, sem] : svs) {
+      const W p_in_int = id(); put(types, OpTypePointer, {p_in_int, 1, t_int}); const W g = id(); put(types, OpVariable, {p_in_int, g, 1}); iface.push_back(g);
+      put(decos, OpDecorate, {g, 11, sem == "VERTEXID" ? 42u : sem == "INSTANCEID" ? 43u : 42u});
+      const W l = local("S" + std::to_string(i), head); W v = id(); put(pre, OpLoad, {t_int, v, g}); W u = id(); put(pre, OpBitcast, {t_uint, u, v});
+      W c = id(); put(pre, OpCompositeConstruct, {t_u4, c, u, u, u, u}); put(pre, OpStore, {l, c});
+    }
+    for (auto& [i, v] : imms) { const W c = id(); put(types, OpConstantComposite, {t_u4, c, cu(v[0]), cu(v[1]), cu(v[2]), cu(v[3])}); vars["M" + std::to_string(i)] = c; }
+    for (unsigned i = 0; i < temps; ++i) { const W l = local("T" + std::to_string(i), head); put(pre, OpStore, {l, c_zero4}); }
+    for (unsigned i : addrs) { const W l = local("A" + std::to_string(i), head); put(pre, OpStore, {l, c_zero4}); }
+
+    // 3) operaciones
+    struct Block { bool loop; W other, merge; bool has_else; W header, cont; }; std::vector<Block> stack;
+    for (size_t li = first_op; li < lines.size(); ++li) {
+      std::string s = lines[li]; const auto colon = s.find(':'); if (colon == std::string::npos) continue;
+      s = s.substr(colon + 1); while (!s.empty() && s[0] == ' ') s.erase(s.begin());
+      const auto tgt = s.rfind(" :"); if (tgt != std::string::npos && s.find_first_not_of("0123456789", tgt + 2) == std::string::npos) s = s.substr(0, tgt);
+      const auto sp = s.find(' '); const std::string op = s.substr(0, sp); const auto a = sp == std::string::npos ? std::vector<std::string>{} : split(s.substr(sp + 1));
+      auto R = [&](size_t i) { return parse(a.at(i)); };
+      if (op == "END") break;
+      if (op == "UIF" || op == "IF") {
+        live(); W c;
+        if (op == "UIF") { W v = load_u(R(0)); W x = id(); put(fn, OpCompositeExtract, {t_uint, x, v, 0}); c = id(); put(fn, OpINotEqual, {t_bool, c, x, c_u0}); }
+        else { W v = load_f(R(0)); W x = id(); put(fn, OpCompositeExtract, {t_float, x, v, 0}); W z = id(); put(fn, OpBitcast, {t_uint, z, x}); W m = id(); put(fn, OpBitwiseAnd, {t_uint, m, z, cu(0x7fffffffu)}); c = id(); put(fn, OpINotEqual, {t_bool, c, m, c_u0}); }
+        const W then_l = id(), else_l = id(), merge_l = id();
+        put(fn, OpSelectionMerge, {merge_l, 0}); put(fn, OpBranchConditional, {c, then_l, else_l}); label(then_l);
+        stack.push_back({false, else_l, merge_l, false, 0, 0}); continue;
+      }
+      if (op == "ELSE") { auto& b = stack.back(); branch(b.merge); label(b.other); b.has_else = true; continue; }
+      if (op == "ENDIF") { auto b = stack.back(); stack.pop_back(); branch(b.merge); if (!b.has_else) { label(b.other); branch(b.merge); } label(b.merge); continue; }
+      if (op == "BGNLOOP") {
+        live(); const W header = id(), body = id(), cont = id(), merge_l = id();
+        branch(header); label(header); put(fn, OpLoopMerge, {merge_l, cont, 0}); put(fn, OpBranch, {body}); terminated = true; label(body);
+        stack.push_back({true, 0, merge_l, false, header, cont}); continue;
+      }
+      if (op == "ENDLOOP") { auto b = stack.back(); stack.pop_back(); branch(b.cont); label(b.cont); branch(b.header); label(b.merge); continue; }
+      if (op == "BRK" || op == "CONT") { live(); for (auto it = stack.rbegin(); it != stack.rend(); ++it) if (it->loop) { branch(op == "BRK" ? it->merge : it->cont); break; } continue; }
+      live();
+      auto fbin = [&](W code) { W o = id(); put(fn, code, {t_f4, o, load_f(R(1)), load_f(R(2))}); store_f(R(0), o); };
+      auto fext = [&](W code, size_t n) { std::vector<W> v = {t_f4, id(), glsl, code}; for (size_t i = 1; i <= n; ++i) v.push_back(load_f(R(i))); put(fn, OpExtInst, v); store_f(R(0), v[1]); };
+      auto fcmp = [&](W code) { W o = id(); put(fn, code, {t_b4, o, load_f(R(1)), load_f(R(2))}); store_u(R(0), mask(o)); };
+      auto ucmp = [&](W code) { W o = id(); put(fn, code, {t_b4, o, load_u(R(1)), load_u(R(2))}); store_u(R(0), mask(o)); };
+      auto icmp = [&](W code) { W o = id(); put(fn, code, {t_b4, o, load_i(R(1)), load_i(R(2))}); store_u(R(0), mask(o)); };
+      auto ubin = [&](W code) { W o = id(); put(fn, code, {t_u4, o, load_u(R(1)), load_u(R(2))}); store_u(R(0), o); };
+      if (op == "MOV") { const Reg r = R(1); if (r.neg || r.abs) store_f(R(0), load_f(r)); else store_u(R(0), load_u(r)); }
+      else if (op == "MUL") fbin(OpFMul); else if (op == "ADD") fbin(OpFAdd); else if (op == "DIV") fbin(OpFDiv);
+      else if (op == "MAX") fext(40, 2); else if (op == "MIN") fext(37, 2); else if (op == "FRC") fext(10, 1); else if (op == "FLR") fext(8, 1);
+      else if (op == "ABS") fext(4, 1); else if (op == "SQRT") fext(31, 1); else if (op == "RSQ") fext(32, 1);
+      else if (op == "RCP") { W o = id(); put(fn, OpFDiv, {t_f4, o, c_one4f, load_f(R(1))}); store_f(R(0), o); }
+      else if (op == "LRP") { W o = id(); put(fn, OpExtInst, {t_f4, o, glsl, 46, load_f(R(3)), load_f(R(2)), load_f(R(1))}); store_f(R(0), o); }
+      else if (op == "FSLT") fcmp(OpFOrdLessThan); else if (op == "FSGE") fcmp(OpFOrdGreaterThanEqual); else if (op == "FSEQ") fcmp(OpFOrdEqual); else if (op == "FSNE") fcmp(OpFUnordNotEqual);
+      else if (op == "USEQ") ucmp(OpIEqual); else if (op == "USNE") ucmp(OpINotEqual); else if (op == "USLT") ucmp(OpULessThan); else if (op == "USGE") ucmp(OpUGreaterThanEqual);
+      else if (op == "ISGE") icmp(OpSGreaterThanEqual); else if (op == "ISLT") icmp(OpSLessThan);
+      else if (op == "UCMP") { W c = id(); put(fn, OpINotEqual, {t_b4, c, load_u(R(1)), c_zero4}); W o = id(); put(fn, OpSelect, {t_u4, o, c, load_u(R(2)), load_u(R(3))}); store_u(R(0), o); }
+      else if (op == "NOT") { W o = id(); put(fn, OpNot, {t_u4, o, load_u(R(1))}); store_u(R(0), o); }
+      else if (op == "AND") ubin(OpBitwiseAnd); else if (op == "OR") ubin(OpBitwiseOr); else if (op == "XOR") ubin(OpBitwiseXor);
+      else if (op == "UADD") ubin(OpIAdd); else if (op == "UMUL") ubin(OpIMul); else if (op == "USHR") ubin(OpShiftRightLogical); else if (op == "SHL") ubin(OpShiftLeftLogical);
+      else if (op == "ISHR") { W o = id(); put(fn, OpShiftRightArithmetic, {t_i4, o, load_i(R(1)), load_u(R(2))}); store_i(R(0), o); }
+      else if (op == "I2F") { W o = id(); put(fn, OpConvertSToF, {t_f4, o, load_i(R(1))}); store_f(R(0), o); }
+      else if (op == "U2F") { W o = id(); put(fn, OpConvertUToF, {t_f4, o, load_u(R(1))}); store_f(R(0), o); }
+      else if (op == "F2I") { W o = id(); put(fn, OpConvertFToS, {t_i4, o, load_f(R(1))}); store_i(R(0), o); }
+      else if (op == "F2U") { W o = id(); put(fn, OpConvertFToU, {t_u4, o, load_f(R(1))}); store_u(R(0), o); }
+      else if (op == "UARL") store_u(R(0), load_u(R(1)));
+      else if (op == "ARL") { W fl = id(); put(fn, OpExtInst, {t_f4, fl, glsl, 8, load_f(R(1))}); W o = id(); put(fn, OpConvertFToS, {t_i4, o, fl}); store_i(R(0), o); }
+      else if (op == "TEX") {
+        const Reg sr = R(2); auto it = samp_var.find(sr.idx); if (it == samp_var.end()) throw std::runtime_error("muestreador sin declarar");
+        W cf = load_f(R(1)); W c2 = id(); put(fn, OpVectorShuffle, {t_f2, c2, cf, cf, 0, 1});
+        W si = id(); put(fn, OpLoad, {t_simg, si, it->second}); W o = id(); put(fn, OpImageSampleImplicitLod, {t_f4, o, si, c2}); store_f(R(0), o);
+      } else throw std::runtime_error("operacion sin regla: " + op);
+    }
+    // 4) módulo
+    { std::vector<W> a = {vertex ? 0u : 4u, main_fn}; const char n[] = "main"; std::vector<W> sv((sizeof n + 3) / 4, 0); std::memcpy(sv.data(), n, sizeof n); a.insert(a.end(), sv.begin(), sv.end()); a.insert(a.end(), iface.begin(), iface.end()); put(entry, OpEntryPoint, a); }
+    if (!vertex) put(modes, OpExecutionMode, {main_fn, 7});
+    Shader out; out.vertex = vertex; out.consts = consts; for (auto& [i, v] : samp_var) out.samplers.insert(i);
+    std::vector<W> body; put(body, OpFunction, {t_void, main_fn, 0, t_fnv}); put(body, OpLabel, {id()});
+    body.insert(body.end(), head.begin(), head.end()); body.insert(body.end(), pre.begin(), pre.end()); body.insert(body.end(), fn.begin(), fn.end());
+    if (terminated) put(body, OpLabel, {id()});
+    body.insert(body.end(), post.begin(), post.end()); put(body, OpReturn, std::initializer_list<W>{}); put(body, OpFunctionEnd, std::initializer_list<W>{});
+    out.spirv = {0x07230203u, 0x00010000u, 0x4d58474cu, next, 0};
+    for (auto* sec : {&caps, &ext, &mem, &entry, &modes, &decos, &types, &body}) out.spirv.insert(out.spirv.end(), sec->begin(), sec->end());
+    return out;
+  }
+};
+}  // namespace mundox_gl

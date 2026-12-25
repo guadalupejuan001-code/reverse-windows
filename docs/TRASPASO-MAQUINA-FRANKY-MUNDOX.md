@@ -800,3 +800,14 @@ arreglado en `reverse_gpu.hpp` (grabadora) y en `motor.cpp`; la grabación vieja
 vuelve a grabar (`/tmp/qt/vg3`, sonda `probe_v3`); (2) franja negra a la derecha y abajo de la ventana;
 (3) no se ven iconos del escritorio (por confirmar si la sesión grabada los tenía). Además falta en el motor:
 `RESOURCE_UNREF` no se graba (los ids de recurso se reutilizan y las vistas viejas quedan colgando).
+
+Motor OpenGL (camino A), traductor propio de sombreadores COMPLETO (25 dic):
+`etapa1/terminalx/graficos-opengl/tgsi_spirv.hpp` (`mundox_gl::TgsiSpirv::translate(texto)` -> SPIR-V binario,
+sin glslang ni nada externo; ~230 líneas; registros uvec4 de bits, UBO `c[]` set 0 binding 0/1, muestreadores
+set 1 binding 16+n, control de flujo estructurado UIF/ELSE/ENDIF/BGNLOOP/BRK/ENDLOOP). Cubre las 36 operaciones
+grabadas más MIN/ABS/SQRT/XOR/UMUL/F2I/F2U/U2F/USLT/USGE/ISLT/ARL/CONT/IF. Comprobado: los 16 sombreadores
+pasan `spirv-val`, y la sesión pintada con él sale IDÉNTICA a la pintada con glslang: 0 puntos distintos de
+2,522,880. `motor ... - salida.ppm` (carpeta "-") usa el traductor propio dentro del motor: traduce 16,
+reconoce 8 sin traducir, y reproduce la sesión entera (3,199 dibujos) en 0.95 s sobre Vulkan por software.
+`tgsi2spv.cpp` es la herramienta suelta para compararlo. Falta: las ~200 operaciones TGSI que el escritorio no
+usa, etapas de geometría/teselación, texturas no 2D, y probar en Adreno (formatos *SCALED de vértice).
