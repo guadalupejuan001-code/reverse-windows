@@ -13,6 +13,7 @@ int main(int argc, char** argv) {
   lineal = std::getenv("MOTOR_LINEAL") != nullptr;
   if (!start()) { std::fprintf(stderr, "sin Vulkan\n"); return 2; }
   std::FILE* f = std::fopen(argv[1], "rb"); if (!f) return 1;
+  const bool sucio = std::getenv("MOTOR_SUCIO") != nullptr; std::vector<std::uint8_t> pantalla; std::uint64_t puntos_leidos = 0, puntos_enteros = 0;
   const bool fuzz = std::getenv("MOTOR_FUZZ") != nullptr; const unsigned fuzz_rate = std::getenv("MOTOR_FUZZ_CADA") ? std::atoi(std::getenv("MOTOR_FUZZ_CADA")) : 40; std::mt19937 rng(fuzz ? std::atoi(std::getenv("MOTOR_FUZZ")) : 0);
   u32 scanout = 0; long submits = 0; std::uint64_t uploads = 0, downloads = 0, freed = 0;
   for (;;) {
@@ -32,7 +33,14 @@ int main(int argc, char** argv) {
       for (int k = 0, n = 1 + rng() % 4; k < n && v.size() >= 4; ++k) { const size_t at = (rng() % (v.size() / 4)) * 4; u32 x = (rng() % 3 == 0) ? 0xffffffffu : (rng() % 3 == 0 ? 0u : u32(rng())); std::memcpy(v.data() + at, &x, 4); }
       if (tipo == 'S' && (rng() % 5) == 0 && dat.size() > 8) dat.resize((rng() % (dat.size() / 4)) * 4);
     }
-    else if (tipo == 'S') { u32 ctx; std::memcpy(&ctx, cab.data(), 4); submit(ctx, dat.data(), dat.size()); if (until >= 0 && ++submits >= until) break; }
+    else if (tipo == 'S') {
+      u32 ctx; std::memcpy(&ctx, cab.data(), 4); submit(ctx, dat.data(), dat.size());
+      if (sucio && scanout) {   // como la tarjeta: tras cada envío, traer a la pantalla sólo lo que cambió
+        u32 sw = 0, sh = 0;
+        if (size_of(scanout, sw, sh)) { if (pantalla.size() != size_t(sw) * sh * 4) pantalla.assign(size_t(sw) * sh * 4, 0); puntos_leidos += read_changed(scanout, 0, 0, sw, sh, pantalla.data(), size_t(sw) * 4); puntos_enteros += std::uint64_t(sw) * sh; }
+      }
+      if (until >= 0 && ++submits >= until) break;
+    }
   }
   if (spv_dir == "-") std::fprintf(stderr, "sombreadores traducidos aqui %llu, reconocidos sin traducir %llu\n", (unsigned long long)own_translated, (unsigned long long)own_recalled);
   std::fprintf(stderr, "dibujos %llu, saltados %llu, recetas aprendidas %zu, subidas %llu, bajadas %llu, recursos soltados %llu, pantalla = recurso %u\n", (unsigned long long)draws, (unsigned long long)skipped, pipelines.size(), (unsigned long long)uploads, (unsigned long long)downloads, (unsigned long long)freed, scanout);
@@ -41,6 +49,11 @@ int main(int argc, char** argv) {
   if (broken) std::fprintf(stderr, "motor detenido: %s\n", broken_why.c_str());
   u32 w = 0, h = 0; std::vector<std::uint8_t> px;
   if (!size_of(scanout, w, h) || !read_box(scanout, 0, 0, w, h, px)) { std::fprintf(stderr, "sin pantalla\n"); return 6; }
+  if (sucio) {
+    size_t distintos = 0; if (pantalla.size() == px.size()) { for (size_t i = 0; i < px.size(); i += 4) if (std::memcmp(&px[i], &pantalla[i], 4)) ++distintos; } else distintos = size_t(-1);
+    std::fprintf(stderr, "lectura por cambios: %.1f MB traidos en vez de %.1f MB (%.1f %%), lecturas ahorradas %llu; pantalla acumulada vs lectura entera: %zu puntos distintos\n",
+                 puntos_leidos * 4 / 1048576.0, puntos_enteros * 4 / 1048576.0, puntos_enteros ? 100.0 * puntos_leidos / puntos_enteros : 0.0, (unsigned long long)reads_saved, distintos);
+  }
   std::FILE* o = std::fopen(argv[4], "wb"); std::fprintf(o, "P6\n%u %u\n255\n", w, h);
   for (size_t i = 0; i < size_t(w) * h; ++i) { const std::uint8_t* p = px.data() + i * 4; std::fputc(p[2], o); std::fputc(p[1], o); std::fputc(p[0], o); }
   std::fclose(o);

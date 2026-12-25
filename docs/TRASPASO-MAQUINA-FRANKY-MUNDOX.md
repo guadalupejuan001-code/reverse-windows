@@ -908,3 +908,16 @@ NO hubo "could not load kernel32"; la creación de la carpeta de Wine es lenta e
 g13 queda sin reproducir (posible carpeta a medio crear). Falta dejarlo correr hasta el final (sin límite) y luego probar un .exe.
 OJO guiones de sonda: `|` es Enter; nunca tuberías ni `\|` en la línea (g14 se perdió por eso): usar el método base64 -> /tmp/m.sh.
 La sonda imprime ahora `[rechazo] N x motivo` (instrucciones/estados que el procesador rechaza; `Cpu::mx_refusals()`), con MUNDO_X_MEASURE_EMITS.
+
+## Gráficos: estado al 25-dic (tarde) — motor propio OpenGL → Vulkan
+
+Medido, no estimado:
+
+- **Lectura de pantalla solo de lo que cambió, dentro de la máquina (ISO v15, misma prueba que g11):** 839 MB traídos en vez de 18,100 MB; tiempo en lecturas 5,934 ms en vez de 19,623 ms; 13,833 dibujos, 0 saltados. (Los cuadros por segundo de esa corrida NO valen: el servidor estaba ocupado compilando a la vez.)
+- **Batería oficial (piglit, parte OpenGL 1.1):** 101 de 205 que pasa la referencia. De las 104 restantes, 60 piden texturas de enteros y 18 pantalla con muestras múltiples (por encima del nivel 2.1 que hoy anuncia el motor); 21 fallan de verdad; 0 caídas.
+- **Hoja de capacidades honesta:** el motor anuncia OpenGL 2.1 (antes decía 3.3 con todos los interruptores encendidos sin tenerlos).
+- **Consultas de visibilidad:** antes un programa que las usaba se quedaba esperando para siempre (2.4 millones de lecturas en 60 s); ahora responden (3 pruebas oficiales pasan).
+- Nuevo en el motor: prueba de transparencia, luz de dos caras, profundidad escrita por el sombreador, tamaño de punto, subir y leer profundidad/plantilla, reparto de ubicaciones dentro de 31 casillas (límite real de la gráfica), modo de polígono por cara, límite exacto del último vértice.
+- Regresión: escritorio grabado idéntico; sesiones de uso real 0 avisos de validación; glmark2 16 escenas 0 avisos, 0 saltados; fuzz 8 sesiones 0 caídas.
+
+Falta (no construido): texturas cubo y 3D, planos de recorte del usuario, líneas punteadas, modo alambre exacto para cuadriláteros, GL_CLAMP con filtro lineal, texturas de enteros, varios destinos de color, y presentar la pantalla sin traerla de vuelta. Sin probar en teléfono.

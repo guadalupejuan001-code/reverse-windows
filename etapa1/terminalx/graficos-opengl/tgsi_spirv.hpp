@@ -13,12 +13,22 @@
 
 namespace mundox_gl {
 using W = std::uint32_t;
-struct Shader { std::vector<W> spirv; bool vertex = false; unsigned consts = 0; std::set<unsigned> samplers, inputs; bool color_in = false; std::string text; };
+struct Shader { std::vector<W> spirv; bool vertex = false; unsigned consts = 0; std::set<unsigned> samplers, inputs, shadow, locations; bool color_in = false, writes_psize = false; std::string text; };
 
 class TgsiSpirv {
  public:
   // flat: el rasterizador pide sombreado plano (los colores no se mezclan dentro del triángulo)
   static Shader translate(const std::string& text, bool flat = false) { TgsiSpirv t; t.flat = flat; return t.run(text); }
+  // Variante del sombreador de color: sombreado plano, prueba de transparencia (función 0-7 de OpenGL y su umbral) y
+  // luz de dos caras (el color trasero se usa cuando el triángulo se ve por detrás).
+  static Shader translate_fragment(const std::string& text, bool flat, unsigned alpha_func, float alpha_ref, bool twoside) {
+    TgsiSpirv t; t.flat = flat; t.alpha_func = alpha_func; t.alpha_ref = alpha_ref; t.twoside = twoside; return t.run(text);
+  }
+  // Variante del sombreador de vértices: tamaño de punto fijo (Vulkan lo exige al dibujar puntos) y salidas de
+  // relleno (0,0,0,1) para lo que el sombreador de color lee y este no escribe (en OpenGL eso es legal).
+  static Shader translate_vertex(const std::string& text, bool with_point_size, float point_size, const std::set<unsigned>& fill_locations) {
+    TgsiSpirv t; t.emit_point_size = with_point_size; t.point_size = point_size; t.fill = fill_locations; return t.run(text);
+  }
 
  private:
   enum : W { OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14, OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17,
@@ -35,7 +45,7 @@ class TgsiSpirv {
              OpISub = 130, OpFSub = 131, OpUDiv = 134, OpSDiv = 135, OpUMod = 137, OpSRem = 138, OpDot = 148, OpAny = 154, OpFOrdGreaterThan = 186,
              OpFOrdLessThanEqual = 188, OpBitFieldInsert = 201, OpBitFieldSExtract = 202, OpBitFieldUExtract = 203, OpBitReverse = 204, OpBitCount = 205,
              OpDPdx = 207, OpDPdy = 208, OpDPdxFine = 210, OpDPdyFine = 211, OpImageSampleExplicitLod = 88, OpImageSampleProjImplicitLod = 91,
-             OpImageFetch = 95, OpImage = 100, OpImageQuerySizeLod = 103 };
+             OpImageFetch = 95, OpImage = 100, OpImageQuerySizeLod = 103, OpImageSampleDrefImplicitLod = 89, OpImageSampleDrefExplicitLod = 90 };
   std::vector<W> caps, ext, mem, entry, modes, decos, types, fn; W next = 1;
   W id() { return next++; }
   static void put(std::vector<W>& to, W op, std::initializer_list<W> a) { to.push_back(W((a.size() + 1) << 16) | op); to.insert(to.end(), a); }
@@ -47,9 +57,22 @@ class TgsiSpirv {
   struct Reg { char file; unsigned idx; std::string sw; bool neg, abs, ind; unsigned ind_addr; char ind_comp; };
   std::map<std::string, W> vars;  // "T12", "O0", "I1", "A0", "S0", "M3" (inmediato, constante)
   bool vertex = false; bool terminated = false; bool flat = false; bool has_color_in = false;
-  W ubo = 0, p_ubo_u4 = 0; unsigned consts = 0; std::map<unsigned, W> samp_var; W t_img = 0, t_simg = 0;
-  std::vector<W> iface; std::vector<std::pair<W, W>> out_pairs; W position_out = 0;
+  unsigned alpha_func = 7; float alpha_ref = 0; bool twoside = false; W front_facing = 0, depth_local = 0, depth_out = 0, color0_local = 0;
+  bool emit_point_size = false; float point_size = 1.0f; std::set<unsigned> fill, io_locations; bool writes_psize = false;
+  W ubo = 0, p_ubo_u4 = 0; unsigned consts = 0; std::map<unsigned, W> samp_var; W t_img = 0, t_simg = 0, t_img_shadow = 0, t_simg_shadow = 0;
+  std::set<unsigned> shadow_samplers;
+  static std::string trim(std::string s) { while (!s.empty() && s.front() == ' ') s.erase(s.begin()); while (!s.empty() && s.back() == ' ') s.pop_back(); return s; }
+  std::vector<W> iface; std::vector<std::pair<W, W>> out_pairs; W position_out = 0; W psize_local = 0; bool psize_pending = false; W psize_out = 0; std::vector<W> fill_outs;
   void copy_outputs(std::vector<W>& to) {
+    if (!vertex && alpha_func != 7 && color0_local) {
+      W u = id(); put(to, OpLoad, {t_u4, u, color0_local}); W f = id(); put(to, OpBitcast, {t_f4, f, u}); W a = id(); put(to, OpCompositeExtract, {t_float, a, f, 3});
+      W bits; std::memcpy(&bits, &alpha_ref, 4); const W ref = id(); put(types, OpConstant, {t_float, ref, bits});
+      W pass = id();
+      if (alpha_func == 0) put(to, OpFOrdLessThan, {t_bool, pass, c_f1, c_f0});
+      else { const W code = alpha_func == 1 ? W(OpFOrdLessThan) : alpha_func == 2 ? W(OpFOrdEqual) : alpha_func == 3 ? W(OpFOrdLessThanEqual) : alpha_func == 4 ? W(OpFOrdGreaterThan) : alpha_func == 5 ? W(OpFUnordNotEqual) : W(OpFOrdGreaterThanEqual); put(to, code, {t_bool, pass, a, ref}); }
+      const W kill_l = id(), go = id(); put(to, OpSelectionMerge, {go, 0}); put(to, OpBranchConditional, {pass, go, kill_l}); put(to, OpLabel, {kill_l}); put(to, OpKill, std::initializer_list<W>{}); put(to, OpLabel, {go});
+    }
+    if (depth_out) { W u = id(); put(to, OpLoad, {t_u4, u, depth_local}); W f = id(); put(to, OpBitcast, {t_f4, f, u}); W z = id(); put(to, OpCompositeExtract, {t_float, z, f, 2}); put(to, OpStore, {depth_out, z}); }
     for (auto& [l, g] : out_pairs) {
       W u = id(); put(to, OpLoad, {t_u4, u, l}); W f = id(); put(to, OpBitcast, {t_f4, f, u});
       if (g == position_out) {  // OpenGL deja la profundidad en -w..w; Vulkan la quiere en 0..w: z = (z + w) / 2
@@ -59,6 +82,13 @@ class TgsiSpirv {
       }
       put(to, OpStore, {g, f});
     }
+    if (psize_out) {
+      W v;
+      if (writes_psize && psize_local) { W u = id(); put(to, OpLoad, {t_u4, u, psize_local}); W f = id(); put(to, OpBitcast, {t_f4, f, u}); v = id(); put(to, OpCompositeExtract, {t_float, v, f, 0}); }
+      else { W bits; std::memcpy(&bits, &point_size, 4); v = id(); put(types, OpConstant, {t_float, v, bits}); }
+      put(to, OpStore, {psize_out, v});
+    }
+    if (!fill_outs.empty()) { W f = id(); put(to, OpCompositeConstruct, {t_f4, f, c_f0, c_f0, c_f0, c_f1}); for (W g : fill_outs) put(to, OpStore, {g, f}); }
   }
 
   static Reg parse(std::string t) {
@@ -128,8 +158,15 @@ class TgsiSpirv {
     return out;
   }
   static unsigned location(const std::string& sem, unsigned idx) {
-    if (sem == "GENERIC") return idx;
-    return (sem == "COLOR" ? 40 : sem == "BCOLOR" ? 44 : sem == "TEXCOORD" ? 48 : sem == "FOG" ? 60 : sem == "PCOORD" ? 61 : 62) + idx;
+    // Una gráfica deja 31 casillas entre el sombreador de vértices y el de color (124 componentes + posición).
+    // Reparto fijo, igual para los dos lados: genéricos 0-19, color 20-21, color trasero 22-23, niebla 24,
+    // coordenada de punto 25, coordenadas de textura 26-29, lo demás 30.
+    unsigned l;
+    if (sem == "GENERIC") { if (idx > 19) throw std::runtime_error("ubicacion fuera de las 31 casillas"); return idx; }
+    if (sem == "COLOR") l = 20 + idx; else if (sem == "BCOLOR") l = 22 + idx; else if (sem == "FOG") l = 24; else if (sem == "PCOORD") l = 25;
+    else if (sem == "TEXCOORD") { if (idx > 3) throw std::runtime_error("ubicacion fuera de las 31 casillas"); l = 26 + idx; } else l = 30;
+    if ((sem == "COLOR" || sem == "BCOLOR") && idx > 1) throw std::runtime_error("ubicacion fuera de las 31 casillas");
+    return l;
   }
 
   Shader run(const std::string& text) {
@@ -192,27 +229,44 @@ class TgsiSpirv {
     }
     if (!samp_var.empty()) {
       t_img = id(); put(types, OpTypeImage, {t_img, t_float, 1, 0, 0, 0, 1, 0}); t_simg = id(); put(types, OpTypeSampledImage, {t_simg, t_img});
-      const W ps = id(); put(types, OpTypePointer, {ps, 0, t_simg});
-      for (auto& [i, v] : samp_var) { v = id(); put(types, OpVariable, {ps, v, 0}); put(decos, OpDecorate, {v, 34, 1}); put(decos, OpDecorate, {v, 33, (vertex ? 0u : 16u) + i}); }
+      t_img_shadow = id(); put(types, OpTypeImage, {t_img_shadow, t_float, 1, 1, 0, 0, 1, 0}); t_simg_shadow = id(); put(types, OpTypeSampledImage, {t_simg_shadow, t_img_shadow});
+      const W ps = id(); put(types, OpTypePointer, {ps, 0, t_simg}); const W ps_shadow = id(); put(types, OpTypePointer, {ps_shadow, 0, t_simg_shadow});
+      // qué muestreadores comparan profundidad: se mira en las operaciones antes de declararlos
+      for (size_t li = first_op; li < lines.size(); ++li) { const auto sp_ = lines[li].find("SAMP["); if (sp_ == std::string::npos || lines[li].find("SHADOW") == std::string::npos) continue; shadow_samplers.insert(unsigned(std::stoul(lines[li].substr(sp_ + 5)))); }
+      for (auto& [i, v] : samp_var) { const bool sh_ = shadow_samplers.count(i) != 0; v = id(); put(types, OpVariable, {sh_ ? ps_shadow : ps, v, 0}); put(decos, OpDecorate, {v, 34, 1}); put(decos, OpDecorate, {v, 33, (vertex ? 0u : 16u) + i}); }
     }
     for (auto& in : ins) {
       const W g = id(); put(types, OpVariable, {p_in_f4, g, 1}); iface.push_back(g);
       if (vertex) put(decos, OpDecorate, {g, 30, in.idx});
       else if (in.sem == "POSITION") put(decos, OpDecorate, {g, 11, 15});
       else {
-        put(decos, OpDecorate, {g, 30, location(in.sem, in.sidx)});
+        put(decos, OpDecorate, {g, 30, location(in.sem, in.sidx)}); io_locations.insert(location(in.sem, in.sidx));
         if (in.interp == "COLOR") has_color_in = true;
         if (in.interp == "CONSTANT" || (in.interp == "COLOR" && flat)) put(decos, OpDecorate, {g, 14});  // Flat
       }
-      const W l = local("I" + std::to_string(in.idx), head); W f = id(); put(pre, OpLoad, {t_f4, f, g}); W u = id(); put(pre, OpBitcast, {t_u4, u, f}); put(pre, OpStore, {l, u});
+      const W l = local("I" + std::to_string(in.idx), head); W f = id(); put(pre, OpLoad, {t_f4, f, g});
+      if (!vertex && twoside && in.sem == "COLOR") {
+        const W gb = id(); put(types, OpVariable, {p_in_f4, gb, 1}); iface.push_back(gb); put(decos, OpDecorate, {gb, 30, location("BCOLOR", in.sidx)}); io_locations.insert(location("BCOLOR", in.sidx)); if (flat) put(decos, OpDecorate, {gb, 14});
+        if (!front_facing) { const W p_in_b = id(); put(types, OpTypePointer, {p_in_b, 1, t_bool}); front_facing = id(); put(types, OpVariable, {p_in_b, front_facing, 1}); iface.push_back(front_facing); put(decos, OpDecorate, {front_facing, 11, 17}); }
+        W fb = id(); put(pre, OpLoad, {t_f4, fb, gb}); W ff = id(); put(pre, OpLoad, {t_bool, ff, front_facing}); W b4 = id(); put(pre, OpCompositeConstruct, {t_b4, b4, ff, ff, ff, ff});
+        W sel = id(); put(pre, OpSelect, {t_f4, sel, b4, f, fb}); f = sel;
+      }
+      W u = id(); put(pre, OpBitcast, {t_u4, u, f}); put(pre, OpStore, {l, u});
     }
     for (auto& o : outs) {
       const W g = id(); put(types, OpVariable, {p_out_f4, g, 3}); iface.push_back(g);
       if (vertex && o.sem == "POSITION") { put(decos, OpDecorate, {g, 11, 0}); position_out = g; }
-      else if (vertex) put(decos, OpDecorate, {g, 30, location(o.sem, o.sidx)});
+      else if (vertex && o.sem == "PSIZE") { put(decos, OpDecorate, {g, 30, 30}); writes_psize = true; psize_local = 0; psize_pending = true; }
+      else if (vertex) { put(decos, OpDecorate, {g, 30, location(o.sem, o.sidx)}); io_locations.insert(location(o.sem, o.sidx)); }
       else if (o.sem == "COLOR") put(decos, OpDecorate, {g, 30, o.sidx});
+      else if (o.sem == "POSITION") {  // el sombreador escribe su propia profundidad
+        iface.pop_back(); const W p_out_f = id(); put(types, OpTypePointer, {p_out_f, 3, t_float}); depth_out = id(); put(types, OpVariable, {p_out_f, depth_out, 3}); iface.push_back(depth_out); put(decos, OpDecorate, {depth_out, 11, 22});
+        depth_local = local("O" + std::to_string(o.idx), head); put(pre, OpStore, {depth_local, c_zero4}); continue;
+      }
       else throw std::runtime_error("salida sin regla: " + o.sem);
       const W l = local("O" + std::to_string(o.idx), head); put(pre, OpStore, {l, c_zero4});
+      if (!vertex && o.sem == "COLOR" && o.sidx == 0) color0_local = l;
+      if (psize_pending) { psize_local = l; psize_pending = false; }
       out_pairs.push_back({l, g});
     }
     for (auto& [i, sem] : svs) {
@@ -221,6 +275,10 @@ class TgsiSpirv {
       const W l = local("S" + std::to_string(i), head); W v = id(); put(pre, OpLoad, {t_int, v, g}); W u = id(); put(pre, OpBitcast, {t_uint, u, v});
       W c = id(); put(pre, OpCompositeConstruct, {t_u4, c, u, u, u, u}); put(pre, OpStore, {l, c});
     }
+    if (vertex && emit_point_size) {
+      const W p_out_f = id(); put(types, OpTypePointer, {p_out_f, 3, t_float}); psize_out = id(); put(types, OpVariable, {p_out_f, psize_out, 3}); iface.push_back(psize_out); put(decos, OpDecorate, {psize_out, 11, 1});
+    }
+    if (vertex) for (unsigned loc : fill) if (!io_locations.count(loc)) { const W g = id(); put(types, OpVariable, {p_out_f4, g, 3}); iface.push_back(g); put(decos, OpDecorate, {g, 30, loc}); fill_outs.push_back(g); }
     for (auto& [i, v] : imms) { const W c = id(); put(types, OpConstantComposite, {t_u4, c, cu(v[0]), cu(v[1]), cu(v[2]), cu(v[3])}); vars["M" + std::to_string(i)] = c; }
     for (unsigned i = 0; i < temps; ++i) { const W l = local("T" + std::to_string(i), head); put(pre, OpStore, {l, c_zero4}); }
     for (unsigned i : addrs) { const W l = local("A" + std::to_string(i), head); put(pre, OpStore, {l, c_zero4}); }
@@ -335,37 +393,53 @@ class TgsiSpirv {
       else if (op == "LSB" || op == "UMSB") { W o = id(); put(fn, OpExtInst, {t_i4, o, glsl, op == "LSB" ? 73u : 75u, load_u(R(1))}); store_i(R(0), o); }
       else if (op == "IMSB") { W o = id(); put(fn, OpExtInst, {t_i4, o, glsl, 74, load_i(R(1))}); store_i(R(0), o); }
       else if (op == "ARR") { W r = id(); put(fn, OpExtInst, {t_f4, r, glsl, 2, load_f(R(1))}); W o = id(); put(fn, OpConvertFToS, {t_i4, o, r}); store_i(R(0), o); }
-      else if (op == "TXP" || op == "TXB" || op == "TXL" || op == "TXF" || op == "TXQ") {
+      else if (op == "TEX" || op == "TXP" || op == "TXB" || op == "TXL" || op == "TXF" || op == "TXQ") {
+        // Familia de texturas. El último dato dice la clase: 1D, 2D, RECT (medidas en puntos), SHADOW* (compara profundidad).
         const Reg sr = R(2); auto it = samp_var.find(sr.idx); if (it == samp_var.end()) throw std::runtime_error("muestreador sin declarar");
-        if (a.size() > 3 && a[3].find("2D") == std::string::npos) throw std::runtime_error("textura sin regla: " + a[3]);
-        W si = id(); put(fn, OpLoad, {t_simg, si, it->second});
+        const std::string kind = a.size() > 3 ? trim(a[3]) : "2D";
+        const bool shadow = kind.rfind("SHADOW", 0) == 0; const std::string base = shadow ? kind.substr(6) : kind;
+        if (base != "1D" && base != "2D" && base != "RECT") throw std::runtime_error("textura sin regla: " + kind);
+        const W t_si = shadow ? t_simg_shadow : t_simg, t_im = shadow ? t_img_shadow : t_img;
+        W si = id(); put(fn, OpLoad, {t_si, si, it->second});
         if (op == "TXQ") {
-          need_query = true; W im = id(); put(fn, OpImage, {t_img, im, si}); W lod = id(); { W v = load_i(R(1)); put(fn, OpCompositeExtract, {t_int, lod, v, 0}); }
+          need_query = true; W im = id(); put(fn, OpImage, {t_im, im, si}); W lod = id(); { W v = load_i(R(1)); put(fn, OpCompositeExtract, {t_int, lod, v, 0}); }
           W sz = id(); put(fn, OpImageQuerySizeLod, {t_i2, sz, im, lod}); W x = id(), y = id(); put(fn, OpCompositeExtract, {t_int, x, sz, 0}); put(fn, OpCompositeExtract, {t_int, y, sz, 1});
           W one = id(); put(fn, OpBitcast, {t_int, one, cu(1)}); W o = id(); put(fn, OpCompositeConstruct, {t_i4, o, x, y, one, one}); store_i(R(0), o);
         } else if (op == "TXF") {
-          W v = load_i(R(1)); W c2 = id(); put(fn, OpVectorShuffle, {t_i2, c2, v, v, 0, 1}); W lod = id(); put(fn, OpCompositeExtract, {t_int, lod, v, 3});
-          W im = id(); put(fn, OpImage, {t_img, im, si}); W o = id(); put(fn, OpImageFetch, {t_f4, o, im, c2, 2, lod}); store_f(R(0), o);
+          W v = load_i(R(1)); W lod = id(); put(fn, OpCompositeExtract, {t_int, lod, v, 3}); W c2 = id();
+          if (base == "1D") { W x = id(); put(fn, OpCompositeExtract, {t_int, x, v, 0}); W zero = id(); put(fn, OpBitcast, {t_int, zero, c_u0}); put(fn, OpCompositeConstruct, {t_i2, c2, x, zero}); }
+          else put(fn, OpVectorShuffle, {t_i2, c2, v, v, 0, 1});
+          W im = id(); put(fn, OpImage, {t_im, im, si}); W o = id(); put(fn, OpImageFetch, {t_f4, o, im, c2, 2, lod}); store_f(R(0), o);
         } else {
-          W cf = load_f(R(1)); W w = id(); put(fn, OpCompositeExtract, {t_float, w, cf, 3}); W c2 = id(); put(fn, OpVectorShuffle, {t_f2, c2, cf, cf, 0, 1}); W o = id();
-          if (op == "TXP") { W w2 = id(); put(fn, OpCompositeConstruct, {t_f2, w2, w, w}); W d = id(); put(fn, OpFDiv, {t_f2, d, c2, w2}); put(fn, OpImageSampleImplicitLod, {t_f4, o, si, d}); }
+          W cf = load_f(R(1)); W w = id(); put(fn, OpCompositeExtract, {t_float, w, cf, 3});
+          if (op == "TXP") { W w4 = id(); put(fn, OpCompositeConstruct, {t_f4, w4, w, w, w, w}); W d = id(); put(fn, OpFDiv, {t_f4, d, cf, w4}); cf = d; }
+          W c2 = id();
+          if (base == "1D") { W x = id(); put(fn, OpCompositeExtract, {t_float, x, cf, 0}); put(fn, OpCompositeConstruct, {t_f2, c2, x, c_half}); }
+          else put(fn, OpVectorShuffle, {t_f2, c2, cf, cf, 0, 1});
+          if (base == "RECT") {  // medidas en puntos -> de 0 a 1
+            need_query = true; W im = id(); put(fn, OpImage, {t_im, im, si}); W zero = id(); put(fn, OpBitcast, {t_int, zero, c_u0});
+            W sz = id(); put(fn, OpImageQuerySizeLod, {t_i2, sz, im, zero}); W szf = id(); put(fn, OpConvertSToF, {t_f2, szf, sz}); W n = id(); put(fn, OpFDiv, {t_f2, n, c2, szf}); c2 = n;
+          }
+          W o = id();
+          if (shadow) {
+            W ref = id(); put(fn, OpCompositeExtract, {t_float, ref, cf, 2}); W d = id();
+            if (vertex || op == "TXL") put(fn, OpImageSampleDrefExplicitLod, {t_float, d, si, c2, ref, 2, op == "TXL" ? w : c_f0});
+            else if (op == "TXB") put(fn, OpImageSampleDrefImplicitLod, {t_float, d, si, c2, ref, 1, w});
+            else put(fn, OpImageSampleDrefImplicitLod, {t_float, d, si, c2, ref});
+            put(fn, OpCompositeConstruct, {t_f4, o, d, d, d, c_f1});
+          }
+          else if (op == "TXL" || (vertex && op != "TXB")) put(fn, OpImageSampleExplicitLod, {t_f4, o, si, c2, 2, op == "TXL" ? w : c_f0});
           else if (op == "TXB") { if (vertex) throw std::runtime_error("TXB fuera del sombreador de puntos"); put(fn, OpImageSampleImplicitLod, {t_f4, o, si, c2, 1, w}); }
-          else put(fn, OpImageSampleExplicitLod, {t_f4, o, si, c2, 2, w});
+          else put(fn, OpImageSampleImplicitLod, {t_f4, o, si, c2});
           store_f(R(0), o);
         }
-      }
-      else if (op == "TEX") {
-        const Reg sr = R(2); auto it = samp_var.find(sr.idx); if (it == samp_var.end()) throw std::runtime_error("muestreador sin declarar");
-        if (a.size() > 3 && a[3].find("2D") == std::string::npos) throw std::runtime_error("textura sin regla: " + a[3]);
-        W cf = load_f(R(1)); W c2 = id(); put(fn, OpVectorShuffle, {t_f2, c2, cf, cf, 0, 1}); W si = id(); put(fn, OpLoad, {t_simg, si, it->second}); W o = id();
-        if (vertex) put(fn, OpImageSampleExplicitLod, {t_f4, o, si, c2, 2, c_f0}); else put(fn, OpImageSampleImplicitLod, {t_f4, o, si, c2});
-        store_f(R(0), o);
       } else throw std::runtime_error("operacion sin regla: " + op);
     }
     // 4) módulo
     { std::vector<W> a = {vertex ? 0u : 4u, main_fn}; const char n[] = "main"; std::vector<W> sv((sizeof n + 3) / 4, 0); std::memcpy(sv.data(), n, sizeof n); a.insert(a.end(), sv.begin(), sv.end()); a.insert(a.end(), iface.begin(), iface.end()); put(entry, OpEntryPoint, a); }
     if (!vertex) put(modes, OpExecutionMode, {main_fn, 7});
-    Shader out; out.vertex = vertex; out.consts = consts; out.color_in = has_color_in; out.text = text; if (vertex) for (auto& in : ins) out.inputs.insert(in.idx); for (auto& [i, v] : samp_var) out.samplers.insert(i);
+    if (depth_out) put(modes, OpExecutionMode, {main_fn, 12});
+    Shader out; out.vertex = vertex; out.consts = consts; out.color_in = has_color_in; out.text = text; out.shadow = shadow_samplers; out.locations = io_locations; out.writes_psize = writes_psize; if (vertex) for (auto& in : ins) out.inputs.insert(in.idx); for (auto& [i, v] : samp_var) out.samplers.insert(i);
     std::vector<W> body; put(body, OpFunction, {t_void, main_fn, 0, t_fnv}); put(body, OpLabel, {id()});
     body.insert(body.end(), head.begin(), head.end()); body.insert(body.end(), pre.begin(), pre.end()); body.insert(body.end(), fn.begin(), fn.end());
     if (terminated) put(body, OpLabel, {id()});
