@@ -15,7 +15,7 @@ for d in "$R/home/x/Escritorio" "$R/etc/skel/Escritorio"; do
   [ -e "$d/reverse-programas.desktop" ] && sed -i 's/^Name=.*/Name=Centro de programas/' "$d/reverse-programas.desktop"
   [ -e "$d/reverse-franky.desktop" ] && sed -i 's/^Name=.*/Name=Franky (IA)/' "$d/reverse-franky.desktop"
   # Steam en el escritorio
-  if [ -e "$R/usr/share/applications/steam.desktop" ]; then cp "$R/usr/share/applications/steam.desktop" "$d/steam.desktop"; chmod 755 "$d/steam.desktop"; fi
+  if [ -e "$R/usr/share/applications/steam.desktop" ]; then cp "$R/usr/share/applications/steam.desktop" "$d/steam.desktop"; sed -i "s/^Name=Install Steam/Name=Steam/" "$d/steam.desktop"; chmod 755 "$d/steam.desktop"; fi
 done
 chroot "$R" chown -R x:x /home/x/Escritorio 2>/dev/null || true
 # 3) El usuario puede abrir la gráfica directamente (grupo render)

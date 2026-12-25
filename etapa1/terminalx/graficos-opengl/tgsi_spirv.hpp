@@ -173,7 +173,9 @@ class TgsiSpirv {
       }
       if (s.rfind("IMM[", 0) == 0) {
         const unsigned n = unsigned(std::stoul(s.substr(4))); const auto lb = s.find('{'), rb = s.find('}'); const bool is_float = s.find("FLT32") != std::string::npos;
-        std::vector<W> v; for (auto& p : split(s.substr(lb + 1, rb - lb - 1))) { if (is_float) { float f = std::stof(p); W w; std::memcpy(&w, &f, 4); v.push_back(w); } else v.push_back(W(std::stoll(p))); }
+        std::vector<W> v; for (auto& p : split(s.substr(lb + 1, rb - lb - 1))) { size_t q = 0; while (q < p.size() && p[q] == ' ') ++q;
+          if (p.compare(q, 2, "0x") == 0 || p.compare(q, 2, "0X") == 0) v.push_back(W(std::stoull(p.substr(q), nullptr, 16)));   // escrito en bits tal cual (así llegan algunos decimales)
+          else if (is_float) { float f = std::stof(p); W w; std::memcpy(&w, &f, 4); v.push_back(w); } else v.push_back(W(std::stoll(p))); }
         v.resize(4, 0); imms[n] = v; continue;
       }
       first_op = li; break;

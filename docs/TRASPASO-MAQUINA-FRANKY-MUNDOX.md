@@ -851,3 +851,29 @@ Motor OpenGL, pruebas a fondo (25 dic, ~06:05):
   Corrección: el "mover ~1 s, tamaño ~2 s" apuntado antes era por operación, no el total.
 - Datos que mueve Linux en una sesión (vg5): 471 subidas de textura (24.9 MB), 3,150 de búfer (0.2 MB), 2,197 envíos (1.0 MB).
 - Reloj del motor en el JSON/sonda: ms_submit, ms_upload, ms_read, ms_create, reads, read_mb (`[gl] {...}` al salir de la sonda).
+
+Gráficos y ISO v15 (25 dic, 06:35-07:35) — el usuario dio 3 h para "terminar todo":
+- BANCO DE PRUEBAS `graficos-opengl/puente_prueba.cpp`: servidor del protocolo vtest; programas OpenGL reales del servidor le hablan al
+  motor: `Xvfb :7 &; ./puente_prueba &; DISPLAY=:7 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=virpipe vblank_mode=0 glxgears|glmark2 -b ...`.
+  Env: PUENTE_UNA=1 (un programa y sale), PUENTE_TRAZA=1 (superficies y contenido), PUENTE_SOMBREADORES=archivo, MOTOR_CARAS=0|i, MOTOR_VTEX=1.
+  Referencia para comparar: el mismo programa sin GALLIUM_DRIVER (llvmpipe).
+- Familias nuevas del motor: profundidad (Z16/Z24S8/Z24X8/Z32F, DSA), CLEAR, RESOURCE_INLINE_WRITE, BLIT, RESOURCE_COPY_REGION, caras
+  (cull + sentido), sombreado plano (variante de sombreador), marcos sólo de profundidad (sombras), niveles de detalle (mip),
+  constantes del tamaño exacto, 12 texturas por dibujo (4 vértices + 8 color), 37 formatos más, pasadas por pareja color/profundidad.
+  Traductor: z de GL a Vulkan ((z+w)/2), Flat, sufijo _SAT, inmediatos FLT32 escritos en bits (0x...) — ese era el fallo del terreno.
+- Hoja de capacidades honesta (`genidioma.cpp`): sólo los formatos que el motor hace; Linux ve "virgl (Mundo X)", OpenGL 2.1 / GLES 2-3.
+- Resultados banco: glxgears 790 FPS (llvmpipe directo 1,670); glmark2 16 escenas (build texture shading bump effect2d pulsar desktop
+  buffer ideas jellyfish terrain shadow refract conditionals function loop) todas pintan como la referencia; validación Vulkan 0 avisos;
+  FPS motor: 173 197 135 233 136 183 21 85 94 48 4 82 11 131 151 139. Lectura de pantalla unida a la corriente: gears 633 -> 714.
+- Fuzzing con validación tras ampliar: 8 sesiones, 0 caídas, 0 avisos. Escritorio grabado: idéntico.
+- DENTRO DE LA MÁQUINA (g10, ISO v14, quitando MESA_LOADER_DRIVER_OVERRIDE): "Using DRI3 for screen 0", direct rendering Yes,
+  renderer "virgl (Mundo X)"; glxgears 34-48 FPS en el servidor. La causa de "DRI3 not available": la ISO forzaba Zink (gpu-entorno.sh),
+  y Zink exige DRI3 con modificadores que el escritorio no da.
+- CUELLO DE BOTELLA medido (g10, `[gl]`): ms_submit 844, ms_upload 111, ms_read 22,292 en 2,502 lecturas de ~9 MB (pantalla casi entera
+  cada vez). Hecho: lectura directa a la memoria de pantalla (`read_into`, una copia menos). Pendiente real: presentar sin leer de vuelta.
+- ISO v15: `iso-v15/programas-v15.sh` (1,021 -> 1,687 paquetes: steam-installer + i386, wine64/wine32, clang/clangd/lldb, rustc/cargo,
+  golang, nodejs/npm, ffmpeg, mpv, gstreamer, evince, ristretto, meld, gitk, micro, sqlitebrowser, glmark2, gamemode, mangohud, Noto...),
+  `ajustes-v15.sh` (iconos nuevos papelera/editor/programas, nombres "Geany (código)", "Centro de programas", "Franky (IA)", Steam en el
+  escritorio, grupo render, sin pam_lastlog, OpenGL por el motor si la tarjeta anuncia virgl si no Zink), `armar-v15.sh` (-iso-level 3:
+  rootfs.ext4 = 6.7 GB). ISO: /home/claude/work/v8/reverse-d-linux-v15.iso, 7,138,283,520 bytes. Se borraron v12, v14, entrega14, p16
+  y carpetas de pruebas viejas (qssd-a, prueba-v6c, prueba-maquina) para tener disco. OJO: ISO > 4 GB por primera vez.

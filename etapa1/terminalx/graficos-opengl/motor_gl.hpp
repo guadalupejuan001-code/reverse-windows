@@ -564,6 +564,7 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
           if (vh && vo != c.obj[VIRGL_OBJECT_SAMPLER_VIEW].end()) { auto r = res.find(vo->second[1]); if (r != res.end() && r->second.img && &r->second != target && &r->second != zs) im[s_].imageView = swizzled_view(r->second, vo->second.size() > 5 ? vo->second[5] : 0x688); }  // leer la misma superficie en la que se pinta no está definido: se da blanco
           im[s_].sampler = sampler_for(c, sh);
         }
+        if (std::getenv("MOTOR_VTEX") && spv_dir == "-" && !own[vs].samplers.empty()) { static int left = 6; if (left-- > 0) { std::fprintf(stderr, "vtex: vs %d usa", vs); for (unsigned sm : own[vs].samplers) { const u32 vh = sm < c.views[0].size() ? c.views[0][sm] : 0; auto vo = c.obj[VIRGL_OBJECT_SAMPLER_VIEW].find(vh); u32 rid = vo != c.obj[VIRGL_OBJECT_SAMPLER_VIEW].end() ? vo->second[1] : 0; auto r = res.find(rid); std::fprintf(stderr, " [%u: vista %u recurso %u %s niveles %u fmt %u, muestreador %u, blanco=%d]", sm, vh, rid, r != res.end() && r->second.img ? "ok" : "FALTA", r != res.end() ? r->second.levels : 0, r != res.end() ? r->second.format : 0, sm < c.samplers[0].size() ? c.samplers[0][sm] : 0, int(im[sm].imageView == white.view)); } std::fprintf(stderr, " | vistas0 %zu vistas1 %zu\n", c.views[0].size(), c.views[1].size()); } }
         std::string key; key.reserve(2100);
         for (u32 stage_i = 0; stage_i < 2; ++stage_i) { const u32 n = u32(std::min<size_t>(ub_size[stage_i], c.consts[stage_i].size() * 4)); key.append(reinterpret_cast<const char*>(&n), 4); if (n) key.append(reinterpret_cast<const char*>(c.consts[stage_i].data()), n); }
         for (u32 s_ = 0; s_ < 12; ++s_) { key.append(reinterpret_cast<const char*>(&im[s_].imageView), sizeof(VkImageView)); key.append(reinterpret_cast<const char*>(&im[s_].sampler), sizeof(VkSampler)); }
@@ -754,6 +755,7 @@ inline void upload_raw(u32 id, const u32 box[6], u32 paso, const std::uint8_t* d
 }
 // Lee una caja de una textura (para la pantalla y para TRANSFER_FROM_HOST_3D): filas seguidas, bytes del formato.
 inline Buf read_stage;  // un solo tramo para todas las lecturas (sin pedir memoria cada vez)
+inline std::uint8_t* read_dst = nullptr; inline size_t read_dst_stride = 0;  // si están puestos, la lectura cae directa en esa memoria (la pantalla)
 inline bool read_box_raw(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::uint8_t>& out) {
   auto it = res.find(id); if (it == res.end()) return false; Res& x = it->second;
   if (x.target == 0) { flow_close(waits_read); if (bx >= x.buf.size) return false; out.assign(x.buf.p + bx, x.buf.p + std::min<VkDeviceSize>(x.buf.size, VkDeviceSize(bx) + bw)); return true; }
@@ -768,7 +770,8 @@ inline bool read_box_raw(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std
   auto c = stream(true); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rg.imageOffset = {int(bx), int(by), 0}; rg.imageExtent = {bw, bh, 1};
   vkCmdCopyImageToBuffer(c, x.img, VK_IMAGE_LAYOUT_GENERAL, read_stage.b, 1, &rg);
   flow_close(waits_read);  // quien lee necesita lo pintado: aquí, y sólo aquí, se espera
-  out.assign(read_stage.p, read_stage.p + bytes);
+  if (read_dst) { const size_t fila = size_t(bw) * bpp(x.format); for (u32 row = 0; row < bh; ++row) std::memcpy(read_dst + size_t(row) * read_dst_stride, read_stage.p + size_t(row) * fila, fila); }
+  else out.assign(read_stage.p, read_stage.p + bytes);
   return true;
 }
 inline void submit_raw(u32 ctx, const std::uint8_t* data, std::size_t bytes) {
@@ -785,6 +788,13 @@ inline void resource_create(u32 id, u32 target, u32 format, u32 bind, u32 w, u32
 inline void resource_destroy(u32 id) { if (broken) return; try { resource_destroy_raw(id); } catch (const std::exception& e) { fail(e); } }
 inline void upload(u32 id, const u32 box[6], u32 paso, const std::uint8_t* dat, std::size_t bytes) { if (broken) return; Clock k{ns_upload}; try { upload_raw(id, box, paso, dat, bytes); } catch (const std::exception& e) { fail(e); } }
 inline bool read_box(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::uint8_t>& out) { if (broken) return false; Clock k{ns_read}; ++n_read; read_bytes += std::uint64_t(bw) * bh * 4; try { return read_box_raw(id, bx, by, bw, bh, out); } catch (const std::exception& e) { fail(e); return false; } }
+// Lectura directa a la memoria de quien pinta la pantalla: una copia menos por cuadro.
+inline bool read_into(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::uint8_t* dst, std::size_t stride) {
+  if (broken) return false; Clock k{ns_read}; ++n_read; read_bytes += std::uint64_t(bw) * bh * 4; std::vector<std::uint8_t> none;
+  read_dst = dst; read_dst_stride = stride; bool ok = false;
+  try { ok = read_box_raw(id, bx, by, bw, bh, none); } catch (const std::exception& e) { fail(e); }
+  read_dst = nullptr; return ok;
+}
 inline void submit(u32 ctx, const std::uint8_t* data, std::size_t bytes) { if (broken) return; Clock k{ns_submit}; try { submit_raw(ctx, data, bytes); } catch (const std::exception& e) { fail(e); } }
 inline void context_destroy(u32 ctx) { ctxs.erase(ctx); }
 // Para el informe de la app: qué hizo el motor.
