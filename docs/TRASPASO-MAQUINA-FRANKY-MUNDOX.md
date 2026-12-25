@@ -687,3 +687,19 @@ ponen `media_offset = kNoMediaOffset`: ~1236, ~2127, ~2251, ~2956) sin apuntar e
 paso a bytes es por lectura (no por escritura). Hoy `MxPlan::origin` sólo decide cuándo emitir (no afecta la
 exactitud); el salto por origen futuro sí dependerá de que esto sea exacto.
 Sin subir: `kPageOrigins` 1<<20, medición `[cita]`, `PROBE_SIN_ORIGEN`, grabadora virgl.
+
+### 3m. Lo aprendido se olvida por partes; el código sin origen no espera 16 (25 dic)
+
+- El código nativo de cada procesador vive en 8 partes de 6 MiB (`mxj_parts_`, `mxj_valid`, generación =
+  generación de la parte << 3 | parte). Al llenarse la parte en curso sólo se olvida la más vieja
+  (`native_forgotten` en el JSON), las otras 7 siguen. Antes: una arena de 48 MiB vaciada entera.
+- `mx_native_after_` 16 -> 1: el código sin origen conocido (el que nace al correr, de cualquier programa)
+  se traduce cuando vuelve una vez. El de la ISO y el ya aprendido (`mxj_recall`), en la primera pasada.
+- `kPageOrigins` 1<<16 -> 1<<20.
+Comprobado: fuzz ARM64 bajo qemu con partes de 64 KiB para forzar el olvido (`PARTE=65536 /tmp/qt/a64fuzz.sh`):
+400 programas, 6,400 comparaciones, 0 diferencias; x86 md5 exactos con 8, ARCHIVOS-39/d9989a46 con 2.
+El servidor estaba ~2x más lento esa noche (la versión anterior `probe_y1` midió 499 s; la nueva 563 s): sin
+conclusión de velocidad. SIN MEDIR en el teléfono.
+Sigue pendiente de la lista de Milthon: por qué se pierde el origen de páginas idénticas a la ISO; una red de
+código compartida por los 8 procesadores; conservar lo aprendido entre encendidos; aprender formas; traducción
+más corta (~14 palabras ARM por instrucción); gráficos (la tarjeta sólo graba virgl, no pinta).
