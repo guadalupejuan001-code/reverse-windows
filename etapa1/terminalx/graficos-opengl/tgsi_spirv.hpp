@@ -13,18 +13,19 @@
 
 namespace mundox_gl {
 using W = std::uint32_t;
-struct Shader { std::vector<W> spirv; bool vertex = false; unsigned consts = 0; std::set<unsigned> samplers, inputs; };
+struct Shader { std::vector<W> spirv; bool vertex = false; unsigned consts = 0; std::set<unsigned> samplers, inputs; bool color_in = false; std::string text; };
 
 class TgsiSpirv {
  public:
-  static Shader translate(const std::string& text) { TgsiSpirv t; return t.run(text); }
+  // flat: el rasterizador pide sombreado plano (los colores no se mezclan dentro del triángulo)
+  static Shader translate(const std::string& text, bool flat = false) { TgsiSpirv t; t.flat = flat; return t.run(text); }
 
  private:
   enum : W { OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14, OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17,
              OpTypeVoid = 19, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeImage = 25, OpTypeSampledImage = 27,
              OpTypeArray = 28, OpTypeStruct = 30, OpTypePointer = 32, OpTypeFunction = 33, OpConstant = 43, OpConstantComposite = 44,
              OpFunction = 54, OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpDecorate = 71,
-             OpMemberDecorate = 72, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81, OpImageSampleImplicitLod = 87,
+             OpMemberDecorate = 72, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81, OpCompositeInsert = 82, OpImageSampleImplicitLod = 87,
              OpConvertFToU = 109, OpConvertFToS = 110, OpConvertSToF = 111, OpConvertUToF = 112, OpBitcast = 124, OpSNegate = 126, OpFNegate = 127,
              OpIAdd = 128, OpFAdd = 129, OpIMul = 132, OpFMul = 133, OpFDiv = 136, OpSelect = 169, OpIEqual = 170, OpINotEqual = 171,
              OpUGreaterThanEqual = 174, OpSGreaterThanEqual = 175, OpULessThan = 176, OpSLessThan = 177, OpFOrdEqual = 180, OpFUnordNotEqual = 183,
@@ -39,16 +40,26 @@ class TgsiSpirv {
   W id() { return next++; }
   static void put(std::vector<W>& to, W op, std::initializer_list<W> a) { to.push_back(W((a.size() + 1) << 16) | op); to.insert(to.end(), a); }
   static void put(std::vector<W>& to, W op, const std::vector<W>& a) { to.push_back(W((a.size() + 1) << 16) | op); to.insert(to.end(), a.begin(), a.end()); }
-  W t_void, t_bool, t_uint, t_int, t_float, t_u4, t_i4, t_f4, t_b4, t_f2, t_f3, t_i2, p_fn_u4, glsl, c_u0, c_zero4, c_ones4, c_one4f, c_zero4f, c_f0, c_f1;
+  W t_void, t_bool, t_uint, t_int, t_float, t_u4, t_i4, t_f4, t_b4, t_f2, t_f3, t_i2, p_fn_u4, glsl, c_u0, c_zero4, c_ones4, c_one4f, c_zero4f, c_f0, c_f1, c_half;
   bool need_query = false, need_deriv = false;
   std::map<W, W> uconst;
   W cu(W v) { auto it = uconst.find(v); if (it != uconst.end()) return it->second; W i = id(); put(types, OpConstant, {t_uint, i, v}); return uconst[v] = i; }
   struct Reg { char file; unsigned idx; std::string sw; bool neg, abs, ind; unsigned ind_addr; char ind_comp; };
   std::map<std::string, W> vars;  // "T12", "O0", "I1", "A0", "S0", "M3" (inmediato, constante)
-  bool vertex = false; bool terminated = false;
+  bool vertex = false; bool terminated = false; bool flat = false; bool has_color_in = false;
   W ubo = 0, p_ubo_u4 = 0; unsigned consts = 0; std::map<unsigned, W> samp_var; W t_img = 0, t_simg = 0;
-  std::vector<W> iface; std::vector<std::pair<W, W>> out_pairs;
-  void copy_outputs(std::vector<W>& to) { for (auto& [l, g] : out_pairs) { W u = id(); put(to, OpLoad, {t_u4, u, l}); W f = id(); put(to, OpBitcast, {t_f4, f, u}); put(to, OpStore, {g, f}); } }
+  std::vector<W> iface; std::vector<std::pair<W, W>> out_pairs; W position_out = 0;
+  void copy_outputs(std::vector<W>& to) {
+    for (auto& [l, g] : out_pairs) {
+      W u = id(); put(to, OpLoad, {t_u4, u, l}); W f = id(); put(to, OpBitcast, {t_f4, f, u});
+      if (g == position_out) {  // OpenGL deja la profundidad en -w..w; Vulkan la quiere en 0..w: z = (z + w) / 2
+        W z = id(), w = id(); put(to, OpCompositeExtract, {t_float, z, f, 2}); put(to, OpCompositeExtract, {t_float, w, f, 3});
+        W s = id(); put(to, OpFAdd, {t_float, s, z, w}); W h = id(); put(to, OpFMul, {t_float, h, s, c_half});
+        W n = id(); put(to, OpCompositeInsert, {t_f4, n, h, f, 2}); f = n;
+      }
+      put(to, OpStore, {g, f});
+    }
+  }
 
   static Reg parse(std::string t) {
     Reg r{}; while (!t.empty() && t.front() == ' ') t.erase(t.begin()); while (!t.empty() && t.back() == ' ') t.pop_back();
@@ -102,7 +113,8 @@ class TgsiSpirv {
     W sel[4] = {0, 1, 2, 3}; for (char c : d.sw) sel[comp(c)] = 4 + comp(c);
     W o = id(); put(fn, OpVectorShuffle, {t_u4, o, old, value, sel[0], sel[1], sel[2], sel[3]}); put(fn, OpStore, {dst, o});
   }
-  void store_f(const Reg& d, W v) { W u = id(); put(fn, OpBitcast, {t_u4, u, v}); store_u(d, u); }
+  bool saturate = false;
+  void store_f(const Reg& d, W v) { if (saturate) { W cl = id(); put(fn, OpExtInst, {t_f4, cl, glsl, 43, v, c_zero4f, c_one4f}); v = cl; } W u = id(); put(fn, OpBitcast, {t_u4, u, v}); store_u(d, u); }
   void store_i(const Reg& d, W v) { W u = id(); put(fn, OpBitcast, {t_u4, u, v}); store_u(d, u); }
   W mask(W b4) { W o = id(); put(fn, OpSelect, {t_u4, o, b4, c_ones4, c_zero4}); return o; }
   void label(W l) { put(fn, OpLabel, {l}); terminated = false; }
@@ -135,12 +147,13 @@ class TgsiSpirv {
     c_u0 = cu(0); c_zero4 = id(); put(types, OpConstantComposite, {t_u4, c_zero4, c_u0, c_u0, c_u0, c_u0});
     { W f = cu(0xffffffffu); c_ones4 = id(); put(types, OpConstantComposite, {t_u4, c_ones4, f, f, f, f}); }
     { c_f1 = id(); put(types, OpConstant, {t_float, c_f1, 0x3f800000u}); c_one4f = id(); put(types, OpConstantComposite, {t_f4, c_one4f, c_f1, c_f1, c_f1, c_f1});
+      c_half = id(); put(types, OpConstant, {t_float, c_half, 0x3f000000u});
       c_f0 = id(); put(types, OpConstant, {t_float, c_f0, 0u}); c_zero4f = id(); put(types, OpConstantComposite, {t_f4, c_zero4f, c_f0, c_f0, c_f0, c_f0}); }
     const W t_fnv = id(); put(types, OpTypeFunction, {t_fnv, t_void});
     const W p_in_f4 = id(); put(types, OpTypePointer, {p_in_f4, 1, t_f4}); const W p_out_f4 = id(); put(types, OpTypePointer, {p_out_f4, 3, t_f4});
 
     // 1) declaraciones
-    struct In { unsigned idx; std::string sem; unsigned sidx; }; std::vector<In> ins, outs; std::map<unsigned, std::string> svs; unsigned temps = 0; std::set<unsigned> addrs;
+    struct In { unsigned idx; std::string sem; unsigned sidx; std::string interp; }; std::vector<In> ins, outs; std::map<unsigned, std::string> svs; unsigned temps = 0; std::set<unsigned> addrs;
     std::map<unsigned, std::vector<W>> imms; size_t first_op = lines.size();
     for (size_t li = 1; li < lines.size(); ++li) {
       const std::string& s = lines[li];
@@ -151,7 +164,8 @@ class TgsiSpirv {
         const unsigned a = unsigned(std::stoul(range)), b = dots == std::string::npos ? a : unsigned(std::stoul(range.substr(dots + 2)));
         std::string sem; unsigned sidx = 0;
         if (parts.size() > 1) { sem = parts[1]; while (!sem.empty() && sem[0] == ' ') sem.erase(sem.begin()); const auto q = sem.find('['); if (q != std::string::npos) { sidx = unsigned(std::stoul(sem.substr(q + 1))); sem = sem.substr(0, q); } }
-        if (file == "IN") ins.push_back({a, sem, sidx}); else if (file == "OUT") outs.push_back({a, sem, sidx});
+        std::string interp = parts.size() > 2 ? parts[2] : ""; while (!interp.empty() && interp[0] == ' ') interp.erase(interp.begin());
+        if (file == "IN") ins.push_back({a, sem, sidx, interp}); else if (file == "OUT") outs.push_back({a, sem, sidx, interp});
         else if (file == "CONST") consts = std::max(consts, b + 1); else if (file == "TEMP") temps = std::max(temps, b + 1);
         else if (file == "SAMP") { for (unsigned i = a; i <= b; ++i) samp_var[i] = 0; } else if (file == "SV") svs[a] = sem; else if (file == "ADDR") { for (unsigned i = a; i <= b; ++i) addrs.insert(i); }
         else if (file != "SVIEW") throw std::runtime_error("declaracion sin regla: " + s);
@@ -183,12 +197,16 @@ class TgsiSpirv {
       const W g = id(); put(types, OpVariable, {p_in_f4, g, 1}); iface.push_back(g);
       if (vertex) put(decos, OpDecorate, {g, 30, in.idx});
       else if (in.sem == "POSITION") put(decos, OpDecorate, {g, 11, 15});
-      else put(decos, OpDecorate, {g, 30, location(in.sem, in.sidx)});
+      else {
+        put(decos, OpDecorate, {g, 30, location(in.sem, in.sidx)});
+        if (in.interp == "COLOR") has_color_in = true;
+        if (in.interp == "CONSTANT" || (in.interp == "COLOR" && flat)) put(decos, OpDecorate, {g, 14});  // Flat
+      }
       const W l = local("I" + std::to_string(in.idx), head); W f = id(); put(pre, OpLoad, {t_f4, f, g}); W u = id(); put(pre, OpBitcast, {t_u4, u, f}); put(pre, OpStore, {l, u});
     }
     for (auto& o : outs) {
       const W g = id(); put(types, OpVariable, {p_out_f4, g, 3}); iface.push_back(g);
-      if (vertex && o.sem == "POSITION") put(decos, OpDecorate, {g, 11, 0});
+      if (vertex && o.sem == "POSITION") { put(decos, OpDecorate, {g, 11, 0}); position_out = g; }
       else if (vertex) put(decos, OpDecorate, {g, 30, location(o.sem, o.sidx)});
       else if (o.sem == "COLOR") put(decos, OpDecorate, {g, 30, o.sidx});
       else throw std::runtime_error("salida sin regla: " + o.sem);
@@ -211,7 +229,7 @@ class TgsiSpirv {
       std::string s = lines[li]; const auto colon = s.find(':'); if (colon == std::string::npos) continue;
       s = s.substr(colon + 1); while (!s.empty() && s[0] == ' ') s.erase(s.begin());
       const auto tgt = s.rfind(" :"); if (tgt != std::string::npos && s.find_first_not_of("0123456789", tgt + 2) == std::string::npos) s = s.substr(0, tgt);
-      const auto sp = s.find(' '); const std::string op = s.substr(0, sp); const auto a = sp == std::string::npos ? std::vector<std::string>{} : split(s.substr(sp + 1));
+      const auto sp = s.find(' '); std::string op = s.substr(0, sp); saturate = op.size() > 4 && op.compare(op.size() - 4, 4, "_SAT") == 0; if (saturate) op.resize(op.size() - 4); const auto a = sp == std::string::npos ? std::vector<std::string>{} : split(s.substr(sp + 1));
       auto R = [&](size_t i) { return parse(a.at(i)); };
       if (op == "END") break;
       if (op == "UIF" || op == "IF") {
@@ -345,7 +363,7 @@ class TgsiSpirv {
     // 4) módulo
     { std::vector<W> a = {vertex ? 0u : 4u, main_fn}; const char n[] = "main"; std::vector<W> sv((sizeof n + 3) / 4, 0); std::memcpy(sv.data(), n, sizeof n); a.insert(a.end(), sv.begin(), sv.end()); a.insert(a.end(), iface.begin(), iface.end()); put(entry, OpEntryPoint, a); }
     if (!vertex) put(modes, OpExecutionMode, {main_fn, 7});
-    Shader out; out.vertex = vertex; out.consts = consts; if (vertex) for (auto& in : ins) out.inputs.insert(in.idx); for (auto& [i, v] : samp_var) out.samplers.insert(i);
+    Shader out; out.vertex = vertex; out.consts = consts; out.color_in = has_color_in; out.text = text; if (vertex) for (auto& in : ins) out.inputs.insert(in.idx); for (auto& [i, v] : samp_var) out.samplers.insert(i);
     std::vector<W> body; put(body, OpFunction, {t_void, main_fn, 0, t_fnv}); put(body, OpLabel, {id()});
     body.insert(body.end(), head.begin(), head.end()); body.insert(body.end(), pre.begin(), pre.end()); body.insert(body.end(), fn.begin(), fn.end());
     if (terminated) put(body, OpLabel, {id()});
