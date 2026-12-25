@@ -182829,7 +182829,7 @@ index 0000000..406d488
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index 2f4be28..7a8a9c8 100644
+index 2f4be28..93a7588 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -182837,7 +182837,7 @@ index 2f4be28..7a8a9c8 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "02692f62ba16732fba5cd92fca43cb33e5b9a2d4",
-+      "commit": "d8ff329e86b8b0f8bbb1bf48704826dc818eb2ba",
++      "commit": "e656cb5bd15301e1a669b5845dd908feabcfae00",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-local-132.15-q3-salto-1",
@@ -186035,10 +186035,10 @@ index 0000000..b5d2d98
 +}  // namespace reverse_windows::puente
 diff --git a/src/puente/motor_mundox.hpp b/src/puente/motor_mundox.hpp
 new file mode 100644
-index 0000000..f8fe706
+index 0000000..8a3186d
 --- /dev/null
 +++ b/src/puente/motor_mundox.hpp
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,248 @@
 +#pragma once
 +// Motor 3D de la GPU Mundo X detrás de la puerta virtio-gpu de reverseGPU.
 +// El driver Venus de Mesa en Reverse D Linux le habla Vulkan; el motor lo traduce con el
@@ -186047,6 +186047,7 @@ index 0000000..f8fe706
 +//
 +// Ritmo: los anillos giran con la máquina (pulse), en su hilo. Lo que el invitado observa
 +// (cabeza del anillo, respuestas, fences) se publica en ese mismo pulso, nunca a medias.
++#include "virgl_graba.hpp"
 +#include <dlfcn.h>
 +
 +#include <cstdlib>
@@ -186067,10 +186068,30 @@ index 0000000..f8fe706
 +  struct DxCapset { char magic[4]; std::uint32_t version, methods, reply_bytes; };
 +
 +  std::vector<Capset> capsets() override {
++#ifdef REVERSE_VIRGL_GRABA
++    if (VirglGraba::activa())
++      return {{vgpu::CAPSET_VIRGL, 1, VirglGraba::bytes_v1()}, {vgpu::CAPSET_VIRGL2, 2, VirglGraba::bytes_v2()},
++              {vgpu::CAPSET_VENUS, 0, std::uint32_t(sizeof(mundox_gpu::VenusCapset))},
++              {kCapsetMundoXDx, 1, std::uint32_t(sizeof(DxCapset))}};
++#endif
 +    return {{vgpu::CAPSET_VENUS, 0, std::uint32_t(sizeof(mundox_gpu::VenusCapset))},
 +            {kCapsetMundoXDx, 1, std::uint32_t(sizeof(DxCapset))}};
 +  }
++#ifdef REVERSE_VIRGL_GRABA
++  bool graba_virgl() override { return VirglGraba::activa(); }
++  void virgl_superficie(std::uint32_t target, std::uint32_t format, std::uint32_t bind) override { graba_.superficie(target, format, bind); }
++  void virgl_traslado(bool up) override { graba_.traslado(up); }
++  VirglGraba graba_;
++  std::set<std::uint32_t> virgl_;
++#endif
 +  std::vector<std::uint8_t> capset(std::uint32_t id, std::uint32_t) override {
++#ifdef REVERSE_VIRGL_GRABA
++    if (VirglGraba::activa() && (id == vgpu::CAPSET_VIRGL || id == vgpu::CAPSET_VIRGL2)) {
++      auto out = VirglGraba::capacidades();
++      if (id == vgpu::CAPSET_VIRGL) out.resize(VirglGraba::bytes_v1());
++      return out;
++    }
++#endif
 +    if (id == kCapsetMundoXDx) {
 +      const DxCapset c{{'M', 'X', 'D', 'X'}, 1, 525, 0};
 +      std::vector<std::uint8_t> out(sizeof c);
@@ -186084,6 +186105,9 @@ index 0000000..f8fe706
 +    return out;
 +  }
 +  bool create_context(std::uint32_t ctx, std::uint32_t capset, const std::string&) override {
++#ifdef REVERSE_VIRGL_GRABA
++    if (VirglGraba::activa() && (capset == vgpu::CAPSET_VIRGL || capset == vgpu::CAPSET_VIRGL2)) { virgl_.insert(ctx); return true; }
++#endif
 +    if (capset == kCapsetMundoXDx) {
 +      if (dx_.count(ctx) || contexts_.count(ctx) || !dx_api().create) return false;
 +      dx_[ctx] = DxContext{};
@@ -186103,6 +186127,9 @@ index 0000000..f8fe706
 +    }
 +  }
 +  bool submit(std::uint32_t ctx, const std::uint8_t* commands, std::size_t bytes) override {
++#ifdef REVERSE_VIRGL_GRABA
++    if (virgl_.count(ctx)) { graba_.envio(commands, bytes); return true; }
++#endif
 +    if (auto it = dx_.find(ctx); it != dx_.end()) return dx_submit(it->second, commands, bytes);
 +    auto* c = context(ctx);
 +    if (!c || bytes % 4) return false;
@@ -328364,10 +328391,10 @@ index 0000000..60b0b65
 +}
 diff --git a/src/puente/reverse_gpu.hpp b/src/puente/reverse_gpu.hpp
 new file mode 100644
-index 0000000..a094685
+index 0000000..9b1adc7
 --- /dev/null
 +++ b/src/puente/reverse_gpu.hpp
-@@ -0,0 +1,738 @@
+@@ -0,0 +1,757 @@
 +#pragma once
 +// reverseGPU · paso 2 del puente gráfico.
 +// La tarjeta de la máquina con puerta virtio-gpu: el kernel de Reverse Linux la reconoce con su
@@ -328435,6 +328462,10 @@ index 0000000..a094685
 +  virtual bool fence(std::uint32_t ctx, unsigned ring, std::uint64_t id, std::function<void()> done) = 0;
 +  // Un giro con la máquina (anillos, fences cumplidos). Se llama en el hilo de la máquina.
 +  virtual void pulse() {}
++  // Conexión OpenGL (paso 1, sólo sonda): el motor graba el idioma virgl; la tarjeta acepta sus superficies.
++  virtual bool graba_virgl() { return false; }
++  virtual void virgl_superficie(std::uint32_t, std::uint32_t, std::uint32_t) {}
++  virtual void virgl_traslado(bool) {}
 +  // Recursos que el motor escribe en cada giro (anillos, respuestas): vuelven al invitado.
 +  virtual void touched(std::vector<std::uint32_t>& out) { out.clear(); }
 +  // ¿Puede la GPU escribir este recurso? Si no, nunca se revisa de vuelta hacia el invitado.
@@ -328817,6 +328848,21 @@ index 0000000..a094685
 +          res.host.assign(std::size_t(res.width) * res.height * 4, 0);
 +          return reply(h, vgpu::OK_NODATA);
 +        }
++        case vgpu::RESOURCE_CREATE_3D: {
++          if (!motor_ || !motor_->graba_virgl()) return reply(h, vgpu::ERR_UNSPEC);
++          const auto id = get<std::uint32_t>(r, B);
++          if (!id || resources_.count(id)) return reply(h, vgpu::ERR_INVALID_RESOURCE_ID);
++          auto& res = resources_[id];
++          res.format = get<std::uint32_t>(r, B + 8);
++          res.width = std::max<std::uint32_t>(1, get<std::uint32_t>(r, B + 16)); res.height = std::max<std::uint32_t>(1, get<std::uint32_t>(r, B + 20));
++          motor_->virgl_superficie(get<std::uint32_t>(r, B + 4), res.format, get<std::uint32_t>(r, B + 12));
++          if (std::uint64_t(res.width) * res.height <= (16u << 20)) res.host.assign(std::size_t(res.width) * res.height * 4, 0);
++          return reply(h, vgpu::OK_NODATA);
++        }
++        case vgpu::TRANSFER_TO_HOST_3D: case vgpu::TRANSFER_FROM_HOST_3D:
++          if (!motor_ || !motor_->graba_virgl()) return reply(h, vgpu::ERR_UNSPEC);
++          motor_->virgl_traslado(h.type == vgpu::TRANSFER_TO_HOST_3D);
++          return reply(h, vgpu::OK_NODATA);
 +        case vgpu::RESOURCE_UNREF: {
 +          const auto id = get<std::uint32_t>(r, B);
 +          if (!resources_.erase(id)) return reply(h, vgpu::ERR_INVALID_RESOURCE_ID);
@@ -329106,6 +329152,118 @@ index 0000000..a094685
 +};
 +
 +}  // namespace reverse_windows::puente
+diff --git a/src/puente/virgl_graba.hpp b/src/puente/virgl_graba.hpp
+new file mode 100644
+index 0000000..cf8f5ef
+--- /dev/null
++++ b/src/puente/virgl_graba.hpp
+@@ -0,0 +1,106 @@
++// Conexión OpenGL -> Mundo X -> Vulkan, paso 1: la tarjeta anuncia el idioma con el que Linux ya
++// le habla OpenGL (virgl) y graba qué órdenes y qué sombreadores le llegan. Sólo en la sonda del
++// servidor (PROBE_VIRGL=carpeta) y sólo si está la definición oficial del idioma; en la app no existe.
++#pragma once
++#if __has_include("/home/claude/work/virgl/virglrenderer-1.0.0/src/virgl_hw.h")
++#define REVERSE_VIRGL_GRABA 1
++extern "C" {
++#include "/home/claude/work/virgl/virglrenderer-1.0.0/src/virgl_hw.h"
++#include "/home/claude/work/virgl/virglrenderer-1.0.0/src/virgl_protocol.h"
++}
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <set>
++#include <string>
++#include <vector>
++
++namespace reverse_windows::puente {
++class VirglGraba {
++ public:
++  static std::string& carpeta() { static std::string s; return s; }
++  static bool activa() { return !carpeta().empty(); }
++  static std::vector<std::uint8_t> capacidades() {
++    virgl_caps_v2 c{};
++    auto& a = c.v1;
++    a.max_version = 2;
++    for (auto* m : {&a.sampler, &a.render, &a.depthstencil, &a.vertexbuffer})
++      for (auto& w : m->bitmask) w = 0xffffffffU;
++    std::memset(&a.bset, 0xff, sizeof a.bset);
++    a.bset.has_fp64 = 0; a.bset.has_tessellation_shaders = 0;
++    a.glsl_level = 330; a.max_texture_array_layers = 256; a.max_streamout_buffers = 4;
++    a.max_dual_source_render_targets = 1; a.max_render_targets = 8; a.max_samples = 1;
++    a.prim_mask = 0x7fU; a.max_tbo_size = 65536; a.max_uniform_blocks = 14; a.max_viewports = 1;
++    a.max_texture_gather_components = 4;
++    c.min_aliased_point_size = 1; c.max_aliased_point_size = 255; c.min_smooth_point_size = 1; c.max_smooth_point_size = 255;
++    c.min_aliased_line_width = 1; c.max_aliased_line_width = 8; c.min_smooth_line_width = 1; c.max_smooth_line_width = 8;
++    c.max_texture_lod_bias = 15; c.max_geom_output_vertices = 256; c.max_geom_total_output_components = 1024;
++    c.max_vertex_outputs = 32; c.max_vertex_attribs = 16; c.min_texel_offset = -8; c.max_texel_offset = 7;
++    c.min_texture_gather_offset = -8; c.max_texture_gather_offset = 7;
++    c.texture_buffer_offset_alignment = 16; c.uniform_buffer_offset_alignment = 16; c.shader_buffer_offset_alignment = 16;
++    c.max_vertex_attrib_stride = 2048; c.max_texture_2d_size = 8192; c.max_texture_3d_size = 2048; c.max_texture_cube_size = 8192;
++    c.host_feature_check_version = 21; c.max_anisotropy = 16; c.max_texture_image_units = 32;
++    for (auto& v : c.max_const_buffer_size) v = 65536;
++    c.max_uniform_block_size = 65536;
++    std::snprintf(c.renderer, sizeof c.renderer, "Mundo X (grabando)");
++    std::vector<std::uint8_t> out(sizeof c);
++    std::memcpy(out.data(), &c, sizeof c);
++    return out;
++  }
++  static std::uint32_t bytes_v1() { return sizeof(virgl_caps_v1); }
++  static std::uint32_t bytes_v2() { return sizeof(virgl_caps_v2); }
++
++  // Un envío de Linux: palabras de 32 bits; cada orden empieza con (largo << 16 | objeto << 8 | orden).
++  void envio(const std::uint8_t* data, std::size_t bytes) {
++    const auto words = bytes / 4;
++    std::size_t at = 0;
++    while (at < words) {
++      std::uint32_t head; std::memcpy(&head, data + at * 4, 4);
++      const unsigned cmd = head & 0xffU, obj = (head >> 8) & 0xffU; const std::size_t len = head >> 16;
++      if (at + 1 + len > words) { ++rotas_; break; }
++      ++ordenes_[cmd];
++      if (cmd == VIRGL_CCMD_CREATE_OBJECT || cmd == VIRGL_CCMD_BIND_OBJECT || cmd == VIRGL_CCMD_DESTROY_OBJECT) ++objetos_[{cmd, obj}];
++      if (cmd == VIRGL_CCMD_CREATE_OBJECT && obj == VIRGL_OBJECT_SHADER && len > 5) {
++        // handle, tipo, offlen, num_tokens, num_so_outputs [, salidas...], texto TGSI
++        std::uint32_t w[5]; std::memcpy(w, data + (at + 1) * 4, 20);
++        const std::size_t skip = 5 + (w[4] ? 4 + std::size_t(w[4]) : 0);
++        if (skip < len) {
++          const char* text = reinterpret_cast<const char*>(data + (at + 1 + skip) * 4);
++          std::string s(text, strnlen(text, (len - skip) * 4));
++          if (sombreadores_.insert(s).second && sombreadores_.size() <= 4000) {
++            if (auto* f = std::fopen((carpeta() + "/sombreadores.txt").c_str(), "a")) {
++              std::fprintf(f, "=== tipo %u, %zu bytes%s\n%s\n", w[1], s.size(), (w[2] & 0x80000000U) ? " (sigue)" : "", s.c_str());
++              std::fclose(f);
++            }
++          }
++        }
++      }
++      if (cmd == VIRGL_CCMD_DRAW_VBO) ++dibujos_;
++      at += 1 + len;
++    }
++    if ((++envios_ & 255U) == 1) resumen();
++  }
++  void superficie(std::uint32_t target, std::uint32_t format, std::uint32_t bind) { ++superficies_[{target, format}]; binds_ |= bind; }
++  void traslado(bool al_anfitrion) { ++(al_anfitrion ? sube_ : baja_); }
++  void resumen() const {
++    auto* f = std::fopen((carpeta() + "/ordenes.txt").c_str(), "w");
++    if (!f) return;
++    std::fprintf(f, "envios %llu dibujos %llu rotas %llu sombreadores %zu traslados al anfitrion %llu, al invitado %llu, binds %x\n",
++                 (unsigned long long)envios_, (unsigned long long)dibujos_, (unsigned long long)rotas_, sombreadores_.size(),
++                 (unsigned long long)sube_, (unsigned long long)baja_, binds_);
++    for (auto& [cmd, n] : ordenes_) std::fprintf(f, "orden %u: %llu\n", cmd, (unsigned long long)n);
++    for (auto& [k, n] : objetos_) std::fprintf(f, "objeto orden %u tipo %u: %llu\n", k.first, k.second, (unsigned long long)n);
++    for (auto& [k, n] : superficies_) std::fprintf(f, "superficie destino %u formato %u: %llu\n", k.first, k.second, (unsigned long long)n);
++    std::fclose(f);
++  }
++ private:
++  std::map<unsigned, std::uint64_t> ordenes_;
++  std::map<std::pair<unsigned, unsigned>, std::uint64_t> objetos_, superficies_;
++  std::set<std::string> sombreadores_;
++  std::uint64_t envios_ = 0, dibujos_ = 0, rotas_ = 0, sube_ = 0, baja_ = 0;
++  std::uint32_t binds_ = 0;
++};
++}  // namespace reverse_windows::puente
++#endif
 diff --git a/src/qssd_ahci.hpp b/src/qssd_ahci.hpp
 index dab82e7..82ee51f 100644
 --- a/src/qssd_ahci.hpp
@@ -330871,7 +331029,7 @@ index 0000000..14bef51
 +  return 1;
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
-index 3b5e86a..ed46a7b 100644
+index 3b5e86a..64e628e 100644
 --- a/tests/linux_boot_probe.cpp
 +++ b/tests/linux_boot_probe.cpp
 @@ -14,6 +14,8 @@
@@ -330883,7 +331041,7 @@ index 3b5e86a..ed46a7b 100644
  #include <array>
  #include <chrono>
  #include <cstdio>
-@@ -67,7 +69,29 @@ std::vector<std::pair<unsigned, bool>> ps2_events(const char* text) {
+@@ -67,7 +69,30 @@ std::vector<std::pair<unsigned, bool>> ps2_events(const char* text) {
  }
  }  // namespace
  
@@ -330897,6 +331055,7 @@ index 3b5e86a..ed46a7b 100644
 +  { static const char* const why[] = {"forma de la pagina","ventana de aparato","tablas de paginas","vigilancia de escritura","vigilancia de aparato","pagina con codigo traducido"}; for (unsigned i = 0; i < 6; ++i) std::fprintf(stderr, "[escribe] %s: %llu\n", why[i], (unsigned long long)cosmic_pc::lane_write_refusals[i].load()); }
 +  { static const char* const why[] = {"sin direccion","solo ese procesador","otro antes","otro hace <=64 turnos","otro hace <=8 turnos"}; for (unsigned i = 0; i < 5; ++i) std::fprintf(stderr, "[choque] %s: %llu\n", why[i], (unsigned long long)cosmic_pc::bus_thing_class[i].load()); }
 +  std::fprintf(stderr, "[qram] busquedas por la lista ordenada: %llu bajo el bus, %llu en carril\n", (unsigned long long)cosmic_pc::qram_tree_walks.load(), (unsigned long long)cosmic_pc::qram_tree_walks_lane.load());
++  std::fprintf(stderr, "[vuelta] operaciones en vueltas largas %llu, de ellas en vueltas regulares %llu\n", (unsigned long long)cosmic_pc::mx_lap_ops.load(), (unsigned long long)cosmic_pc::mx_lap_regular_ops.load());
 +  std::fprintf(stderr, "[pantalla] escrituras a la zona vigilada sin bus: %llu\n", (unsigned long long)cosmic_pc::lane_watched_writes.load());
 +  std::fprintf(stderr, "[hlt] HLT %llu, LOCK sin camino %llu\n", (unsigned long long)cosmic_pc::lane_halts[0].load(), (unsigned long long)cosmic_pc::lane_halts[1].load());
 +  for (unsigned i = 0; i < cosmic_pc::lane_apic_registers.size(); ++i) { auto v = cosmic_pc::lane_apic_registers[i].load(); if (v) std::fprintf(stderr, "[mmio] APIC registro %x: %llu\n", i << 4, (unsigned long long)v); }
@@ -330913,7 +331072,7 @@ index 3b5e86a..ed46a7b 100644
    if (argc < 4 || argc > 7) {
      std::cerr << "Uso: reverse_windows_linux_boot_probe ISO DIRECTORIO_NUEVO SEGUNDOS [ESPERADO] [ENTRADA] [RESPUESTA]\n";
      return 2;
-@@ -76,11 +100,15 @@ int main(int argc, char** argv) try {
+@@ -76,11 +101,15 @@ int main(int argc, char** argv) try {
    const std::filesystem::path folder(argv[2]);
    if (!std::filesystem::create_directory(folder)) throw std::invalid_argument("El directorio debe ser nuevo.");
    // PROBE_DISK=FOLDER: start from that folder's disk (qssd.rqvd), as a second boot of the same
@@ -330933,7 +331092,7 @@ index 3b5e86a..ed46a7b 100644
      std::cerr << "[probe] disco de " << disk << "\n";
    }
    const int iso = ::open(argv[1], O_RDONLY | O_CLOEXEC);
-@@ -96,7 +124,8 @@ int main(int argc, char** argv) try {
+@@ -96,7 +125,8 @@ int main(int argc, char** argv) try {
    std::size_t ps2_next = 0;
  #if defined(REVERSE_WINDOWS_QRAM_PACKED)
    // Match TerminalNative.open. Simulated Android headroom limits resident pages only.
@@ -330943,7 +331102,7 @@ index 3b5e86a..ed46a7b 100644
  #else
    const Session::RamProfile ram{Session::kDefaultRamProfile.physical_bytes, 2560ULL << 20, Session::kPrimeRamBytes,
                                  Session::RamRuleMode::Packed, 0};
-@@ -138,8 +167,9 @@ int main(int argc, char** argv) try {
+@@ -138,8 +168,9 @@ int main(int argc, char** argv) try {
                                                                    : Session::OpticalAccess::Direct;
    std::cerr << "[probe] motor: laplace=" << laplace_name << " ramas=" << branch_name << " identidad=" << identity
              << " optico=" << env("PROBE_OPTICAL", "direct") << "\n";
@@ -330954,7 +331113,7 @@ index 3b5e86a..ed46a7b 100644
                    // An existing disk (PROBE_DISK) is opened, not created, as in the app.
                    std::filesystem::exists(folder / "qssd.rqvd") ? 0 : Session::kPrimeQssdBytes, optical, false, {},
                    env("PROBE_THREADS", "on") != "off",
-@@ -149,6 +179,10 @@ int main(int argc, char** argv) try {
+@@ -149,6 +180,10 @@ int main(int argc, char** argv) try {
    session.enable_com1();
    session.enable_open_bus();
    session.declare_sse41();
@@ -330965,7 +331124,7 @@ index 3b5e86a..ed46a7b 100644
    session.enable_pc_details();
    // PROBE_MEMCHAIN=on|off: whether memory blocks link into native chains.
    if (const auto chains = env("PROBE_MEMCHAIN", ""); !chains.empty()) {
-@@ -196,6 +230,8 @@ int main(int argc, char** argv) try {
+@@ -196,6 +231,8 @@ int main(int argc, char** argv) try {
      probe_net(net);
      session.enable_network(net);
    }
@@ -330974,7 +331133,7 @@ index 3b5e86a..ed46a7b 100644
    if (const char* size = std::getenv("PROBE_SIZE")) {  // "columns rows" of the host terminal
      unsigned columns = 0, rows = 0;
      if (std::sscanf(size, "%u %u", &columns, &rows) == 2) session.set_terminal_size(columns, rows);
-@@ -239,14 +275,58 @@ int main(int argc, char** argv) try {
+@@ -239,14 +276,62 @@ int main(int argc, char** argv) try {
          efi.flush();
        },
        {});
@@ -330983,6 +331142,10 @@ index 3b5e86a..ed46a7b 100644
 +  // PROBE_DESPERTAR=FILE: wake from that image before running; ENTRADA goes once the prompt shows again.
 +  if (env("PROBE_MUNDO_X", "on") == "off") cosmic_pc::Cpu::set_mundo_x_everywhere(false);
 +  std::cerr << "[probe] interprete Mundo X: " << env("PROBE_MUNDO_X", "on") << "\n";
++#ifdef REVERSE_VIRGL_GRABA
++  // PROBE_VIRGL=CARPETA: la tarjeta anuncia virgl y graba ahí las órdenes de OpenGL que manda Linux.
++  if (const char* dir = std::getenv("PROBE_VIRGL")) { reverse_windows::puente::VirglGraba::carpeta() = dir; std::filesystem::create_directories(dir); }
++#endif
 +  const auto s3_mode = env("PROBE_S3", "");
 +  bool resumed = false;
 +  if (const char* wake = std::getenv("PROBE_DESPERTAR")) {
@@ -331033,7 +331196,7 @@ index 3b5e86a..ed46a7b 100644
      for (std::size_t n; (n = audio->take(buffer, sizeof buffer)) != 0;)
        sound.write(reinterpret_cast<const char*>(buffer), std::streamsize(n));
      for (std::size_t n; (n = com1.drain(buffer, sizeof buffer)) != 0;) {
-@@ -258,12 +338,21 @@ int main(int argc, char** argv) try {
+@@ -258,12 +343,21 @@ int main(int argc, char** argv) try {
      }
      if (seen.find("TX_ERROR ") != std::string::npos ||
          seen.find("Kernel panic - not syncing") != std::string::npos) break;
@@ -331057,7 +331220,7 @@ index 3b5e86a..ed46a7b 100644
        for (auto& c : input) if (c == '|') c = '\r';
        com1.offer(reinterpret_cast<const std::uint8_t*>(input.data()), input.size());
        answer_from = seen.size();
-@@ -276,12 +365,15 @@ int main(int argc, char** argv) try {
+@@ -276,12 +370,15 @@ int main(int argc, char** argv) try {
      // Two PS/2 events per window: the guest drains its keyboard queue meanwhile.
      for (int n = 0; n < 2 && ps2_next < ps2.size(); ++n, ++ps2_next)
        session.key(0, ps2[ps2_next].first, ps2[ps2_next].second);
@@ -331075,7 +331238,7 @@ index 3b5e86a..ed46a7b 100644
      }
      const auto now = std::chrono::steady_clock::now();
      if (now - last_report > std::chrono::seconds(30)) {
-@@ -289,7 +381,16 @@ int main(int argc, char** argv) try {
+@@ -289,7 +386,16 @@ int main(int argc, char** argv) try {
        std::cerr << "\n[probe] " << std::chrono::duration_cast<std::chrono::seconds>(now - start).count() << " s, "
                  << session.session_steps() << " pasos\n";
      }
@@ -331093,7 +331256,7 @@ index 3b5e86a..ed46a7b 100644
        std::cerr << "\n[probe] la sesion se detuvo (estado " << int(status) << ")\n";
        break;
      }
-@@ -298,6 +399,88 @@ int main(int argc, char** argv) try {
+@@ -298,6 +404,88 @@ int main(int argc, char** argv) try {
    if (oracle) oracle->summary(std::cerr);
  #endif
    std::ofstream(folder / "diagnostic.json") << session.diagnostic(false, true) << '\n';
@@ -331182,7 +331345,7 @@ index 3b5e86a..ed46a7b 100644
    // The guest screen (UEFI GOP framebuffer, efifb and fbcon under Linux): the
    // video path Windows uses too. Rectangles are composed into one PPM image.
    {
-@@ -329,7 +512,16 @@ int main(int argc, char** argv) try {
+@@ -329,7 +517,16 @@ int main(int argc, char** argv) try {
        std::cerr << "[probe] pantalla: sin cuadro grafico (texto " << frame.text_bytes << " bytes)\n";
      }
    }

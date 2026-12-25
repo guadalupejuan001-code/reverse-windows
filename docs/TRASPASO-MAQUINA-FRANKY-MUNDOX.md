@@ -638,3 +638,21 @@ FALLO ABIERTO: el escritorio no queda usable tras despertar. Sin investigar (sos
 virtio-gpu tras S3, o pcmanfm/openbox esperando un evento que no llega). El despertar a la terminal sí funciona.
 Aviso de Milthon sobre gráficos: el escritorio no debe pintar por software (`GSK_RENDERER=cairo` en `.xinitrc`
 de la ISO lo fuerza); quiere que pinte la gráfica física, mencionó que lo nativo es DirectX 11/12 (por aclarar).
+
+### 3k. Lo traducido se aprende; el código de la ISO no espera (24 dic, noche)
+
+Dato del teléfono (JSON f60cb685, APK previa al bus): planes 56.8 G ops, nativo ARM64 47.5 G (72 % de los
+65.5 G pasos), `native_plans` 7.4 M, `native_words` 799 M (3.2 GB emitidos por arenas de 48 MiB por procesador),
+`native_returns` 1,251 M (una vuelta al intérprete cada 38 ops). El emisor cubre el 99.15 % de las ops de plan.
+Causas de lentitud vistas: (1) `mx_native_after_ = 16` pasadas interpretadas antes de emitir; (2) la arena se
+vacía entera al llenarse y todo se reemite; (3) ~14 palabras ARM por instrucción x86.
+Hecho: `Cpu::mxj_recall` (lo ya traducido por este procesador vuelve en la primera pasada, por sus bytes);
+`MxPlan::origin` (bytes con origen conocido en la ISO): esos tramos se emiten en su primera pasada; el resto
+sigue esperando 16. `lane_cas128` en ARM64 pasa a un bloque propio LDAXP/STLXP (igual con GCC y clang).
+Comprobado: fuzz diferencial ARM64 bajo qemu 400 programas / 6,400 comparaciones / 0 diferencias
+(nativo 17.1 M pasos); `lane_cas128` 5 hilos con GCC y clang bien; x86: md5 exactos con 8, ARCHIVOS-39 y d9989a46 con 2.
+SIN MEDIR: el efecto en velocidad (sólo se ve en el teléfono: comparar `native` / `plans` y el tiempo de arranque).
+Riesgo: más tramos emitidos = la arena de 48 MiB se llena antes. Pendiente del diseño de Milthon ("que aprenda"):
+olvidar sólo lo poco usado en vez de vaciar todo; una red compartida por los 8 procesadores; conservar lo
+aprendido entre encendidos; aprender formas (plantillas) y no sólo tramos idénticos.
+También va en este commit, inactivo en la app: la grabadora virgl (sólo sonda) y sus ganchos.
