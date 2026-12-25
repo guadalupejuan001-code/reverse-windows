@@ -674,3 +674,16 @@ Medido con `PROBE_SIN_ORIGEN=archivo` (lista de páginas de código de usuario s
   trae bibliotecas i386: Steam necesitará multiarch i386 en la ISO, el camino Proton -> Mundo X DX y red.
 - Pedido de Milthon: el código que nace al correr no es sólo node: todos los programas (JIT de cualquiera,
   Steam); preparar el camino para Steam.
+
+Corrección a 3l (25 dic): la imagen `rootfs.ext4` empieza en el byte 61,134,848 de la ISO v14 (≡ 2048 mod 4096),
+así que TODAS las páginas del sistema caen a +2048, también las que sí conservan origen: la alineación NO es la
+causa. No hace falta rehacer la ISO por esto. Dónde se apunta el origen: sólo en `MemoryFabric::promote_lane_page`
+(cuando una página citada recibe sus bytes por ESE camino) y mientras la cita sigue viva (`media_citation`).
+Medido (`[cita]` en la sonda, `media_cite_why` en `reference_media_transfer`): 229,874 páginas citadas,
+27,956 no por "sin página" (probablemente páginas de ceros), 0 por otras causas. Sospecha principal, SIN
+confirmar: una página citada pasa a tener bytes por otros caminos (los 4 sitios de `ether_state_ram.hpp` que
+ponen `media_offset = kNoMediaOffset`: ~1236, ~2127, ~2251, ~2956) sin apuntar el origen -> "nunca anotada" /
+"escrita" aunque sus bytes sigan iguales a la ISO. Arreglo pensado: apuntar el origen en esos sitios cuando el
+paso a bytes es por lectura (no por escritura). Hoy `MxPlan::origin` sólo decide cuándo emitir (no afecta la
+exactitud); el salto por origen futuro sí dependerá de que esto sea exacto.
+Sin subir: `kPageOrigins` 1<<20, medición `[cita]`, `PROBE_SIN_ORIGEN`, grabadora virgl.
