@@ -890,3 +890,14 @@ Prueba de la ISO v15 en la máquina con el motor (g11, 25 dic 07:32-08:12, probe
   ya existían. Cualquier programa i386 enlazado con glibc cae ahí (mi prueba de 32 bits anterior usaba int 0x80 a mano y por eso pasó).
   ARREGLO: `x86_cpu.hpp` case 0x34 / 0x35 junto a SYSCALL (mundo-X). Nota: `wine64` no está en el PATH (está en /usr/lib/wine/wine64).
 - ISO v15 comprimida: /home/claude/work/v8/entrega15/reverse-d-linux-v15-iso.7z.001..006 (1.5 GB), sha256 de la ISO 63ac0794...9b18.
+
+Wine tras el arreglo del procesador (g13, probe_app5, ISO v15, 08:27-08:49):
+- `wine --version` -> wine-9.0, salida 0 (antes: Illegal instruction). `/usr/lib/wine/wine64 --version` -> wine-9.0, salida 0.
+- `wine cmd /c ver` -> crea /home/x/.wine y luego "wine: could not load kernel32.dll, status c0000135", salida 53. ABIERTO.
+  Los DLL están (libwine amd64 e i386: 576 y 613 dll). Sospechas sin comprobar: `descriptor()` del procesador dice
+  "LDT selectors are not implemented" (Wine de 32 bits usa selectores propios para %fs), o el tiempo límite cortó wineboot.
+  Siguiente prueba: `WINEDEBUG=+module,+file wine cmd /c ver` y mirar el motivo de los rechazos del procesador (Trap.reason).
+- APK con todo (motor OpenGL + SYSENTER): run 51792335640. El usuario pidió NO recibir APK todavía; no probado en teléfono.
+- Pendientes de gráficos: presentar sin leer la pantalla de vuelta (cuello medido), DRI3 con modificadores, texturas cúbicas/3D/arreglos,
+  varias salidas de color, plantilla (stencil), GLSL >= 1.30 (UBO, instancias fuera del escritorio), dormir/despertar con escritorio.
+- Pendiente de la ISO: barra de carga, quitar GSK_RENDERER=cairo cuando el motor cubra lo que pide GTK4, probar Bucanero con el motor.
