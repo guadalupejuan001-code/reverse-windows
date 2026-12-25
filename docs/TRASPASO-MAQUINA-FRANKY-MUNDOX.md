@@ -901,3 +901,10 @@ Wine tras el arreglo del procesador (g13, probe_app5, ISO v15, 08:27-08:49):
 - Pendientes de gráficos: presentar sin leer la pantalla de vuelta (cuello medido), DRI3 con modificadores, texturas cúbicas/3D/arreglos,
   varias salidas de color, plantilla (stencil), GLSL >= 1.30 (UBO, instancias fuera del escritorio), dormir/despertar con escritorio.
 - Pendiente de la ISO: barra de carga, quitar GSK_RENDERER=cairo cuando el motor cubra lo que pide GTK4, probar Bucanero con el motor.
+
+Wine, diagnóstico con traza (g15, probe_app6, 09:11-09:28): `WINEDEBUG=+loaddll,+module timeout 280 wine cmd /c ver` -> CMD=124 (se acabó el
+tiempo), 5,421 líneas: wineboot.exe y ntdll cargan, y kernel32.dll se encuentra y se mapea desde x86_64-windows. Es decir: en esta pasada
+NO hubo "could not load kernel32"; la creación de la carpeta de Wine es lenta en el servidor (>280 s) y no llegó a terminar. El error de
+g13 queda sin reproducir (posible carpeta a medio crear). Falta dejarlo correr hasta el final (sin límite) y luego probar un .exe.
+OJO guiones de sonda: `|` es Enter; nunca tuberías ni `\|` en la línea (g14 se perdió por eso): usar el método base64 -> /tmp/m.sh.
+La sonda imprime ahora `[rechazo] N x motivo` (instrucciones/estados que el procesador rechaza; `Cpu::mx_refusals()`), con MUNDO_X_MEASURE_EMITS.
