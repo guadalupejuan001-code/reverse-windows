@@ -2,11 +2,9 @@
 // (pipeline) aprendida una vez -> dibujo en la gráfica por Vulkan. Lo usan la herramienta que reproduce
 // grabaciones (motor.cpp) y la tarjeta. Un motor por proceso.
 #pragma once
-extern "C" {
-#include "/home/claude/work/virgl/virglrenderer-1.0.0/src/virgl_hw.h"
-#include "/home/claude/work/virgl/virglrenderer-1.0.0/src/virgl_protocol.h"
-}
+#include "idioma.hpp"
 #include <vulkan/vulkan.h>
+#include <dlfcn.h>
 #include "tgsi_spirv.hpp"
 #include <algorithm>
 #include <array>
@@ -16,6 +14,7 @@ extern "C" {
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <stdexcept>
 #include <tuple>
 #include <sstream>
 #include <string>
@@ -23,7 +22,22 @@ extern "C" {
 
 namespace mundox_gl::motor {
 using u32 = std::uint32_t;
-#define VK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { std::fprintf(stderr, "Vulkan %d en %s (linea %d)\n", int(r_), #x, __LINE__); std::exit(2); } } while (0)
+// Vulkan se abre en marcha (igual que el motor Venus de la tarjeta): sin enlazar nada al compilar.
+#define MXGL_VK(X) X(vkAllocateCommandBuffers) X(vkAllocateDescriptorSets) X(vkAllocateMemory) X(vkBeginCommandBuffer) X(vkBindBufferMemory) X(vkBindImageMemory) X(vkCmdBeginRenderPass) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers) X(vkCmdClearColorImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdEndRenderPass) X(vkCmdPipelineBarrier) X(vkCmdSetBlendConstants) X(vkCmdSetScissor) X(vkCmdSetViewport) X(vkCreateBuffer) X(vkCreateCommandPool) X(vkCreateDescriptorPool) X(vkCreateDescriptorSetLayout) X(vkCreateDevice) X(vkCreateFramebuffer) X(vkCreateGraphicsPipelines) X(vkCreateImage) X(vkCreateImageView) X(vkCreateInstance) X(vkCreatePipelineLayout) X(vkCreateRenderPass) X(vkCreateSampler) X(vkCreateShaderModule) X(vkDestroyBuffer) X(vkDestroyFramebuffer) X(vkDestroyImage) X(vkDestroyImageView) X(vkEndCommandBuffer) X(vkEnumeratePhysicalDevices) X(vkFreeCommandBuffers) X(vkFreeMemory) X(vkGetBufferMemoryRequirements) X(vkGetDeviceQueue) X(vkGetImageMemoryRequirements) X(vkGetPhysicalDeviceFeatures) X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkMapMemory) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkResetDescriptorPool) X(vkUpdateDescriptorSets)
+#define X(n) inline PFN_##n n = nullptr;
+MXGL_VK(X)
+#undef X
+inline bool load_vulkan() {
+  void* lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL); if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+  if (!lib) return false;
+#define X(n) n = reinterpret_cast<PFN_##n>(dlsym(lib, #n)); if (!n) return false;
+  MXGL_VK(X)
+#undef X
+  return true;
+}
+// Un fallo de la gráfica nunca tumba la máquina: se anota y el motor se detiene solo (quien lo llama lo ve en `broken`).
+inline bool broken = false; inline std::string broken_why;
+#define VK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan ") + std::to_string(int(r_)) + " en " #x); } while (0)
 
 inline VkInstance inst; inline VkPhysicalDevice phys; inline VkDevice dev; inline VkQueue queue; inline u32 qfam = 0;
 inline VkCommandPool pool; inline VkRenderPass pass; inline VkDescriptorSetLayout layout0, layout1; inline VkPipelineLayout playout;
@@ -32,7 +46,7 @@ inline VkDescriptorPool dpool;
 inline u32 mem_type(u32 bits, VkMemoryPropertyFlags want) {
   VkPhysicalDeviceMemoryProperties mp; vkGetPhysicalDeviceMemoryProperties(phys, &mp);
   for (u32 i = 0; i < mp.memoryTypeCount; ++i) if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) return i;
-  std::fprintf(stderr, "sin tipo de memoria\n"); std::exit(2);
+  throw std::runtime_error("sin tipo de memoria");
 }
 struct Buf { VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE; std::uint8_t* p = nullptr; VkDeviceSize size = 0; };
 inline Buf make_buf(VkDeviceSize size, VkBufferUsageFlags usage) {
@@ -69,7 +83,7 @@ inline VkFormat vkfmt(u32 f) {
     case VIRGL_FORMAT_R16G16_SSCALED: return VK_FORMAT_R16G16_SSCALED;
     case VIRGL_FORMAT_R16G16_USCALED: return VK_FORMAT_R16G16_USCALED;
     case VIRGL_FORMAT_R16G16B16A16_SSCALED: return VK_FORMAT_R16G16B16A16_SSCALED;
-    default: std::fprintf(stderr, "formato sin regla: %u\n", f); std::exit(3);
+    default: throw std::runtime_error("formato sin regla: " + std::to_string(f));
   }
 }
 inline u32 bpp(u32 f) { return (f == VIRGL_FORMAT_R8_UNORM || f == VIRGL_FORMAT_R8_UINT) ? 1 : 4; }
@@ -115,7 +129,7 @@ inline std::multimap<Shape, Res> shapes; inline VkDeviceSize shapes_bytes = 0;
 inline std::map<std::string, std::array<VkDescriptorSet, 2>> contents;
 inline Buf stage; inline VkDeviceSize stage_at = 0;
 inline std::uint64_t shape_hits = 0, shape_new = 0, content_hits = 0, content_new = 0, stage_uses = 0, stage_big = 0;
-inline std::uint64_t versions = 0, versions_reused = 0; inline VkDeviceSize retired_bytes = 0;
+inline std::uint64_t versions = 0, versions_reused = 0, unmade = 0; inline VkDeviceSize retired_bytes = 0;
 inline void use_range(u32 id, Res& r, VkDeviceSize lo, VkDeviceSize hi) {
   if (!r.pending) { r.pending = true; r.used_lo = lo; r.used_hi = hi; flow_buffers.push_back(id); }
   else { r.used_lo = std::min(r.used_lo, lo); r.used_hi = std::max(r.used_hi, hi); }
@@ -193,7 +207,7 @@ inline VkShaderModule module(int index, bool vert) {
   char name[512]; std::snprintf(name, sizeof name, "%s/s%02d.%s.spv", spv_dir.c_str(), index, vert ? "vert" : "frag");
   if (const char* rj = std::getenv("MOTOR_ROJO")) if (!vert && index == std::atoi(rj)) std::snprintf(name, sizeof name, "%s/rojo.frag.spv", spv_dir.c_str());
   std::ifstream f(name, std::ios::binary); std::vector<char> d((std::istreambuf_iterator<char>(f)), {});
-  if (d.empty()) { std::fprintf(stderr, "falta %s\n", name); std::exit(4); }
+  if (d.empty()) throw std::runtime_error(std::string("falta ") + name);
   VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; ci.codeSize = d.size(); ci.pCode = reinterpret_cast<const u32*>(d.data());
   VkShaderModule m; VK(vkCreateShaderModule(dev, &ci, nullptr, &m)); return modules[index] = m;
 }
@@ -433,17 +447,26 @@ inline void flow_close(std::uint64_t& why) {
 
 // ---- lo que llama quien tiene el motor
 inline bool started = false;
-inline bool start() {
+inline bool start_raw() {
   if (started) return true;
+  if (!load_vulkan()) { broken_why = "sin Vulkan"; return false; }
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_1;
   VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ici.pApplicationInfo = &app;
-  if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
-  u32 n = 1; vkEnumeratePhysicalDevices(inst, &n, &phys); if (!n) return false;
+  if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) { broken_why = "sin Vulkan"; return false; }
+  u32 n = 1; vkEnumeratePhysicalDevices(inst, &n, &phys); if (!n) { broken_why = "sin grafica Vulkan"; return false; }
+  { u32 nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, nullptr); std::vector<VkQueueFamilyProperties> q(nq); vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, q.data());
+    bool found = false; for (u32 i = 0; i < nq; ++i) if (q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) { qfam = i; found = true; break; }
+    if (!found) { broken_why = "sin cola de dibujo"; return false; } }
+  // Lo que el escritorio usa de verdad tiene que existir en esta gráfica; si no, el motor no se anuncia.
+  { const VkFormat verts[] = {VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R16G16_SSCALED, VK_FORMAT_R16G16_USCALED, VK_FORMAT_R16G16B16A16_SSCALED};
+    for (VkFormat f : verts) { VkFormatProperties fp{}; vkGetPhysicalDeviceFormatProperties(phys, f, &fp); if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) { broken_why = "formato de puntos " + std::to_string(int(f)) + " no existe en esta grafica"; return false; } }
+    VkFormatProperties fp{}; vkGetPhysicalDeviceFormatProperties(phys, VK_FORMAT_B8G8R8A8_UNORM, &fp);
+    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) || !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) { broken_why = "sin superficie BGRA pintable"; return false; } }
   float prio = 1; VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qi.queueFamilyIndex = qfam; qi.queueCount = 1; qi.pQueuePriorities = &prio;
   VkPhysicalDeviceFeatures have{}; vkGetPhysicalDeviceFeatures(phys, &have);
   VkPhysicalDeviceFeatures feat{}; feat.depthClamp = have.depthClamp; feat.dualSrcBlend = have.dualSrcBlend;
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qi; dci.pEnabledFeatures = &feat;
-  if (vkCreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) return false;
+  if (vkCreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) { broken_why = "la grafica no abre"; return false; }
   vkGetDeviceQueue(dev, qfam, 0, &queue);
   VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pci.queueFamilyIndex = qfam; pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; VK(vkCreateCommandPool(dev, &pci, nullptr, &pool));
   VkAttachmentDescription ad{}; ad.format = VK_FORMAT_B8G8R8A8_UNORM; ad.samples = VK_SAMPLE_COUNT_1_BIT; ad.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; ad.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -472,7 +495,7 @@ inline void free_resource(Res& x) {
   if (!flow) drop_garbage();  // nada pendiente: se suelta ya
 }
 // RESOURCE_CREATE_3D: id, destino, formato, bind, ancho, alto
-inline void resource_create(u32 id, u32 target, u32 format, u32 bind, u32 w, u32 h) {
+inline void resource_create_raw(u32 id, u32 target, u32 format, u32 bind, u32 w, u32 h) {
   auto old = res.find(id); if (old != res.end()) free_resource(old->second);  // el id se reutiliza: lo viejo se suelta entero
   Res& x = res[id]; x.target = target; x.format = format; x.bind = bind; x.w = std::max<u32>(1, w); x.h = std::max<u32>(1, h);
   if (x.target == 0) {
@@ -491,9 +514,9 @@ inline void resource_create(u32 id, u32 target, u32 format, u32 bind, u32 w, u32
     } else { make_texture(x); ++shape_new; }
   }
 }
-inline void resource_destroy(u32 id) { auto it = res.find(id); if (it != res.end()) { free_resource(it->second); res.erase(it); } }
+inline void resource_destroy_raw(u32 id) { auto it = res.find(id); if (it != res.end()) { free_resource(it->second); res.erase(it); } }
 // TRANSFER_TO_HOST_3D: caja x,y,z,w,h,d; paso de fila (0 = el del recurso entero); datos = filas con ese paso.
-inline void upload(u32 id, const u32 box[6], u32 paso, const std::uint8_t* dat, std::size_t bytes) {
+inline void upload_raw(u32 id, const u32 box[6], u32 paso, const std::uint8_t* dat, std::size_t bytes) {
   auto it = res.find(id); if (it == res.end()) return; Res& x = it->second;
   if (x.target == 0) {
     if (x.pending && box[0] < x.used_hi && VkDeviceSize(box[0]) + box[3] > x.used_lo) {
@@ -521,7 +544,7 @@ inline void upload(u32 id, const u32 box[6], u32 paso, const std::uint8_t* dat, 
   if (lineal) flow_close(waits_lineal); else if (flow_staging > (96u << 20)) flow_close(waits_full);
 }
 // Lee una caja de una textura (para la pantalla y para TRANSFER_FROM_HOST_3D): filas seguidas, bytes del formato.
-inline bool read_box(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::uint8_t>& out) {
+inline bool read_box_raw(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::uint8_t>& out) {
   auto it = res.find(id); if (it == res.end()) return false; Res& x = it->second;
   flow_close(waits_read);  // quien lee necesita lo pintado: aquí, y sólo aquí, se espera
   if (x.target == 0) { if (bx >= x.buf.size) return false; out.assign(x.buf.p + bx, x.buf.p + std::min<VkDeviceSize>(x.buf.size, VkDeviceSize(bx) + bw)); return true; }
@@ -532,8 +555,25 @@ inline bool read_box(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::ui
   out.assign(o.p, o.p + bytes); vkDestroyBuffer(dev, o.b, nullptr); vkFreeMemory(dev, o.m, nullptr);
   return true;
 }
-inline void submit(u32 ctx, const std::uint8_t* data, std::size_t bytes) {
+inline void submit_raw(u32 ctx, const std::uint8_t* data, std::size_t bytes) {
   std::vector<u32> w(bytes / 4); std::memcpy(w.data(), data, w.size() * 4); run_submit(ctxs[ctx], w);
 }
 inline bool size_of(u32 id, u32& w, u32& h) { auto it = res.find(id); if (it == res.end() || !it->second.img) return false; w = it->second.w; h = it->second.h; return true; }
+// Puertas del motor: nada de lo que pase dentro sale como caída de la máquina.
+inline void fail(const std::exception& e) { if (!broken) { broken = true; broken_why = e.what(); std::fprintf(stderr, "motor OpenGL Mundo X detenido: %s\n", e.what()); } }
+inline bool start() { if (broken) return false; try { if (start_raw()) return true; } catch (const std::exception& e) { broken_why = e.what(); } broken = true; std::fprintf(stderr, "motor OpenGL Mundo X no arranca: %s\n", broken_why.c_str()); return false; }
+inline void resource_create(u32 id, u32 target, u32 format, u32 bind, u32 w, u32 h) { if (broken) return; try { resource_create_raw(id, target, format, bind, w, h); } catch (const std::exception& e) { res.erase(id); std::fprintf(stderr, "superficie %u sin hacer: %s\n", id, e.what()); ++unmade; } }
+inline void resource_destroy(u32 id) { if (broken) return; try { resource_destroy_raw(id); } catch (const std::exception& e) { fail(e); } }
+inline void upload(u32 id, const u32 box[6], u32 paso, const std::uint8_t* dat, std::size_t bytes) { if (broken) return; try { upload_raw(id, box, paso, dat, bytes); } catch (const std::exception& e) { fail(e); } }
+inline bool read_box(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::uint8_t>& out) { if (broken) return false; try { return read_box_raw(id, bx, by, bw, bh, out); } catch (const std::exception& e) { fail(e); return false; } }
+inline void submit(u32 ctx, const std::uint8_t* data, std::size_t bytes) { if (broken) return; try { submit_raw(ctx, data, bytes); } catch (const std::exception& e) { fail(e); } }
+inline void context_destroy(u32 ctx) { ctxs.erase(ctx); }
+// Para el informe de la app: qué hizo el motor.
+inline std::string stats_json() {
+  std::string why; for (char ch : broken_why) why.push_back(ch == '"' || ch == '\\' || ch < 32 ? ' ' : ch);
+  char b[900]; std::snprintf(b, sizeof b, "{\"on\":%d,\"broken\":%d,\"why\":\"%s\",\"draws\":%llu,\"skipped\":%llu,\"recipes\":%zu,\"shaders_translated\":%llu,\"shaders_known\":%llu,\"unmade\":%llu,\"waits_read\":%llu,\"waits_full\":%llu,\"versions\":%llu,\"shape_hits\":%llu,\"shape_new\":%llu,\"content_hits\":%llu,\"content_new\":%llu}",
+    int(started), int(broken), why.c_str(), (unsigned long long)draws, (unsigned long long)skipped, pipelines.size(), (unsigned long long)own_translated, (unsigned long long)own_recalled, (unsigned long long)unmade,
+    (unsigned long long)waits_read, (unsigned long long)waits_full, (unsigned long long)versions, (unsigned long long)shape_hits, (unsigned long long)shape_new, (unsigned long long)content_hits, (unsigned long long)content_new);
+  return b;
+}
 }  // namespace mundox_gl::motor

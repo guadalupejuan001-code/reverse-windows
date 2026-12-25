@@ -811,3 +811,18 @@ pasan `spirv-val`, y la sesión pintada con él sale IDÉNTICA a la pintada con 
 reconoce 8 sin traducir, y reproduce la sesión entera (3,199 dibujos) en 0.95 s sobre Vulkan por software.
 `tgsi2spv.cpp` es la herramienta suelta para compararlo. Falta: las ~200 operaciones TGSI que el escritorio no
 usa, etapas de geometría/teselación, texturas no 2D, y probar en Adreno (formatos *SCALED de vértice).
+
+Motor OpenGL Mundo X DENTRO de la tarjeta (25 dic, 05:40):
+- `src/puente/mundox_gl/{motor_gl.hpp,tgsi_spirv.hpp,idioma.hpp}` (Prime). `idioma.hpp` = tabla propia (33 números + hoja
+  de capacidades por tramos), generada con `graficos-opengl/genidioma.cpp`; ya no hay cabeceras de virglrenderer en la app.
+- Vulkan se abre con dlopen (55 funciones), no se enlaza. Fallos de la gráfica -> `broken` (el motor se detiene, la máquina no cae).
+  Al arrancar comprueba formatos de puntos (*SCALED) y BGRA pintable; si faltan, el idioma virgl NO se anuncia (escritorio como antes).
+- `MotorMundoX`: capsets() arranca el motor; gl_crea/gl_sube/gl_lee; submit -> motor; UNREF -> motor ('U' en la grabación).
+  `reverse_gpu.hpp`: RESOURCE_CREATE_3D, TRANSFER_TO/FROM_HOST_3D (write_backing), flush lee de la gráfica sólo el rectángulo.
+- JSON de la app: `"gl_motor":{on,broken,why,draws,skipped,recipes,shaders_translated,waits_read,shape_hits,content_hits...}`.
+- Sonda: el motor sólo con PROBE_GL_VIVO=1 (en la app va siempre). `VirglGraba::graba()` = grabar; `activa()` = idioma anunciado.
+- No lineal: corriente sin esperas (2,562 esperas -> 11 en la sesión grabada), versiones de búfer, caché por forma
+  (386 de 562 superficies reconocidas), por contenido (2,265 de 3,234 dibujos), tramo único de subidas. Imagen idéntica.
+- Prueba en vivo g5 (motor lineal, lavapipe): escritorio completo pintado por el motor, texto legible; 0 dibujos saltados.
+  Tiempos en servidor (la "gráfica" es el mismo procesador): abrir 162 s, mover 23 s, tamaño 44 s. NO medido en teléfono.
+  Los iconos del escritorio no salían: el fondo llegó en el envío 816 de 1,758 (pcmanfm aún no los había pintado).

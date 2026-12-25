@@ -182974,7 +182974,7 @@ index ce2ecb8..4612d7e 100755
  }
  
 diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
-index adae8ea..2568b6d 100644
+index adae8ea..c2868bf 100644
 --- a/src/android_boot_session.hpp
 +++ b/src/android_boot_session.hpp
 @@ -43,7 +43,9 @@
@@ -183035,7 +183035,7 @@ index adae8ea..2568b6d 100644
 +        << ",\"plans\":" << mundo_x_stats().steps
 +        // Núcleo Mundo X nativo: the part of those steps that ran as the plan's own ARM64 code.
 +        << ",\"native\":" << mundo_x_stats().native_steps
-+        << ",\"native_plans\":" << mundo_x_stats().native_plans << ",\"native_reused\":" << mundo_x_stats().native_reused << ",\"native_forgotten\":" << mundo_x_stats().native_forgotten
++        << ",\"native_plans\":" << mundo_x_stats().native_plans << ",\"native_reused\":" << mundo_x_stats().native_reused << ",\"native_forgotten\":" << mundo_x_stats().native_forgotten << ",\"gl_motor\":" << mundox_gl::motor::stats_json()
 +        << ",\"native_words\":" << mundo_x_stats().native_words << ",\"native_returns\":" << mundo_x_stats().native_returns
          << ",\"interpreted\":";
      if (known <= phase_steps) out << phase_steps - known;
@@ -186035,10 +186035,10 @@ index 0000000..b5d2d98
 +}  // namespace reverse_windows::puente
 diff --git a/src/puente/motor_mundox.hpp b/src/puente/motor_mundox.hpp
 new file mode 100644
-index 0000000..8a3186d
+index 0000000..b905501
 --- /dev/null
 +++ b/src/puente/motor_mundox.hpp
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,276 @@
 +#pragma once
 +// Motor 3D de la GPU Mundo X detrás de la puerta virtio-gpu de reverseGPU.
 +// El driver Venus de Mesa en Reverse D Linux le habla Vulkan; el motor lo traduce con el
@@ -186048,6 +186048,8 @@ index 0000000..8a3186d
 +// Ritmo: los anillos giran con la máquina (pulse), en su hilo. Lo que el invitado observa
 +// (cabeza del anillo, respuestas, fences) se publica en ese mismo pulso, nunca a medias.
 +#include "virgl_graba.hpp"
++#include "mundox_gl/motor_gl.hpp"
++#define REVERSE_GL_MOTOR 1
 +#include <dlfcn.h>
 +
 +#include <cstdlib>
@@ -186069,6 +186071,7 @@ index 0000000..8a3186d
 +
 +  std::vector<Capset> capsets() override {
 +#ifdef REVERSE_VIRGL_GRABA
++    gl_vivo();  // el motor OpenGL arranca aquí; si la gráfica no da lo que hace falta, el idioma no se anuncia
 +    if (VirglGraba::activa())
 +      return {{vgpu::CAPSET_VIRGL, 1, VirglGraba::bytes_v1()}, {vgpu::CAPSET_VIRGL2, 2, VirglGraba::bytes_v2()},
 +              {vgpu::CAPSET_VENUS, 0, std::uint32_t(sizeof(mundox_gpu::VenusCapset))},
@@ -186081,7 +186084,19 @@ index 0000000..8a3186d
 +  bool graba_virgl() override { return VirglGraba::activa(); }
 +  void virgl_superficie(std::uint32_t target, std::uint32_t format, std::uint32_t bind) override { graba_.superficie(target, format, bind); }
 +  void virgl_traslado(bool up) override { graba_.traslado(up); }
++  void virgl_registro(char tipo, const std::uint8_t* cab, std::size_t ncab, const std::uint8_t* datos, std::size_t ndatos) override { graba_.registro(tipo, cab, ncab, datos, ndatos); }
 +  VirglGraba graba_;
++#ifdef REVERSE_GL_MOTOR
++  bool gl_vivo() override {
++    if (!VirglGraba::vivo()) return false;
++    if (!gl_on_) { mundox_gl::motor::spv_dir = "-"; gl_on_ = mundox_gl::motor::start(); if (!gl_on_) VirglGraba::vivo() = false; }
++    return gl_on_;
++  }
++  void gl_crea(std::uint32_t id, std::uint32_t target, std::uint32_t format, std::uint32_t bind, std::uint32_t w, std::uint32_t h) override { mundox_gl::motor::resource_create(id, target, format, bind, w, h); gl_res_.insert(id); }
++  void gl_sube(std::uint32_t id, const std::uint32_t* caja, std::uint32_t paso, const std::uint8_t* d, std::size_t n) override { mundox_gl::motor::upload(id, caja, paso, d, n); }
++  bool gl_lee(std::uint32_t id, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h, std::vector<std::uint8_t>& out) override { return mundox_gl::motor::read_box(id, x, y, w, h, out); }
++  bool gl_on_ = false; std::set<std::uint32_t> gl_res_;
++#endif
 +  std::set<std::uint32_t> virgl_;
 +#endif
 +  std::vector<std::uint8_t> capset(std::uint32_t id, std::uint32_t) override {
@@ -186118,6 +186133,7 @@ index 0000000..8a3186d
 +    return true;
 +  }
 +  void destroy_context(std::uint32_t ctx) override {
++    if (virgl_.erase(ctx)) { mundox_gl::motor::context_destroy(ctx); return; }
 +    waits_.erase(ctx);
 +    contexts_.erase(ctx);
 +    auto it = dx_.find(ctx);
@@ -186128,7 +186144,13 @@ index 0000000..8a3186d
 +  }
 +  bool submit(std::uint32_t ctx, const std::uint8_t* commands, std::size_t bytes) override {
 +#ifdef REVERSE_VIRGL_GRABA
-+    if (virgl_.count(ctx)) { graba_.envio(commands, bytes); return true; }
++    if (virgl_.count(ctx)) {
++      graba_.envio(commands, bytes); graba_.registro('S', reinterpret_cast<const std::uint8_t*>(&ctx), 4, commands, bytes);
++#ifdef REVERSE_GL_MOTOR
++      if (gl_vivo()) mundox_gl::motor::submit(ctx, commands, bytes);
++#endif
++      return true;
++    }
 +#endif
 +    if (auto it = dx_.find(ctx); it != dx_.end()) return dx_submit(it->second, commands, bytes);
 +    auto* c = context(ctx);
@@ -186154,6 +186176,12 @@ index 0000000..8a3186d
 +    return true;
 +  }
 +  void destroy_resource(std::uint32_t resource_id) override {
++#ifdef REVERSE_VIRGL_GRABA
++    if (VirglGraba::activa()) graba_.registro('U', reinterpret_cast<const std::uint8_t*>(&resource_id), 4, nullptr, 0);
++#endif
++#ifdef REVERSE_GL_MOTOR
++    if (gl_res_.erase(resource_id)) mundox_gl::motor::resource_destroy(resource_id);
++#endif
 +    resources_.erase(resource_id);
 +    shmem_.erase(resource_id);
 +  }
@@ -328389,12 +328417,1026 @@ index 0000000..60b0b65
 +  return mxdx::d3d12_get_interface(clsid, riid, out);
 +}
 +}
+diff --git a/src/puente/mundox_gl/idioma.hpp b/src/puente/mundox_gl/idioma.hpp
+new file mode 100644
+index 0000000..4499967
+--- /dev/null
++++ b/src/puente/mundox_gl/idioma.hpp
+@@ -0,0 +1,58 @@
++// Idioma con el que Linux le habla OpenGL a la tarjeta (virgl): tabla propia de Mundo X.
++// Solo los numeros de las palabras que el motor usa y la hoja de capacidades que la tarjeta anuncia.
++#pragma once
++#include <cstdint>
++
++enum : std::uint32_t {
++  VIRGL_CCMD_CREATE_OBJECT = 1,
++  VIRGL_CCMD_BIND_OBJECT = 2,
++  VIRGL_CCMD_DESTROY_OBJECT = 3,
++  VIRGL_CCMD_SET_VIEWPORT_STATE = 4,
++  VIRGL_CCMD_SET_FRAMEBUFFER_STATE = 5,
++  VIRGL_CCMD_SET_VERTEX_BUFFERS = 6,
++  VIRGL_CCMD_DRAW_VBO = 8,
++  VIRGL_CCMD_SET_INDEX_BUFFER = 11,
++  VIRGL_CCMD_SET_CONSTANT_BUFFER = 12,
++  VIRGL_CCMD_SET_BLEND_COLOR = 14,
++  VIRGL_CCMD_SET_SCISSOR_STATE = 15,
++  VIRGL_CCMD_SET_SAMPLER_VIEWS = 10,
++  VIRGL_CCMD_BIND_SAMPLER_STATES = 18,
++  VIRGL_CCMD_BIND_SHADER = 31,
++  VIRGL_OBJECT_BLEND = 1,
++  VIRGL_OBJECT_RASTERIZER = 2,
++  VIRGL_OBJECT_SHADER = 4,
++  VIRGL_OBJECT_VERTEX_ELEMENTS = 5,
++  VIRGL_OBJECT_SAMPLER_VIEW = 6,
++  VIRGL_OBJECT_SAMPLER_STATE = 7,
++  VIRGL_OBJECT_SURFACE = 8,
++  VIRGL_FORMAT_B8G8R8A8_UNORM = 1,
++  VIRGL_FORMAT_B8G8R8X8_UNORM = 2,
++  VIRGL_FORMAT_R8_UNORM = 64,
++  VIRGL_FORMAT_R8G8B8A8_UNORM = 67,
++  VIRGL_FORMAT_R8_UINT = 177,
++  VIRGL_FORMAT_R32_FLOAT = 28,
++  VIRGL_FORMAT_R32G32_FLOAT = 29,
++  VIRGL_FORMAT_R32G32B32_FLOAT = 30,
++  VIRGL_FORMAT_R32G32B32A32_FLOAT = 31,
++  VIRGL_FORMAT_R16G16_SSCALED = 61,
++  VIRGL_FORMAT_R16G16_USCALED = 53,
++  VIRGL_FORMAT_R16G16B16A16_SSCALED = 63,
++};
++
++namespace mundox_gl {
++// Hoja de capacidades que la tarjeta anuncia (version 1 = los primeros 308 bytes; version 2 = los 1384).
++// Se guarda comprimida por tramos: {cuantos, valor}.
++inline constexpr std::uint32_t kCapsV1 = 308, kCapsV2 = 1384;
++inline constexpr std::uint16_t kCapsRuns[][2] = {
++  {1,2},{3,0},{258,255},{1,127},{1,254},{1,74},{1,1},{3,0},{1,1},{2,0},{1,4},{3,0},
++  {1,1},{3,0},{1,8},{3,0},{1,1},{3,0},{1,127},{5,0},{1,1},{1,0},{1,14},{3,0},
++  {1,1},{3,0},{1,4},{5,0},{1,128},{1,63},{2,0},{1,127},{1,67},{2,0},{1,128},{1,63},
++  {2,0},{1,127},{1,67},{2,0},{1,128},{1,63},{3,0},{1,65},{2,0},{1,128},{1,63},{3,0},
++  {1,65},{2,0},{1,112},{1,65},{1,0},{1,1},{3,0},{1,4},{2,0},{1,32},{3,0},{1,16},
++  {7,0},{1,248},{3,255},{1,7},{3,0},{1,248},{3,255},{1,7},{3,0},{1,16},{3,0},{1,16},
++  {3,0},{1,16},{40,0},{1,8},{55,0},{1,32},{3,0},{1,8},{3,0},{1,32},{62,0},{1,21},
++  {139,0},{1,77},{1,117},{1,110},{1,100},{1,111},{1,32},{1,88},{59,0},{1,128},{1,65},{1,32},
++  {69,0},{1,1},{3,0},{1,1},{3,0},{1,1},{3,0},{1,1},{3,0},{1,1},{3,0},{1,1},
++  {519,0},{1,1},{9,0},
++};
++}  // namespace mundox_gl
+diff --git a/src/puente/mundox_gl/motor_gl.hpp b/src/puente/mundox_gl/motor_gl.hpp
+new file mode 100644
+index 0000000..32ace0a
+--- /dev/null
++++ b/src/puente/mundox_gl/motor_gl.hpp
+@@ -0,0 +1,579 @@
++// Motor OpenGL Mundo X (camino A): las órdenes de dibujo que manda Linux (virgl) -> estado -> receta
++// (pipeline) aprendida una vez -> dibujo en la gráfica por Vulkan. Lo usan la herramienta que reproduce
++// grabaciones (motor.cpp) y la tarjeta. Un motor por proceso.
++#pragma once
++#include "idioma.hpp"
++#include <vulkan/vulkan.h>
++#include <dlfcn.h>
++#include "tgsi_spirv.hpp"
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <map>
++#include <stdexcept>
++#include <tuple>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace mundox_gl::motor {
++using u32 = std::uint32_t;
++// Vulkan se abre en marcha (igual que el motor Venus de la tarjeta): sin enlazar nada al compilar.
++#define MXGL_VK(X) X(vkAllocateCommandBuffers) X(vkAllocateDescriptorSets) X(vkAllocateMemory) X(vkBeginCommandBuffer) X(vkBindBufferMemory) X(vkBindImageMemory) X(vkCmdBeginRenderPass) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers) X(vkCmdClearColorImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdEndRenderPass) X(vkCmdPipelineBarrier) X(vkCmdSetBlendConstants) X(vkCmdSetScissor) X(vkCmdSetViewport) X(vkCreateBuffer) X(vkCreateCommandPool) X(vkCreateDescriptorPool) X(vkCreateDescriptorSetLayout) X(vkCreateDevice) X(vkCreateFramebuffer) X(vkCreateGraphicsPipelines) X(vkCreateImage) X(vkCreateImageView) X(vkCreateInstance) X(vkCreatePipelineLayout) X(vkCreateRenderPass) X(vkCreateSampler) X(vkCreateShaderModule) X(vkDestroyBuffer) X(vkDestroyFramebuffer) X(vkDestroyImage) X(vkDestroyImageView) X(vkEndCommandBuffer) X(vkEnumeratePhysicalDevices) X(vkFreeCommandBuffers) X(vkFreeMemory) X(vkGetBufferMemoryRequirements) X(vkGetDeviceQueue) X(vkGetImageMemoryRequirements) X(vkGetPhysicalDeviceFeatures) X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkMapMemory) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkResetDescriptorPool) X(vkUpdateDescriptorSets)
++#define X(n) inline PFN_##n n = nullptr;
++MXGL_VK(X)
++#undef X
++inline bool load_vulkan() {
++  void* lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL); if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
++  if (!lib) return false;
++#define X(n) n = reinterpret_cast<PFN_##n>(dlsym(lib, #n)); if (!n) return false;
++  MXGL_VK(X)
++#undef X
++  return true;
++}
++// Un fallo de la gráfica nunca tumba la máquina: se anota y el motor se detiene solo (quien lo llama lo ve en `broken`).
++inline bool broken = false; inline std::string broken_why;
++#define VK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan ") + std::to_string(int(r_)) + " en " #x); } while (0)
++
++inline VkInstance inst; inline VkPhysicalDevice phys; inline VkDevice dev; inline VkQueue queue; inline u32 qfam = 0;
++inline VkCommandPool pool; inline VkRenderPass pass; inline VkDescriptorSetLayout layout0, layout1; inline VkPipelineLayout playout;
++inline VkDescriptorPool dpool;
++
++inline u32 mem_type(u32 bits, VkMemoryPropertyFlags want) {
++  VkPhysicalDeviceMemoryProperties mp; vkGetPhysicalDeviceMemoryProperties(phys, &mp);
++  for (u32 i = 0; i < mp.memoryTypeCount; ++i) if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) return i;
++  throw std::runtime_error("sin tipo de memoria");
++}
++struct Buf { VkBuffer b = VK_NULL_HANDLE; VkDeviceMemory m = VK_NULL_HANDLE; std::uint8_t* p = nullptr; VkDeviceSize size = 0; };
++inline Buf make_buf(VkDeviceSize size, VkBufferUsageFlags usage) {
++  Buf o; o.size = size;
++  VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; ci.size = size; ci.usage = usage;
++  VK(vkCreateBuffer(dev, &ci, nullptr, &o.b));
++  VkMemoryRequirements mr; vkGetBufferMemoryRequirements(dev, o.b, &mr);
++  VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ai.allocationSize = mr.size;
++  ai.memoryTypeIndex = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++  VK(vkAllocateMemory(dev, &ai, nullptr, &o.m)); VK(vkBindBufferMemory(dev, o.b, o.m, 0));
++  void* p; VK(vkMapMemory(dev, o.m, 0, VK_WHOLE_SIZE, 0, &p)); o.p = static_cast<std::uint8_t*>(p);
++  return o;
++}
++struct Res {
++  bool pending = false;  // un dibujo de la corriente abierta usa este búfer...
++  VkDeviceSize used_lo = 0, used_hi = 0;  // ...en este tramo de bytes (lo demás se puede escribir sin esperar)
++  u32 target = 0, format = 0, bind = 0, w = 0, h = 0;
++  Buf buf;                                  // destino 0: búfer
++  VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; VkFramebuffer fb = VK_NULL_HANDLE;
++  std::map<u32, VkImageView> swizzled;
++};
++inline std::map<u32, Res> res;
++inline VkFormat vkfmt(u32 f) {
++  switch (f) {
++    case VIRGL_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_UNORM;
++    case VIRGL_FORMAT_B8G8R8X8_UNORM: return VK_FORMAT_B8G8R8A8_UNORM;
++    case VIRGL_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_UNORM;
++    case VIRGL_FORMAT_R8_UNORM: return VK_FORMAT_R8_UNORM;
++    case VIRGL_FORMAT_R8_UINT: return VK_FORMAT_R8_UINT;
++    case VIRGL_FORMAT_R32_FLOAT: return VK_FORMAT_R32_SFLOAT;
++    case VIRGL_FORMAT_R32G32_FLOAT: return VK_FORMAT_R32G32_SFLOAT;
++    case VIRGL_FORMAT_R32G32B32_FLOAT: return VK_FORMAT_R32G32B32_SFLOAT;
++    case VIRGL_FORMAT_R32G32B32A32_FLOAT: return VK_FORMAT_R32G32B32A32_SFLOAT;
++    case VIRGL_FORMAT_R16G16_SSCALED: return VK_FORMAT_R16G16_SSCALED;
++    case VIRGL_FORMAT_R16G16_USCALED: return VK_FORMAT_R16G16_USCALED;
++    case VIRGL_FORMAT_R16G16B16A16_SSCALED: return VK_FORMAT_R16G16B16A16_SSCALED;
++    default: throw std::runtime_error("formato sin regla: " + std::to_string(f));
++  }
++}
++inline u32 bpp(u32 f) { return (f == VIRGL_FORMAT_R8_UNORM || f == VIRGL_FORMAT_R8_UINT) ? 1 : 4; }
++inline VkCommandBuffer begin_cmd() {
++  VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; ai.commandPool = pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
++  VkCommandBuffer c; VK(vkAllocateCommandBuffers(dev, &ai, &c));
++  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++  VK(vkBeginCommandBuffer(c, &bi)); return c;
++}
++inline void end_cmd(VkCommandBuffer c) {
++  VK(vkEndCommandBuffer(c));
++  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &c;
++  VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE)); VK(vkQueueWaitIdle(queue));
++  vkFreeCommandBuffers(dev, pool, 1, &c);
++}
++// ---- Corriente sin esperas (la regla del bus Mundo X): nadie pide permiso antes. Dibujos, subidas y
++// superficies nuevas se van apuntando en una sola corriente y la gráfica los procesa juntos. Sólo se
++// espera cuando alguien toca la misma cosa: leer una superficie, o escribir en un búfer que un dibujo
++// pendiente todavía usa. Lo que se suelta mientras hay trabajo pendiente se destruye al cerrar la corriente.
++struct Garbage { VkFramebuffer fb = VK_NULL_HANDLE; std::vector<VkImageView> views; VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory bmem = VK_NULL_HANDLE; };
++inline VkCommandBuffer flow = VK_NULL_HANDLE; inline VkFramebuffer flow_pass = VK_NULL_HANDLE; inline std::vector<Garbage> garbage; inline std::vector<u32> flow_buffers;
++inline VkDeviceSize flow_staging = 0; inline u32 flow_sets = 0; inline bool lineal = false;
++inline std::uint64_t waits_read = 0, waits_buffer = 0, waits_full = 0, waits_lineal = 0, flow_work = 0;
++inline VkCommandBuffer stream(bool outside_pass) {
++  if (!flow) flow = begin_cmd();
++  if (outside_pass && flow_pass) { vkCmdEndRenderPass(flow); flow_pass = VK_NULL_HANDLE; }
++  ++flow_work; return flow;
++}
++inline void flow_close(std::uint64_t& why);
++// Versiones de un búfer: si Linux escribe donde un dibujo pendiente todavía lee, no se espera: la
++// escritura va a una versión nueva y el dibujo pendiente se queda con la suya. Las versiones viejas
++// se reutilizan cuando la gráfica termina.
++inline std::vector<Buf> retired; inline std::multimap<VkDeviceSize, Buf> spare; // Caché Mundo X del motor, en varias dimensiones a la vez. Cada cosa se reconoce por lo que ES, no por
++// el nombre que Linux le puso esta vez:
++//   forma     (formato, ancho, alto) -> superficie ya hecha en la gráfica (Linux las crea y suelta sin parar)
++//   contenido (constantes + texturas + muestreadores de un dibujo) -> sus datos ya preparados
++//   receta    (sombreadores + modo + mezcla + formato de puntos) -> pipeline          [recipe()]
++//   texto     (el sombreador tal como llega) -> SPIR-V ya traducido                 [own_index]
++//   tamaño    -> versión de búfer libre                                              [spare]
++// y un solo tramo de memoria para todas las subidas (sin pedir memoria por cada una).
++struct Shape { u32 format, w, h; bool operator<(const Shape& o) const { return std::tie(format, w, h) < std::tie(o.format, o.w, o.h); } };
++inline std::multimap<Shape, Res> shapes; inline VkDeviceSize shapes_bytes = 0;
++inline std::map<std::string, std::array<VkDescriptorSet, 2>> contents;
++inline Buf stage; inline VkDeviceSize stage_at = 0;
++inline std::uint64_t shape_hits = 0, shape_new = 0, content_hits = 0, content_new = 0, stage_uses = 0, stage_big = 0;
++inline std::uint64_t versions = 0, versions_reused = 0, unmade = 0; inline VkDeviceSize retired_bytes = 0;
++inline void use_range(u32 id, Res& r, VkDeviceSize lo, VkDeviceSize hi) {
++  if (!r.pending) { r.pending = true; r.used_lo = lo; r.used_hi = hi; flow_buffers.push_back(id); }
++  else { r.used_lo = std::min(r.used_lo, lo); r.used_hi = std::max(r.used_hi, hi); }
++}
++inline void drop_garbage() {
++  for (auto& g : garbage) {
++    if (g.fb) vkDestroyFramebuffer(dev, g.fb, nullptr);
++    for (auto v : g.views) vkDestroyImageView(dev, v, nullptr);
++    if (g.img) vkDestroyImage(dev, g.img, nullptr);
++    if (g.mem) vkFreeMemory(dev, g.mem, nullptr);
++    if (g.buf) { vkDestroyBuffer(dev, g.buf, nullptr); vkFreeMemory(dev, g.bmem, nullptr); }
++  }
++  garbage.clear();
++}
++inline void make_texture(Res& r) {
++  VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO}; ci.imageType = VK_IMAGE_TYPE_2D; ci.format = vkfmt(r.format);
++  ci.extent = {r.w, r.h, 1}; ci.mipLevels = 1; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
++  ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++  if (ci.format == VK_FORMAT_B8G8R8A8_UNORM || ci.format == VK_FORMAT_R8G8B8A8_UNORM) ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++  VK(vkCreateImage(dev, &ci, nullptr, &r.img));
++  VkMemoryRequirements mr; vkGetImageMemoryRequirements(dev, r.img, &mr);
++  VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ai.allocationSize = mr.size; ai.memoryTypeIndex = mem_type(mr.memoryTypeBits, 0);
++  VK(vkAllocateMemory(dev, &ai, nullptr, &r.mem)); VK(vkBindImageMemory(dev, r.img, r.mem, 0));
++  VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; vi.image = r.img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = ci.format;
++  vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++  VK(vkCreateImageView(dev, &vi, nullptr, &r.view));
++  auto c = stream(true);  // todo vive en GENERAL: vale para pintar, muestrear y copiar (prototipo)
++  VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}; b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++  b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = r.img; b.subresourceRange = vi.subresourceRange; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++  vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
++  VkClearColorValue zero{}; vkCmdClearColorImage(c, r.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &vi.subresourceRange);
++  if (lineal) flow_close(waits_lineal);
++  if (ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
++    VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO}; fi.renderPass = pass; fi.attachmentCount = 1; fi.pAttachments = &r.view; fi.width = r.w; fi.height = r.h; fi.layers = 1;
++    if (ci.format == VK_FORMAT_B8G8R8A8_UNORM) VK(vkCreateFramebuffer(dev, &fi, nullptr, &r.fb));
++  }
++}
++inline VkComponentSwizzle sw(u32 s) {
++  switch (s) { case 0: return VK_COMPONENT_SWIZZLE_R; case 1: return VK_COMPONENT_SWIZZLE_G; case 2: return VK_COMPONENT_SWIZZLE_B; case 3: return VK_COMPONENT_SWIZZLE_A;
++               case 4: return VK_COMPONENT_SWIZZLE_ZERO; default: return VK_COMPONENT_SWIZZLE_ONE; }
++}
++inline VkImageView swizzled_view(Res& r, u32 swz) {
++  auto it = r.swizzled.find(swz); if (it != r.swizzled.end()) return it->second;
++  VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; vi.image = r.img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = vkfmt(r.format);
++  vi.components = {sw(swz & 7), sw((swz >> 3) & 7), sw((swz >> 6) & 7), sw((swz >> 9) & 7)};
++  vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++  VkImageView v; VK(vkCreateImageView(dev, &vi, nullptr, &v)); return r.swizzled[swz] = v;
++}
++
++// ---- estado de un contexto de Linux
++struct Ctx {
++  std::map<u32, std::vector<u32>> obj[16];
++  u32 bound[16] = {}; u32 shader[6] = {};
++  std::vector<u32> fb, vb, ib, viewport, scissor; float blend_color[4] = {};
++  std::vector<u32> consts[2], views[2], samplers[2];
++};
++inline std::map<u32, Ctx> ctxs;
++inline std::map<std::string, int> shader_index;          // texto TGSI -> número de archivo SPIR-V
++inline std::map<u32, int> shader_of;                      // asa -> número
++inline std::map<int, VkShaderModule> modules; inline std::string spv_dir;
++inline std::vector<mundox_gl::Shader> own; inline std::map<std::string, int> own_index; inline std::uint64_t own_translated = 0, own_recalled = 0;
++inline std::map<std::vector<u32>, VkPipeline> pipelines;  // lo aprendido: una receta por forma de pintar
++inline std::map<u32, VkSampler> vk_samplers;
++inline Buf uniforms; inline VkDeviceSize uniform_at = 0;
++inline Res white;
++inline std::uint64_t draws = 0, skipped = 0;
++inline std::map<VkFramebuffer, std::uint64_t> draws_on;
++
++inline VkShaderModule module(int index, bool vert) {
++  auto it = modules.find(index); if (it != modules.end()) return it->second;
++  if (spv_dir == "-") {
++    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; ci.codeSize = own[index].spirv.size() * 4; ci.pCode = own[index].spirv.data();
++    VkShaderModule m; VK(vkCreateShaderModule(dev, &ci, nullptr, &m)); return modules[index] = m;
++  }
++  char name[512]; std::snprintf(name, sizeof name, "%s/s%02d.%s.spv", spv_dir.c_str(), index, vert ? "vert" : "frag");
++  if (const char* rj = std::getenv("MOTOR_ROJO")) if (!vert && index == std::atoi(rj)) std::snprintf(name, sizeof name, "%s/rojo.frag.spv", spv_dir.c_str());
++  std::ifstream f(name, std::ios::binary); std::vector<char> d((std::istreambuf_iterator<char>(f)), {});
++  if (d.empty()) throw std::runtime_error(std::string("falta ") + name);
++  VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; ci.codeSize = d.size(); ci.pCode = reinterpret_cast<const u32*>(d.data());
++  VkShaderModule m; VK(vkCreateShaderModule(dev, &ci, nullptr, &m)); return modules[index] = m;
++}
++inline VkBlendFactor factor(u32 f) {
++  switch (f) {
++    case 1: return VK_BLEND_FACTOR_ONE; case 2: return VK_BLEND_FACTOR_SRC_COLOR; case 3: return VK_BLEND_FACTOR_SRC_ALPHA; case 4: return VK_BLEND_FACTOR_DST_ALPHA;
++    case 5: return VK_BLEND_FACTOR_DST_COLOR; case 6: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE; case 7: return VK_BLEND_FACTOR_CONSTANT_COLOR; case 8: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
++    case 9: return VK_BLEND_FACTOR_SRC1_COLOR; case 10: return VK_BLEND_FACTOR_SRC1_ALPHA; case 0x11: return VK_BLEND_FACTOR_ZERO; case 0x12: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
++    case 0x13: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA; case 0x14: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA; case 0x15: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
++    case 0x17: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR; case 0x18: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA; case 0x19: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
++    case 0x1a: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA; default: return VK_BLEND_FACTOR_ZERO;
++  }
++}
++inline VkPipeline recipe(Ctx& c, u32 mode) {
++  const auto& ve = c.obj[VIRGL_OBJECT_VERTEX_ELEMENTS][c.bound[VIRGL_OBJECT_VERTEX_ELEMENTS]];
++  const auto& bl = c.obj[VIRGL_OBJECT_BLEND][c.bound[VIRGL_OBJECT_BLEND]];
++  const auto& rs = c.obj[VIRGL_OBJECT_RASTERIZER][c.bound[VIRGL_OBJECT_RASTERIZER]];
++  const int vs = shader_of[c.shader[0]], fs = shader_of[c.shader[1]];
++  std::vector<u32> key = {u32(vs), u32(fs), mode, bl.size() > 3 ? bl[3] : 0, rs.size() > 1 ? rs[1] : 0};
++  key.insert(key.end(), ve.begin() + (ve.empty() ? 0 : 1), ve.end());
++  for (size_t i = 0; i + 2 < c.vb.size(); i += 3) key.push_back(c.vb[i]);
++  auto it = pipelines.find(key); if (it != pipelines.end()) return it->second;
++
++  VkPipelineShaderStageCreateInfo st[2]{};
++  st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; st[0].pName = st[1].pName = "main";
++  st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = module(vs, true); st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = module(fs, false);
++  std::vector<VkVertexInputAttributeDescription> at; std::map<u32, VkVertexInputBindingDescription> bd;
++  for (size_t i = 1; i + 3 < ve.size() + 0 && i + 3 <= ve.size() - 0; i += 4) {
++    if (i + 3 >= ve.size()) break;
++    const u32 off = ve[i], div = ve[i + 1], vbi = ve[i + 2], fmt = ve[i + 3];
++    at.push_back({u32((i - 1) / 4), vbi, vkfmt(fmt), off});
++    bd[vbi] = {vbi, vbi * 3 < c.vb.size() ? c.vb[vbi * 3] : 0, div ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
++  }
++  std::vector<VkVertexInputBindingDescription> bds; for (auto& [k, v] : bd) bds.push_back(v);
++  VkPipelineVertexInputStateCreateInfo vin{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
++  vin.vertexBindingDescriptionCount = u32(bds.size()); vin.pVertexBindingDescriptions = bds.data(); vin.vertexAttributeDescriptionCount = u32(at.size()); vin.pVertexAttributeDescriptions = at.data();
++  VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
++  static const VkPrimitiveTopology topo[] = {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
++                                             VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN};
++  ia.topology = topo[mode < 7 ? mode : 4];
++  VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO}; vp.viewportCount = 1; vp.scissorCount = 1;
++  VkPipelineRasterizationStateCreateInfo ra{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; ra.polygonMode = VK_POLYGON_MODE_FILL; ra.cullMode = VK_CULL_MODE_NONE; ra.lineWidth = 1; ra.depthClampEnable = VK_TRUE;
++  VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
++  VkPipelineColorBlendAttachmentState ba{};
++  const u32 s2 = bl.size() > 3 ? bl[3] : (0xfu << 27);
++  ba.blendEnable = s2 & 1; ba.colorBlendOp = VkBlendOp((s2 >> 1) & 7); ba.srcColorBlendFactor = factor((s2 >> 4) & 31); ba.dstColorBlendFactor = factor((s2 >> 9) & 31);
++  ba.alphaBlendOp = VkBlendOp((s2 >> 14) & 7); ba.srcAlphaBlendFactor = factor((s2 >> 17) & 31); ba.dstAlphaBlendFactor = factor((s2 >> 22) & 31);
++  const u32 cm = (s2 >> 27) & 15;  // PIPE_MASK_R=1 G=2 B=4 A=8, igual que Vulkan
++  ba.colorWriteMask = cm;
++  VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO}; cb.attachmentCount = 1; cb.pAttachments = &ba;
++  VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS};
++  VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; ds.dynamicStateCount = 3; ds.pDynamicStates = dyn;
++  VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO}; pi.stageCount = 2; pi.pStages = st; pi.pVertexInputState = &vin; pi.pInputAssemblyState = &ia;
++  pi.pViewportState = &vp; pi.pRasterizationState = &ra; pi.pMultisampleState = &ms; pi.pColorBlendState = &cb; pi.pDynamicState = &ds; pi.layout = playout; pi.renderPass = pass;
++  VkPipeline p; VK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pi, nullptr, &p));
++  return pipelines[key] = p;
++}
++inline VkSampler sampler_for(Ctx& c, u32 handle) {
++  auto it = vk_samplers.find(handle); if (it != vk_samplers.end()) return it->second;
++  const auto& s = c.obj[VIRGL_OBJECT_SAMPLER_STATE][handle]; const u32 s0 = s.size() > 1 ? s[1] : 0;
++  auto wrap = [](u32 w) { switch (w) { case 0: return VK_SAMPLER_ADDRESS_MODE_REPEAT; case 3: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; case 4: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT; default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; } };
++  VkSamplerCreateInfo ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
++  ci.addressModeU = wrap(s0 & 7); ci.addressModeV = wrap((s0 >> 3) & 7); ci.addressModeW = wrap((s0 >> 6) & 7);
++  ci.minFilter = ((s0 >> 9) & 3) == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST; ci.magFilter = ((s0 >> 13) & 3) == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
++  ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST; ci.maxLod = 0; ci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
++  VkSampler v; VK(vkCreateSampler(dev, &ci, nullptr, &v)); return vk_samplers[handle] = v;
++}
++
++inline void run_submit(Ctx& c, const std::vector<u32>& w) {
++  VkCommandBuffer cmd = stream(false); VkFramebuffer& in_pass = flow_pass;
++  auto leave = [&] { if (in_pass) { vkCmdEndRenderPass(cmd); in_pass = VK_NULL_HANDLE; } };
++  std::vector<VkDescriptorSet> sets_used;
++  for (size_t at = 0; at < w.size();) {
++    const u32 head = w[at], op = head & 0xff, kind = (head >> 8) & 0xff, len = head >> 16; const u32* p = &w[at];
++    if (at + 1 + len > w.size()) break;
++    switch (op) {
++      case VIRGL_CCMD_CREATE_OBJECT:
++        if (kind == VIRGL_OBJECT_SHADER && len > 5) {
++          const size_t skip = 5 + (p[5] ? 4 + size_t(p[5]) * 2 : 0);
++          const char* text = reinterpret_cast<const char*>(p + 1 + skip); std::string s(text, strnlen(text, (len - skip) * 4));
++          if (spv_dir == "-") {
++            // Traductor propio: el texto que manda Linux -> SPIR-V, aquí mismo. Lo ya traducido se recuerda por su texto.
++            auto it = own_index.find(s);
++            if (it == own_index.end()) {
++              try { own.push_back(mundox_gl::TgsiSpirv::translate(s)); it = own_index.emplace(s, int(own.size()) - 1).first; ++own_translated; }
++              catch (const std::exception& e) { std::fprintf(stderr, "sombreador sin traducir: %s\n", e.what()); }
++            } else ++own_recalled;
++            shader_of[p[1]] = it == own_index.end() ? -1 : it->second;
++          } else {
++            auto it = shader_index.find(s); shader_of[p[1]] = it == shader_index.end() ? -1 : it->second;
++            if (it == shader_index.end()) std::fprintf(stderr, "sombreador desconocido (%zu bytes)\n", s.size());
++          }
++        }
++        c.obj[kind & 15][p[1]] = std::vector<u32>(p + 1, p + 1 + len); break;
++      case VIRGL_CCMD_DESTROY_OBJECT: c.obj[kind & 15].erase(p[1]); break;
++      case VIRGL_CCMD_BIND_OBJECT: c.bound[kind & 15] = p[1]; break;
++      case VIRGL_CCMD_BIND_SHADER: if (len >= 2 && p[2] < 6) c.shader[p[2]] = p[1]; break;
++      case VIRGL_CCMD_SET_FRAMEBUFFER_STATE: c.fb.assign(p + 1, p + 1 + len); break;
++      case VIRGL_CCMD_SET_VIEWPORT_STATE: c.viewport.assign(p + 1, p + 1 + len); break;
++      case VIRGL_CCMD_SET_SCISSOR_STATE: c.scissor.assign(p + 1, p + 1 + len); break;
++      case VIRGL_CCMD_SET_VERTEX_BUFFERS: c.vb.assign(p + 1, p + 1 + len); break;
++      case VIRGL_CCMD_SET_INDEX_BUFFER: c.ib.assign(p + 1, p + 1 + len); break;
++      case VIRGL_CCMD_SET_BLEND_COLOR: if (len >= 4) std::memcpy(c.blend_color, p + 1, 16); break;
++      case VIRGL_CCMD_SET_CONSTANT_BUFFER: if (len >= 2 && p[1] < 2) c.consts[p[1]].assign(p + 3, p + 1 + len); break;
++      case VIRGL_CCMD_SET_SAMPLER_VIEWS: if (len >= 2 && p[1] < 2) { auto& v = c.views[p[1]]; if (v.size() < p[2] + len - 2) v.resize(p[2] + len - 2); for (u32 i = 0; i + 2 < len; ++i) v[p[2] + i] = p[3 + i]; } break;
++      case VIRGL_CCMD_BIND_SAMPLER_STATES: if (len >= 2 && p[1] < 2) { auto& v = c.samplers[p[1]]; if (v.size() < p[2] + len - 2) v.resize(p[2] + len - 2); for (u32 i = 0; i + 2 < len; ++i) v[p[2] + i] = p[3 + i]; } break;
++      case VIRGL_CCMD_DRAW_VBO: {
++        ++draws;
++        // destino: la superficie del marco -> su recurso
++        Res* target = nullptr;
++        if (c.fb.size() >= 3 && c.fb[0] >= 1) { auto s = c.obj[VIRGL_OBJECT_SURFACE].find(c.fb[2]); if (s != c.obj[VIRGL_OBJECT_SURFACE].end()) { auto r = res.find(s->second[1]); if (r != res.end()) target = &r->second; } }
++        const int vs = shader_of.count(c.shader[0]) ? shader_of[c.shader[0]] : -1, fs = shader_of.count(c.shader[1]) ? shader_of[c.shader[1]] : -1;
++        if (!target || !target->fb || vs < 0 || fs < 0 || len < 7) { ++skipped; break; }
++        const u32 start = p[1], count = p[2], mode = p[3], indexed = p[4], instances = p[5] ? p[5] : 1, bias = p[6], first_instance = p[7];
++        VkPipeline pipe = recipe(c, mode);
++        if (flow_sets + 2 > 4000 || uniform_at + 2048 > uniforms.size) { flow_close(waits_full); cmd = stream(false); }
++        if (in_pass != target->fb) {
++          leave();
++          VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; bi.renderPass = pass; bi.framebuffer = target->fb; bi.renderArea = {{0, 0}, {target->w, target->h}};
++          vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE); in_pass = target->fb;
++        }
++        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
++        ++draws_on[target->fb];
++        float vp[6] = {float(target->w) / 2, float(target->h) / 2, 0.5f, float(target->w) / 2, float(target->h) / 2, 0.5f};
++        if (c.viewport.size() >= 7) std::memcpy(vp, &c.viewport[1], 24);
++        VkViewport v{vp[3] - vp[0], vp[4] - vp[1], 2 * vp[0], 2 * vp[1], 0, 1};
++        vkCmdSetViewport(cmd, 0, 1, &v);
++        VkRect2D sc{{0, 0}, {target->w, target->h}};
++        const auto& rs = c.obj[VIRGL_OBJECT_RASTERIZER][c.bound[VIRGL_OBJECT_RASTERIZER]];
++        if (rs.size() > 1 && (rs[1] & (1u << 14)) && c.scissor.size() >= 3) {
++          const u32 minx = c.scissor[1] & 0xffff, miny = c.scissor[1] >> 16, maxx = c.scissor[2] & 0xffff, maxy = c.scissor[2] >> 16;
++          sc.offset = {int(std::min(minx, target->w)), int(std::min(miny, target->h))};
++          sc.extent = {std::min(maxx, target->w) > minx ? std::min(maxx, target->w) - minx : 0, std::min(maxy, target->h) > miny ? std::min(maxy, target->h) - miny : 0};
++        }
++        vkCmdSetScissor(cmd, 0, 1, &sc); vkCmdSetBlendConstants(cmd, c.blend_color);
++        if (const char* tr = std::getenv("MOTOR_TRAZA")) {
++          static long left = 3; u32 id = 0; for (auto& [k, x] : res) if (&x == target) id = k;
++          if (id == u32(std::atol(tr)) && left-- > 0) {
++            const auto& bl = c.obj[VIRGL_OBJECT_BLEND][c.bound[VIRGL_OBJECT_BLEND]];
++            std::fprintf(stderr, "traza: vs %d fs %d modo %u idx %u cuenta %u inst %u | visor %.1f %.1f %.1f %.1f | tijera %d %d %u %u | mezcla %x | vistas %zu:%u muestr %zu | const v %zu f %zu | vb",
++                         vs, fs, mode, indexed, count, instances, v.x, v.y, v.width, v.height, sc.offset.x, sc.offset.y, sc.extent.width, sc.extent.height, bl.size() > 3 ? bl[3] : 0,
++                         c.views[1].size(), c.views[1].empty() ? 0 : c.views[1][0], c.samplers[1].size(), c.consts[0].size(), c.consts[1].size());
++            for (size_t i = 0; i + 2 < c.vb.size(); i += 3) std::fprintf(stderr, " (%u,%u,%u)", c.vb[i], c.vb[i + 1], c.vb[i + 2]);
++            const auto& ve = c.obj[VIRGL_OBJECT_VERTEX_ELEMENTS][c.bound[VIRGL_OBJECT_VERTEX_ELEMENTS]];
++            std::fprintf(stderr, " ve"); for (size_t i = 1; i < ve.size(); ++i) std::fprintf(stderr, " %u", ve[i]);
++            std::fprintf(stderr, "\n");
++            if (c.vb.size() >= 3) { auto r = res.find(c.vb[2]); if (r != res.end() && r->second.buf.p) { std::fprintf(stderr, "   bufer %u tam %llu, datos en %u:", c.vb[2], (unsigned long long)r->second.buf.size, c.vb[1]);
++              for (int k = 0; k < 16 && c.vb[1] + (k + 1) * 4 <= r->second.buf.size; ++k) { float fv; std::memcpy(&fv, r->second.buf.p + c.vb[1] + k * 4, 4); std::fprintf(stderr, " %.3f", fv); } std::fprintf(stderr, "\n"); } }
++            if (indexed && c.ib.size() >= 3) { auto r = res.find(c.ib[0]); if (r != res.end() && r->second.buf.p) { std::fprintf(stderr, "   indices (bufer %u tam %llu, en %u, inicio %u):", c.ib[0], (unsigned long long)r->second.buf.size, c.ib[2], start);
++              for (u32 k = 0; k < 6; ++k) { std::uint16_t iv = 0; if (c.ib[2] + (start + k + 1) * 2 <= r->second.buf.size) std::memcpy(&iv, r->second.buf.p + c.ib[2] + (start + k) * 2, 2); std::fprintf(stderr, " %u", iv); } std::fprintf(stderr, " sesgo %d\n", int(bias)); } }
++          }
++        }
++        // datos de este dibujo: constantes y texturas
++        // contenido del dibujo: si otro dibujo de la corriente ya trajo exactamente lo mismo, se usan sus datos
++        VkDescriptorSet ds[2]; VkDescriptorImageInfo im[4];
++        for (u32 s_ = 0; s_ < 4; ++s_) {
++          im[s_] = {VK_NULL_HANDLE, white.view, VK_IMAGE_LAYOUT_GENERAL};
++          const u32 vh = s_ < c.views[1].size() ? c.views[1][s_] : 0, sh = s_ < c.samplers[1].size() ? c.samplers[1][s_] : 0;
++          auto vo = c.obj[VIRGL_OBJECT_SAMPLER_VIEW].find(vh);
++          if (vh && vo != c.obj[VIRGL_OBJECT_SAMPLER_VIEW].end()) { auto r = res.find(vo->second[1]); if (r != res.end() && r->second.img) im[s_].imageView = swizzled_view(r->second, vo->second.size() > 5 ? vo->second[5] : 0x688); }
++          im[s_].sampler = sampler_for(c, sh);
++        }
++        std::string key; key.reserve(2100);
++        for (u32 stage_i = 0; stage_i < 2; ++stage_i) { const u32 n = u32(std::min<size_t>(1024, c.consts[stage_i].size() * 4)); key.append(reinterpret_cast<const char*>(&n), 4); if (n) key.append(reinterpret_cast<const char*>(c.consts[stage_i].data()), n); }
++        for (u32 s_ = 0; s_ < 4; ++s_) { key.append(reinterpret_cast<const char*>(&im[s_].imageView), sizeof(VkImageView)); key.append(reinterpret_cast<const char*>(&im[s_].sampler), sizeof(VkSampler)); }
++        auto known = contents.find(key);
++        if (known != contents.end()) { ds[0] = known->second[0]; ds[1] = known->second[1]; ++content_hits; }
++        else {
++          ++content_new; flow_sets += 2;
++          VkDescriptorSetLayout ls[2] = {layout0, layout1};
++          VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = dpool; ai.descriptorSetCount = 2; ai.pSetLayouts = ls;
++          VK(vkAllocateDescriptorSets(dev, &ai, ds));
++          VkDescriptorBufferInfo ub[2]; VkWriteDescriptorSet wr[6]{}; u32 nw = 0;
++          for (u32 stage_i = 0; stage_i < 2; ++stage_i) {
++            const VkDeviceSize at_u = uniform_at; uniform_at += 1024;
++            std::memset(uniforms.p + at_u, 0, 1024);
++            if (!c.consts[stage_i].empty()) std::memcpy(uniforms.p + at_u, c.consts[stage_i].data(), std::min<size_t>(1024, c.consts[stage_i].size() * 4));
++            ub[stage_i] = {uniforms.b, at_u, 1024};
++            wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr[nw].dstSet = ds[0]; wr[nw].dstBinding = stage_i; wr[nw].descriptorCount = 1; wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; wr[nw].pBufferInfo = &ub[stage_i]; ++nw;
++          }
++          for (u32 s_ = 0; s_ < 4; ++s_) { wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr[nw].dstSet = ds[1]; wr[nw].dstBinding = 16 + s_; wr[nw].descriptorCount = 1; wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wr[nw].pImageInfo = &im[s_]; ++nw; }
++          vkUpdateDescriptorSets(dev, nw, wr, 0, nullptr);
++          contents.emplace(std::move(key), std::array<VkDescriptorSet, 2>{ds[0], ds[1]});
++        }
++        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 2, ds, 0, nullptr);
++        bool ok = true;
++        // con índices: el primero y el último punto que de verdad se usan (se leen del búfer de índices)
++        u32 min_index = 0xffffffffu, max_index = 0; bool first_index_ok = false;
++        if (indexed && c.ib.size() >= 3) {
++          auto r = res.find(c.ib[0]); const u32 isz = c.ib[1] == 4 ? 4 : 2;
++          if (r != res.end() && r->second.buf.p && VkDeviceSize(c.ib[2]) + VkDeviceSize(count) * isz <= r->second.buf.size) {
++            const std::uint8_t* q = r->second.buf.p + c.ib[2];
++            for (u32 k = 0; k < count; ++k) { u32 v = 0; std::memcpy(&v, q + size_t(k) * isz, isz); min_index = std::min(min_index, v); max_index = std::max(max_index, v); }
++            first_index_ok = count != 0;
++          }
++        }
++        for (size_t i = 0; i + 2 < c.vb.size(); i += 3) {
++          auto r = res.find(c.vb[i + 2]); if (r == res.end() || !r->second.buf.b) { ok = false; break; }
++          VkDeviceSize off = c.vb[i + 1]; vkCmdBindVertexBuffers(cmd, u32(i / 3), 1, &r->second.buf.b, &off);
++          // tramo exacto que usa este dibujo: por punto (del primero al último) o por copia (instancias)
++          bool per_instance = false; { const auto& ve = c.obj[VIRGL_OBJECT_VERTEX_ELEMENTS][c.bound[VIRGL_OBJECT_VERTEX_ELEMENTS]]; for (size_t e = 1; e + 3 < ve.size(); e += 4) if (ve[e + 2] == i / 3 && ve[e + 1]) per_instance = true; }
++          const VkDeviceSize stride = c.vb[i];
++          VkDeviceSize lo = off, hi = r->second.buf.size;
++          if (stride) {
++            if (per_instance) { lo = off + VkDeviceSize(first_instance) * stride; hi = off + (VkDeviceSize(first_instance) + instances) * stride + 64; }
++            else if (!indexed) { lo = off + VkDeviceSize(start) * stride; hi = off + (VkDeviceSize(start) + count) * stride + 64; }
++            else if (first_index_ok) { lo = off + VkDeviceSize(std::int64_t(min_index) + int(bias)) * stride; hi = off + VkDeviceSize(std::int64_t(max_index) + int(bias) + 1) * stride + 64; }
++          }
++          use_range(r->first, r->second, lo, std::min(hi, r->second.buf.size));
++        }
++        if (ok && indexed) {
++          auto r = c.ib.size() >= 3 ? res.find(c.ib[0]) : res.end();
++          if (r == res.end() || !r->second.buf.b) ok = false;
++          else { use_range(r->first, r->second, c.ib[2], std::min<VkDeviceSize>(r->second.buf.size, VkDeviceSize(c.ib[2]) + VkDeviceSize(count) * (c.ib[1] == 4 ? 4 : 2))); vkCmdBindIndexBuffer(cmd, r->second.buf.b, c.ib[2], c.ib[1] == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16); vkCmdDrawIndexed(cmd, count, instances, 0, int(bias), first_instance); }  // con índices, el inicio ya va en el desplazamiento del búfer (así lo hace la referencia)
++        } else if (ok) vkCmdDraw(cmd, count, instances, start, first_instance);
++        if (!ok) ++skipped;
++        break;
++      }
++      default: break;
++    }
++    at += 1 + len;
++  }
++  if (lineal) flow_close(waits_lineal);
++}
++inline void flow_close(std::uint64_t& why) {
++  if (!flow) return;
++  if (flow_pass) { vkCmdEndRenderPass(flow); flow_pass = VK_NULL_HANDLE; }
++  end_cmd(flow); flow = VK_NULL_HANDLE; ++why;
++  VK(vkResetDescriptorPool(dev, dpool, 0)); uniform_at = 0; flow_sets = 0; flow_staging = 0; contents.clear(); stage_at = 0;
++  for (u32 id : flow_buffers) { auto it = res.find(id); if (it != res.end()) it->second.pending = false; }
++  flow_buffers.clear();
++  drop_garbage();
++  for (auto& b : retired) { if (spare.size() < 64) spare.emplace(b.size, b); else { vkDestroyBuffer(dev, b.b, nullptr); vkFreeMemory(dev, b.m, nullptr); } }
++  retired.clear(); retired_bytes = 0;
++}
++
++
++// ---- lo que llama quien tiene el motor
++inline bool started = false;
++inline bool start_raw() {
++  if (started) return true;
++  if (!load_vulkan()) { broken_why = "sin Vulkan"; return false; }
++  VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_1;
++  VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ici.pApplicationInfo = &app;
++  if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) { broken_why = "sin Vulkan"; return false; }
++  u32 n = 1; vkEnumeratePhysicalDevices(inst, &n, &phys); if (!n) { broken_why = "sin grafica Vulkan"; return false; }
++  { u32 nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, nullptr); std::vector<VkQueueFamilyProperties> q(nq); vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, q.data());
++    bool found = false; for (u32 i = 0; i < nq; ++i) if (q[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) { qfam = i; found = true; break; }
++    if (!found) { broken_why = "sin cola de dibujo"; return false; } }
++  // Lo que el escritorio usa de verdad tiene que existir en esta gráfica; si no, el motor no se anuncia.
++  { const VkFormat verts[] = {VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R16G16_SSCALED, VK_FORMAT_R16G16_USCALED, VK_FORMAT_R16G16B16A16_SSCALED};
++    for (VkFormat f : verts) { VkFormatProperties fp{}; vkGetPhysicalDeviceFormatProperties(phys, f, &fp); if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) { broken_why = "formato de puntos " + std::to_string(int(f)) + " no existe en esta grafica"; return false; } }
++    VkFormatProperties fp{}; vkGetPhysicalDeviceFormatProperties(phys, VK_FORMAT_B8G8R8A8_UNORM, &fp);
++    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) || !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) { broken_why = "sin superficie BGRA pintable"; return false; } }
++  float prio = 1; VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qi.queueFamilyIndex = qfam; qi.queueCount = 1; qi.pQueuePriorities = &prio;
++  VkPhysicalDeviceFeatures have{}; vkGetPhysicalDeviceFeatures(phys, &have);
++  VkPhysicalDeviceFeatures feat{}; feat.depthClamp = have.depthClamp; feat.dualSrcBlend = have.dualSrcBlend;
++  VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qi; dci.pEnabledFeatures = &feat;
++  if (vkCreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) { broken_why = "la grafica no abre"; return false; }
++  vkGetDeviceQueue(dev, qfam, 0, &queue);
++  VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pci.queueFamilyIndex = qfam; pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; VK(vkCreateCommandPool(dev, &pci, nullptr, &pool));
++  VkAttachmentDescription ad{}; ad.format = VK_FORMAT_B8G8R8A8_UNORM; ad.samples = VK_SAMPLE_COUNT_1_BIT; ad.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; ad.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++  ad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; ad.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; ad.initialLayout = ad.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
++  VkAttachmentReference ar{0, VK_IMAGE_LAYOUT_GENERAL}; VkSubpassDescription sp{}; sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sp.colorAttachmentCount = 1; sp.pColorAttachments = &ar;
++  VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO}; rpi.attachmentCount = 1; rpi.pAttachments = &ad; rpi.subpassCount = 1; rpi.pSubpasses = &sp; VK(vkCreateRenderPass(dev, &rpi, nullptr, &pass));
++  VkDescriptorSetLayoutBinding b0[2] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr}, {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
++  VkDescriptorSetLayoutCreateInfo l0{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; l0.bindingCount = 2; l0.pBindings = b0; VK(vkCreateDescriptorSetLayout(dev, &l0, nullptr, &layout0));
++  VkDescriptorSetLayoutBinding b1[4]; for (u32 i = 0; i < 4; ++i) b1[i] = {16 + i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
++  VkDescriptorSetLayoutCreateInfo l1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; l1.bindingCount = 4; l1.pBindings = b1; VK(vkCreateDescriptorSetLayout(dev, &l1, nullptr, &layout1));
++  VkDescriptorSetLayout ls[2] = {layout0, layout1}; VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pli.setLayoutCount = 2; pli.pSetLayouts = ls; VK(vkCreatePipelineLayout(dev, &pli, nullptr, &playout));
++  VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192}};
++  VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 4096; dpi.poolSizeCount = 2; dpi.pPoolSizes = ps; VK(vkCreateDescriptorPool(dev, &dpi, nullptr, &dpool));
++  uniforms = make_buf(4u << 20, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
++  white.format = VIRGL_FORMAT_R8G8B8A8_UNORM; white.w = white.h = 1; make_texture(white);
++  return started = true;
++}
++inline void free_resource(Res& x) {
++  if (x.img && shapes_bytes < (192u << 20)) {  // la superficie se guarda por su forma: la próxima igual ya está hecha
++    shapes_bytes += VkDeviceSize(x.w) * x.h * bpp(x.format); shapes.emplace(Shape{x.format, x.w, x.h}, x); x = Res{}; return;
++  }
++  if (x.buf.b && !x.img) { retired.push_back(x.buf); retired_bytes += x.buf.size; x = Res{}; if (!flow) { std::uint64_t none = 0; (void)none; for (auto& b : retired) { if (spare.size() < 64) spare.emplace(b.size, b); else { vkDestroyBuffer(dev, b.b, nullptr); vkFreeMemory(dev, b.m, nullptr); } } retired.clear(); retired_bytes = 0; } return; }
++  Garbage g; g.fb = x.fb; for (auto& [k, v] : x.swizzled) g.views.push_back(v); if (x.view) g.views.push_back(x.view);
++  g.img = x.img; g.mem = x.mem; g.buf = x.buf.b; g.bmem = x.buf.m;
++  garbage.push_back(std::move(g)); x = Res{};
++  if (!flow) drop_garbage();  // nada pendiente: se suelta ya
++}
++// RESOURCE_CREATE_3D: id, destino, formato, bind, ancho, alto
++inline void resource_create_raw(u32 id, u32 target, u32 format, u32 bind, u32 w, u32 h) {
++  auto old = res.find(id); if (old != res.end()) free_resource(old->second);  // el id se reutiliza: lo viejo se suelta entero
++  Res& x = res[id]; x.target = target; x.format = format; x.bind = bind; x.w = std::max<u32>(1, w); x.h = std::max<u32>(1, h);
++  if (x.target == 0) {
++    const VkDeviceSize size = std::max<u32>(x.w, 16); auto sp = spare.find(size);
++    if (sp != spare.end()) { x.buf = sp->second; spare.erase(sp); std::memset(x.buf.p, 0, size); ++versions_reused; }
++    else x.buf = make_buf(size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
++  } else {
++    auto known = shapes.find(Shape{x.format, x.w, x.h});
++    if (known != shapes.end()) {
++      // misma forma: la superficie ya existe; sólo se limpia (en orden, dentro de la corriente)
++      const u32 target_ = x.target, bind_ = x.bind; x = known->second; x.target = target_; x.bind = bind_; shapes.erase(known);
++      shapes_bytes -= VkDeviceSize(x.w) * x.h * bpp(x.format); ++shape_hits;
++      auto cb = stream(true); VkClearColorValue zero{}; VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++      vkCmdClearColorImage(cb, x.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
++      if (lineal) flow_close(waits_lineal);
++    } else { make_texture(x); ++shape_new; }
++  }
++}
++inline void resource_destroy_raw(u32 id) { auto it = res.find(id); if (it != res.end()) { free_resource(it->second); res.erase(it); } }
++// TRANSFER_TO_HOST_3D: caja x,y,z,w,h,d; paso de fila (0 = el del recurso entero); datos = filas con ese paso.
++inline void upload_raw(u32 id, const u32 box[6], u32 paso, const std::uint8_t* dat, std::size_t bytes) {
++  auto it = res.find(id); if (it == res.end()) return; Res& x = it->second;
++  if (x.target == 0) {
++    if (x.pending && box[0] < x.used_hi && VkDeviceSize(box[0]) + box[3] > x.used_lo) {
++      Buf nb; auto sp = spare.find(x.buf.size);
++      if (sp != spare.end()) { nb = sp->second; spare.erase(sp); ++versions_reused; }
++      else nb = make_buf(x.buf.size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
++      std::memcpy(nb.p, x.buf.p, x.buf.size); retired.push_back(x.buf); retired_bytes += x.buf.size; x.buf = nb; x.pending = false; ++versions;
++      if (retired_bytes > (64u << 20)) flow_close(waits_full);  // tope de memoria en versiones
++    }
++    if (box[0] < x.buf.size) std::memcpy(x.buf.p + box[0], dat, std::min(std::min(size_t(box[3]), bytes), size_t(x.buf.size - box[0]))); return; }
++  if (!box[3] || !box[4] || box[0] + box[3] > x.w || box[1] + box[4] > x.h) return;
++  const size_t punto = bpp(x.format), fila = size_t(box[3]) * punto, salto = paso ? paso : size_t(x.w) * punto;
++  const size_t need = fila * box[4]; if (bytes < (size_t(box[4]) - 1) * salto + fila) return;
++  Buf st; VkDeviceSize st_at = 0; const bool big = need > (8u << 20);
++  if (big) { st = make_buf(need, VK_BUFFER_USAGE_TRANSFER_SRC_BIT); ++stage_big; }
++  else {
++    if (!stage.b) stage = make_buf(32u << 20, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
++    if (stage_at + need > stage.size) flow_close(waits_full);
++    st = stage; st_at = stage_at; stage_at += (need + 15) & ~VkDeviceSize(15); ++stage_uses;
++  }
++  for (u32 row = 0; row < box[4]; ++row) std::memcpy(st.p + st_at + row * fila, dat + row * salto, fila);
++  auto c = stream(true); VkBufferImageCopy rg{}; rg.bufferOffset = st_at; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rg.imageOffset = {int(box[0]), int(box[1]), 0}; rg.imageExtent = {box[3], box[4], 1};
++  vkCmdCopyBufferToImage(c, st.b, x.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
++  if (big) { Garbage g; g.buf = st.b; g.bmem = st.m; garbage.push_back(std::move(g)); flow_staging += need; }
++  if (lineal) flow_close(waits_lineal); else if (flow_staging > (96u << 20)) flow_close(waits_full);
++}
++// Lee una caja de una textura (para la pantalla y para TRANSFER_FROM_HOST_3D): filas seguidas, bytes del formato.
++inline bool read_box_raw(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::uint8_t>& out) {
++  auto it = res.find(id); if (it == res.end()) return false; Res& x = it->second;
++  flow_close(waits_read);  // quien lee necesita lo pintado: aquí, y sólo aquí, se espera
++  if (x.target == 0) { if (bx >= x.buf.size) return false; out.assign(x.buf.p + bx, x.buf.p + std::min<VkDeviceSize>(x.buf.size, VkDeviceSize(bx) + bw)); return true; }
++  if (!x.img || !bw || !bh || bx + bw > x.w || by + bh > x.h) return false;
++  const size_t bytes = size_t(bw) * bh * bpp(x.format); Buf o = make_buf(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
++  auto c = begin_cmd(); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rg.imageOffset = {int(bx), int(by), 0}; rg.imageExtent = {bw, bh, 1};
++  vkCmdCopyImageToBuffer(c, x.img, VK_IMAGE_LAYOUT_GENERAL, o.b, 1, &rg); end_cmd(c);
++  out.assign(o.p, o.p + bytes); vkDestroyBuffer(dev, o.b, nullptr); vkFreeMemory(dev, o.m, nullptr);
++  return true;
++}
++inline void submit_raw(u32 ctx, const std::uint8_t* data, std::size_t bytes) {
++  std::vector<u32> w(bytes / 4); std::memcpy(w.data(), data, w.size() * 4); run_submit(ctxs[ctx], w);
++}
++inline bool size_of(u32 id, u32& w, u32& h) { auto it = res.find(id); if (it == res.end() || !it->second.img) return false; w = it->second.w; h = it->second.h; return true; }
++// Puertas del motor: nada de lo que pase dentro sale como caída de la máquina.
++inline void fail(const std::exception& e) { if (!broken) { broken = true; broken_why = e.what(); std::fprintf(stderr, "motor OpenGL Mundo X detenido: %s\n", e.what()); } }
++inline bool start() { if (broken) return false; try { if (start_raw()) return true; } catch (const std::exception& e) { broken_why = e.what(); } broken = true; std::fprintf(stderr, "motor OpenGL Mundo X no arranca: %s\n", broken_why.c_str()); return false; }
++inline void resource_create(u32 id, u32 target, u32 format, u32 bind, u32 w, u32 h) { if (broken) return; try { resource_create_raw(id, target, format, bind, w, h); } catch (const std::exception& e) { res.erase(id); std::fprintf(stderr, "superficie %u sin hacer: %s\n", id, e.what()); ++unmade; } }
++inline void resource_destroy(u32 id) { if (broken) return; try { resource_destroy_raw(id); } catch (const std::exception& e) { fail(e); } }
++inline void upload(u32 id, const u32 box[6], u32 paso, const std::uint8_t* dat, std::size_t bytes) { if (broken) return; try { upload_raw(id, box, paso, dat, bytes); } catch (const std::exception& e) { fail(e); } }
++inline bool read_box(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::uint8_t>& out) { if (broken) return false; try { return read_box_raw(id, bx, by, bw, bh, out); } catch (const std::exception& e) { fail(e); return false; } }
++inline void submit(u32 ctx, const std::uint8_t* data, std::size_t bytes) { if (broken) return; try { submit_raw(ctx, data, bytes); } catch (const std::exception& e) { fail(e); } }
++inline void context_destroy(u32 ctx) { ctxs.erase(ctx); }
++// Para el informe de la app: qué hizo el motor.
++inline std::string stats_json() {
++  std::string why; for (char ch : broken_why) why.push_back(ch == '"' || ch == '\\' || ch < 32 ? ' ' : ch);
++  char b[900]; std::snprintf(b, sizeof b, "{\"on\":%d,\"broken\":%d,\"why\":\"%s\",\"draws\":%llu,\"skipped\":%llu,\"recipes\":%zu,\"shaders_translated\":%llu,\"shaders_known\":%llu,\"unmade\":%llu,\"waits_read\":%llu,\"waits_full\":%llu,\"versions\":%llu,\"shape_hits\":%llu,\"shape_new\":%llu,\"content_hits\":%llu,\"content_new\":%llu}",
++    int(started), int(broken), why.c_str(), (unsigned long long)draws, (unsigned long long)skipped, pipelines.size(), (unsigned long long)own_translated, (unsigned long long)own_recalled, (unsigned long long)unmade,
++    (unsigned long long)waits_read, (unsigned long long)waits_full, (unsigned long long)versions, (unsigned long long)shape_hits, (unsigned long long)shape_new, (unsigned long long)content_hits, (unsigned long long)content_new);
++  return b;
++}
++}  // namespace mundox_gl::motor
+diff --git a/src/puente/mundox_gl/tgsi_spirv.hpp b/src/puente/mundox_gl/tgsi_spirv.hpp
+new file mode 100644
+index 0000000..377bf7f
+--- /dev/null
++++ b/src/puente/mundox_gl/tgsi_spirv.hpp
+@@ -0,0 +1,359 @@
++// Motor OpenGL Mundo X: traductor propio de sombreadores TGSI (el texto que manda Linux) a SPIR-V
++// (el binario que entiende Vulkan). Sin herramientas externas: es la pieza que vive en la tarjeta.
++// Cada registro es un uvec4 de bits exactos; cada operación tiene su regla.
++#pragma once
++#include <cstdint>
++#include <cstring>
++#include <map>
++#include <set>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace mundox_gl {
++using W = std::uint32_t;
++struct Shader { std::vector<W> spirv; bool vertex = false; unsigned consts = 0; std::set<unsigned> samplers; };
++
++class TgsiSpirv {
++ public:
++  static Shader translate(const std::string& text) { TgsiSpirv t; return t.run(text); }
++
++ private:
++  enum : W { OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14, OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17,
++             OpTypeVoid = 19, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeImage = 25, OpTypeSampledImage = 27,
++             OpTypeArray = 28, OpTypeStruct = 30, OpTypePointer = 32, OpTypeFunction = 33, OpConstant = 43, OpConstantComposite = 44,
++             OpFunction = 54, OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpDecorate = 71,
++             OpMemberDecorate = 72, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81, OpImageSampleImplicitLod = 87,
++             OpConvertFToU = 109, OpConvertFToS = 110, OpConvertSToF = 111, OpConvertUToF = 112, OpBitcast = 124, OpSNegate = 126, OpFNegate = 127,
++             OpIAdd = 128, OpFAdd = 129, OpIMul = 132, OpFMul = 133, OpFDiv = 136, OpSelect = 169, OpIEqual = 170, OpINotEqual = 171,
++             OpUGreaterThanEqual = 174, OpSGreaterThanEqual = 175, OpULessThan = 176, OpSLessThan = 177, OpFOrdEqual = 180, OpFUnordNotEqual = 183,
++             OpFOrdLessThan = 184, OpFOrdGreaterThanEqual = 190, OpShiftRightLogical = 194, OpShiftRightArithmetic = 195, OpShiftLeftLogical = 196,
++             OpBitwiseOr = 197, OpBitwiseXor = 198, OpBitwiseAnd = 199, OpNot = 200, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248,
++             OpBranch = 249, OpBranchConditional = 250, OpKill = 252, OpReturn = 253,
++             OpISub = 130, OpFSub = 131, OpUDiv = 134, OpSDiv = 135, OpUMod = 137, OpSRem = 138, OpDot = 148, OpAny = 154, OpFOrdGreaterThan = 186,
++             OpFOrdLessThanEqual = 188, OpBitFieldInsert = 201, OpBitFieldSExtract = 202, OpBitFieldUExtract = 203, OpBitReverse = 204, OpBitCount = 205,
++             OpDPdx = 207, OpDPdy = 208, OpDPdxFine = 210, OpDPdyFine = 211, OpImageSampleExplicitLod = 88, OpImageSampleProjImplicitLod = 91,
++             OpImageFetch = 95, OpImage = 100, OpImageQuerySizeLod = 103 };
++  std::vector<W> caps, ext, mem, entry, modes, decos, types, fn; W next = 1;
++  W id() { return next++; }
++  static void put(std::vector<W>& to, W op, std::initializer_list<W> a) { to.push_back(W((a.size() + 1) << 16) | op); to.insert(to.end(), a); }
++  static void put(std::vector<W>& to, W op, const std::vector<W>& a) { to.push_back(W((a.size() + 1) << 16) | op); to.insert(to.end(), a.begin(), a.end()); }
++  W t_void, t_bool, t_uint, t_int, t_float, t_u4, t_i4, t_f4, t_b4, t_f2, t_f3, t_i2, p_fn_u4, glsl, c_u0, c_zero4, c_ones4, c_one4f, c_zero4f, c_f0, c_f1;
++  bool need_query = false, need_deriv = false;
++  std::map<W, W> uconst;
++  W cu(W v) { auto it = uconst.find(v); if (it != uconst.end()) return it->second; W i = id(); put(types, OpConstant, {t_uint, i, v}); return uconst[v] = i; }
++  struct Reg { char file; unsigned idx; std::string sw; bool neg, abs, ind; unsigned ind_addr; char ind_comp; };
++  std::map<std::string, W> vars;  // "T12", "O0", "I1", "A0", "S0", "M3" (inmediato, constante)
++  bool vertex = false; bool terminated = false;
++  W ubo = 0, p_ubo_u4 = 0; unsigned consts = 0; std::map<unsigned, W> samp_var; W t_img = 0, t_simg = 0;
++  std::vector<W> iface; std::vector<std::pair<W, W>> out_pairs;
++  void copy_outputs(std::vector<W>& to) { for (auto& [l, g] : out_pairs) { W u = id(); put(to, OpLoad, {t_u4, u, l}); W f = id(); put(to, OpBitcast, {t_f4, f, u}); put(to, OpStore, {g, f}); } }
++
++  static Reg parse(std::string t) {
++    Reg r{}; while (!t.empty() && t.front() == ' ') t.erase(t.begin()); while (!t.empty() && t.back() == ' ') t.pop_back();
++    if (!t.empty() && t[0] == '-') { r.neg = true; t.erase(t.begin()); }
++    if (!t.empty() && t[0] == '|') { r.abs = true; t.erase(t.begin()); if (!t.empty() && t.back() == '|') t.pop_back(); }
++    const auto lb = t.find('['); if (lb == std::string::npos) throw std::runtime_error("operando: " + t);
++    const std::string file = t.substr(0, lb);
++    r.file = file == "TEMP" ? 'T' : file == "IMM" ? 'M' : file == "CONST" ? 'C' : file == "IN" ? 'I' : file == "OUT" ? 'O' : file == "SV" ? 'S' : file == "ADDR" ? 'A' : file == "SAMP" ? 'P' : '?';
++    if (r.file == '?') throw std::runtime_error("archivo: " + file);
++    std::string in = t.substr(lb + 1);
++    if (in.rfind("ADDR[", 0) == 0) {  // CONST[ADDR[0].x+N]
++      r.ind = true; r.ind_addr = unsigned(std::stoul(in.substr(5))); const auto dot = in.find("].");
++      r.ind_comp = in[dot + 2]; const auto plus = in.find('+', dot); const auto rb = in.find(']', dot + 2);
++      r.idx = plus != std::string::npos && plus < rb ? unsigned(std::stoul(in.substr(plus + 1))) : 0; in = in.substr(rb + 1);
++    } else { r.idx = unsigned(std::stoul(in)); in = in.substr(in.find(']') + 1); }
++    if (!in.empty() && in[0] == '.') r.sw = in.substr(1);
++    return r;
++  }
++  static unsigned comp(char c) { return c == 'x' ? 0 : c == 'y' ? 1 : c == 'z' ? 2 : 3; }
++  W var(char file, unsigned idx) {
++    const std::string k = std::string(1, file) + std::to_string(idx);
++    auto it = vars.find(k); if (it == vars.end()) throw std::runtime_error("registro sin declarar: " + k);
++    return it->second;
++  }
++  W local(const std::string& k, std::vector<W>& head) { W v = id(); put(head, OpVariable, {p_fn_u4, v, 7}); vars[k] = v; return v; }
++  // uvec4 con el swizzle aplicado
++  W load_u(const Reg& r) {
++    W v;
++    if (r.file == 'M') v = var('M', r.idx);
++    else if (r.file == 'C') {
++      W index;
++      if (r.ind) { W a = id(); put(fn, OpLoad, {t_u4, a, var('A', r.ind_addr)}); W x = id(); put(fn, OpCompositeExtract, {t_uint, x, a, comp(r.ind_comp)}); index = id(); put(fn, OpIAdd, {t_uint, index, x, cu(r.idx)}); }
++      else index = cu(r.idx);
++      W p = id(); put(fn, OpAccessChain, {p_ubo_u4, p, ubo, cu(0), index}); v = id(); put(fn, OpLoad, {t_u4, v, p});
++    } else { v = id(); put(fn, OpLoad, {t_u4, v, var(r.file, r.idx)}); }
++    if (r.sw.empty() || r.sw == "xyzw") return v;
++    std::string s = r.sw; while (s.size() < 4) s.push_back(s.back());
++    W o = id(); put(fn, OpVectorShuffle, {t_u4, o, v, v, comp(s[0]), comp(s[1]), comp(s[2]), comp(s[3])}); return o;
++  }
++  W load_f(const Reg& r) {
++    W f = id(); put(fn, OpBitcast, {t_f4, f, load_u(r)});
++    if (r.abs) { W a = id(); put(fn, OpExtInst, {t_f4, a, glsl, 4, f}); f = a; }
++    if (r.neg) { W n = id(); put(fn, OpFNegate, {t_f4, n, f}); f = n; }
++    return f;
++  }
++  W load_i(const Reg& r) { W i = id(); put(fn, OpBitcast, {t_i4, i, load_u(r)}); if (r.neg) { W n = id(); put(fn, OpSNegate, {t_i4, n, i}); i = n; } return i; }
++  void store_u(const Reg& d, W value) {
++    const W dst = var(d.file, d.idx);
++    if (d.sw.empty() || d.sw == "xyzw") { put(fn, OpStore, {dst, value}); return; }
++    W old = id(); put(fn, OpLoad, {t_u4, old, dst});
++    W sel[4] = {0, 1, 2, 3}; for (char c : d.sw) sel[comp(c)] = 4 + comp(c);
++    W o = id(); put(fn, OpVectorShuffle, {t_u4, o, old, value, sel[0], sel[1], sel[2], sel[3]}); put(fn, OpStore, {dst, o});
++  }
++  void store_f(const Reg& d, W v) { W u = id(); put(fn, OpBitcast, {t_u4, u, v}); store_u(d, u); }
++  void store_i(const Reg& d, W v) { W u = id(); put(fn, OpBitcast, {t_u4, u, v}); store_u(d, u); }
++  W mask(W b4) { W o = id(); put(fn, OpSelect, {t_u4, o, b4, c_ones4, c_zero4}); return o; }
++  void label(W l) { put(fn, OpLabel, {l}); terminated = false; }
++  void branch(W l) { if (!terminated) put(fn, OpBranch, {l}); terminated = true; }
++  void live() { if (terminated) label(id()); }
++
++  static std::vector<std::string> split(const std::string& s) {
++    std::vector<std::string> out; std::string cur; int depth = 0;
++    for (char c : s) { if (c == '[') ++depth; if (c == ']') --depth; if (c == ',' && !depth) { out.push_back(cur); cur.clear(); } else cur.push_back(c); }
++    if (!cur.empty()) out.push_back(cur);
++    return out;
++  }
++  static unsigned location(const std::string& sem, unsigned idx) {
++    if (sem == "GENERIC") return idx;
++    return (sem == "COLOR" ? 40 : sem == "BCOLOR" ? 44 : sem == "TEXCOORD" ? 48 : sem == "FOG" ? 60 : sem == "PCOORD" ? 61 : 62) + idx;
++  }
++
++  Shader run(const std::string& text) {
++    std::vector<std::string> lines; { std::istringstream in(text); std::string l; while (std::getline(in, l)) { while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back(); size_t a = 0; while (a < l.size() && l[a] == ' ') ++a; if (a < l.size()) lines.push_back(l.substr(a)); } }
++    if (lines.empty()) throw std::runtime_error("sombreador vacio");
++    vertex = lines[0] == "VERT"; if (!vertex && lines[0] != "FRAG") throw std::runtime_error("etapa sin regla: " + lines[0]);
++    put(caps, OpCapability, {1});
++    glsl = id(); { std::vector<W> a = {glsl}; const char n[] = "GLSL.std.450"; std::vector<W> s((sizeof n + 3) / 4, 0); std::memcpy(s.data(), n, sizeof n); a.insert(a.end(), s.begin(), s.end()); put(ext, OpExtInstImport, a); }
++    put(mem, OpMemoryModel, {0, 1});
++    t_void = id(); put(types, OpTypeVoid, {t_void}); t_bool = id(); put(types, OpTypeBool, {t_bool});
++    t_uint = id(); put(types, OpTypeInt, {t_uint, 32, 0}); t_int = id(); put(types, OpTypeInt, {t_int, 32, 1}); t_float = id(); put(types, OpTypeFloat, {t_float, 32});
++    t_u4 = id(); put(types, OpTypeVector, {t_u4, t_uint, 4}); t_i4 = id(); put(types, OpTypeVector, {t_i4, t_int, 4}); t_f4 = id(); put(types, OpTypeVector, {t_f4, t_float, 4});
++    t_b4 = id(); put(types, OpTypeVector, {t_b4, t_bool, 4}); t_f2 = id(); put(types, OpTypeVector, {t_f2, t_float, 2}); t_f3 = id(); put(types, OpTypeVector, {t_f3, t_float, 3}); t_i2 = id(); put(types, OpTypeVector, {t_i2, t_int, 2});
++    p_fn_u4 = id(); put(types, OpTypePointer, {p_fn_u4, 7, t_u4});
++    c_u0 = cu(0); c_zero4 = id(); put(types, OpConstantComposite, {t_u4, c_zero4, c_u0, c_u0, c_u0, c_u0});
++    { W f = cu(0xffffffffu); c_ones4 = id(); put(types, OpConstantComposite, {t_u4, c_ones4, f, f, f, f}); }
++    { c_f1 = id(); put(types, OpConstant, {t_float, c_f1, 0x3f800000u}); c_one4f = id(); put(types, OpConstantComposite, {t_f4, c_one4f, c_f1, c_f1, c_f1, c_f1});
++      c_f0 = id(); put(types, OpConstant, {t_float, c_f0, 0u}); c_zero4f = id(); put(types, OpConstantComposite, {t_f4, c_zero4f, c_f0, c_f0, c_f0, c_f0}); }
++    const W t_fnv = id(); put(types, OpTypeFunction, {t_fnv, t_void});
++    const W p_in_f4 = id(); put(types, OpTypePointer, {p_in_f4, 1, t_f4}); const W p_out_f4 = id(); put(types, OpTypePointer, {p_out_f4, 3, t_f4});
++
++    // 1) declaraciones
++    struct In { unsigned idx; std::string sem; unsigned sidx; }; std::vector<In> ins, outs; std::map<unsigned, std::string> svs; unsigned temps = 0; std::set<unsigned> addrs;
++    std::map<unsigned, std::vector<W>> imms; size_t first_op = lines.size();
++    for (size_t li = 1; li < lines.size(); ++li) {
++      const std::string& s = lines[li];
++      if (s.rfind("PROPERTY", 0) == 0) continue;
++      if (s.rfind("DCL ", 0) == 0) {
++        const auto parts = split(s.substr(4)); std::string head = parts[0]; const auto lb = head.find('['); const std::string file = head.substr(0, lb);
++        const std::string range = head.substr(lb + 1, head.find(']') - lb - 1); const auto dots = range.find("..");
++        const unsigned a = unsigned(std::stoul(range)), b = dots == std::string::npos ? a : unsigned(std::stoul(range.substr(dots + 2)));
++        std::string sem; unsigned sidx = 0;
++        if (parts.size() > 1) { sem = parts[1]; while (!sem.empty() && sem[0] == ' ') sem.erase(sem.begin()); const auto q = sem.find('['); if (q != std::string::npos) { sidx = unsigned(std::stoul(sem.substr(q + 1))); sem = sem.substr(0, q); } }
++        if (file == "IN") ins.push_back({a, sem, sidx}); else if (file == "OUT") outs.push_back({a, sem, sidx});
++        else if (file == "CONST") consts = std::max(consts, b + 1); else if (file == "TEMP") temps = std::max(temps, b + 1);
++        else if (file == "SAMP") { for (unsigned i = a; i <= b; ++i) samp_var[i] = 0; } else if (file == "SV") svs[a] = sem; else if (file == "ADDR") { for (unsigned i = a; i <= b; ++i) addrs.insert(i); }
++        else if (file != "SVIEW") throw std::runtime_error("declaracion sin regla: " + s);
++        continue;
++      }
++      if (s.rfind("IMM[", 0) == 0) {
++        const unsigned n = unsigned(std::stoul(s.substr(4))); const auto lb = s.find('{'), rb = s.find('}'); const bool is_float = s.find("FLT32") != std::string::npos;
++        std::vector<W> v; for (auto& p : split(s.substr(lb + 1, rb - lb - 1))) { if (is_float) { float f = std::stof(p); W w; std::memcpy(&w, &f, 4); v.push_back(w); } else v.push_back(W(std::stoll(p))); }
++        v.resize(4, 0); imms[n] = v; continue;
++      }
++      first_op = li; break;
++    }
++    // 2) variables de interfaz
++    std::vector<W> head, pre, post;  // cabecera de la función (variables), copias de entrada, copias de salida
++    const W main_fn = id();
++    if (consts) {
++      const W arr = id(); put(types, OpTypeArray, {arr, t_u4, cu(consts)}); put(decos, OpDecorate, {arr, 6, 16});
++      const W st = id(); put(types, OpTypeStruct, {st, arr}); put(decos, OpDecorate, {st, 2}); put(decos, OpMemberDecorate, {st, 0, 35, 0});
++      const W pst = id(); put(types, OpTypePointer, {pst, 2, st}); ubo = id(); put(types, OpVariable, {pst, ubo, 2});
++      put(decos, OpDecorate, {ubo, 34, 0}); put(decos, OpDecorate, {ubo, 33, vertex ? 0u : 1u});
++      p_ubo_u4 = id(); put(types, OpTypePointer, {p_ubo_u4, 2, t_u4});
++    }
++    if (!samp_var.empty()) {
++      t_img = id(); put(types, OpTypeImage, {t_img, t_float, 1, 0, 0, 0, 1, 0}); t_simg = id(); put(types, OpTypeSampledImage, {t_simg, t_img});
++      const W ps = id(); put(types, OpTypePointer, {ps, 0, t_simg});
++      for (auto& [i, v] : samp_var) { v = id(); put(types, OpVariable, {ps, v, 0}); put(decos, OpDecorate, {v, 34, 1}); put(decos, OpDecorate, {v, 33, (vertex ? 0u : 16u) + i}); }
++    }
++    for (auto& in : ins) {
++      const W g = id(); put(types, OpVariable, {p_in_f4, g, 1}); iface.push_back(g);
++      if (vertex) put(decos, OpDecorate, {g, 30, in.idx});
++      else if (in.sem == "POSITION") put(decos, OpDecorate, {g, 11, 15});
++      else put(decos, OpDecorate, {g, 30, location(in.sem, in.sidx)});
++      const W l = local("I" + std::to_string(in.idx), head); W f = id(); put(pre, OpLoad, {t_f4, f, g}); W u = id(); put(pre, OpBitcast, {t_u4, u, f}); put(pre, OpStore, {l, u});
++    }
++    for (auto& o : outs) {
++      const W g = id(); put(types, OpVariable, {p_out_f4, g, 3}); iface.push_back(g);
++      if (vertex && o.sem == "POSITION") put(decos, OpDecorate, {g, 11, 0});
++      else if (vertex) put(decos, OpDecorate, {g, 30, location(o.sem, o.sidx)});
++      else if (o.sem == "COLOR") put(decos, OpDecorate, {g, 30, o.sidx});
++      else throw std::runtime_error("salida sin regla: " + o.sem);
++      const W l = local("O" + std::to_string(o.idx), head); put(pre, OpStore, {l, c_zero4});
++      out_pairs.push_back({l, g});
++    }
++    for (auto& [i, sem] : svs) {
++      const W p_in_int = id(); put(types, OpTypePointer, {p_in_int, 1, t_int}); const W g = id(); put(types, OpVariable, {p_in_int, g, 1}); iface.push_back(g);
++      put(decos, OpDecorate, {g, 11, sem == "VERTEXID" ? 42u : sem == "INSTANCEID" ? 43u : 42u});
++      const W l = local("S" + std::to_string(i), head); W v = id(); put(pre, OpLoad, {t_int, v, g}); W u = id(); put(pre, OpBitcast, {t_uint, u, v});
++      W c = id(); put(pre, OpCompositeConstruct, {t_u4, c, u, u, u, u}); put(pre, OpStore, {l, c});
++    }
++    for (auto& [i, v] : imms) { const W c = id(); put(types, OpConstantComposite, {t_u4, c, cu(v[0]), cu(v[1]), cu(v[2]), cu(v[3])}); vars["M" + std::to_string(i)] = c; }
++    for (unsigned i = 0; i < temps; ++i) { const W l = local("T" + std::to_string(i), head); put(pre, OpStore, {l, c_zero4}); }
++    for (unsigned i : addrs) { const W l = local("A" + std::to_string(i), head); put(pre, OpStore, {l, c_zero4}); }
++
++    // 3) operaciones
++    struct Block { bool loop; W other, merge; bool has_else; W header, cont; }; std::vector<Block> stack;
++    for (size_t li = first_op; li < lines.size(); ++li) {
++      std::string s = lines[li]; const auto colon = s.find(':'); if (colon == std::string::npos) continue;
++      s = s.substr(colon + 1); while (!s.empty() && s[0] == ' ') s.erase(s.begin());
++      const auto tgt = s.rfind(" :"); if (tgt != std::string::npos && s.find_first_not_of("0123456789", tgt + 2) == std::string::npos) s = s.substr(0, tgt);
++      const auto sp = s.find(' '); const std::string op = s.substr(0, sp); const auto a = sp == std::string::npos ? std::vector<std::string>{} : split(s.substr(sp + 1));
++      auto R = [&](size_t i) { return parse(a.at(i)); };
++      if (op == "END") break;
++      if (op == "UIF" || op == "IF") {
++        live(); W c;
++        if (op == "UIF") { W v = load_u(R(0)); W x = id(); put(fn, OpCompositeExtract, {t_uint, x, v, 0}); c = id(); put(fn, OpINotEqual, {t_bool, c, x, c_u0}); }
++        else { W v = load_f(R(0)); W x = id(); put(fn, OpCompositeExtract, {t_float, x, v, 0}); W z = id(); put(fn, OpBitcast, {t_uint, z, x}); W m = id(); put(fn, OpBitwiseAnd, {t_uint, m, z, cu(0x7fffffffu)}); c = id(); put(fn, OpINotEqual, {t_bool, c, m, c_u0}); }
++        const W then_l = id(), else_l = id(), merge_l = id();
++        put(fn, OpSelectionMerge, {merge_l, 0}); put(fn, OpBranchConditional, {c, then_l, else_l}); label(then_l);
++        stack.push_back({false, else_l, merge_l, false, 0, 0}); continue;
++      }
++      if (op == "ELSE") { auto& b = stack.back(); branch(b.merge); label(b.other); b.has_else = true; continue; }
++      if (op == "ENDIF") { auto b = stack.back(); stack.pop_back(); branch(b.merge); if (!b.has_else) { label(b.other); branch(b.merge); } label(b.merge); continue; }
++      if (op == "BGNLOOP") {
++        live(); const W header = id(), body = id(), cont = id(), merge_l = id();
++        branch(header); label(header); put(fn, OpLoopMerge, {merge_l, cont, 0}); put(fn, OpBranch, {body}); terminated = true; label(body);
++        stack.push_back({true, 0, merge_l, false, header, cont}); continue;
++      }
++      if (op == "ENDLOOP") { auto b = stack.back(); stack.pop_back(); branch(b.cont); label(b.cont); branch(b.header); label(b.merge); continue; }
++      if (op == "BRK" || op == "CONT") { live(); for (auto it = stack.rbegin(); it != stack.rend(); ++it) if (it->loop) { branch(op == "BRK" ? it->merge : it->cont); break; } continue; }
++      live();
++      auto fbin = [&](W code) { W o = id(); put(fn, code, {t_f4, o, load_f(R(1)), load_f(R(2))}); store_f(R(0), o); };
++      auto fext = [&](W code, size_t n) { std::vector<W> v = {t_f4, id(), glsl, code}; for (size_t i = 1; i <= n; ++i) v.push_back(load_f(R(i))); put(fn, OpExtInst, v); store_f(R(0), v[1]); };
++      auto fcmp = [&](W code) { W o = id(); put(fn, code, {t_b4, o, load_f(R(1)), load_f(R(2))}); store_u(R(0), mask(o)); };
++      auto ucmp = [&](W code) { W o = id(); put(fn, code, {t_b4, o, load_u(R(1)), load_u(R(2))}); store_u(R(0), mask(o)); };
++      auto icmp = [&](W code) { W o = id(); put(fn, code, {t_b4, o, load_i(R(1)), load_i(R(2))}); store_u(R(0), mask(o)); };
++      auto ubin = [&](W code) { W o = id(); put(fn, code, {t_u4, o, load_u(R(1)), load_u(R(2))}); store_u(R(0), o); };
++      if (op == "MOV") { const Reg r = R(1); if (r.neg || r.abs) store_f(R(0), load_f(r)); else store_u(R(0), load_u(r)); }
++      else if (op == "MUL") fbin(OpFMul); else if (op == "ADD") fbin(OpFAdd); else if (op == "DIV") fbin(OpFDiv);
++      else if (op == "MAX") fext(40, 2); else if (op == "MIN") fext(37, 2); else if (op == "FRC") fext(10, 1); else if (op == "FLR") fext(8, 1);
++      else if (op == "ABS") fext(4, 1); else if (op == "SQRT") fext(31, 1);
++      else if (op == "RSQ") { W v = load_f(R(1)); W x = id(); put(fn, OpCompositeExtract, {t_float, x, v, 0}); W q = id(); put(fn, OpExtInst, {t_float, q, glsl, 32, x}); W o = id(); put(fn, OpCompositeConstruct, {t_f4, o, q, q, q, q}); store_f(R(0), o); }
++      else if (op == "RCP") { W o = id(); put(fn, OpFDiv, {t_f4, o, c_one4f, load_f(R(1))}); store_f(R(0), o); }
++      else if (op == "LRP") { W o = id(); put(fn, OpExtInst, {t_f4, o, glsl, 46, load_f(R(3)), load_f(R(2)), load_f(R(1))}); store_f(R(0), o); }
++      else if (op == "FSLT") fcmp(OpFOrdLessThan); else if (op == "FSGE") fcmp(OpFOrdGreaterThanEqual); else if (op == "FSEQ") fcmp(OpFOrdEqual); else if (op == "FSNE") fcmp(OpFUnordNotEqual);
++      else if (op == "USEQ") ucmp(OpIEqual); else if (op == "USNE") ucmp(OpINotEqual); else if (op == "USLT") ucmp(OpULessThan); else if (op == "USGE") ucmp(OpUGreaterThanEqual);
++      else if (op == "ISGE") icmp(OpSGreaterThanEqual); else if (op == "ISLT") icmp(OpSLessThan);
++      else if (op == "UCMP") { W c = id(); put(fn, OpINotEqual, {t_b4, c, load_u(R(1)), c_zero4}); W o = id(); put(fn, OpSelect, {t_u4, o, c, load_u(R(2)), load_u(R(3))}); store_u(R(0), o); }
++      else if (op == "NOT") { W o = id(); put(fn, OpNot, {t_u4, o, load_u(R(1))}); store_u(R(0), o); }
++      else if (op == "AND") ubin(OpBitwiseAnd); else if (op == "OR") ubin(OpBitwiseOr); else if (op == "XOR") ubin(OpBitwiseXor);
++      else if (op == "UADD") ubin(OpIAdd); else if (op == "UMUL") ubin(OpIMul); else if (op == "USHR") ubin(OpShiftRightLogical); else if (op == "SHL") ubin(OpShiftLeftLogical);
++      else if (op == "ISHR") { W o = id(); put(fn, OpShiftRightArithmetic, {t_i4, o, load_i(R(1)), load_u(R(2))}); store_i(R(0), o); }
++      else if (op == "I2F") { W o = id(); put(fn, OpConvertSToF, {t_f4, o, load_i(R(1))}); store_f(R(0), o); }
++      else if (op == "U2F") { W o = id(); put(fn, OpConvertUToF, {t_f4, o, load_u(R(1))}); store_f(R(0), o); }
++      else if (op == "F2I") { W o = id(); put(fn, OpConvertFToS, {t_i4, o, load_f(R(1))}); store_i(R(0), o); }
++      else if (op == "F2U") { W o = id(); put(fn, OpConvertFToU, {t_u4, o, load_f(R(1))}); store_u(R(0), o); }
++      else if (op == "UARL") store_u(R(0), load_u(R(1)));
++      else if (op == "ARL") { W fl = id(); put(fn, OpExtInst, {t_f4, fl, glsl, 8, load_f(R(1))}); W o = id(); put(fn, OpConvertFToS, {t_i4, o, fl}); store_i(R(0), o); }
++      else if (op == "SUB") fbin(OpFSub);
++      else if (op == "MAD" || op == "FMA") { W m = id(); put(fn, OpFMul, {t_f4, m, load_f(R(1)), load_f(R(2))}); W o = id(); put(fn, OpFAdd, {t_f4, o, m, load_f(R(3))}); store_f(R(0), o); }
++      else if (op == "UMAD") { W m = id(); put(fn, OpIMul, {t_u4, m, load_u(R(1)), load_u(R(2))}); W o = id(); put(fn, OpIAdd, {t_u4, o, m, load_u(R(3))}); store_u(R(0), o); }
++      else if (op == "DP2" || op == "DP3" || op == "DP4" || op == "DPH") {
++        W x = load_f(R(1)), y = load_f(R(2)); W d;
++        if (op == "DP4") { d = id(); put(fn, OpDot, {t_float, d, x, y}); }
++        else if (op == "DPH") { W x3 = id(); put(fn, OpVectorShuffle, {t_f4, x3, x, c_one4f, 0, 1, 2, 7}); d = id(); put(fn, OpDot, {t_float, d, x3, y}); }
++        else { const W t = op == "DP2" ? t_f2 : t_f3; W x3 = id(), y3 = id();
++          if (op == "DP2") { put(fn, OpVectorShuffle, {t, x3, x, x, 0, 1}); put(fn, OpVectorShuffle, {t, y3, y, y, 0, 1}); }
++          else { put(fn, OpVectorShuffle, {t, x3, x, x, 0, 1, 2}); put(fn, OpVectorShuffle, {t, y3, y, y, 0, 1, 2}); }
++          d = id(); put(fn, OpDot, {t_float, d, x3, y3}); }
++        W o = id(); put(fn, OpCompositeConstruct, {t_f4, o, d, d, d, d}); store_f(R(0), o);
++      }
++      else if (op == "SLT" || op == "SGE" || op == "SEQ" || op == "SGT" || op == "SLE" || op == "SNE") {
++        const W code = op == "SLT" ? W(OpFOrdLessThan) : op == "SGE" ? W(OpFOrdGreaterThanEqual) : op == "SEQ" ? W(OpFOrdEqual) : op == "SGT" ? W(OpFOrdGreaterThan) : op == "SLE" ? W(OpFOrdLessThanEqual) : W(OpFUnordNotEqual);
++        W c = id(); put(fn, code, {t_b4, c, load_f(R(1)), load_f(R(2))}); W o = id(); put(fn, OpSelect, {t_f4, o, c, c_one4f, c_zero4f}); store_f(R(0), o);
++      }
++      else if (op == "CMP") { W c = id(); put(fn, OpFOrdLessThan, {t_b4, c, load_f(R(1)), c_zero4f}); W o = id(); put(fn, OpSelect, {t_f4, o, c, load_f(R(2)), load_f(R(3))}); store_f(R(0), o); }
++      else if (op == "EX2") fext(29, 1); else if (op == "LG2") fext(30, 1); else if (op == "POW") fext(26, 2);
++      else if (op == "COS") fext(14, 1); else if (op == "SIN") fext(13, 1); else if (op == "CEIL") fext(9, 1); else if (op == "ROUND") fext(2, 1);
++      else if (op == "TRUNC") fext(3, 1); else if (op == "SSG") fext(6, 1);
++      else if (op == "DDX" || op == "DDY" || op == "DDX_FINE" || op == "DDY_FINE") {
++        if (vertex) throw std::runtime_error("derivada fuera del sombreador de puntos");
++        const bool fine = op.size() > 3; if (fine) need_deriv = true;
++        W o = id(); put(fn, op[2] == 'X' ? (fine ? W(OpDPdxFine) : W(OpDPdx)) : (fine ? W(OpDPdyFine) : W(OpDPdy)), {t_f4, o, load_f(R(1))}); store_f(R(0), o);
++      }
++      else if (op == "DST") { W x = load_f(R(1)), y = load_f(R(2)); W m = id(); put(fn, OpFMul, {t_f4, m, x, y}); W t = id(); put(fn, OpVectorShuffle, {t_f4, t, m, x, 1, 1, 6, 6}); W t2 = id(); put(fn, OpVectorShuffle, {t_f4, t2, t, y, 0, 1, 2, 7}); W o = id(); put(fn, OpVectorShuffle, {t_f4, o, t2, c_one4f, 4, 1, 2, 3}); store_f(R(0), o); }
++      else if (op == "XPD") { W x = load_f(R(1)), y = load_f(R(2)); W x3 = id(), y3 = id(); put(fn, OpVectorShuffle, {t_f3, x3, x, x, 0, 1, 2}); put(fn, OpVectorShuffle, {t_f3, y3, y, y, 0, 1, 2}); W cr = id(); put(fn, OpExtInst, {t_f3, cr, glsl, 68, x3, y3}); W o = id(); put(fn, OpVectorShuffle, {t_f4, o, cr, c_one4f, 0, 1, 2, 3}); store_f(R(0), o); }
++      else if (op == "LIT") {
++        W v = load_f(R(1)); W x = id(), y = id(), w = id(); put(fn, OpCompositeExtract, {t_float, x, v, 0}); put(fn, OpCompositeExtract, {t_float, y, v, 1}); put(fn, OpCompositeExtract, {t_float, w, v, 3});
++        W mx = id(); put(fn, OpExtInst, {t_float, mx, glsl, 40, x, c_f0}); W my = id(); put(fn, OpExtInst, {t_float, my, glsl, 40, y, c_f0});
++        W lo = id(), hi = id(); put(types, OpConstant, {t_float, lo, 0xc3000000u}); put(types, OpConstant, {t_float, hi, 0x43000000u});
++        W cw = id(); put(fn, OpExtInst, {t_float, cw, glsl, 43, w, lo, hi}); W pw = id(); put(fn, OpExtInst, {t_float, pw, glsl, 26, my, cw});
++        W st = id(); put(fn, OpExtInst, {t_float, st, glsl, 48, c_f0, x}); W z = id(); put(fn, OpFMul, {t_float, z, st, pw});
++        W o = id(); put(fn, OpCompositeConstruct, {t_f4, o, c_f1, mx, z, c_f1}); store_f(R(0), o);
++      }
++      else if (op == "KILL") { if (vertex) throw std::runtime_error("KILL fuera del sombreador de puntos"); put(fn, OpKill, std::initializer_list<W>{}); terminated = true; }
++      else if (op == "KILL_IF") {
++        if (vertex) throw std::runtime_error("KILL_IF fuera del sombreador de puntos");
++        W c = id(); put(fn, OpFOrdLessThan, {t_b4, c, load_f(R(0)), c_zero4f}); W any = id(); put(fn, OpAny, {t_bool, any, c});
++        const W kill_l = id(), go = id(); put(fn, OpSelectionMerge, {go, 0}); put(fn, OpBranchConditional, {any, kill_l, go}); label(kill_l); put(fn, OpKill, std::initializer_list<W>{}); label(go);
++      }
++      else if (op == "RET") { copy_outputs(fn); put(fn, OpReturn, std::initializer_list<W>{}); terminated = true; }
++      else if (op == "NOP") {}
++      else if (op == "IDIV") { W o = id(); put(fn, OpSDiv, {t_i4, o, load_i(R(1)), load_i(R(2))}); store_i(R(0), o); }
++      else if (op == "MOD") { W o = id(); put(fn, OpSRem, {t_i4, o, load_i(R(1)), load_i(R(2))}); store_i(R(0), o); }
++      else if (op == "UDIV") ubin(OpUDiv); else if (op == "UMOD") ubin(OpUMod);
++      else if (op == "IMAX" || op == "IMIN") { W o = id(); put(fn, OpExtInst, {t_i4, o, glsl, op == "IMAX" ? 42u : 39u, load_i(R(1)), load_i(R(2))}); store_i(R(0), o); }
++      else if (op == "UMAX" || op == "UMIN") { W o = id(); put(fn, OpExtInst, {t_u4, o, glsl, op == "UMAX" ? 41u : 38u, load_u(R(1)), load_u(R(2))}); store_u(R(0), o); }
++      else if (op == "INEG") { W o = id(); put(fn, OpSNegate, {t_i4, o, load_i(R(1))}); store_i(R(0), o); }
++      else if (op == "IABS" || op == "ISSG") { W o = id(); put(fn, OpExtInst, {t_i4, o, glsl, op == "IABS" ? 5u : 7u, load_i(R(1))}); store_i(R(0), o); }
++      else if (op == "BREV") { W o = id(); put(fn, OpBitReverse, {t_u4, o, load_u(R(1))}); store_u(R(0), o); }
++      else if (op == "POPC") { W o = id(); put(fn, OpBitCount, {t_u4, o, load_u(R(1))}); store_u(R(0), o); }
++      else if (op == "LSB" || op == "UMSB") { W o = id(); put(fn, OpExtInst, {t_i4, o, glsl, op == "LSB" ? 73u : 75u, load_u(R(1))}); store_i(R(0), o); }
++      else if (op == "IMSB") { W o = id(); put(fn, OpExtInst, {t_i4, o, glsl, 74, load_i(R(1))}); store_i(R(0), o); }
++      else if (op == "ARR") { W r = id(); put(fn, OpExtInst, {t_f4, r, glsl, 2, load_f(R(1))}); W o = id(); put(fn, OpConvertFToS, {t_i4, o, r}); store_i(R(0), o); }
++      else if (op == "TXP" || op == "TXB" || op == "TXL" || op == "TXF" || op == "TXQ") {
++        const Reg sr = R(2); auto it = samp_var.find(sr.idx); if (it == samp_var.end()) throw std::runtime_error("muestreador sin declarar");
++        if (a.size() > 3 && a[3].find("2D") == std::string::npos) throw std::runtime_error("textura sin regla: " + a[3]);
++        W si = id(); put(fn, OpLoad, {t_simg, si, it->second});
++        if (op == "TXQ") {
++          need_query = true; W im = id(); put(fn, OpImage, {t_img, im, si}); W lod = id(); { W v = load_i(R(1)); put(fn, OpCompositeExtract, {t_int, lod, v, 0}); }
++          W sz = id(); put(fn, OpImageQuerySizeLod, {t_i2, sz, im, lod}); W x = id(), y = id(); put(fn, OpCompositeExtract, {t_int, x, sz, 0}); put(fn, OpCompositeExtract, {t_int, y, sz, 1});
++          W one = id(); put(fn, OpBitcast, {t_int, one, cu(1)}); W o = id(); put(fn, OpCompositeConstruct, {t_i4, o, x, y, one, one}); store_i(R(0), o);
++        } else if (op == "TXF") {
++          W v = load_i(R(1)); W c2 = id(); put(fn, OpVectorShuffle, {t_i2, c2, v, v, 0, 1}); W lod = id(); put(fn, OpCompositeExtract, {t_int, lod, v, 3});
++          W im = id(); put(fn, OpImage, {t_img, im, si}); W o = id(); put(fn, OpImageFetch, {t_f4, o, im, c2, 2, lod}); store_f(R(0), o);
++        } else {
++          W cf = load_f(R(1)); W w = id(); put(fn, OpCompositeExtract, {t_float, w, cf, 3}); W c2 = id(); put(fn, OpVectorShuffle, {t_f2, c2, cf, cf, 0, 1}); W o = id();
++          if (op == "TXP") { W w2 = id(); put(fn, OpCompositeConstruct, {t_f2, w2, w, w}); W d = id(); put(fn, OpFDiv, {t_f2, d, c2, w2}); put(fn, OpImageSampleImplicitLod, {t_f4, o, si, d}); }
++          else if (op == "TXB") { if (vertex) throw std::runtime_error("TXB fuera del sombreador de puntos"); put(fn, OpImageSampleImplicitLod, {t_f4, o, si, c2, 1, w}); }
++          else put(fn, OpImageSampleExplicitLod, {t_f4, o, si, c2, 2, w});
++          store_f(R(0), o);
++        }
++      }
++      else if (op == "TEX") {
++        const Reg sr = R(2); auto it = samp_var.find(sr.idx); if (it == samp_var.end()) throw std::runtime_error("muestreador sin declarar");
++        if (a.size() > 3 && a[3].find("2D") == std::string::npos) throw std::runtime_error("textura sin regla: " + a[3]);
++        W cf = load_f(R(1)); W c2 = id(); put(fn, OpVectorShuffle, {t_f2, c2, cf, cf, 0, 1}); W si = id(); put(fn, OpLoad, {t_simg, si, it->second}); W o = id();
++        if (vertex) put(fn, OpImageSampleExplicitLod, {t_f4, o, si, c2, 2, c_f0}); else put(fn, OpImageSampleImplicitLod, {t_f4, o, si, c2});
++        store_f(R(0), o);
++      } else throw std::runtime_error("operacion sin regla: " + op);
++    }
++    // 4) módulo
++    { std::vector<W> a = {vertex ? 0u : 4u, main_fn}; const char n[] = "main"; std::vector<W> sv((sizeof n + 3) / 4, 0); std::memcpy(sv.data(), n, sizeof n); a.insert(a.end(), sv.begin(), sv.end()); a.insert(a.end(), iface.begin(), iface.end()); put(entry, OpEntryPoint, a); }
++    if (!vertex) put(modes, OpExecutionMode, {main_fn, 7});
++    Shader out; out.vertex = vertex; out.consts = consts; for (auto& [i, v] : samp_var) out.samplers.insert(i);
++    std::vector<W> body; put(body, OpFunction, {t_void, main_fn, 0, t_fnv}); put(body, OpLabel, {id()});
++    body.insert(body.end(), head.begin(), head.end()); body.insert(body.end(), pre.begin(), pre.end()); body.insert(body.end(), fn.begin(), fn.end());
++    if (terminated) put(body, OpLabel, {id()});
++    copy_outputs(post); body.insert(body.end(), post.begin(), post.end()); put(body, OpReturn, std::initializer_list<W>{}); put(body, OpFunctionEnd, std::initializer_list<W>{});
++    if (need_query) put(caps, OpCapability, {50}); if (need_deriv) put(caps, OpCapability, {51});
++    out.spirv = {0x07230203u, 0x00010000u, 0x4d58474cu, next, 0};
++    for (auto* sec : {&caps, &ext, &mem, &entry, &modes, &decos, &types, &body}) out.spirv.insert(out.spirv.end(), sec->begin(), sec->end());
++    return out;
++  }
++};
++}  // namespace mundox_gl
 diff --git a/src/puente/reverse_gpu.hpp b/src/puente/reverse_gpu.hpp
 new file mode 100644
-index 0000000..9b1adc7
+index 0000000..8a4d9e6
 --- /dev/null
 +++ b/src/puente/reverse_gpu.hpp
-@@ -0,0 +1,757 @@
+@@ -0,0 +1,828 @@
 +#pragma once
 +// reverseGPU · paso 2 del puente gráfico.
 +// La tarjeta de la máquina con puerta virtio-gpu: el kernel de Reverse Linux la reconoce con su
@@ -328466,6 +329508,13 @@ index 0000000..9b1adc7
 +  virtual bool graba_virgl() { return false; }
 +  virtual void virgl_superficie(std::uint32_t, std::uint32_t, std::uint32_t) {}
 +  virtual void virgl_traslado(bool) {}
++  // Registro completo para reproducir fuera de la máquina: tipo, cabecera tal cual y datos.
++  virtual void virgl_registro(char, const std::uint8_t*, std::size_t, const std::uint8_t*, std::size_t) {}
++  // Motor OpenGL en vivo: superficies, subidas y lectura de vuelta (pantalla y bajadas).
++  virtual bool gl_vivo() { return false; }
++  virtual void gl_crea(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {}
++  virtual void gl_sube(std::uint32_t, const std::uint32_t*, std::uint32_t, const std::uint8_t*, std::size_t) {}
++  virtual bool gl_lee(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::vector<std::uint8_t>&) { return false; }
 +  // Recursos que el motor escribe en cada giro (anillos, respuestas): vuelven al invitado.
 +  virtual void touched(std::vector<std::uint32_t>& out) { out.clear(); }
 +  // ¿Puede la GPU escribir este recurso? Si no, nunca se revisa de vuelta hacia el invitado.
@@ -328624,6 +329673,7 @@ index 0000000..9b1adc7
 +    std::uint32_t format = 0, width = 0, height = 0;
 +    std::vector<std::pair<std::uint64_t, std::uint32_t>> backing;  // páginas del invitado = QRAM
 +    std::vector<std::uint8_t> host;                                // copia anfitrión (solo 2D)
++    bool gl = false;                                               // superficie del motor OpenGL
 +    std::uint64_t blob_size = 0;
 +    std::uint8_t* host_pointer = nullptr;                          // blob host-visible del motor
 +    std::optional<std::uint64_t> mapped;                           // offset en la ventana hostmem
@@ -328856,12 +329906,57 @@ index 0000000..9b1adc7
 +          res.format = get<std::uint32_t>(r, B + 8);
 +          res.width = std::max<std::uint32_t>(1, get<std::uint32_t>(r, B + 16)); res.height = std::max<std::uint32_t>(1, get<std::uint32_t>(r, B + 20));
 +          motor_->virgl_superficie(get<std::uint32_t>(r, B + 4), res.format, get<std::uint32_t>(r, B + 12));
++          motor_->virgl_registro('R', r.data() + B, std::min<std::size_t>(r.size() - B, 44), nullptr, 0);
++          if (motor_->gl_vivo()) { res.gl = true; motor_->gl_crea(id, get<std::uint32_t>(r, B + 4), res.format, get<std::uint32_t>(r, B + 12), res.width, res.height); }
 +          if (std::uint64_t(res.width) * res.height <= (16u << 20)) res.host.assign(std::size_t(res.width) * res.height * 4, 0);
 +          return reply(h, vgpu::OK_NODATA);
 +        }
 +        case vgpu::TRANSFER_TO_HOST_3D: case vgpu::TRANSFER_FROM_HOST_3D:
 +          if (!motor_ || !motor_->graba_virgl()) return reply(h, vgpu::ERR_UNSPEC);
 +          motor_->virgl_traslado(h.type == vgpu::TRANSFER_TO_HOST_3D);
++          if (r.size() >= B + 48) {
++            std::vector<std::uint8_t> datos;
++            if (h.type == vgpu::TRANSFER_TO_HOST_3D) {
++              // caja x,y,z,w,h,d; desplazamiento; recurso; nivel; paso de fila; paso de capa
++              const std::uint64_t w = get<std::uint32_t>(r, B + 12), alto = std::max<std::uint32_t>(1, get<std::uint32_t>(r, B + 16)), d = std::max<std::uint32_t>(1, get<std::uint32_t>(r, B + 20));
++              const auto offset = get<std::uint64_t>(r, B + 24);
++              std::uint64_t paso = get<std::uint32_t>(r, B + 40), capa = get<std::uint32_t>(r, B + 44);
++              auto* res = find(get<std::uint32_t>(r, B + 32));
++              // Sin paso explícito, las filas van con el paso del recurso entero (ancho del recurso x
++              // bytes por punto), no con el de la caja: así lo deja Linux en el respaldo.
++              const std::uint64_t punto = res && (res->format == 64 || res->format == 177) ? 1 : 4;
++              if (!paso) paso = (res ? std::uint64_t(res->width) : w) * punto;
++              if (!capa) capa = paso * alto;
++              const std::uint64_t bytes = (d - 1) * capa + (alto - 1) * paso + w * punto;
++              if (res && bytes <= (64u << 20)) {
++                datos.assign(std::size_t(bytes), 0);
++                read_backing(*res, offset, datos.data(), datos.size());
++              }
++            }
++            motor_->virgl_registro(h.type == vgpu::TRANSFER_TO_HOST_3D ? 'T' : 'F', r.data() + B, 48, datos.data(), datos.size());
++            if (motor_->gl_vivo()) {
++              std::uint32_t caja[6]; std::memcpy(caja, r.data() + B, 24);
++              const auto rid = get<std::uint32_t>(r, B + 32);
++              auto* res = find(rid);
++              if (h.type == vgpu::TRANSFER_TO_HOST_3D) {
++                if (res && !datos.empty()) {
++                  const std::uint32_t punto = (res->format == 64 || res->format == 177) ? 1 : 4;
++                  const std::uint32_t paso = get<std::uint32_t>(r, B + 40) ? get<std::uint32_t>(r, B + 40) : res->width * punto;
++                  motor_->gl_sube(rid, caja, paso, datos.data(), datos.size());
++                }
++              } else if (res) {
++                // Bajada: lo que pintó la gráfica vuelve al respaldo de Linux, con el paso de fila del recurso.
++                std::vector<std::uint8_t> px;
++                if (motor_->gl_lee(rid, caja[0], caja[1], caja[3], std::max<std::uint32_t>(1, caja[4]), px) && !px.empty()) {
++                  const std::uint64_t alto = std::max<std::uint32_t>(1, caja[4]);
++                  const std::uint64_t fila = px.size() / alto;
++                  const std::uint64_t paso = get<std::uint32_t>(r, B + 40) ? get<std::uint32_t>(r, B + 40) : (fila / std::max<std::uint32_t>(1, caja[3])) * res->width;
++                  const auto offset = get<std::uint64_t>(r, B + 24);
++                  for (std::uint64_t row = 0; row < alto; ++row) write_backing(*res, offset + row * paso, px.data() + row * fila, std::size_t(fila));
++                }
++              }
++            }
++          }
 +          return reply(h, vgpu::OK_NODATA);
 +        case vgpu::RESOURCE_UNREF: {
 +          const auto id = get<std::uint32_t>(r, B);
@@ -328889,6 +329984,7 @@ index 0000000..9b1adc7
 +          const auto id = get<std::uint32_t>(r, B + 20);
 +          if (get<std::uint32_t>(r, B + 16) != 0) return reply(h, vgpu::ERR_INVALID_SCANOUT_ID);
 +          if (id && !find(id)) return reply(h, vgpu::ERR_INVALID_RESOURCE_ID);
++          if (motor_ && motor_->graba_virgl()) motor_->virgl_registro('O', r.data() + B, std::min<std::size_t>(r.size() - B, 24), nullptr, 0);
 +          scanout_.resource = id; return reply(h, vgpu::OK_NODATA);
 +        }
 +        case vgpu::RESOURCE_FLUSH: return flush(h, r);
@@ -329085,6 +330181,16 @@ index 0000000..9b1adc7
 +    stats_.copied_bytes += std::uint64_t(w) * hh * 4;
 +    return reply(h, vgpu::OK_NODATA);
 +  }
++  void write_backing(const Resource& res, std::uint64_t offset, const std::uint8_t* in, std::size_t bytes) {
++    for (const auto& [addr, len] : res.backing) {
++      if (!bytes) break;
++      if (offset >= len) { offset -= len; continue; }
++      const auto n = std::min<std::size_t>(bytes, len - offset);
++      ram_.write_block(addr + offset, in, n);
++      in += n; bytes -= n; offset = 0;
++    }
++    if (acknowledge_) acknowledge_();  // lo que escribe la tarjeta no es escritura del invitado
++  }
 +  void read_backing(const Resource& res, std::uint64_t offset, std::uint8_t* out, std::size_t bytes) {
 +    for (const auto& [addr, len] : res.backing) {
 +      if (!bytes) return;
@@ -329101,6 +330207,13 @@ index 0000000..9b1adc7
 +    if (!res) return reply(h, vgpu::ERR_INVALID_RESOURCE_ID);
 +    if (x + w > res->width || y + hh > res->height) return reply(h, vgpu::ERR_INVALID_PARAMETER);
 +    if (scanout_.resource == get<std::uint32_t>(r, B + 16) && present_ && w && hh) {
++      if (res->gl && motor_ && motor_->gl_vivo() && res->host.size() == std::size_t(res->width) * res->height * 4) {
++        // La pantalla la pintó la gráfica: se trae sólo el rectángulo que cambió.
++        std::vector<std::uint8_t> px;
++        if (motor_->gl_lee(scanout_.resource, x, y, w, hh, px) && px.size() == std::size_t(w) * hh * 4)
++          for (std::uint32_t row = 0; row < hh; ++row)
++            std::memcpy(res->host.data() + (std::size_t(y) + row) * res->width * 4 + std::size_t(x) * 4, px.data() + std::size_t(row) * w * 4, std::size_t(w) * 4);
++      }
 +      present_(res->host.data(), res->width * 4, x, y, w, hh);
 +      stats_.flushed_pixels += std::uint64_t(w) * hh;
 +      stats_.skipped_pixels += std::uint64_t(res->width) * res->height - std::uint64_t(w) * hh;
@@ -329154,20 +330267,16 @@ index 0000000..9b1adc7
 +}  // namespace reverse_windows::puente
 diff --git a/src/puente/virgl_graba.hpp b/src/puente/virgl_graba.hpp
 new file mode 100644
-index 0000000..cf8f5ef
+index 0000000..237654b
 --- /dev/null
 +++ b/src/puente/virgl_graba.hpp
-@@ -0,0 +1,106 @@
-+// Conexión OpenGL -> Mundo X -> Vulkan, paso 1: la tarjeta anuncia el idioma con el que Linux ya
-+// le habla OpenGL (virgl) y graba qué órdenes y qué sombreadores le llegan. Sólo en la sonda del
-+// servidor (PROBE_VIRGL=carpeta) y sólo si está la definición oficial del idioma; en la app no existe.
+@@ -0,0 +1,99 @@
++// Conexión OpenGL -> Mundo X -> Vulkan: la tarjeta anuncia el idioma con el que Linux ya le habla
++// OpenGL (virgl). El motor OpenGL Mundo X (mundox_gl) lo pinta en la gráfica. Además, en la sonda del
++// servidor (PROBE_VIRGL=carpeta) se graba qué órdenes y qué sombreadores llegan.
 +#pragma once
-+#if __has_include("/home/claude/work/virgl/virglrenderer-1.0.0/src/virgl_hw.h")
 +#define REVERSE_VIRGL_GRABA 1
-+extern "C" {
-+#include "/home/claude/work/virgl/virglrenderer-1.0.0/src/virgl_hw.h"
-+#include "/home/claude/work/virgl/virglrenderer-1.0.0/src/virgl_protocol.h"
-+}
++#include "mundox_gl/idioma.hpp"
 +#include <array>
 +#include <cstdint>
 +#include <cstdio>
@@ -329181,39 +330290,22 @@ index 0000000..cf8f5ef
 +class VirglGraba {
 + public:
 +  static std::string& carpeta() { static std::string s; return s; }
-+  static bool activa() { return !carpeta().empty(); }
++  static bool graba() { return !carpeta().empty(); }
++  // El idioma se anuncia si el motor pinta o si se está grabando.
++  static bool activa() { return graba() || vivo(); }
++  // PROBE_GL_VIVO=1: además de grabar, el motor OpenGL Mundo X pinta en vivo y la pantalla sale de él.
++  static bool& vivo() { static bool v = true; return v; }
 +  static std::vector<std::uint8_t> capacidades() {
-+    virgl_caps_v2 c{};
-+    auto& a = c.v1;
-+    a.max_version = 2;
-+    for (auto* m : {&a.sampler, &a.render, &a.depthstencil, &a.vertexbuffer})
-+      for (auto& w : m->bitmask) w = 0xffffffffU;
-+    std::memset(&a.bset, 0xff, sizeof a.bset);
-+    a.bset.has_fp64 = 0; a.bset.has_tessellation_shaders = 0;
-+    a.glsl_level = 330; a.max_texture_array_layers = 256; a.max_streamout_buffers = 4;
-+    a.max_dual_source_render_targets = 1; a.max_render_targets = 8; a.max_samples = 1;
-+    a.prim_mask = 0x7fU; a.max_tbo_size = 65536; a.max_uniform_blocks = 14; a.max_viewports = 1;
-+    a.max_texture_gather_components = 4;
-+    c.min_aliased_point_size = 1; c.max_aliased_point_size = 255; c.min_smooth_point_size = 1; c.max_smooth_point_size = 255;
-+    c.min_aliased_line_width = 1; c.max_aliased_line_width = 8; c.min_smooth_line_width = 1; c.max_smooth_line_width = 8;
-+    c.max_texture_lod_bias = 15; c.max_geom_output_vertices = 256; c.max_geom_total_output_components = 1024;
-+    c.max_vertex_outputs = 32; c.max_vertex_attribs = 16; c.min_texel_offset = -8; c.max_texel_offset = 7;
-+    c.min_texture_gather_offset = -8; c.max_texture_gather_offset = 7;
-+    c.texture_buffer_offset_alignment = 16; c.uniform_buffer_offset_alignment = 16; c.shader_buffer_offset_alignment = 16;
-+    c.max_vertex_attrib_stride = 2048; c.max_texture_2d_size = 8192; c.max_texture_3d_size = 2048; c.max_texture_cube_size = 8192;
-+    c.host_feature_check_version = 21; c.max_anisotropy = 16; c.max_texture_image_units = 32;
-+    for (auto& v : c.max_const_buffer_size) v = 65536;
-+    c.max_uniform_block_size = 65536;
-+    std::snprintf(c.renderer, sizeof c.renderer, "Mundo X (grabando)");
-+    std::vector<std::uint8_t> out(sizeof c);
-+    std::memcpy(out.data(), &c, sizeof c);
++    std::vector<std::uint8_t> out; out.reserve(mundox_gl::kCapsV2);
++    for (const auto& run : mundox_gl::kCapsRuns) out.insert(out.end(), run[0], std::uint8_t(run[1]));
 +    return out;
 +  }
-+  static std::uint32_t bytes_v1() { return sizeof(virgl_caps_v1); }
-+  static std::uint32_t bytes_v2() { return sizeof(virgl_caps_v2); }
++  static std::uint32_t bytes_v1() { return mundox_gl::kCapsV1; }
++  static std::uint32_t bytes_v2() { return mundox_gl::kCapsV2; }
 +
 +  // Un envío de Linux: palabras de 32 bits; cada orden empieza con (largo << 16 | objeto << 8 | orden).
 +  void envio(const std::uint8_t* data, std::size_t bytes) {
++    if (!graba()) return;
 +    const auto words = bytes / 4;
 +    std::size_t at = 0;
 +    while (at < words) {
@@ -329242,7 +330334,19 @@ index 0000000..cf8f5ef
 +    }
 +    if ((++envios_ & 255U) == 1) resumen();
 +  }
-+  void superficie(std::uint32_t target, std::uint32_t format, std::uint32_t bind) { ++superficies_[{target, format}]; binds_ |= bind; }
++  // flujo.bin: registros [tipo u8][bytes de cabecera u32][bytes de datos u32][cabecera][datos], en orden.
++  // 'R' crear superficie, 'T' subida de datos, 'F' bajada, 'S' envío de órdenes (cabecera = contexto), 'O' pantalla.
++  void registro(char tipo, const std::uint8_t* cab, std::size_t ncab, const std::uint8_t* datos, std::size_t ndatos) {
++    if (!graba()) return;
++    if (!flujo_) flujo_ = std::fopen((carpeta() + "/flujo.bin").c_str(), "wb");
++    if (!flujo_) return;
++    const std::uint32_t a = std::uint32_t(ncab), b = std::uint32_t(ndatos);
++    std::fputc(tipo, flujo_); std::fwrite(&a, 4, 1, flujo_); std::fwrite(&b, 4, 1, flujo_);
++    if (ncab) std::fwrite(cab, 1, ncab, flujo_);
++    if (ndatos) std::fwrite(datos, 1, ndatos, flujo_);
++    if ((++registros_ & 63U) == 0) std::fflush(flujo_);
++  }
++  void superficie(std::uint32_t target, std::uint32_t format, std::uint32_t bind) { if (!graba()) return; ++superficies_[{target, format}]; binds_ |= bind; }
 +  void traslado(bool al_anfitrion) { ++(al_anfitrion ? sube_ : baja_); }
 +  void resumen() const {
 +    auto* f = std::fopen((carpeta() + "/ordenes.txt").c_str(), "w");
@@ -329261,9 +330365,11 @@ index 0000000..cf8f5ef
 +  std::set<std::string> sombreadores_;
 +  std::uint64_t envios_ = 0, dibujos_ = 0, rotas_ = 0, sube_ = 0, baja_ = 0;
 +  std::uint32_t binds_ = 0;
++  std::FILE* flujo_ = nullptr;
++  std::uint64_t registros_ = 0;
 +};
 +}  // namespace reverse_windows::puente
-+#endif
++
 diff --git a/src/qssd_ahci.hpp b/src/qssd_ahci.hpp
 index dab82e7..82ee51f 100644
 --- a/src/qssd_ahci.hpp
@@ -331029,7 +332135,7 @@ index 0000000..14bef51
 +  return 1;
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
-index 3b5e86a..4271d16 100644
+index 3b5e86a..0e1054e 100644
 --- a/tests/linux_boot_probe.cpp
 +++ b/tests/linux_boot_probe.cpp
 @@ -14,6 +14,8 @@
@@ -331136,7 +332242,7 @@ index 3b5e86a..4271d16 100644
    if (const char* size = std::getenv("PROBE_SIZE")) {  // "columns rows" of the host terminal
      unsigned columns = 0, rows = 0;
      if (std::sscanf(size, "%u %u", &columns, &rows) == 2) session.set_terminal_size(columns, rows);
-@@ -239,14 +279,62 @@ int main(int argc, char** argv) try {
+@@ -239,14 +279,63 @@ int main(int argc, char** argv) try {
          efi.flush();
        },
        {});
@@ -331148,6 +332254,7 @@ index 3b5e86a..4271d16 100644
 +#ifdef REVERSE_VIRGL_GRABA
 +  // PROBE_VIRGL=CARPETA: la tarjeta anuncia virgl y graba ahí las órdenes de OpenGL que manda Linux.
 +  if (const char* dir = std::getenv("PROBE_VIRGL")) { reverse_windows::puente::VirglGraba::carpeta() = dir; std::filesystem::create_directories(dir); }
++  reverse_windows::puente::VirglGraba::vivo() = std::getenv("PROBE_GL_VIVO") != nullptr;  // en la sonda, el motor OpenGL sólo con PROBE_GL_VIVO
 +#endif
 +  const auto s3_mode = env("PROBE_S3", "");
 +  bool resumed = false;
@@ -331199,7 +332306,7 @@ index 3b5e86a..4271d16 100644
      for (std::size_t n; (n = audio->take(buffer, sizeof buffer)) != 0;)
        sound.write(reinterpret_cast<const char*>(buffer), std::streamsize(n));
      for (std::size_t n; (n = com1.drain(buffer, sizeof buffer)) != 0;) {
-@@ -258,12 +346,21 @@ int main(int argc, char** argv) try {
+@@ -258,12 +347,21 @@ int main(int argc, char** argv) try {
      }
      if (seen.find("TX_ERROR ") != std::string::npos ||
          seen.find("Kernel panic - not syncing") != std::string::npos) break;
@@ -331223,7 +332330,7 @@ index 3b5e86a..4271d16 100644
        for (auto& c : input) if (c == '|') c = '\r';
        com1.offer(reinterpret_cast<const std::uint8_t*>(input.data()), input.size());
        answer_from = seen.size();
-@@ -276,12 +373,15 @@ int main(int argc, char** argv) try {
+@@ -276,12 +374,15 @@ int main(int argc, char** argv) try {
      // Two PS/2 events per window: the guest drains its keyboard queue meanwhile.
      for (int n = 0; n < 2 && ps2_next < ps2.size(); ++n, ++ps2_next)
        session.key(0, ps2[ps2_next].first, ps2[ps2_next].second);
@@ -331241,7 +332348,7 @@ index 3b5e86a..4271d16 100644
      }
      const auto now = std::chrono::steady_clock::now();
      if (now - last_report > std::chrono::seconds(30)) {
-@@ -289,7 +389,16 @@ int main(int argc, char** argv) try {
+@@ -289,7 +390,16 @@ int main(int argc, char** argv) try {
        std::cerr << "\n[probe] " << std::chrono::duration_cast<std::chrono::seconds>(now - start).count() << " s, "
                  << session.session_steps() << " pasos\n";
      }
@@ -331259,7 +332366,7 @@ index 3b5e86a..4271d16 100644
        std::cerr << "\n[probe] la sesion se detuvo (estado " << int(status) << ")\n";
        break;
      }
-@@ -298,6 +407,88 @@ int main(int argc, char** argv) try {
+@@ -298,6 +408,88 @@ int main(int argc, char** argv) try {
    if (oracle) oracle->summary(std::cerr);
  #endif
    std::ofstream(folder / "diagnostic.json") << session.diagnostic(false, true) << '\n';
@@ -331348,7 +332455,7 @@ index 3b5e86a..4271d16 100644
    // The guest screen (UEFI GOP framebuffer, efifb and fbcon under Linux): the
    // video path Windows uses too. Rectangles are composed into one PPM image.
    {
-@@ -329,7 +520,16 @@ int main(int argc, char** argv) try {
+@@ -329,7 +521,16 @@ int main(int argc, char** argv) try {
        std::cerr << "[probe] pantalla: sin cuadro grafico (texto " << frame.text_bytes << " bytes)\n";
      }
    }
