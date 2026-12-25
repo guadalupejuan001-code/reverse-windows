@@ -967,3 +967,21 @@ Perfil (perf, servidor x86, arranque de la ISO pública terminal-x, 2,607 M paso
 Con bloques de ~4 instrucciones, cada bloque paga: validar enlace + prólogo de `mx_run` (materializar banderas, poner a cero 8 campos, calcular la puerta) + llamada nativa + descifrar la respuesta + vuelta al bucle de la placa. Aunque el código nativo costara cero, el techo es 1/(1−0.35) = 1.5x. Por eso ARM con nativo ≈ x86 sin nativo.
 
 Qué construir (sin empezar): que el código nativo de un trozo salte directo al código nativo del siguiente (ranura de enlace parcheable por salida, con una guarda barata: un contador de presupuesto y un sello de validez global), dejando contabilidad (instrucciones, registros de CALL, banderas) dentro del propio código o diferida. Probar con a64fuzz (diferencial) y con el flujo maquina-medir-arm64.
+
+## Auditoría: qué piezas trabajaron de verdad (corrida g23, ISO v15, 23,188 M pasos, diagnostic.json)
+
+| Pieza | Contador | Valor |
+|---|---|---|
+| Intérprete de planes | laplace.steps.interpreted | 21,455 M (92.5 %) |
+| Leyes de Laplace (casi todo REP) | laplace.steps.law / governor.rep.steps | 1,734 M (7.5 %) / 1,693 M |
+| Series de Laplace | governor.series.steps | 28 M (0.12 %) |
+| Ciclos / forma cerrada / deducción / salto | laplace.cycles.*, laplace_deduction.cpu_steps, laplace_jumped_steps | 0 |
+| ALU cuántica (circuitos) | quantum_x86.enabled, peak_qubits, alu_calls, salto_steps | False, 0, 0, 0 |
+| Códecs de Laplace | laplace_codec.matched | 0 |
+| Carriles | ram_lanes.steps | 15,726 M (68 %); esperas de bus 14.8 s |
+| QRAM de campo | field_write_compacted_pages / saved_bytes | 149,383 páginas / 441 MB ahorrados |
+| QSSD por regla (origen en la ISO) | páginas citadas, bloques cita, seed_dma.acquired_pages | 0, 0, 0 de 9,492 |
+| Traductor nativo | native (servidor x86) | 0; en ARM 90 % de pasos sin ganancia |
+
+Incoherencia de código: en `mx_run` el camino nativo exige `plain = !quantum_x86_enabled_`: el traductor nativo y la ALU cuántica no pueden estar activos a la vez.
+Sin probar hoy: Venus/Vulkan del invitado, DirectX, sonido, red, y todo en el teléfono.
