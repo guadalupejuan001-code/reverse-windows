@@ -35,13 +35,34 @@ jobs:
           -DREVERSE_WINDOWS_RAM_BUS_BITS=256 -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 \
           -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512
         cmake --build "$RUNNER_TEMP/host" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu
+        # La misma maquina SIN el traductor nativo, solo para comparar en esta misma maquina (no va en la app).
+        cmake -S "$PRIME" -B "$RUNNER_TEMP/sin" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+          -DREVERSE_WINDOWS_RAM_BUS_BITS=256 -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 \
+          -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512 \
+          -DCMAKE_CXX_FLAGS=-DMUNDO_X_MEDIR_SIN_NATIVO=1
+        cmake --build "$RUNNER_TEMP/sin" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu
+    - name: Comparar en ESTA maquina - con nativo y sin nativo, alternados
+      shell: bash
+      run: |
+        set -uo pipefail
+        lscpu | grep -i "model name" || true
+        iso="$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso"
+        for v in 1 2; do for k in host sin; do
+          d="$RUNNER_TEMP/c$k$v"
+          PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether timeout 1200 \
+            "$RUNNER_TEMP/$k/reverse_windows_linux_boot_probe_ubuntu" "$iso" "$d" 1100 "root@mundo-x" \
+            'i=0; while [ $i -lt 150000 ]; do i=$((i+1)); done; md5sum /bin/busybox; echo BENCH-$((6*7))|' BENCH-42 \
+            > "$d.txt" 2> "$d.err" || echo "la sonda salio con $?"
+          echo "=== COMPARA $k vuelta $v: $(grep -a 'encontrado\|respuesta' "$d.err" | sed 's/.*pasos, //; s/ s.*//' | tr '\n' ' ') md5 $(tr -d '\r' < "$d.txt" | grep -ac 5eea0b4e6d2091c49b13acb769726f87)"
+          grep -a "emisor:\|nativo:" "$d.err" | cut -c1-300 || true
+        done; done
     - name: Arrancar Linux (ISO publica de prueba) y medir
       shell: bash
       run: |
         set -uo pipefail
         nproc; uname -m; lscpu | grep -i "model name\|vendor\|bogomips\|cpu max" || true
         iso="$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso"
-        for v in 1 2; do
+        for v in 1; do
           d="$RUNNER_TEMP/m$v"
           s=$(date +%s)
           PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether timeout 2400 \
