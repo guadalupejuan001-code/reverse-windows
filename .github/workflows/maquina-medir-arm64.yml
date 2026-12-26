@@ -53,3 +53,23 @@ jobs:
           tr -d "\r" < "$d.txt" | grep -a "^[0-9.]* [0-9.]*$\|copied\|busybox" | tail -8 || true
           tail -c 600 "$d.err" || true
         done
+    - name: Perfil - en que funciones se va el tiempo en este procesador
+      shell: bash
+      run: |
+        set -uo pipefail
+        sudo apt-get install -y linux-tools-common linux-tools-generic "linux-tools-$(uname -r)" >/dev/null 2>&1 || true
+        sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 >/dev/null 2>&1 || true
+        P=$(ls /usr/lib/linux-tools-*/perf 2>/dev/null | head -1); [ -n "$P" ] || P=$(command -v perf || true)
+        echo "perf: $P"
+        iso="$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso"
+        PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether timeout 900 \
+          $P record -e cpu-clock -F 400 -o "$RUNNER_TEMP/p.data" \
+          "$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_ubuntu" "$iso" "$RUNNER_TEMP/mp" 800 "root@mundo-x" \
+          'i=0; while [ $i -lt 150000 ]; do i=$((i+1)); done; md5sum /bin/busybox; echo BENCH-$((6*7))|' BENCH-42 \
+          > "$RUNNER_TEMP/mp.txt" 2> "$RUNNER_TEMP/mp.err" || echo "salio con $?"
+        grep -a "encontrado\|respuesta" "$RUNNER_TEMP/mp.err" | cut -c1-200 || true
+        echo "=== PERFIL por funcion"
+        $P report -i "$RUNNER_TEMP/p.data" --stdio --no-children 2>/dev/null | grep -v "^#" | grep -v "^$" | head -45 | cut -c1-230 || true
+        echo "=== PERFIL por objeto"
+        $P report -i "$RUNNER_TEMP/p.data" --stdio --no-children --sort dso 2>/dev/null | grep -v "^#" | grep -v "^$" | head -12 | cut -c1-160 || true
+
