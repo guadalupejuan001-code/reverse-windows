@@ -65,7 +65,7 @@ index c95152a..0c69553 100644
    std::size_t range_bytes() const noexcept {
      return overrides_.size() * kBoundaryBytes + repetitions_.size() * kRepetitionBytes;
 diff --git a/pc-android/native/ether_state_ram.hpp b/pc-android/native/ether_state_ram.hpp
-index 2361d74..164e748 100644
+index 2361d74..bfe8469 100644
 --- a/pc-android/native/ether_state_ram.hpp
 +++ b/pc-android/native/ether_state_ram.hpp
 @@ -73,6 +73,7 @@ class EtherStateRam {
@@ -188,7 +188,7 @@ index 2361d74..164e748 100644
      }
      return referenced;
    }
-@@ -761,12 +807,69 @@ class EtherStateRam {
+@@ -761,14 +807,85 @@ class EtherStateRam {
                    std::uint8_t* previous = nullptr) noexcept {
      if (!lane_writable(address, count)) return false;
      const auto inside = static_cast<std::size_t>(address % kPageSize);
@@ -258,8 +258,24 @@ index 2361d74..164e748 100644
 +  }
    // Under the bus: make the page of address lane-writable (dense, owned,
    // dirty), so the next lane writes to it need no bus.
++  // Medida: en qué forma está la página que un carril no pudo escribir. 0 no existe (cero), 1 regla, 2 limpia
++  // (copia guardada), 3 volcada, 4 cita del medio, 5 conector, 6 compartida con otra, 7 tope de memoria, 8 otra.
++  unsigned lane_write_form(std::uint64_t address) const noexcept {
++    const auto* page = find_page(address / kPageSize);
++    if (!page) return 0;
++    if (page->from_media()) return 4;
++    if (page->connector) return 5;
++    if (page->spilled) return 3;
++    if (page->clean()) return 2;
++    if (!page->packed) return 1;
++    if (!page->packed.unique()) return 6;
++    if (allocated_bytes() > resident_payload_limit()) return 7;
++    return 8;
++  }
    bool promote_lane_page(std::uint64_t address) {
-@@ -777,6 +880,8 @@ class EtherStateRam {
+     if (tls_ram_lane || address >= size()) return false;
+     const auto start = address - address % kPageSize;
+@@ -777,6 +894,8 @@ class EtherStateRam {
      auto* page = find_page(start / kPageSize);
      if (!page || !page->writable()) return false;
      if (page->clean() || page->spilled) mark_write(start / kPageSize, *page);
@@ -268,7 +284,7 @@ index 2361d74..164e748 100644
      return lane_writable(address, 1);
    }
    // Reads on the lane: dense pages and rule pages (no materialization, no
-@@ -784,7 +889,8 @@ class EtherStateRam {
+@@ -784,7 +903,8 @@ class EtherStateRam {
    bool lane_read(std::uint64_t address, std::uint8_t* destination, std::size_t count) const noexcept {
      const auto inside = static_cast<std::size_t>(address % kPageSize);
      if (!destination || !count || address >= size() || count > kPageSize - inside) return false;
@@ -278,7 +294,7 @@ index 2361d74..164e748 100644
      const auto index = address / kPageSize;
      const auto* page = find_page(index);
      if (page && page->packed) {
-@@ -792,11 +898,33 @@ class EtherStateRam {
+@@ -792,11 +912,33 @@ class EtherStateRam {
        lane_after_load();
        return true;
      }
@@ -314,7 +330,7 @@ index 2361d74..164e748 100644
      }
      return true;
    }
-@@ -1081,6 +1209,8 @@ class EtherStateRam {
+@@ -1081,6 +1223,8 @@ class EtherStateRam {
          ++state().pressure.write_promotion_attempts;
          const auto start = ReclaimClock::now();
          read_backing<true>(index, 0, bytes->data(), kPageSize);
@@ -323,7 +339,7 @@ index 2361d74..164e748 100644
          state().pressure.write_promotion_ns += elapsed(start);
        } else {
          copy_rule(index, page, 0, bytes->data(), kPageSize);
-@@ -1579,6 +1709,7 @@ class EtherStateRam {
+@@ -1579,6 +1723,7 @@ class EtherStateRam {
      *payload = *from->packed;
      auto& page = emplace_page(index).first->second;
      page.packed = std::move(payload);
@@ -331,7 +347,7 @@ index 2361d74..164e748 100644
      set_changes(page, std::move(page.changes));
      add_accounting(page);
      return true;
-@@ -1617,12 +1748,17 @@ class EtherStateRam {
+@@ -1617,12 +1762,17 @@ class EtherStateRam {
      auto& s = state();
      if (!seeded_field() || has_pinned_writes() || s.media_read_active) return result;
      if (field_writes() && mode != EtherPageConnector::ReadMode::FieldCache) return result;
@@ -349,7 +365,7 @@ index 2361d74..164e748 100644
        if (!page.writable() || (page.write_epoch && s.pin_epoch - page.write_epoch < recent_writes) ||
            quantum_intersects(index * kPageSize, kPageSize)) continue;
        try {
-@@ -1644,6 +1780,7 @@ class EtherStateRam {
+@@ -1644,6 +1794,7 @@ class EtherStateRam {
          remove_accounting(page);
          page.packed.reset();
          page.connector = std::move(connector);
@@ -357,7 +373,7 @@ index 2361d74..164e748 100644
          set_changes(page, std::move(page.changes));
          add_accounting(page);
          ++result.translated;
-@@ -1652,6 +1789,21 @@ class EtherStateRam {
+@@ -1652,6 +1803,21 @@ class EtherStateRam {
        }
      }
      result.exhausted = it == s.pages.end();
@@ -379,7 +395,7 @@ index 2361d74..164e748 100644
      return result;
    }
    std::size_t compact_repeating_pages(std::size_t max_pages,
-@@ -1702,6 +1854,7 @@ class EtherStateRam {
+@@ -1702,6 +1868,7 @@ class EtherStateRam {
      if (!state().backing || has_pinned_writes() || state().dense_pages == clean_backing_pages() ||
          clean_backing_pages() >= ready_limit || ReclaimClock::now() >= deadline) return result;
      std::array<PageBacking::PageWrite, PageBacking::kMaxWritePages> writes{};
@@ -387,7 +403,7 @@ index 2361d74..164e748 100644
      const auto selection_limit = std::min(writes.size(), ready_limit - clean_backing_pages());
      const auto visit_limit = std::min(state().pages.size(), 4 * kPagesPerTable);
      std::size_t count = 0, candidates = 0;
-@@ -1723,7 +1876,13 @@ class EtherStateRam {
+@@ -1723,7 +1890,13 @@ class EtherStateRam {
          else ++result.compact_up_to_3k;
        } else {
          ++result.dense_pages;
@@ -402,7 +418,7 @@ index 2361d74..164e748 100644
        }
      }
      if (!count) return result;
-@@ -1800,6 +1959,7 @@ class EtherStateRam {
+@@ -1800,6 +1973,7 @@ class EtherStateRam {
          if (line.page != UINT64_MAX) remember_cache_line(state(), line);
      } else state().cache.resize(desired_cache);
      state().payload_cap = target;
@@ -410,7 +426,7 @@ index 2361d74..164e748 100644
      return BudgetAdjustment::Applied;
    }
  
-@@ -1807,6 +1967,7 @@ class EtherStateRam {
+@@ -1807,6 +1981,7 @@ class EtherStateRam {
      std::vector<PageMap::value_type*>{}.swap(state().clean_pages);
      std::vector<PageLookupSlot>(kPageLookupSlots).swap(state().page_lookup);
      state().pages.clear();
@@ -418,7 +434,7 @@ index 2361d74..164e748 100644
      state().pattern_delta_pages.store(0, std::memory_order_relaxed);
      state().pattern_delta_bytes.store(0, std::memory_order_relaxed);
      state().field.reset(false);
-@@ -1963,10 +2124,13 @@ class EtherStateRam {
+@@ -1963,10 +2138,13 @@ class EtherStateRam {
      ++state().write_field_stats.compacted_pages;
      state().write_field_stats.saved_bytes += kPageSize - bytes;
    }
@@ -433,7 +449,7 @@ index 2361d74..164e748 100644
      page.projection.reset();
      page.media_offset = kNoMediaOffset;
      set_changes(page, {});
-@@ -1987,7 +2151,7 @@ class EtherStateRam {
+@@ -1987,7 +2165,7 @@ class EtherStateRam {
        } else if (field_writes()) {
          if (auto connector = field_recipe(index, input)) {
            record_compaction(connector->retained_bytes());
@@ -442,7 +458,7 @@ index 2361d74..164e748 100644
          }
        }
      } catch (const std::bad_alloc&) {
-@@ -2077,7 +2241,7 @@ class EtherStateRam {
+@@ -2077,7 +2255,7 @@ class EtherStateRam {
          mark_write(index, page);
          if (update.connector) {
            record_compaction(update.connector->retained_bytes());
@@ -451,7 +467,7 @@ index 2361d74..164e748 100644
            continue;
          }
          if (field_writes()) ++state().write_field_stats.coefficient_pages;
-@@ -2088,6 +2252,7 @@ class EtherStateRam {
+@@ -2088,6 +2266,7 @@ class EtherStateRam {
          }
  #endif
          remove_accounting(page);
@@ -459,7 +475,7 @@ index 2361d74..164e748 100644
          page.packed = std::move(update.dense);
          page.connector.reset();
          page.projection.reset();
-@@ -2099,6 +2264,15 @@ class EtherStateRam {
+@@ -2099,6 +2278,15 @@ class EtherStateRam {
      }
      return true;
    }
@@ -475,7 +491,7 @@ index 2361d74..164e748 100644
    static constexpr std::size_t kMaxZeroFillPrefix = 256;
    bool has_zero_fill_prefix(std::uint64_t index, std::size_t count) const {
      const auto* page = find_page(index);
-@@ -2227,6 +2401,7 @@ class EtherStateRam {
+@@ -2227,6 +2415,7 @@ class EtherStateRam {
    // so the hint table can be replaced here. Old hints are simply dropped.
    std::pair<PageMap::iterator, bool> emplace_page(std::uint64_t index) {
      auto result = state().pages.try_emplace(index);
@@ -483,7 +499,7 @@ index 2361d74..164e748 100644
      if (result.second) grow_page_lookup();
      return result;
    }
-@@ -2248,6 +2423,7 @@ class EtherStateRam {
+@@ -2248,6 +2437,7 @@ class EtherStateRam {
      auto& slot = data.page_lookup[page_lookup_slot(index)].entry;
      if (const auto* entry = slot.load(std::memory_order_relaxed))
        if (entry->first == index) return &entry->second;
@@ -491,7 +507,7 @@ index 2361d74..164e748 100644
      const auto it = data.pages.find(index);
      if (it == data.pages.end()) return nullptr;
      slot.store(&*it, std::memory_order_relaxed);
-@@ -2436,6 +2612,7 @@ class EtherStateRam {
+@@ -2436,6 +2626,7 @@ class EtherStateRam {
    void copy_rule(std::uint64_t index, const BasisPage* page, std::size_t inside,
                   std::uint8_t* destination, std::size_t count) const {
      if (page && page->connector) {
@@ -499,7 +515,7 @@ index 2361d74..164e748 100644
        read_connector<Synchronized>(index, *page->connector, inside, destination, count);
        return;
      }
-@@ -2630,7 +2807,9 @@ class EtherStateRam {
+@@ -2630,7 +2821,9 @@ class EtherStateRam {
  #endif
      return value;
    }
@@ -509,7 +525,7 @@ index 2361d74..164e748 100644
      state().payload += page.released_payload();
      if (page.from_media()) ++state().media_pages;
      if (page.connector) {
-@@ -2644,6 +2823,7 @@ class EtherStateRam {
+@@ -2644,6 +2837,7 @@ class EtherStateRam {
      else if (page.payload()) ++state().rule_pages;
    }
    void remove_accounting(const BasisPage& page) noexcept {
@@ -517,7 +533,7 @@ index 2361d74..164e748 100644
      state().payload -= page.released_payload();
      if (page.from_media()) --state().media_pages;
      if (page.connector) {
-@@ -2800,11 +2980,13 @@ class EtherStateRam {
+@@ -2800,11 +2994,13 @@ class EtherStateRam {
    // Preparation and promotion reserve capacity before publishing page state.
    void mark_clean(PageMap::value_type& entry) noexcept {
      auto& clean = state().clean_pages;
@@ -531,7 +547,7 @@ index 2361d74..164e748 100644
      auto& clean = state().clean_pages;
      auto* last = clean.back();
      clean[page.clean_slot] = last;
-@@ -2871,6 +3053,7 @@ class EtherStateRam {
+@@ -2871,6 +3067,7 @@ class EtherStateRam {
      if (slot.load(std::memory_order_relaxed) == &*it)
        slot.store(nullptr, std::memory_order_relaxed);
      state().pages.erase(it);
@@ -539,7 +555,7 @@ index 2361d74..164e748 100644
    }
    void set_rule(std::uint64_t index, std::uint64_t pattern) noexcept {
      install_rule(index, CoordinateRule{pattern}, {});
-@@ -3284,7 +3467,8 @@ class EtherStateRam {
+@@ -3284,7 +3481,8 @@ class EtherStateRam {
        if (page.clean()) mark_spilled(candidate, page);
        else if (!compact_page(candidate)) {
          if (!state().backing) break;
@@ -549,7 +565,7 @@ index 2361d74..164e748 100644
            writes[count++] = {candidate, page.packed->data()};
            continue;
          }
-@@ -3337,8 +3521,11 @@ class EtherStateRam {
+@@ -3337,8 +3535,11 @@ class EtherStateRam {
      const bool clean = page.clean();
      if (!clean) {
        Bytes expanded;
@@ -564,7 +580,7 @@ index 2361d74..164e748 100644
        if (state().backing->supports_grouped_writes()) {
          const PageBacking::PageWrite write{index, bytes};
 diff --git a/pc-android/native/lane_bus.hpp b/pc-android/native/lane_bus.hpp
-index 1d426f1..03eb657 100644
+index 1d426f1..f3a2e32 100644
 --- a/pc-android/native/lane_bus.hpp
 +++ b/pc-android/native/lane_bus.hpp
 @@ -23,6 +23,9 @@
@@ -577,12 +593,14 @@ index 1d426f1..03eb657 100644
  
  namespace cosmic_pc {
  
-@@ -32,6 +35,68 @@ namespace cosmic_pc {
+@@ -32,6 +35,70 @@ namespace cosmic_pc {
  struct LaneEscalation : std::exception {
    const char* what() const noexcept override { return "RAM lane needs the control bus"; }
  };
 +// Why processors leave their lanes: one counter per place that asks for the bus.
 +inline std::array<std::atomic<std::uint64_t>, 48> lane_causes{};
++// Medida: forma de la página que obligó a un carril a pedir el bus para escribir (ver EtherStateRam::lane_write_form; 9 vigilada).
++inline std::array<std::atomic<std::uint64_t>, 10> lane_write_forms{};
 +// Measurement only: device reads asked from a lane, by megabyte of the address (4 GiB) and, for
 +// the local APIC page, by register.
 +inline std::array<std::atomic<std::uint64_t>, 4096> lane_mmio_megabytes{};
@@ -646,7 +664,7 @@ index 1d426f1..03eb657 100644
  
  // True while this host thread runs a processor on its RAM lane.
  inline thread_local bool tls_ram_lane = false;
-@@ -73,18 +138,49 @@ inline void cpu_relax() noexcept {
+@@ -73,18 +140,49 @@ inline void cpu_relax() noexcept {
  // Waits while busy() holds. A bus turn lasts microseconds: spin on the core
  // first, and only then give the host core away. Each sched_yield is a system
  // call; the profile on ARM64 showed a third of the time in them.
@@ -698,7 +716,7 @@ index 1d426f1..03eb657 100644
      held_.store(true, std::memory_order_seq_cst);
      wait_for_lanes();
    }
-@@ -118,7 +214,7 @@ class BusMutex {
+@@ -118,7 +216,7 @@ class BusMutex {
    void wait_for_lanes() noexcept {
      if (lanes_.load(std::memory_order_seq_cst) == 0) return;
      lane_waits_.fetch_add(1, std::memory_order_relaxed);
@@ -708,7 +726,7 @@ index 1d426f1..03eb657 100644
    std::mutex mutex_;
    std::atomic<bool> held_{false};
 diff --git a/pc-android/native/memory_fabric.hpp b/pc-android/native/memory_fabric.hpp
-index f62496e..99c271a 100644
+index f62496e..913964d 100644
 --- a/pc-android/native/memory_fabric.hpp
 +++ b/pc-android/native/memory_fabric.hpp
 @@ -28,6 +28,21 @@ namespace cosmic_pc {
@@ -1139,7 +1157,7 @@ index f62496e..99c271a 100644
    bool lane_writable(std::uint64_t offset, std::size_t count) const noexcept {
  #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
      if (!lane_write_permitted(offset, count)) return false;
-@@ -1149,20 +1395,78 @@ class MemoryFabric {
+@@ -1149,20 +1395,80 @@ class MemoryFabric {
      (void)offset;
      (void)count;
      return false;
@@ -1209,6 +1227,8 @@ index f62496e..99c271a 100644
        // Only the page's representation stood in the way: the bus can fix that.
        if (lane_write_permitted(offset, count)) tls_lane_miss = offset + 1;
 -      throw LaneEscalation{};
++      else lane_write_forms[9].fetch_add(1, std::memory_order_relaxed);
++      if (lane_write_permitted(offset, count)) lane_write_forms[ram_.lane_write_form(offset)].fetch_add(1, std::memory_order_relaxed);
 +      lane_write_refusals[lane_write_refusal(offset, count)].fetch_add(1, std::memory_order_relaxed);
 +      tls_bus_thing = (offset >> 12) + 1;
 +      throw lane_escalation(5);
@@ -1220,7 +1240,7 @@ index f62496e..99c271a 100644
        offset += chunk;
        source += chunk;
        if (previous) previous += chunk;
-@@ -1173,15 +1477,23 @@ class MemoryFabric {
+@@ -1173,15 +1479,23 @@ class MemoryFabric {
      (void)source;
      (void)count;
      (void)previous;
@@ -1247,7 +1267,7 @@ index f62496e..99c271a 100644
        offset += chunk;
        destination += chunk;
        count -= chunk;
-@@ -1190,12 +1502,28 @@ class MemoryFabric {
+@@ -1190,12 +1504,28 @@ class MemoryFabric {
      (void)offset;
      (void)destination;
      (void)count;
@@ -1278,7 +1298,7 @@ index f62496e..99c271a 100644
      if (code_page_versions_ && count) code_page_versions_->note(offset, count);
    }
    RamAuthority ram_;
-@@ -1205,7 +1533,9 @@ class MemoryFabric {
+@@ -1205,7 +1535,9 @@ class MemoryFabric {
    bool quantum_attached_ = false;
  #endif
    std::uint64_t observed_quantum_revision_ = 0;

@@ -1022,3 +1022,18 @@ Otras uniones pendientes: bus entre procesadores (14.8 s de espera en g23); cuad
 
 Escritorio visible (barra) a los 745 s de vida del invitado; abrir lxterminal 139.7 s; abrir pcmanfm en /usr/share 208.4 s; pantalla correcta (fondo, iconos Papelera/Documentos/Mi código, terminal, gestor de archivos con el tema). En ARM con nativo la CPU va ~2.3x más rápido que antes (medido solo con la ISO pública); con la ISO v15 en ARM no está medido (la ISO es privada y el repositorio público).
 Páginas por contexto en ARM (run 51875486851): correcto, 100 s (igual que antes), conservadas 122k / soltadas 890k.
+
+
+## 25 dic, noche — QRAM ↔ CPU: validez por página (hecho) y lo que se aprendió
+
+**Hecho y comprobado** (ISO pública md5 `5eea0b4e…` igual en x86 y ARM; ISO v15 en uso real termina bien):
+- Una vigilancia nueva (página que pasa a ser tabla o código) ya no vence todas las páginas a mano: se repasan solo las de escritura.
+- Un cambio de forma de la memoria ya no obliga a recorrer tablas: cada página guarda su página de memoria y su contexto, y se recupera preguntando solo por ella (`mx_dbus_`, `mx_dctx_`, `mx_mapgen_`).
+- v15, sesión entera: soltadas 9,99 M → 2,23 M; recuperadas sin recorrer tablas 46,9 M.
+- **No se nota en uso real** (prompt 524 s vs 519 s; sesión 1246 s vs 1162 s tras el prompt, dentro del ruido del servidor).
+
+**CORRECCIÓN IMPORTANTE sobre ARM.** Las máquinas ARM de GitHub no son todas iguales: el MISMO commit `70fd92f4` dio 31 s / 100 s a las 01:09 UTC y 55 s / 250 s a las 02:50 UTC. Por tanto el "2,3× más rápido" atribuido a "retomar en nativo" NO está demostrado: pudo ser la máquina. Para medir el nativo hay que comparar dos binarios dentro del mismo trabajo (misma máquina). Pendiente.
+
+**Bus entre procesadores (v15, sesión de 1770 s):** bus ocupado 103 s en 1,14 M turnos; carriles esperando al bus 83,5 s. Motivos de pedir el bus: escribir una página en otra forma 223.790, escritura a aparato 285.187 (IPI y aparato en 0xE12xxxxx), HLT 147.359, violación de carril 115.249.
+- De las 223.790 páginas, **198.501 son páginas que aún no existen (cero, nunca escritas)**: el primer toque de cada página de RAM para a todos los procesadores. Reglas 487, medio 57, vigiladas 24.679.
+- Arreglo pensado, NO construido: que el carril cree esa página él mismo. Exige que el árbol de páginas de `EtherStateRam` admita un escritor con lectores a la vez (candado de lectura en las búsquedas por árbol, exclusivo al insertar, contabilidad y reserva bajo el mismo candado) y revisar TODO acceso al árbol desde carril. Un error ahí corrompe memoria sin avisar: necesita un banco de estrés antes.
