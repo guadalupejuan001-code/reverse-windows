@@ -985,3 +985,13 @@ Qué construir (sin empezar): que el código nativo de un trozo salte directo al
 
 Incoherencia de código: en `mx_run` el camino nativo exige `plain = !quantum_x86_enabled_`: el traductor nativo y la ALU cuántica no pueden estar activos a la vez.
 Sin probar hoy: Venus/Vulkan del invitado, DirectX, sonido, red, y todo en el teléfono.
+
+## Procesador: páginas nativas y perfil real en ARM (25-dic noche, runs 51867341440 y 51868883777)
+
+Pedido del usuario (releer antes de tocar la CPU): no lineal; procesamiento multidimensional; traductor x86→ARM64 con "redes neuronales" (que aprenda y la traducción sea instantánea); ahorrar ejecutar; reglas de Mundo X; Laplace dentro si ayuda a calcular. Toda la CPU, no solo el traductor. Nada de gráfica mezclado.
+
+Construido: `mxj_emit` (cuerpo del emisor, con "pegamento" opcional), `mxj_region_of` (página nativa: todos los tramos de una página alcanzables por saltos hacia delante, en un solo código; contadores mxj_r_left_/done_/at_), enganche `native_next` en `mx_run`. Fallo encontrado y corregido: un MxPlan reutilizado heredaba la página nativa de otro código (triple fallo en 0x100002).
+
+Medido en ARM (mismo flujo): correcto (md5 igual); entradas nativas 929–1,318 M (antes 1,900 M), enganchadas 417–576 M; prueba 236–249 s (antes 213–259 s): sin ganancia. Coste nuevo: 246–798 M palabras emitidas (antes 55 M) por rearmar la página con cada entrada nueva → limitado a un rearme.
+
+**Perfil en ARM con el traductor corriendo:** código nativo (memfd:mundo-x-jit) 12.4 % del tiempo; `mx_run` 25.7 %; `mx_plan_run` 12.3 %; `try_mundo_x_block` 3.2 %; `mxj_region_of` 1.6 %; el resto repartido (placa, memoria, Laplace). El nativo hace ~55 % de los pasos en ~12 % del tiempo: ~137 M pasos/s contra ~30 M/s del conjunto. Lo que frena es lo que NO corre en nativo (formas que el emisor no cubre, páginas de datos "no dadas") y el reparto, no el código nativo.
