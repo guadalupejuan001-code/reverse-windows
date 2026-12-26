@@ -1017,3 +1017,8 @@ Hecho: páginas a mano por contexto (`MxContext` en `mxn_enter`: CR3 + privilegi
 Lo que queda y por qué: el 89 % de las pérdidas son cambios de la MEMORIA (su revisión de mapa y de vigilancias es UN contador para todas las páginas: cualquier página que cambia de forma vence las páginas a mano de todas). Siguiente pieza: validez por página (que la memoria diga QUÉ página cambió — registro corto de páginas cambiadas desde la última revisión vista, y la CPU vence sólo esas entradas; si el registro se desborda, todas). Sitios: `EtherStateRam::map_revision()` y `watch_revision` (memory_fabric.hpp líneas 110, 193, 581–628, 1269, 1287); las entradas `MxDirect` necesitan guardar su página de bus.
 
 Otras uniones pendientes: bus entre procesadores (14.8 s de espera en g23); cuadro tarjeta→memoria→RAM del invitado→mapa de bits (pantalla directa ya construida en el motor, sin conectar a la app); uso real con la ISO v15 mirando la pantalla.
+
+## Uso real con la ISO v15 (g25, servidor x86 en modo intérprete, sonda probe_app18)
+
+Escritorio visible (barra) a los 745 s de vida del invitado; abrir lxterminal 139.7 s; abrir pcmanfm en /usr/share 208.4 s; pantalla correcta (fondo, iconos Papelera/Documentos/Mi código, terminal, gestor de archivos con el tema). En ARM con nativo la CPU va ~2.3x más rápido que antes (medido solo con la ISO pública); con la ISO v15 en ARM no está medido (la ISO es privada y el repositorio público).
+Páginas por contexto en ARM (run 51875486851): correcto, 100 s (igual que antes), conservadas 122k / soltadas 890k.
