@@ -41,19 +41,19 @@ jobs:
           -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512 \
           -DCMAKE_CXX_FLAGS=-DMUNDO_X_MEDIR_SIN_NATIVO=1
         cmake --build "$RUNNER_TEMP/sin" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu
-        # El traductor con las banderas a la manera de antes, solo para comparar y aislar fallos (no va en la app).
-        cmake -S "$PRIME" -B "$RUNNER_TEMP/antes" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+        # El traductor con las banderas en receta (apartadas de la app mientras se caza una caida).
+        cmake -S "$PRIME" -B "$RUNNER_TEMP/receta" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
           -DREVERSE_WINDOWS_RAM_BUS_BITS=256 -DREVERSE_WINDOWS_WORK_CLOCK_STEPS_PER_SECOND=32000000 \
           -DREVERSE_WINDOWS_JIT_CACHE_BUDGET_MIB=512 -DREVERSE_WINDOWS_ZERO_FILL_BURST_PAGES=64 -DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=512 \
-          -DCMAKE_CXX_FLAGS=-DMUNDO_X_MEDIR_SIN_RECETA=1
-        cmake --build "$RUNNER_TEMP/antes" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu
+          -DCMAKE_CXX_FLAGS=-DMUNDO_X_MEDIR_CON_RECETA=1
+        cmake --build "$RUNNER_TEMP/receta" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu
     - name: Comparar en ESTA maquina - con nativo y sin nativo, alternados
       shell: bash
       run: |
         set -uo pipefail
         lscpu | grep -i "model name" || true
         iso="$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso"
-        for v in 1 2; do for k in host antes sin; do
+        for v in 1 2; do for k in host receta sin; do
           d="$RUNNER_TEMP/c$k$v"
           PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether timeout 1200 \
             "$RUNNER_TEMP/$k/reverse_windows_linux_boot_probe_ubuntu" "$iso" "$d" 1100 "root@mundo-x" \
@@ -61,15 +61,16 @@ jobs:
             > "$d.txt" 2> "$d.err" || echo "la sonda salio con $?"
           echo "=== COMPARA $k vuelta $v: $(grep -a 'encontrado\|respuesta' "$d.err" | sed 's/.*pasos, //; s/ s.*//' | tr '\n' ' ') md5 $(tr -d '\r' < "$d.txt" | grep -ac 5eea0b4e6d2091c49b13acb769726f87)"
           grep -a "emisor:\|premapa:\|NATIVO" "$d.err" | cut -c1-300 || true
+          grep -a -A30 "CAIDA" "$d.err" | cut -c1-240 | head -60 || true
         done; done
         # Caza de una caida que sale a veces: el traductor, varias veces seguidas. Si se cae, dice donde.
         for v in 1 2 3 4 5 6 7 8; do
           d="$RUNNER_TEMP/z$v"
           PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether timeout 900 \
-            "$RUNNER_TEMP/host/reverse_windows_linux_boot_probe_ubuntu" "$iso" "$d" 800 "root@mundo-x" \
+            "$RUNNER_TEMP/receta/reverse_windows_linux_boot_probe_ubuntu" "$iso" "$d" 800 "root@mundo-x" \
             'i=0; while [ $i -lt 150000 ]; do i=$((i+1)); done; md5sum /bin/busybox; echo BENCH-$((6*7))|' BENCH-42 \
-            > "$d.txt" 2> "$d.err"; echo "=== CAZA $v: salio $? md5 $(tr -d '\r' < "$d.txt" | grep -ac 5eea0b4e6d2091c49b13acb769726f87)"
-          grep -a -A14 "CAIDA" "$d.err" | cut -c1-240 || true
+            > "$d.txt" 2> "$d.err" || true; echo "=== CAZA $v: md5 $(tr -d '\r' < "$d.txt" | grep -ac 5eea0b4e6d2091c49b13acb769726f87)"
+          grep -a -A30 "CAIDA" "$d.err" | cut -c1-240 | head -60 || true
         done
     - name: Arrancar Linux (ISO publica de prueba) y medir
       shell: bash
