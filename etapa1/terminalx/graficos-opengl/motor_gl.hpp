@@ -27,7 +27,7 @@
 namespace mundox_gl::motor {
 using u32 = std::uint32_t;
 // Vulkan se abre en marcha (igual que el motor Venus de la tarjeta): sin enlazar nada al compilar.
-#define MXGL_VK(X) X(vkDeviceWaitIdle) X(vkWaitForFences) X(vkResetFences) X(vkCreateFence) X(vkCmdPushConstants) X(vkGetQueryPoolResults) X(vkCmdEndQuery) X(vkCmdBeginQuery) X(vkCmdResetQueryPool) X(vkCreateQueryPool) X(vkAllocateCommandBuffers) X(vkAllocateDescriptorSets) X(vkAllocateMemory) X(vkBeginCommandBuffer) X(vkBindBufferMemory) X(vkBindImageMemory) X(vkCmdBeginRenderPass) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers) X(vkCmdBlitImage) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdEndRenderPass) X(vkCmdPipelineBarrier) X(vkCmdSetBlendConstants) X(vkCmdSetScissor) X(vkCmdSetStencilReference) X(vkCmdSetViewport) X(vkCreateBuffer) X(vkCreateCommandPool) X(vkCreateDescriptorPool) X(vkCreateDescriptorSetLayout) X(vkCreateDevice) X(vkCreateFramebuffer) X(vkCreateGraphicsPipelines) X(vkCreateImage) X(vkCreateImageView) X(vkCreateInstance) X(vkCreatePipelineLayout) X(vkCreateRenderPass) X(vkCreateSampler) X(vkCreateShaderModule) X(vkDestroyBuffer) X(vkDestroyFramebuffer) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroyPipeline) X(vkDestroyShaderModule) X(vkEndCommandBuffer) X(vkEnumerateDeviceExtensionProperties) X(vkEnumeratePhysicalDevices) X(vkFreeCommandBuffers) X(vkFreeMemory) X(vkGetBufferMemoryRequirements) X(vkGetDeviceQueue) X(vkGetImageMemoryRequirements) X(vkGetPhysicalDeviceFeatures) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkMapMemory) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkResetDescriptorPool) X(vkUpdateDescriptorSets)
+#define MXGL_VK(X) X(vkGetPhysicalDeviceProperties) X(vkDeviceWaitIdle) X(vkWaitForFences) X(vkResetFences) X(vkCreateFence) X(vkCmdPushConstants) X(vkGetQueryPoolResults) X(vkCmdEndQuery) X(vkCmdBeginQuery) X(vkCmdResetQueryPool) X(vkCreateQueryPool) X(vkAllocateCommandBuffers) X(vkAllocateDescriptorSets) X(vkAllocateMemory) X(vkBeginCommandBuffer) X(vkBindBufferMemory) X(vkBindImageMemory) X(vkCmdBeginRenderPass) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers) X(vkCmdBlitImage) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdEndRenderPass) X(vkCmdPipelineBarrier) X(vkCmdSetBlendConstants) X(vkCmdSetScissor) X(vkCmdSetStencilReference) X(vkCmdSetViewport) X(vkCreateBuffer) X(vkCreateCommandPool) X(vkCreateDescriptorPool) X(vkCreateDescriptorSetLayout) X(vkCreateDevice) X(vkCreateFramebuffer) X(vkCreateGraphicsPipelines) X(vkCreateImage) X(vkCreateImageView) X(vkCreateInstance) X(vkCreatePipelineLayout) X(vkCreateRenderPass) X(vkCreateSampler) X(vkCreateShaderModule) X(vkDestroyBuffer) X(vkDestroyFramebuffer) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroyPipeline) X(vkDestroyShaderModule) X(vkEndCommandBuffer) X(vkEnumerateDeviceExtensionProperties) X(vkEnumeratePhysicalDevices) X(vkFreeCommandBuffers) X(vkFreeMemory) X(vkGetBufferMemoryRequirements) X(vkGetDeviceQueue) X(vkGetImageMemoryRequirements) X(vkGetPhysicalDeviceFeatures) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkMapMemory) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkResetDescriptorPool) X(vkUpdateDescriptorSets)
 #define X(n) inline PFN_##n n = nullptr;
 MXGL_VK(X)
 #undef X
@@ -206,6 +206,42 @@ inline VkFormat vertex_fmt(u32 f, u32& b) {
   }
 }
 inline std::map<u32, bool> vertex_fmt_ok;  // ¿esta gráfica acepta ese formato en un búfer de vértices?
+// Una gráfica puede no tener los formatos "escalados" (entero que el sombreador ve como decimal; Mali, por ejemplo).
+// Su gemelo entero existe en todas: se entrega el entero y el sombreador traducido lo pasa a decimal (ver
+// TgsiSpirv::translate_vertex). Devuelve el gemelo, o VK_FORMAT_UNDEFINED si el formato no es escalado.
+inline VkFormat scaled_twin(VkFormat f, bool& is_signed) {
+  switch (f) {
+    case VK_FORMAT_R8_USCALED: is_signed = false; return VK_FORMAT_R8_UINT;
+    case VK_FORMAT_R8G8_USCALED: is_signed = false; return VK_FORMAT_R8G8_UINT;
+    case VK_FORMAT_R8G8B8_USCALED: is_signed = false; return VK_FORMAT_R8G8B8_UINT;
+    case VK_FORMAT_R8G8B8A8_USCALED: is_signed = false; return VK_FORMAT_R8G8B8A8_UINT;
+    case VK_FORMAT_R8_SSCALED: is_signed = true; return VK_FORMAT_R8_SINT;
+    case VK_FORMAT_R8G8_SSCALED: is_signed = true; return VK_FORMAT_R8G8_SINT;
+    case VK_FORMAT_R8G8B8_SSCALED: is_signed = true; return VK_FORMAT_R8G8B8_SINT;
+    case VK_FORMAT_R8G8B8A8_SSCALED: is_signed = true; return VK_FORMAT_R8G8B8A8_SINT;
+    case VK_FORMAT_R16_USCALED: is_signed = false; return VK_FORMAT_R16_UINT;
+    case VK_FORMAT_R16G16_USCALED: is_signed = false; return VK_FORMAT_R16G16_UINT;
+    case VK_FORMAT_R16G16B16_USCALED: is_signed = false; return VK_FORMAT_R16G16B16_UINT;
+    case VK_FORMAT_R16G16B16A16_USCALED: is_signed = false; return VK_FORMAT_R16G16B16A16_UINT;
+    case VK_FORMAT_R16_SSCALED: is_signed = true; return VK_FORMAT_R16_SINT;
+    case VK_FORMAT_R16G16_SSCALED: is_signed = true; return VK_FORMAT_R16G16_SINT;
+    case VK_FORMAT_R16G16B16_SSCALED: is_signed = true; return VK_FORMAT_R16G16B16_SINT;
+    case VK_FORMAT_R16G16B16A16_SSCALED: is_signed = true; return VK_FORMAT_R16G16B16A16_SINT;
+    default: return VK_FORMAT_UNDEFINED;
+  }
+}
+inline std::map<int, bool> vk_vertex_ok_;
+inline bool vk_vertex_ok(VkFormat f) {
+  auto it = vk_vertex_ok_.find(int(f)); if (it != vk_vertex_ok_.end()) return it->second;
+  VkFormatProperties fp{}; vkGetPhysicalDeviceFormatProperties(phys, f, &fp);
+  return vk_vertex_ok_[int(f)] = (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
+}
+// El formato con que de verdad se entrega un atributo: el suyo, o su gemelo entero (as_int: 1 con signo, 2 sin signo).
+inline VkFormat vertex_deliver(VkFormat f, int& as_int) {
+  as_int = 0; if (f == VK_FORMAT_UNDEFINED || vk_vertex_ok(f)) return f;
+  bool sg = false; const VkFormat tw = scaled_twin(f, sg); if (tw == VK_FORMAT_UNDEFINED || !vk_vertex_ok(tw)) return VK_FORMAT_UNDEFINED;
+  as_int = sg ? 1 : 2; return tw;
+}
 inline u32 vertex_bytes(u32 f) { u32 b; vertex_fmt(f, b); return b ? b : 16; }
 // bytes por punto tal como Linux los sube
 inline u32 bpp(u32 f) {
@@ -392,14 +428,17 @@ inline std::map<std::string, VkShaderModule> modules_vs;
 inline bool wsi_android = false, wsi_headless = false, can_swap = false;  // pantalla directa: qué ofrece esta instalación
 inline bool can_line_stipple = false;  // la gráfica sabe pintar líneas punteadas
 inline bool can_clip = false;  // la gráfica deja recortar por planos del usuario
-inline VkShaderModule module_vertex(int vs, int fs, bool points, float point_size, bool twoside, u32 clip_mask) {
+// Constantes de empuje: Vulkan sólo garantiza 128 bytes (Mali da 128; Adreno 256). Con 256 caben los planos de
+// recorte (128) y la rejilla de punteado (128). Con 128 la rejilla va al principio y no se ofrecen planos de recorte.
+inline u32 stipple_at = 128;
+inline VkShaderModule module_vertex(int vs, int fs, bool points, float point_size, bool twoside, u32 clip_mask, u32 in_s = 0, u32 in_u = 0) {
   if (spv_dir != "-" || vs < 0 || vs >= int(own.size()) || fs < 0 || fs >= int(own.size())) return module(vs, true);
   std::set<unsigned> fill; for (unsigned loc : own[fs].locations) if (!own[vs].locations.count(loc)) fill.insert(loc);
   if (twoside && own[fs].color_in) for (unsigned loc : own[fs].locations) if ((loc == 20 || loc == 21) && !own[vs].locations.count(loc + 2)) fill.insert(loc + 2);
-  if (!points && fill.empty() && !clip_mask) return module(vs, true);
-  std::string key = std::to_string(vs) + (points ? "p" : "n"); if (points) { u32 b; std::memcpy(&b, &point_size, 4); key += std::to_string(b); } for (unsigned l : fill) key += "," + std::to_string(l); key += "c" + std::to_string(clip_mask);
+  if (!points && fill.empty() && !clip_mask && !in_s && !in_u) return module(vs, true);
+  std::string key = std::to_string(vs) + (points ? "p" : "n"); if (points) { u32 b; std::memcpy(&b, &point_size, 4); key += std::to_string(b); } for (unsigned l : fill) key += "," + std::to_string(l); key += "c" + std::to_string(clip_mask); if (in_s || in_u) key += "i" + std::to_string(in_s) + "u" + std::to_string(in_u);
   auto it = modules_vs.find(key); if (it != modules_vs.end()) return it->second;
-  auto sh = mundox_gl::TgsiSpirv::translate_vertex(own[vs].text, points, point_size, fill, clip_mask);
+  auto sh = mundox_gl::TgsiSpirv::translate_vertex(own[vs].text, points, point_size, fill, clip_mask, in_s, in_u);
   VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; ci.codeSize = sh.spirv.size() * 4; ci.pCode = sh.spirv.data();
   VkShaderModule m; VK(vkCreateShaderModule(dev, &ci, nullptr, &m)); return modules_vs[key] = m;
 }
@@ -412,7 +451,7 @@ inline VkShaderModule module_fragment(int index, bool flat, u32 alpha_func, u32 
   const std::string key = std::to_string(index) + (flat ? "f" : "-") + (twoside ? "t" : "-") + (stipple ? "s" : "-") + std::to_string(alpha_func) + ":" + (alpha_func == 7 ? std::string() : std::to_string(alpha_ref_bits));
   auto it = modules_fs.find(key); if (it != modules_fs.end()) return it->second;
   float ref; std::memcpy(&ref, &alpha_ref_bits, 4);
-  auto sh = mundox_gl::TgsiSpirv::translate_fragment(own[index].text, flat, alpha_func, ref, twoside, stipple);
+  auto sh = mundox_gl::TgsiSpirv::translate_fragment(own[index].text, flat, alpha_func, ref, twoside, stipple, stipple_at);
   VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; ci.codeSize = sh.spirv.size() * 4; ci.pCode = sh.spirv.data();
   VkShaderModule m; VK(vkCreateShaderModule(dev, &ci, nullptr, &m)); return modules_fs[key] = m;
 }
@@ -452,8 +491,10 @@ inline VkPipeline recipe(Ctx& c, u32 mode, VkFormat color_fmt, VkFormat depth_fm
   const bool poly_stipple = (r0 & (1u << 22)) && mode >= 4 && eff_fill(r0) == 0;  // solo triángulos llenos
   const bool line_stipple = can_line_stipple && rs.size() > 4 && (r0 & (1u << 27)) && ((mode >= 1 && mode <= 3) || (mode >= 4 && eff_fill(r0) == 1));
   const u32 clip_mask = (can_clip && rs.size() > 4) ? (rs[4] >> 24) & 0xff : 0;
+  u32 in_s = 0, in_u = 0;  // atributos que esta gráfica recibe como enteros (ver vertex_deliver)
+  for (size_t i = 1; i + 3 < ve.size(); i += 4) { u32 fb_; int as_; vertex_deliver(vertex_fmt(ve[i + 3], fb_), as_); const u32 slot = u32((i - 1) / 4); if (slot < 32 && as_) (as_ == 1 ? in_s : in_u) |= 1u << slot; }
   const u32 alpha_func = (dsa.size() > 4 && (dsa[1] & (1u << 8))) ? (dsa[1] >> 9) & 7 : 7, alpha_bits = alpha_func == 7 ? 0 : dsa[4];
-  std::vector<u32> key = {u32(vs), u32(fs), mode, alpha_func, alpha_bits, clip_mask, line_stipple ? (rs[4] & 0xffffff) | (1u << 31) : 0, bl.size() > 3 ? bl[3] : 0, r0, u32(color_fmt), u32(depth_fmt), d0 & 0x1f, st_front, st_back, b0 & 2, (b0 & 2) ? (b1 & 15) : 0,
+  std::vector<u32> key = {u32(vs), u32(fs), mode, alpha_func, alpha_bits, clip_mask, in_s, in_u, line_stipple ? (rs[4] & 0xffffff) | (1u << 31) : 0, bl.size() > 3 ? bl[3] : 0, r0, u32(color_fmt), u32(depth_fmt), d0 & 0x1f, st_front, st_back, b0 & 2, (b0 & 2) ? (b1 & 15) : 0,
                           (mode == 0 || eff_fill(r0) == 2) && rs.size() > 2 ? rs[2] : 0, rs.size() > 5 ? rs[5] : 0, (r0 & (7u << 18)) && rs.size() > 8 ? rs[6] : 0, (r0 & (7u << 18)) && rs.size() > 8 ? rs[7] : 0, (r0 & (7u << 18)) && rs.size() > 8 ? rs[8] : 0};
   key.insert(key.end(), ve.begin() + (ve.empty() ? 0 : 1), ve.end());
   for (size_t i = 0; i + 2 < c.vb.size(); i += 3) key.push_back(c.vb[i]);
@@ -469,14 +510,14 @@ inline VkPipeline recipe(Ctx& c, u32 mode, VkFormat color_fmt, VkFormat depth_fm
   VkPipelineShaderStageCreateInfo st[2]{};
   st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; st[0].pName = st[1].pName = "main";
   float psize = 1.0f; if (rs.size() > 2) std::memcpy(&psize, &rs[2], 4); if (!(psize >= 1.0f && psize <= 256.0f)) psize = 1.0f;
-  st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = module_vertex(vs, fs, mode == 0 || eff_fill(r0) == 2, psize, (r0 >> 5) & 1, clip_mask); st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = module_fragment(fs, r0 & 1, alpha_func, alpha_bits, (r0 >> 5) & 1, poly_stipple);
+  st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = module_vertex(vs, fs, mode == 0 || eff_fill(r0) == 2, psize, (r0 >> 5) & 1, clip_mask, in_s, in_u); st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = module_fragment(fs, r0 & 1, alpha_func, alpha_bits, (r0 >> 5) & 1, poly_stipple);
   std::vector<VkVertexInputAttributeDescription> at; std::map<u32, VkVertexInputBindingDescription> bd;
   for (size_t i = 1; i + 3 < ve.size() + 0 && i + 3 <= ve.size() - 0; i += 4) {
     if (i + 3 >= ve.size()) break;
     const u32 off = ve[i], div = ve[i + 1], vbi = ve[i + 2], fmt = ve[i + 3];
     u32 fb_; const VkFormat vf_ = vertex_fmt(fmt, fb_); if (vf_ == VK_FORMAT_UNDEFINED) return pipelines[key] = VK_NULL_HANDLE;  // formato de vértice sin regla: no hay receta
-    { auto ok_ = vertex_fmt_ok.find(fmt); if (ok_ == vertex_fmt_ok.end()) { VkFormatProperties fp_{}; vkGetPhysicalDeviceFormatProperties(phys, vf_, &fp_); ok_ = vertex_fmt_ok.emplace(fmt, (fp_.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0).first; } if (!ok_->second) return pipelines[key] = VK_NULL_HANDLE; }
-    at.push_back({u32((i - 1) / 4), vbi, vf_, off});
+    int as_ = 0; const VkFormat give_ = vertex_deliver(vf_, as_); if (give_ == VK_FORMAT_UNDEFINED || (as_ && (i - 1) / 4 >= 32)) return pipelines[key] = VK_NULL_HANDLE;
+    at.push_back({u32((i - 1) / 4), vbi, give_, off});
     bd[vbi] = {vbi, vbi * 3 < c.vb.size() ? c.vb[vbi * 3] : 0, div ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
   }
   std::vector<VkVertexInputBindingDescription> bds; for (auto& [k, v] : bd) bds.push_back(v);
@@ -754,7 +795,7 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
         }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         { const auto& rs_ = c.obj[VIRGL_OBJECT_RASTERIZER][c.bound[VIRGL_OBJECT_RASTERIZER]]; if (can_clip && rs_.size() > 4 && (rs_[4] >> 24) & 0xff) vkCmdPushConstants(cmd, playout, VK_SHADER_STAGE_VERTEX_BIT, 0, 128, c.clip);
-          if (rs_.size() > 1 && (rs_[1] & (1u << 22))) vkCmdPushConstants(cmd, playout, VK_SHADER_STAGE_FRAGMENT_BIT, 128, 128, c.stipple);
+          if (rs_.size() > 1 && (rs_[1] & (1u << 22))) vkCmdPushConstants(cmd, playout, VK_SHADER_STAGE_FRAGMENT_BIT, stipple_at, 128, c.stipple);
           if (std::getenv("MOTOR_DEPURA")) std::fprintf(stderr, "[dibujo] modo %u r0 %08x punteado %08x %08x\n", mode, rs_.size() > 1 ? rs_[1] : 0, c.stipple[0], c.stipple[1]); }
         ++draws_on[frame];
         float vp[6] = {float(fw) / 2, float(fh) / 2, 0.5f, float(fw) / 2, float(fh) / 2, 0.5f};
@@ -922,7 +963,8 @@ inline bool start_raw() {
     if (!found) { broken_why = "sin cola de dibujo"; return false; } }
   // Lo que el escritorio usa de verdad tiene que existir en esta gráfica; si no, el motor no se anuncia.
   { const VkFormat verts[] = {VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R16G16_SSCALED, VK_FORMAT_R16G16_USCALED, VK_FORMAT_R16G16B16A16_SSCALED};
-    for (VkFormat f : verts) { VkFormatProperties fp{}; vkGetPhysicalDeviceFormatProperties(phys, f, &fp); if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) { broken_why = "formato de puntos " + std::to_string(int(f)) + " no existe en esta grafica"; return false; } }
+    for (VkFormat f : verts) { VkFormatProperties fp{}; vkGetPhysicalDeviceFormatProperties(phys, f, &fp); bool sg_ = false; const VkFormat tw_ = scaled_twin(f, sg_); VkFormatProperties ft{}; if (tw_ != VK_FORMAT_UNDEFINED) vkGetPhysicalDeviceFormatProperties(phys, tw_, &ft);
+      if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) && !(ft.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) { broken_why = "formato de puntos " + std::to_string(int(f)) + " no existe en esta grafica"; return false; } }
     VkFormatProperties fp{}; vkGetPhysicalDeviceFormatProperties(phys, VK_FORMAT_B8G8R8A8_UNORM, &fp);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) || !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) { broken_why = "sin superficie BGRA pintable"; return false; } }
   float prio = 1; VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qi.queueFamilyIndex = qfam; qi.queueCount = 1; qi.pQueuePriorities = &prio;
@@ -951,7 +993,9 @@ inline bool start_raw() {
     cbf.customBorderColors = VK_TRUE; cbf.customBorderColorWithoutFormat = VK_TRUE;
     exts.clear(); if (can_last_vertex) exts.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME); if (can_border) exts.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME); if (can_mirror_clamp) exts.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME); if (can_line_stipple) exts.push_back(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME); if (can_swap) exts.push_back("VK_KHR_swapchain"); }
   VkPhysicalDeviceProvokingVertexFeaturesEXT pvf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT}; pvf.provokingVertexLast = VK_TRUE;
-  VkPhysicalDeviceFeatures feat{}; feat.fillModeNonSolid = have.fillModeNonSolid; feat.wideLines = have.wideLines; feat.depthBiasClamp = have.depthBiasClamp; feat.logicOp = have.logicOp; feat.depthClamp = have.depthClamp; feat.dualSrcBlend = have.dualSrcBlend; feat.robustBufferAccess = have.robustBufferAccess; feat.occlusionQueryPrecise = have.occlusionQueryPrecise; feat.shaderClipDistance = have.shaderClipDistance; can_clip = have.shaderClipDistance; q_precise = have.occlusionQueryPrecise;  // leer fuera de un búfer nunca es un fallo de la gráfica
+  VkPhysicalDeviceFeatures feat{}; feat.fillModeNonSolid = have.fillModeNonSolid; feat.wideLines = have.wideLines; feat.depthBiasClamp = have.depthBiasClamp; feat.logicOp = have.logicOp; feat.depthClamp = have.depthClamp; feat.dualSrcBlend = have.dualSrcBlend; feat.robustBufferAccess = have.robustBufferAccess; feat.occlusionQueryPrecise = have.occlusionQueryPrecise; feat.shaderClipDistance = have.shaderClipDistance; can_clip = have.shaderClipDistance;
+  { VkPhysicalDeviceProperties pp{}; vkGetPhysicalDeviceProperties(phys, &pp); if (pp.limits.maxPushConstantsSize < 256) { stipple_at = 0; can_clip = false; } }
+  q_precise = have.occlusionQueryPrecise;  // leer fuera de un búfer nunca es un fallo de la gráfica
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qi; dci.pEnabledFeatures = &feat; dci.enabledExtensionCount = u32(exts.size()); dci.ppEnabledExtensionNames = exts.data(); { void** tail = const_cast<void**>(&dci.pNext); if (can_last_vertex) { *tail = &pvf; tail = &pvf.pNext; } if (can_border) { *tail = &cbf; tail = &cbf.pNext; } if (can_line_stipple) { *tail = &lrf; tail = &lrf.pNext; } }
   if (vkCreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) { broken_why = "la grafica no abre"; return false; }
   { VkQueryPoolCreateInfo qi2{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi2.queryType = VK_QUERY_TYPE_OCCLUSION; qi2.queryCount = q_size; if (vkCreateQueryPool(dev, &qi2, nullptr, &q_pool) != VK_SUCCESS) q_pool = VK_NULL_HANDLE; }
@@ -965,7 +1009,8 @@ inline bool start_raw() {
   VkDescriptorSetLayoutCreateInfo l0{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; l0.bindingCount = 2; l0.pBindings = b0; VK(vkCreateDescriptorSetLayout(dev, &l0, nullptr, &layout0));
   VkDescriptorSetLayoutBinding b1[12]; for (u32 i = 0; i < 12; ++i) b1[i] = {i < 4 ? i : 12 + i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VkShaderStageFlags(i < 4 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT), nullptr};
   VkDescriptorSetLayoutCreateInfo l1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; l1.bindingCount = 12; l1.pBindings = b1; VK(vkCreateDescriptorSetLayout(dev, &l1, nullptr, &layout1));
-  VkDescriptorSetLayout ls[2] = {layout0, layout1}; VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pli.setLayoutCount = 2; pli.pSetLayouts = ls; VkPushConstantRange pcr[2] = {{VK_SHADER_STAGE_VERTEX_BIT, 0, 128}, {VK_SHADER_STAGE_FRAGMENT_BIT, 128, 128}}; pli.pushConstantRangeCount = 2; pli.pPushConstantRanges = pcr;  // 8 planos de recorte
+  VkDescriptorSetLayout ls[2] = {layout0, layout1}; VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pli.setLayoutCount = 2; pli.pSetLayouts = ls; VkPushConstantRange pcr[2] = {{VK_SHADER_STAGE_VERTEX_BIT, 0, 128}, {VK_SHADER_STAGE_FRAGMENT_BIT, 128, 128}}; pli.pushConstantRangeCount = 2; pli.pPushConstantRanges = pcr;
+  if (stipple_at == 0) { pcr[0] = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128}; pli.pushConstantRangeCount = 1; }  // 8 planos de recorte
   VK(vkCreatePipelineLayout(dev, &pli, nullptr, &playout));
   VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 24576}};
   VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 4096; dpi.poolSizeCount = 2; dpi.pPoolSizes = ps; VK(vkCreateDescriptorPool(dev, &dpi, nullptr, &dpool));

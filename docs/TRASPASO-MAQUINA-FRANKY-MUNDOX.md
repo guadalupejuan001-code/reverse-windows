@@ -1037,3 +1037,19 @@ Páginas por contexto en ARM (run 51875486851): correcto, 100 s (igual que antes
 **Bus entre procesadores (v15, sesión de 1770 s):** bus ocupado 103 s en 1,14 M turnos; carriles esperando al bus 83,5 s. Motivos de pedir el bus: escribir una página en otra forma 223.790, escritura a aparato 285.187 (IPI y aparato en 0xE12xxxxx), HLT 147.359, violación de carril 115.249.
 - De las 223.790 páginas, **198.501 son páginas que aún no existen (cero, nunca escritas)**: el primer toque de cada página de RAM para a todos los procesadores. Reglas 487, medio 57, vigiladas 24.679.
 - Arreglo pensado, NO construido: que el carril cree esa página él mismo. Exige que el árbol de páginas de `EtherStateRam` admita un escritor con lectores a la vez (candado de lectura en las búsquedas por árbol, exclusivo al insertar, contabilidad y reserva bajo el mismo candado) y revisar TODO acceso al árbol desde carril. Un error ahí corrompe memoria sin avisar: necesita un banco de estrés antes.
+
+
+## 25 dic, 23 h — QRAM por coordenadas (hecho) y motor gráfico listo para Mali (Galaxy A16)
+
+**QRAM por coordenadas** (`ether_state_ram.hpp`): cada página tiene su lugar fijo dado por su número (bloques de 4096 lugares que sólo existen donde hay páginas: memoria vacía no gasta nada). Encontrar una página = ir a su lugar; ya no hay tabla de pistas ni recorrido del árbol (búsquedas por la lista ordenada: 10,2 M → 0). Un carril da a luz la página que va a escribir (`lane_create_page`) sin pedir el bus: sólo un candado corto entre los que nacen a la vez.
+- v15, sesión entera: 191.859 páginas nacidas en carril; pedidos de bus 972.350 → 778.014; el motivo "página que no existe" 198.501 → 0.
+- Banco de estrés propio (`etapa1/terminalx/qram-estres/qram_nacimiento.cpp`): 16 hilos, 405.154 nacimientos, 0 fallos; con detector de carreras sólo queda la carrera de datos del invitado (dos procesadores sobre la misma página, legítima). Las 8.055 comprobaciones de `ether_state_ram_test` pasan (se ajustó la que medía la tabla de pistas vieja).
+- Velocidad: en mi servidor (2 núcleos, ruido ±25 % medido con el MISMO binario: 88/94 s y 112/111 s) no se puede afirmar ganancia ni pérdida. El perfil es idéntico en proporciones. Falta medir en máquina de más núcleos / el teléfono.
+- Quedan pidiendo el bus: escritura a aparato (IPI y aparato en 0xE12xxxxx), HLT, violación de carril, páginas vigiladas (24.943).
+
+**Ancho del bus de la RAM**: se compila a 256 bits (`REVERSE_WINDOWS_RAM_BUS_BITS`); 512 existe como opción. Medido por la sonda de caudal en el servidor: a 4096 bytes 256 bits mueve 42.726 MiB/s y 512 bits 22.606 MiB/s (512 es MÁS LENTO aquí). No se cambió. La app escribe esa misma tabla en `diagnostic.json` (`ram_bus_caudal`): mirar la del teléfono antes de decidir.
+
+**Motor gráfico en Mali** (A16: Mali-G57/G68). Dos cosas que lo habrían dejado sin gráficos, corregidas y probadas fingiendo esos límites (imagen idéntica `a0ea586c3377`, 0 errores de validación, 3.537 entregas por el camino nuevo):
+- Constantes de empuje: usaba 256 bytes; Vulkan sólo garantiza 128 (Mali da 128). Ahora mira el límite: con 128 la rejilla de punteado va al principio y no se ofrecen planos de recorte.
+- Formatos de vértice "escalados" (los usa el escritorio): si la gráfica no los tiene, el motor ya no se niega; entrega el gemelo entero y el sombreador traducido lo pasa a decimal.
+- NO probado en una Mali real. En el teléfono mirar `diagnostic.json` → `gl_motor` (dibujos, saltados, motivo si se negó).

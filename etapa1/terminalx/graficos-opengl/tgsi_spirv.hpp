@@ -22,14 +22,16 @@ class TgsiSpirv {
   // Variante del sombreador de color: sombreado plano, prueba de transparencia (función 0-7 de OpenGL y su umbral) y
   // luz de dos caras (el color trasero se usa cuando el triángulo se ve por detrás).
   // stipple: punteado de polígonos (rejilla de 32x32 que llega por constantes de empuje)
-  static Shader translate_fragment(const std::string& text, bool flat, unsigned alpha_func, float alpha_ref, bool twoside, bool stipple = false) {
-    TgsiSpirv t; t.stipple = stipple; t.flat = flat; t.alpha_func = alpha_func; t.alpha_ref = alpha_ref; t.twoside = twoside; return t.run(text);
+  static Shader translate_fragment(const std::string& text, bool flat, unsigned alpha_func, float alpha_ref, bool twoside, bool stipple = false, unsigned stipple_at = 128) {
+    TgsiSpirv t; t.stipple_at = stipple_at; t.stipple = stipple; t.flat = flat; t.alpha_func = alpha_func; t.alpha_ref = alpha_ref; t.twoside = twoside; return t.run(text);
   }
   // Variante del sombreador de vértices: tamaño de punto fijo (Vulkan lo exige al dibujar puntos) y salidas de
   // relleno (0,0,0,1) para lo que el sombreador de color lee y este no escribe (en OpenGL eso es legal).
   // clip_mask: planos de recorte del usuario encendidos (bit i = plano i); sus valores llegan por constantes de empuje
-  static Shader translate_vertex(const std::string& text, bool with_point_size, float point_size, const std::set<unsigned>& fill_locations, unsigned clip_mask = 0) {
-    TgsiSpirv t; t.clip_mask = clip_mask & 0xff; t.emit_point_size = with_point_size; t.point_size = point_size; t.fill = fill_locations; return t.run(text);
+  // in_sint / in_uint: entradas que la gráfica entrega como enteros (bit i = entrada i) porque no tiene el formato
+  // "escalado" que pide OpenGL; el sombreador las pasa a decimal él mismo, que es lo que ese formato significa.
+  static Shader translate_vertex(const std::string& text, bool with_point_size, float point_size, const std::set<unsigned>& fill_locations, unsigned clip_mask = 0, unsigned in_sint = 0, unsigned in_uint = 0) {
+    TgsiSpirv t; t.in_sint = in_sint; t.in_uint = in_uint; t.clip_mask = clip_mask & 0xff; t.emit_point_size = with_point_size; t.point_size = point_size; t.fill = fill_locations; return t.run(text);
   }
 
  private:
@@ -52,6 +54,8 @@ class TgsiSpirv {
   W id() { return next++; }
   static void put(std::vector<W>& to, W op, std::initializer_list<W> a) { to.push_back(W((a.size() + 1) << 16) | op); to.insert(to.end(), a); }
   static void put(std::vector<W>& to, W op, const std::vector<W>& a) { to.push_back(W((a.size() + 1) << 16) | op); to.insert(to.end(), a.begin(), a.end()); }
+  unsigned in_sint = 0, in_uint = 0;
+  unsigned stipple_at = 128;  // dónde empieza la rejilla de punteado en las constantes de empuje
   W t_void, t_bool, t_uint, t_int, t_float, t_u4, t_i4, t_f4, t_b4, t_f2, t_f3, t_i2, p_fn_u4, glsl, c_u0, c_zero4, c_ones4, c_one4f, c_zero4f, c_f0, c_f1, c_half;
   bool need_query = false, need_deriv = false;
   std::map<W, W> uconst;
@@ -251,8 +255,12 @@ class TgsiSpirv {
         const auto cm_ = l_.rfind(','); if (cm_ == std::string::npos) continue; const std::string k_ = trim(l_.substr(cm_ + 1)); if (k_ == "CUBE") samp_dim[unsigned(std::stoul(l_.substr(sp_ + 5)))] = 1; else if (k_ == "3D") samp_dim[unsigned(std::stoul(l_.substr(sp_ + 5)))] = 2; }
       for (auto& [i, v] : samp_var) { const bool sh_ = shadow_samplers.count(i) != 0; const unsigned dm_ = samp_dim.count(i) ? samp_dim[i] : 0; v = id(); put(types, OpVariable, {sh_ ? ps_shadow : dm_ == 1 ? ps_cube : dm_ == 2 ? ps_3d : ps, v, 0}); put(decos, OpDecorate, {v, 34, 1}); put(decos, OpDecorate, {v, 33, (vertex ? 0u : 16u) + i}); }
     }
+    W p_in_i4 = 0, p_in_u4 = 0;
     for (auto& in : ins) {
-      const W g = id(); put(types, OpVariable, {p_in_f4, g, 1}); iface.push_back(g);
+      const bool as_s = vertex && in.idx < 32 && ((in_sint >> in.idx) & 1U), as_u = vertex && in.idx < 32 && !as_s && ((in_uint >> in.idx) & 1U);
+      if (as_s && !p_in_i4) { p_in_i4 = id(); put(types, OpTypePointer, {p_in_i4, 1, t_i4}); }
+      if (as_u && !p_in_u4) { p_in_u4 = id(); put(types, OpTypePointer, {p_in_u4, 1, t_u4}); }
+      const W g = id(); put(types, OpVariable, {as_s ? p_in_i4 : as_u ? p_in_u4 : p_in_f4, g, 1}); iface.push_back(g);
       if (vertex) put(decos, OpDecorate, {g, 30, in.idx});
       else if (in.sem == "POSITION") { put(decos, OpDecorate, {g, 11, 15}); fragcoord_var = g; }
       else {
@@ -260,7 +268,9 @@ class TgsiSpirv {
         if (in.interp == "COLOR") has_color_in = true;
         if (in.interp == "CONSTANT" || (in.interp == "COLOR" && flat)) put(decos, OpDecorate, {g, 14});  // Flat
       }
-      const W l = local("I" + std::to_string(in.idx), head); W f = id(); put(pre, OpLoad, {t_f4, f, g});
+      const W l = local("I" + std::to_string(in.idx), head); W f = id();
+      if (as_s || as_u) { const W raw = id(); put(pre, OpLoad, {as_s ? t_i4 : t_u4, raw, g}); put(pre, as_s ? OpConvertSToF : OpConvertUToF, {t_f4, f, raw}); }
+      else put(pre, OpLoad, {t_f4, f, g});
       if (!vertex && twoside && in.sem == "COLOR") {
         const W gb = id(); put(types, OpVariable, {p_in_f4, gb, 1}); iface.push_back(gb); put(decos, OpDecorate, {gb, 30, location("BCOLOR", in.sidx)}); io_locations.insert(location("BCOLOR", in.sidx)); if (flat) put(decos, OpDecorate, {gb, 14});
         if (!front_facing) { const W p_in_b = id(); put(types, OpTypePointer, {p_in_b, 1, t_bool}); front_facing = id(); put(types, OpVariable, {p_in_b, front_facing, 1}); iface.push_back(front_facing); put(decos, OpDecorate, {front_facing, 11, 17}); }
@@ -271,7 +281,7 @@ class TgsiSpirv {
     }
     if (!vertex && stipple) {  // punto apagado en la rejilla = no se pinta
       if (!fragcoord_var) { fragcoord_var = id(); put(types, OpVariable, {p_in_f4, fragcoord_var, 1}); iface.push_back(fragcoord_var); put(decos, OpDecorate, {fragcoord_var, 11, 15}); }
-      const W arr = id(); put(types, OpTypeArray, {arr, t_uint, cu(32)}); put(decos, OpDecorate, {arr, 6, 4}); const W st = id(); put(types, OpTypeStruct, {st, arr}); put(decos, OpDecorate, {st, 2}); put(decos, OpMemberDecorate, {st, 0, 35, 128});
+      const W arr = id(); put(types, OpTypeArray, {arr, t_uint, cu(32)}); put(decos, OpDecorate, {arr, 6, 4}); const W st = id(); put(types, OpTypeStruct, {st, arr}); put(decos, OpDecorate, {st, 2}); put(decos, OpMemberDecorate, {st, 0, 35, stipple_at});
       const W pst = id(); put(types, OpTypePointer, {pst, 9, st}); const W pc = id(); put(types, OpVariable, {pst, pc, 9}); const W p_u = id(); put(types, OpTypePointer, {p_u, 9, t_uint});
       W fc = id(); put(pre, OpLoad, {t_f4, fc, fragcoord_var}); W fx = id(), fy = id(); put(pre, OpCompositeExtract, {t_float, fx, fc, 0}); put(pre, OpCompositeExtract, {t_float, fy, fc, 1});
       W ux = id(), uy = id(); put(pre, OpConvertFToU, {t_uint, ux, fx}); put(pre, OpConvertFToU, {t_uint, uy, fy}); W xm = id(), ym = id(); put(pre, OpBitwiseAnd, {t_uint, xm, ux, cu(31)}); put(pre, OpBitwiseAnd, {t_uint, ym, uy, cu(31)});
