@@ -995,3 +995,17 @@ Construido: `mxj_emit` (cuerpo del emisor, con "pegamento" opcional), `mxj_regio
 Medido en ARM (mismo flujo): correcto (md5 igual); entradas nativas 929–1,318 M (antes 1,900 M), enganchadas 417–576 M; prueba 236–249 s (antes 213–259 s): sin ganancia. Coste nuevo: 246–798 M palabras emitidas (antes 55 M) por rearmar la página con cada entrada nueva → limitado a un rearme.
 
 **Perfil en ARM con el traductor corriendo:** código nativo (memfd:mundo-x-jit) 12.4 % del tiempo; `mx_run` 25.7 %; `mx_plan_run` 12.3 %; `try_mundo_x_block` 3.2 %; `mxj_region_of` 1.6 %; el resto repartido (placa, memoria, Laplace). El nativo hace ~55 % de los pasos en ~12 % del tiempo: ~137 M pasos/s contra ~30 M/s del conjunto. Lo que frena es lo que NO corre en nativo (formas que el emisor no cubre, páginas de datos "no dadas") y el reparto, no el código nativo.
+
+## Procesador: primera ganancia real en ARM (25-dic noche, run 51873236414)
+
+Cambio: el nativo se retoma por la puerta de la operación siguiente tras cada operación que deja (`native_at` por operación; antes el resto del tramo lo ejecutaba el bucle a mano). Junto con páginas nativas y enganche.
+
+| | Antes (ARM) | Ahora (ARM) | x86 sin nativo (misma corrida) |
+|---|---|---|---|
+| Arranque hasta la terminal | 52–63 s | 31–33 s | 51–52 s |
+| Prueba de trabajo | 213–259 s | 98–101 s | 170–175 s |
+| Pasos por segundo | ~30 M | ~62 M | ~37 M |
+
+md5 idéntico en ambos. Entradas nativas 1,716–1,780 M, de ellas enganchadas 1,035–1,064 M y retomadas 23–36 M. Perfil ARM ahora: mx_run 19.2 %, mx_plan_run 9.1 %, código nativo 11.1 %.
+
+Nueva prioridad del usuario (25-dic 20:00): conectar QRAM, CPU/CPU virtual y GPU/tarjeta, las tres no lineales con traductores no lineales (no lineal, procesamiento multidimensional, cuántico, estados mínimos completos), y probar la PC con uso real hasta que se pueda usar. Uniones medidas en g23: páginas directas negadas 19.1 M (16.4 M "posible dispositivo", 2.3 M "lectura no densa"), soltadas 10.0 M (mapa 4.5 M, vigilancias 2.8 M, carril 2.0 M, privilegio 1.4 M); bus 14.8 s de espera; cuadro: tarjeta → memoria → RAM del invitado → mapa de bits.
