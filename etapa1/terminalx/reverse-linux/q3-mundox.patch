@@ -2212,7 +2212,7 @@ index b001edb..9777458 100644
      const auto rhs = get_reg(EDX, bytes);
      const auto product = resolve_wide_product(value, rhs);
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index 96f4171..b9fbed4 100644
+index 96f4171..9c90e36 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -9,6 +9,9 @@
@@ -2780,9 +2780,9 @@ index 96f4171..b9fbed4 100644
 +    eflags = f;
 +  }
 +  [[gnu::always_inline]] std::uint32_t mxj_call(void* target, void* base) noexcept {
-+    const auto answer = reinterpret_cast<std::uint32_t (*)(Cpu*, void*, void*)>(mxj_door_)(this, target, base);
-+    mxj_flags_settle();   // al salir del código nativo las banderas quedan siempre en formato x86
-+    return answer;
++    // La receta de banderas puede quedar pendiente al volver: el repartidor no las mira. Se arman antes de que la
++    // máquina haga una instrucción por su cuenta (mx_run) y al dejar el traductor (try_mundo_x_block).
++    return reinterpret_cast<std::uint32_t (*)(Cpu*, void*, void*)>(mxj_door_)(this, target, base);
 +  }
 +  // La respuesta de una pieza (a qué palabra volvía) pasada a la de siempre (cuántas instrucciones quedaron hechas).
 +  [[gnu::always_inline]] static std::uint32_t mxj_norm(std::uint32_t answer, const std::array<std::uint16_t, kMxOps>& at, unsigned count) noexcept {
@@ -6261,10 +6261,10 @@ index 0000000..4d6d4cf
 +#endif
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
 new file mode 100644
-index 0000000..e8371ff
+index 0000000..b88f78e
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
-@@ -0,0 +1,2413 @@
+@@ -0,0 +1,2420 @@
 +// Intérprete Mundo X: lee cada tramo de código una vez, lo guarda como plan y lo
 +// ejecuta sin volver a leer ni descifrar sus bytes y sin el armazón por paso del
 +// intérprete escalar (copia completa de la CPU, oráculos, trazas, clasificación).
@@ -6935,6 +6935,10 @@ index 0000000..e8371ff
 +    return 0;
 +  }
 +  mxn_enter();
++  // Al dejar el traductor, por donde sea (también por una excepción), las banderas quedan en formato x86.
++#if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++  struct SettleFlags { Cpu& cpu; ~SettleFlags() { cpu.mxj_flags_settle(); } } settle_flags{*this};
++#endif
 +  mx_from_ = nullptr;
 +  mx_back_edge_ = false;
 +  // Called again at the loop head the chain returned at: the laws and series had their turn there.
@@ -7286,6 +7290,9 @@ index 0000000..e8371ff
 +  no_native_at = first;  // la operación en que el nativo se detuvo: ésa la hace este bucle
 +#endif
 +  for (unsigned i = first; i < plan.count && retired < budget; ++i) {
++#if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
++    mxj_flags_settle();   // la máquina va a hacer esta instrucción ella misma: las banderas, en formato x86
++#endif
 +    if (sti_retired != ~0U && retired > sti_retired) { mx_stopped_ = true; break; }
 +#if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
 +    // ---- Retomar el nativo ----

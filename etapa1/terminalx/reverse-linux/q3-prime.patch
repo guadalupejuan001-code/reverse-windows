@@ -182829,7 +182829,7 @@ index 0000000..406d488
 +    }
 +}
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index 2f4be28..1ca2735 100644
+index 2f4be28..fd51cd3 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -182837,7 +182837,7 @@ index 2f4be28..1ca2735 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "02692f62ba16732fba5cd92fca43cb33e5b9a2d4",
-+      "commit": "45560037c764b2bbb08604344f65a16ce6567a26",
++      "commit": "2079dfd58965c8f2deda292528a7e1180677f84b",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-local-132.15-q3-salto-1",
@@ -333111,19 +333111,21 @@ index 0000000..14bef51
 +  return 1;
 +}
 diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
-index 3b5e86a..8370157 100644
+index 3b5e86a..b7f5be7 100644
 --- a/tests/linux_boot_probe.cpp
 +++ b/tests/linux_boot_probe.cpp
-@@ -14,6 +14,8 @@
+@@ -13,7 +13,10 @@
+ #include <unistd.h>
  #include <arpa/inet.h>
  #include <cstdlib>
++#include <cstring>
  
 +#include <algorithm>
 +#include <map>
  #include <array>
  #include <chrono>
  #include <cstdio>
-@@ -67,7 +69,37 @@ std::vector<std::pair<unsigned, bool>> ps2_events(const char* text) {
+@@ -67,7 +70,75 @@ std::vector<std::pair<unsigned, bool>> ps2_events(const char* text) {
  }
  }  // namespace
  
@@ -333155,13 +333157,51 @@ index 3b5e86a..8370157 100644
 +      cosmic_pc::bus_hold_ns[i].load()/1e9,(unsigned long long)cosmic_pc::bus_hold_count[i].load(),(unsigned long long)cosmic_pc::bus_hold_steps[i].load());
 +  for(unsigned i=0;i<3;++i) std::fprintf(stderr,"[espera] %s %.1f s en %llu veces\n", i==2?"cola del bus":i?"carril espera al bus":"bus espera a los carriles",
 +      cosmic_pc::lane_wait_ns[i].load()/1e9,(unsigned long long)cosmic_pc::lane_wait_count[i].load()); for(unsigned i=0;i<cosmic_pc::lane_causes.size();++i){ auto v=cosmic_pc::lane_causes[i].load(); if(v) std::fprintf(stderr,"[causa] %u %llu\n",i,(unsigned long long)v);} }
++#if defined(__linux__)
++#include <csignal>
++#include <execinfo.h>
++#include <ucontext.h>
++#include <unistd.h>
++// Si el programa se cae, dice dónde: la dirección que tocó, por dónde iba y de qué parte del programa es ese código.
++static void caida(int sig, siginfo_t* info, void* raw) {
++  char b[512];
++  unsigned long pc = 0, lr = 0, x0 = 0, x17 = 0, x19 = 0;
++#if defined(__aarch64__)
++  const auto* uc = static_cast<ucontext_t*>(raw);
++  pc = uc->uc_mcontext.pc; lr = uc->uc_mcontext.regs[30]; x0 = uc->uc_mcontext.regs[0];
++  x17 = uc->uc_mcontext.regs[17]; x19 = uc->uc_mcontext.regs[19];
++#else
++  (void)raw;
++#endif
++  int n = std::snprintf(b, sizeof b, "\n[CAIDA] senal %d toco %p pc=%lx lr=%lx x0=%lx x17=%lx x19=%lx\n", sig, info->si_addr, pc, lr, x0, x17, x19);
++  if (n > 0) (void)!write(2, b, size_t(n));
++  void* frames[32];
++  backtrace_symbols_fd(frames, backtrace(frames, 32), 2);
++  if (FILE* maps = std::fopen("/proc/self/maps", "r")) {
++    char line[512];
++    while (std::fgets(line, sizeof line, maps)) {
++      unsigned long lo = 0, hi = 0;
++      if (std::sscanf(line, "%lx-%lx", &lo, &hi) == 2 && ((pc >= lo && pc < hi) || (lr >= lo && lr < hi) || ((unsigned long)info->si_addr >= lo && (unsigned long)info->si_addr < hi))) {
++        (void)!write(2, "[CAIDA] mapa ", 13); (void)!write(2, line, std::strlen(line));
++      }
++    }
++    std::fclose(maps);
++  }
++  _exit(139);
++}
++#endif
  int main(int argc, char** argv) try {
++#if defined(__linux__)
++  { struct sigaction sa{}; sa.sa_sigaction = caida; sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
++    static char pila[65536]; stack_t st{}; st.ss_sp = pila; st.ss_size = sizeof pila; sigaltstack(&st, nullptr);
++    sigaction(SIGSEGV, &sa, nullptr); sigaction(SIGBUS, &sa, nullptr); sigaction(SIGILL, &sa, nullptr); }
++#endif
 +  cosmic_pc::bus_measure = true;
 +  std::atexit(print_lane_causes);
    if (argc < 4 || argc > 7) {
      std::cerr << "Uso: reverse_windows_linux_boot_probe ISO DIRECTORIO_NUEVO SEGUNDOS [ESPERADO] [ENTRADA] [RESPUESTA]\n";
      return 2;
-@@ -76,11 +108,15 @@ int main(int argc, char** argv) try {
+@@ -76,11 +147,15 @@ int main(int argc, char** argv) try {
    const std::filesystem::path folder(argv[2]);
    if (!std::filesystem::create_directory(folder)) throw std::invalid_argument("El directorio debe ser nuevo.");
    // PROBE_DISK=FOLDER: start from that folder's disk (qssd.rqvd), as a second boot of the same
@@ -333181,7 +333221,7 @@ index 3b5e86a..8370157 100644
      std::cerr << "[probe] disco de " << disk << "\n";
    }
    const int iso = ::open(argv[1], O_RDONLY | O_CLOEXEC);
-@@ -96,7 +132,8 @@ int main(int argc, char** argv) try {
+@@ -96,7 +171,8 @@ int main(int argc, char** argv) try {
    std::size_t ps2_next = 0;
  #if defined(REVERSE_WINDOWS_QRAM_PACKED)
    // Match TerminalNative.open. Simulated Android headroom limits resident pages only.
@@ -333191,7 +333231,7 @@ index 3b5e86a..8370157 100644
  #else
    const Session::RamProfile ram{Session::kDefaultRamProfile.physical_bytes, 2560ULL << 20, Session::kPrimeRamBytes,
                                  Session::RamRuleMode::Packed, 0};
-@@ -138,8 +175,9 @@ int main(int argc, char** argv) try {
+@@ -138,8 +214,9 @@ int main(int argc, char** argv) try {
                                                                    : Session::OpticalAccess::Direct;
    std::cerr << "[probe] motor: laplace=" << laplace_name << " ramas=" << branch_name << " identidad=" << identity
              << " optico=" << env("PROBE_OPTICAL", "direct") << "\n";
@@ -333202,7 +333242,7 @@ index 3b5e86a..8370157 100644
                    // An existing disk (PROBE_DISK) is opened, not created, as in the app.
                    std::filesystem::exists(folder / "qssd.rqvd") ? 0 : Session::kPrimeQssdBytes, optical, false, {},
                    env("PROBE_THREADS", "on") != "off",
-@@ -149,6 +187,10 @@ int main(int argc, char** argv) try {
+@@ -149,6 +226,10 @@ int main(int argc, char** argv) try {
    session.enable_com1();
    session.enable_open_bus();
    session.declare_sse41();
@@ -333213,7 +333253,7 @@ index 3b5e86a..8370157 100644
    session.enable_pc_details();
    // PROBE_MEMCHAIN=on|off: whether memory blocks link into native chains.
    if (const auto chains = env("PROBE_MEMCHAIN", ""); !chains.empty()) {
-@@ -196,6 +238,8 @@ int main(int argc, char** argv) try {
+@@ -196,6 +277,8 @@ int main(int argc, char** argv) try {
      probe_net(net);
      session.enable_network(net);
    }
@@ -333222,7 +333262,7 @@ index 3b5e86a..8370157 100644
    if (const char* size = std::getenv("PROBE_SIZE")) {  // "columns rows" of the host terminal
      unsigned columns = 0, rows = 0;
      if (std::sscanf(size, "%u %u", &columns, &rows) == 2) session.set_terminal_size(columns, rows);
-@@ -239,14 +283,63 @@ int main(int argc, char** argv) try {
+@@ -239,14 +322,63 @@ int main(int argc, char** argv) try {
          efi.flush();
        },
        {});
@@ -333286,7 +333326,7 @@ index 3b5e86a..8370157 100644
      for (std::size_t n; (n = audio->take(buffer, sizeof buffer)) != 0;)
        sound.write(reinterpret_cast<const char*>(buffer), std::streamsize(n));
      for (std::size_t n; (n = com1.drain(buffer, sizeof buffer)) != 0;) {
-@@ -258,12 +351,21 @@ int main(int argc, char** argv) try {
+@@ -258,12 +390,21 @@ int main(int argc, char** argv) try {
      }
      if (seen.find("TX_ERROR ") != std::string::npos ||
          seen.find("Kernel panic - not syncing") != std::string::npos) break;
@@ -333310,7 +333350,7 @@ index 3b5e86a..8370157 100644
        for (auto& c : input) if (c == '|') c = '\r';
        com1.offer(reinterpret_cast<const std::uint8_t*>(input.data()), input.size());
        answer_from = seen.size();
-@@ -276,12 +378,15 @@ int main(int argc, char** argv) try {
+@@ -276,12 +417,15 @@ int main(int argc, char** argv) try {
      // Two PS/2 events per window: the guest drains its keyboard queue meanwhile.
      for (int n = 0; n < 2 && ps2_next < ps2.size(); ++n, ++ps2_next)
        session.key(0, ps2[ps2_next].first, ps2[ps2_next].second);
@@ -333328,7 +333368,7 @@ index 3b5e86a..8370157 100644
      }
      const auto now = std::chrono::steady_clock::now();
      if (now - last_report > std::chrono::seconds(30)) {
-@@ -289,7 +394,16 @@ int main(int argc, char** argv) try {
+@@ -289,7 +433,16 @@ int main(int argc, char** argv) try {
        std::cerr << "\n[probe] " << std::chrono::duration_cast<std::chrono::seconds>(now - start).count() << " s, "
                  << session.session_steps() << " pasos\n";
      }
@@ -333346,7 +333386,7 @@ index 3b5e86a..8370157 100644
        std::cerr << "\n[probe] la sesion se detuvo (estado " << int(status) << ")\n";
        break;
      }
-@@ -298,6 +412,122 @@ int main(int argc, char** argv) try {
+@@ -298,6 +451,122 @@ int main(int argc, char** argv) try {
    if (oracle) oracle->summary(std::cerr);
  #endif
    std::ofstream(folder / "diagnostic.json") << session.diagnostic(false, true) << '\n';
@@ -333469,7 +333509,7 @@ index 3b5e86a..8370157 100644
    // The guest screen (UEFI GOP framebuffer, efifb and fbcon under Linux): the
    // video path Windows uses too. Rectangles are composed into one PPM image.
    {
-@@ -329,7 +559,16 @@ int main(int argc, char** argv) try {
+@@ -329,7 +598,16 @@ int main(int argc, char** argv) try {
        std::cerr << "[probe] pantalla: sin cuadro grafico (texto " << frame.text_bytes << " bytes)\n";
      }
    }
