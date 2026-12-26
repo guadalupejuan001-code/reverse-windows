@@ -19,7 +19,7 @@ export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EM
 export GIT_AUTHOR_DATE=2026-12-18T12:00:00Z GIT_COMMITTER_DATE=2026-12-18T12:00:00Z
 git -C "$prime/deps/mundo-X" apply --index --binary "$r/q3-mundox.patch"
 git -C "$prime/deps/mundo-X" -c commit.gpgsign=false commit -qm "Mundo X: Éter de Reverse D Linux e intérprete Mundo X sobre Q3 + Salto"
-test "$(git -C "$prime/deps/mundo-X" rev-parse HEAD)" = bc7bca0341ccb0027e9109d1d6ab61a9e47f4841
+test "$(git -C "$prime/deps/mundo-X" rev-parse HEAD)" = 4e7aba76150823493bbd20efa7245e8a7aa07fc1
 git -C "$prime" apply --index --binary "$r/q3-prime.patch"
 git -C "$prime" -c commit.gpgsign=false commit -qm "franky sobre Q3 + Salto: Reverse D Linux, Laplace completo, IA encima y máquina debajo"
 test -z "$(git -C "$prime" status --porcelain)"

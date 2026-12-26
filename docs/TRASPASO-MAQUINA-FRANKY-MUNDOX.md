@@ -1009,3 +1009,11 @@ Cambio: el nativo se retoma por la puerta de la operación siguiente tras cada o
 md5 idéntico en ambos. Entradas nativas 1,716–1,780 M, de ellas enganchadas 1,035–1,064 M y retomadas 23–36 M. Perfil ARM ahora: mx_run 19.2 %, mx_plan_run 9.1 %, código nativo 11.1 %.
 
 Nueva prioridad del usuario (25-dic 20:00): conectar QRAM, CPU/CPU virtual y GPU/tarjeta, las tres no lineales con traductores no lineales (no lineal, procesamiento multidimensional, cuántico, estados mínimos completos), y probar la PC con uso real hasta que se pueda usar. Uniones medidas en g23: páginas directas negadas 19.1 M (16.4 M "posible dispositivo", 2.3 M "lectura no densa"), soltadas 10.0 M (mapa 4.5 M, vigilancias 2.8 M, carril 2.0 M, privilegio 1.4 M); bus 14.8 s de espera; cuadro: tarjeta → memoria → RAM del invitado → mapa de bits.
+
+## Unión QRAM ↔ CPU (25-dic noche)
+
+Hecho: páginas a mano por contexto (`MxContext` en `mxn_enter`: CR3 + privilegio + carril, cada uno con su turno; un cambio de la memoria — mapa, vigilancias, tablas, código, ventana — los vence a todos con `mx_world_`). x86, ISO pública: correcto (md5 igual); conservadas 84,603 cambios de contexto, soltadas 693,190.
+
+Lo que queda y por qué: el 89 % de las pérdidas son cambios de la MEMORIA (su revisión de mapa y de vigilancias es UN contador para todas las páginas: cualquier página que cambia de forma vence las páginas a mano de todas). Siguiente pieza: validez por página (que la memoria diga QUÉ página cambió — registro corto de páginas cambiadas desde la última revisión vista, y la CPU vence sólo esas entradas; si el registro se desborda, todas). Sitios: `EtherStateRam::map_revision()` y `watch_revision` (memory_fabric.hpp líneas 110, 193, 581–628, 1269, 1287); las entradas `MxDirect` necesitan guardar su página de bus.
+
+Otras uniones pendientes: bus entre procesadores (14.8 s de espera en g23); cuadro tarjeta→memoria→RAM del invitado→mapa de bits (pantalla directa ya construida en el motor, sin conectar a la app); uso real con la ISO v15 mirando la pantalla.
