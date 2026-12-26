@@ -1601,7 +1601,7 @@ index 0000000..e36dcc3
 +  return m.device_watch(id).pages().empty() ? 0 : 1;
 +}
 diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
-index dfab035..7f513d4 100644
+index dfab035..67820c1 100644
 --- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
 +++ b/pc-android/native/tests/x86_ether_fuzz_test.cpp
 @@ -13,6 +13,8 @@
@@ -1745,7 +1745,7 @@ index dfab035..7f513d4 100644
      if (pick < 22) {  // MOV
        const unsigned form = r.below(5);
        const unsigned bytes = pick_width(form < 3);
-@@ -364,10 +487,110 @@ struct Generator {
+@@ -364,10 +487,136 @@ struct Generator {
        in.prefixes.push_back(0x66);
        in.modrm = true;
        in.reg = r.below(16);
@@ -1765,7 +1765,33 @@ index dfab035..7f513d4 100644
 +        else in.rm = r.below(16);
 +      }
 +      else if (form == 6) {  // PSHUFD and the immediate shifts
-+        const auto kind = r.below(14);
++        const auto kind = r.below(20);
++        if (kind >= 14) {  // coma flotante: aritmética, raíz, mínimo y máximo, conversiones
++          const auto what = r.below(10);
++          const bool one = r.chance(70);
++          if (what < 5) {
++            static constexpr std::uint8_t codes[]{0x58, 0x59, 0x5c, 0x5e, 0x51, 0x5d, 0x5f};
++            in.opcode = {0x0f, codes[r.below(one ? 7 : 5)]};
++            if (one) in.prefixes.back() = r.chance(50) ? 0xf2 : 0xf3;
++            else if (r.chance(50)) in.prefixes.clear();
++            if (r.chance(20)) {
++              in.memory = true;
++              if (one) in.mem = memory(8);
++              else { in.mem.base = kBases[r.below(3)]; in.mem.disp = (int(r.below(0x500)) - 0x280) & ~15; }
++            } else in.rm = r.below(16);
++          } else if (what < 7) {  // CVTSI2SD/SS
++            in.prefixes.back() = r.chance(50) ? 0xf2 : 0xf3;
++            in.opcode = {0x0f, 0x2a}; in.w = r.chance(50); in.rm = any_reg();
++          } else if (what < 9) {  // CVTT*2SI, CVT*2SI
++            in.prefixes.back() = r.chance(50) ? 0xf2 : 0xf3;
++            in.opcode = {0x0f, std::uint8_t(r.chance(50) ? 0x2c : 0x2d)}; in.w = r.chance(50);
++            in.reg = free_reg(); in.rm = r.below(16);
++          } else {  // CVTSS2SD, CVTSD2SS
++            in.prefixes.back() = r.chance(50) ? 0xf2 : 0xf3;
++            in.opcode = {0x0f, 0x5a}; in.rm = r.below(16);
++          }
++          return in;
++        }
 +        if (kind >= 6) {
 +          const auto aligned = [&] { in.memory = true; in.mem.base = kBases[r.below(3)]; in.mem.disp = (int(r.below(0x500)) - 0x280) & ~15; };
 +          const auto either = [&] { if (r.chance(25)) aligned(); else in.rm = r.below(16); };
@@ -1859,7 +1885,7 @@ index dfab035..7f513d4 100644
        else if (form == 3) {  // MOVDQU load/store
          in.prefixes.back() = 0xf3;
          in.opcode = {0x0f, std::uint8_t(r.chance(50) ? 0x6f : 0x7f)};
-@@ -386,9 +609,19 @@ struct Generator {
+@@ -386,9 +635,19 @@ struct Generator {
      }
      // Instructions the translator does not take: they end its blocks and
      // must read and write the exact flag image the translated code left.
@@ -1880,7 +1906,7 @@ index dfab035..7f513d4 100644
        case 0: in.modrm = false; in.opcode = {std::uint8_t(is_locked(RAX) ? 0x90 : 0x9f)}; break;  // LAHF
        case 1: in.modrm = false; in.opcode = {0x9e}; break;  // SAHF
        case 2: in.modrm = false; in.opcode = {std::uint8_t(std::array<std::uint8_t, 3>{0xf5, 0xf8, 0xf9}[r.below(3)])}; break;
-@@ -640,8 +873,10 @@ Initial random_initial(Rng& r) {
+@@ -640,8 +899,10 @@ Initial random_initial(Rng& r) {
    return s;
  }
  
@@ -1893,7 +1919,7 @@ index dfab035..7f513d4 100644
  
  struct Result {
    bool faulted = false, halted = false;
-@@ -669,7 +904,7 @@ struct Fixture {
+@@ -669,7 +930,7 @@ struct Fixture {
      cpu.idtr = {0, 0};
      if (mode == Mode::Reference) return;
      cpu.enable_page_translation_cache();
@@ -1902,7 +1928,7 @@ index dfab035..7f513d4 100644
  #if defined(MUNDO_X_PC_ETHER_NEXT)
      cpu.enable_ether_next();
  #endif
-@@ -788,21 +1023,79 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
+@@ -788,21 +1049,79 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
  int main(int argc, char** argv) {
    std::uint64_t seed = 0x45746865724655ULL, programs = 400;
    unsigned show = 4;
@@ -1984,7 +2010,7 @@ index dfab035..7f513d4 100644
      for (std::uint64_t n = 0; n < programs; ++n) {
        Rng program_rng{rng.next()};
        Generator generator(program_rng);
-@@ -823,6 +1116,7 @@ int main(int argc, char** argv) {
+@@ -823,6 +1142,7 @@ int main(int argc, char** argv) {
          prefix += got.prefix_steps;
          chain_links += got.chain_links;
          candidate_ns += got.elapsed_ns;
@@ -1992,7 +2018,7 @@ index dfab035..7f513d4 100644
          ++compared;
          const auto diff = difference(expected, got);
          if (diff.empty()) continue;
-@@ -849,7 +1143,31 @@ int main(int argc, char** argv) {
+@@ -849,7 +1169,31 @@ int main(int argc, char** argv) {
                << " reference_steps=" << steps << " translated_steps=" << translated
                << " arm64_blocks=" << (Cpu::ether_arm64_host() ? "yes" : "no")
                << " prefix_steps=" << prefix << " chain_links=" << chain_links << " reference_ns=" << reference_ns
@@ -3937,10 +3963,10 @@ index 0df3bdc..cfab46b 100644
      wim_stop_=0;
 diff --git a/pc-android/native/x86_mundo_x_arm64.inc b/pc-android/native/x86_mundo_x_arm64.inc
 new file mode 100644
-index 0000000..6766df9
+index 0000000..ebab62a
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_arm64.inc
-@@ -0,0 +1,1564 @@
+@@ -0,0 +1,1696 @@
 +// Núcleo Mundo X nativo: a plan that keeps coming back is emitted once as ARM64 code and from
 +// then on runs on the phone's processor itself, with nothing dispatching its operations one by one.
 +//
@@ -4141,6 +4167,8 @@ index 0000000..6766df9
 +        if (t == 0x44) return mxj_host_pmull();
 +        return t == 0x0f || t == 0x0e || t == 0x0c || t == 0x0d;
 +      }
++      if (x == 0x58 || x == 0x59 || x == 0x5c || x == 0x5e || x == 0x51) return pre != 0xff;
++      if ((pre == 0xf2 || pre == 0xf3) && (x == 0x5d || x == 0x5f || x == 0x2a || x == 0x2c || x == 0x2d || x == 0x5a)) return true;
 +      if (pre == 0 || pre == 0x66) {
 +        if ((x >= 0x54 && x <= 0x57) || x == 0x14 || x == 0x15 || x == 0xc6) return true;
 +        if (x == 0x12 || x == 0x16) return op.mem || pre == 0;
@@ -4214,6 +4242,7 @@ index 0000000..6766df9
 +  const std::size_t o_regs = off(&regs), o_flags = off(&eflags), o_rip = off(&eip), o_fs = off(&fs_base), o_gs = off(&gs_base);
 +  const std::size_t o_lane = off(&ram_lane_), o_run = off(&mx_run_), o_read = off(&mx_dread_), o_write = off(&mx_dwrite_);
 +  const std::size_t o_xmm = off(&xmm), o_gate = off(&mxj_gate_);
++  const std::size_t o_mxcsr = off(&mxcsr);
 +  static_assert(sizeof(xmm[0]) == 16 && sizeof(mxj_gate_) == 1);
 +  static_assert(sizeof(ram_lane_) == 1 && sizeof(eflags) == 4 && sizeof(eip) == 8);
 +  const std::size_t o_left = off(&mxj_r_left_), o_done = off(&mxj_r_done_), o_at = off(&mxj_r_at_);
@@ -4803,7 +4832,136 @@ index 0000000..6766df9
 +          const unsigned sh = bytes == 8 ? 3U : bytes == 4 ? 2U : bytes == 2 ? 1U : 0U;
 +          a.w(0x6E000400U | ((((to << 1) | 1U) << sh) << 16) | ((from << sh) << 11) | (n << 5) | d);
 +        };
-+        if (op.opcode == 0x0f38 && pre == 0xf2) {
++        const bool fp_form = !three_byte && (x == 0x58 || x == 0x59 || x == 0x5c || x == 0x5e || x == 0x51 ||
++            ((pre == 0xf2 || pre == 0xf3) && (x == 0x5d || x == 0x5f || x == 0x2a || x == 0x2c || x == 0x2d || x == 0x5a)));
++        if (fp_form) {
++          // Coma flotante. El chip da el mismo resultado que x86 en el caso corriente; los casos en que no
++          // (NaN, infinitos nuevos, números diminutos, división por cero, redondeo distinto del normal) los avisa
++          // él mismo en su registro de estado, y entonces esta instrucción la hace el camino exacto, sin tocar nada.
++          const bool dbl = pre == 0xf2 || pre == 0x66, one = pre == 0xf2 || pre == 0xf3;
++          const unsigned n = dbl ? 8U : 4U;
++          const std::uint32_t ty = dbl ? 0x00400000U : 0U;
++          a.field(true, T5, o_mxcsr, 4);                       // redondeo normal, todo enmascarado, sin DAZ ni FTZ
++          a.mov_imm(9, 0x1f80);
++          a.eor(false, T5, T5, 9);
++          a.lsr(false, T5, T5, 6);
++          a.cbnz(false, T5, here_out);
++          const auto tiny = [&](unsigned v, bool d) {           // un operando diminuto (denormal): al camino exacto
++            const auto fine = a.label();
++            a.w((d ? 0x9E660000U : 0x1E260000U) | (v << 5) | 9U);
++            a.ubfx(true, 9, 9, d ? 52U : 23U, d ? 11U : 8U);
++            a.cbnz(true, 9, fine);
++            a.w((d ? 0x1E602008U : 0x1E202008U) | (v << 5));    // fcmp v, #0.0
++            a.b_cond(Asm::NE, here_out);
++            a.bind(fine);
++          };
++          const auto source = [&](bool d) {                     // el operando de la derecha, a v1
++            const unsigned bytes = d ? 8U : 4U;
++            if (op.mem) {
++              address(op, true); resolve(false, bytes, here_out); load(R, bytes);
++              a.w((d ? 0x9E670000U : 0x1E270000U) | (R << 5) | 1U);
++            } else {
++              xmm_at(T4, op.rm);
++              a.w((d ? 0xFD400000U : 0xBD400000U) | (T4 << 5) | 1U);
++            }
++          };
++          const auto begin = [&] { a.w(0xD51B443FU); };          // msr fpsr, xzr
++          const auto verdict = [&] {                            // lo que avisó el chip
++            a.w(0xD53B4429U);                                   // mrs x9, fpsr
++            a.ubfx(true, T7, 9, 4, 1);                          // inexacto: se anota
++            a.mov_imm(T4, 0x8f);
++            a.and_(true, T4, 9, T4);
++            a.cbnz(true, T4, here_out);                         // cualquier otro aviso: al camino exacto
++          };
++          const auto inexact = [&] {
++            a.field(true, T5, o_mxcsr, 4);
++            a.orr(false, T5, T5, T7, 0, 5);
++            a.field(false, T5, o_mxcsr, 4);
++          };
++          const auto nan_out = [&](unsigned v, bool d) {
++            a.w((d ? 0x1E602000U : 0x1E202000U) | (v << 16) | (v << 5));   // fcmp v, v
++            a.b_cond(Asm::VS, here_out);
++          };
++          const auto keep = [&](unsigned v, bool d) { a.w((d ? 0xFD000000U : 0xBD000000U) | (T6 << 5) | v); };
++          if (x == 0x2a) {
++            // CVTSI2SD/SS: un entero a decimal
++            const unsigned sz = (op.rex & 8U) ? 8U : 4U;
++            if (op.mem) { address(op, true); resolve(false, sz, here_out); load(R, sz); }
++            else a.field(true, R, o_regs + 8U * op.rm, sz);
++            begin();
++            a.w((sz == 8 ? 0x9E220000U : 0x1E220000U) | ty | (R << 5) | 2U);       // scvtf
++            verdict(); inexact();
++            xmm_at(T6, op.reg); keep(2, dbl);
++          } else if (x == 0x2c || x == 0x2d) {
++            // CVTT*2SI (hacia cero) y CVT*2SI (al más cercano): un decimal a entero
++            const unsigned sz = (op.rex & 8U) ? 8U : 4U;
++            source(dbl);
++            begin();
++            a.w((x == 0x2c ? 0x1E380000U : 0x1E200000U) | (sz == 8 ? 0x80000000U : 0U) | ty | (1U << 5) | R);
++            verdict(); inexact();
++            a.field(false, R, o_regs + 8U * op.reg, 8);
++          } else if (x == 0x5a) {
++            // CVTSS2SD (F3) y CVTSD2SS (F2)
++            const bool from_d = pre == 0xf2;
++            source(from_d);
++            tiny(1, from_d);
++            begin();
++            a.w((from_d ? 0x1E624000U : 0x1E22C000U) | (1U << 5) | 2U);            // fcvt
++            verdict();
++            nan_out(2, !from_d);
++            inexact();
++            xmm_at(T6, op.reg); keep(2, !from_d);
++          } else if (one) {
++            source(dbl);
++            xmm_at(T6, op.reg);
++            if (x != 0x51) { a.w((dbl ? 0xFD400000U : 0xBD400000U) | (T6 << 5) | 0U); tiny(0, dbl); }
++            tiny(1, dbl);
++            if (x == 0x5d || x == 0x5f) {
++              // MINSD/MAXSD: si no se pueden ordenar (NaN), el camino exacto
++              a.w(0x1E202000U | ty | (1U << 16) | (0U << 5));                      // fcmp v0, v1
++              a.b_cond(Asm::VS, here_out);
++              a.w(0x1E200C00U | ty | (1U << 16) | ((x == 0x5d ? 4U : 12U) << 12) | (0U << 5) | 2U);   // fcsel
++            } else {
++              begin();
++              if (x == 0x51) a.w(0x1E21C000U | ty | (1U << 5) | 2U);               // fsqrt
++              else a.w(0x1E200000U | ty | (x == 0x58 ? 0x2800U : x == 0x5c ? 0x3800U : x == 0x59 ? 0x0800U : 0x1800U) |
++                       (1U << 16) | (0U << 5) | 2U);
++              verdict();
++              nan_out(2, dbl);
++              inexact();
++            }
++            keep(2, dbl);
++          } else {
++            // Las de varios a la vez (ADDPS/PD, SUB, MUL, DIV, SQRT)
++            const unsigned bits = dbl ? 64U : 32U, expo = dbl ? 11U : 8U;
++            const std::uint32_t lanes = dbl ? 0x00C00000U : 0x00800000U;
++            const auto tinyv = [&](unsigned v) {
++              a.w(0x4F005400U | ((bits + 1U) << 16) | (v << 5) | 3U);              // shl  v3, v, #1
++              a.w(0x6F000400U | ((bits + expo) << 16) | (3U << 5) | 4U);           // ushr v4, v3, #(bits-expo)
++              a.w(0x4E209800U | lanes | (4U << 5) | 4U);                           // exponente cero
++              a.w(0x4E209800U | lanes | (3U << 5) | 3U);                           // el número es cero
++              a.vec(0x4E601C00U, 4, 4, 3);
++              a.w(0x6E30A800U | (4U << 5) | 4U);                                   // umaxv b4, v4.16b
++              a.w(0x1E260000U | (4U << 5) | 9U);
++              a.cbnz(false, 9, here_out);
++            };
++            load16(1, true);
++            xmm_at(T6, op.reg); a.ldr_q(0, T6);
++            if (x != 0x51) tinyv(0);
++            tinyv(1);
++            begin();
++            if (x == 0x51) a.w(0x6EA1F800U | ty | (1U << 5) | 2U);
++            else a.vec((x == 0x58 ? 0x4E20D400U : x == 0x5c ? 0x4EA0D400U : x == 0x59 ? 0x6E20DC00U : 0x6E20FC00U) | ty, 2, 0, 1);
++            verdict();
++            a.vec(0x4E20E400U | ty, 3, 2, 2);                                      // fcmeq v3, v2, v2
++            a.w(0x6E31A800U | (3U << 5) | 3U);                                     // uminv b3, v3.16b
++            a.w(0x1E260000U | (3U << 5) | 9U);
++            a.cmp_imm(false, 9, 0xff);
++            a.b_cond(Asm::NE, here_out);
++            inexact();
++            a.str_q(2, T6);
++          }
++        } else if (op.opcode == 0x0f38 && pre == 0xf2) {
 +          // CRC32 (Castagnoli): the chip has the same one.
 +          const unsigned n = op.sub == 0xf0 ? 1U : (op.rex & 8U) ? 8U : 4U;
 +          a.field(true, R, o_regs + 8U * op.reg, 4);
@@ -5507,10 +5665,10 @@ index 0000000..6766df9
 +#endif
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
 new file mode 100644
-index 0000000..789593d
+index 0000000..4e61c45
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
-@@ -0,0 +1,2385 @@
+@@ -0,0 +1,2389 @@
 +// Intérprete Mundo X: lee cada tramo de código una vez, lo guarda como plan y lo
 +// ejecuta sin volver a leer ni descifrar sus bytes y sin el armazón por paso del
 +// intérprete escalar (copia completa de la CPU, oráculos, trazas, clasificación).
@@ -5618,12 +5776,15 @@ index 0000000..789593d
 +    const auto sse = [](unsigned code, unsigned rep_prefix, bool operand16) -> bool {
 +      if (code < 0x0f00) return false;
 +      const unsigned x = code & 0xff;
++      // Scalar floating point: arithmetic, square root, minimum and maximum, and the conversions.
++      if (rep_prefix && ((x >= 0x58 && x <= 0x5a) || (x >= 0x5c && x <= 0x5f) || x == 0x51 || x == 0x2a || x == 0x2c || x == 0x2d))
++        return !operand16;
 +      if (rep_prefix == 0xf3) return x == 0x6f || x == 0x7f || x == 0x10 || x == 0x11 || x == 0x7e || x == 0xd6 || x == 0x70;
 +      if (rep_prefix == 0xf2) return x == 0x10 || x == 0x11 || x == 0x70;
 +      // Without 66 most of these codes are MMX (x87 state): only MOVUPS/MOVAPS then.
 +      // The bit operations, shuffles and half moves of the PS/PD forms have no MMX twin either.
 +      if ((x >= 0x54 && x <= 0x57) || x == 0x14 || x == 0x15 || x == 0xc6 || x == 0x12 || x == 0x13 || x == 0x16 ||
-+          x == 0x17 || x == 0x50 || x == 0x2b)
++          x == 0x17 || x == 0x50 || x == 0x2b || x == 0x58 || x == 0x59 || x == 0x5c || x == 0x5e || x == 0x51)
 +        return true;
 +      if (!operand16) return x == 0x10 || x == 0x11 || x == 0x28 || x == 0x29;
 +      if (x == 0xc4 || x == 0xc5 || (x >= 0xd1 && x <= 0xd3) || x == 0xe1 || x == 0xe2 || (x >= 0xf1 && x <= 0xf3) ||
@@ -7094,6 +7255,7 @@ index 0000000..789593d
 +              MXN_RETIRED
 +            }
 +          }
++          if ((pre == 0xf3 || pre == 0xf2) && x != 0x7e && x != 0x10 && x != 0x11 && x != 0x6f && x != 0x7f && x != 0xd6 && x != 0x70) break;
 +          if (pre == 0xf3) {
 +            if (x != 0x7e) break;  // MOVQ xmm, xmm/m64
 +            std::uint64_t value;
