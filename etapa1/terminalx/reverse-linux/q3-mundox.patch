@@ -4350,10 +4350,10 @@ index 0df3bdc..cfab46b 100644
      wim_stop_=0;
 diff --git a/pc-android/native/x86_mundo_x_arm64.inc b/pc-android/native/x86_mundo_x_arm64.inc
 new file mode 100644
-index 0000000..4d6d4cf
+index 0000000..8b2ec0f
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_arm64.inc
-@@ -0,0 +1,1905 @@
+@@ -0,0 +1,1916 @@
 +// Núcleo Mundo X nativo: a plan that keeps coming back is emitted once as ARM64 code and from
 +// then on runs on the phone's processor itself, with nothing dispatching its operations one by one.
 +//
@@ -4696,20 +4696,31 @@ index 0000000..4d6d4cf
 +  // mxn_at(): the linear address in A to its stored bytes (HA), their mask (MK, or zero) and the
 +  // offset in the page (IN). Leaves to `out` when the page is not already given.
 +  const auto resolve = [&](bool write, unsigned bytes, unsigned out) {
++    // El guardia pregunta tres cosas (¿cabe en la página?, ¿es esta página?, ¿sigue valiendo?) y las contesta
++    // de una vez: una sola salida en vez de tres, y la tabla alcanzada sin cuentas de más.
++    const std::size_t table = write ? o_write : o_read;
++    unsigned base = CPU, low = unsigned(table);
++    if (table >= 480 && table < (std::size_t{1} << 24)) {
++      low = unsigned(table & 0xfffU);
++      a.w(0x91400000U | (std::uint32_t(table >> 12) << 10) | (CPU << 5) | T6);   // add x6, x0, #alto, lsl #12
++      base = T6;
++      if (low > 480 || (low & 7U)) { a.add_imm(T6, T6, low); low = 0; }
++    } else if (table >= (std::size_t{1} << 24)) {
++      a.mov_imm(9, table); a.add(true, T6, CPU, 9); base = T6; low = 0;
++    }
 +    a.ubfx(true, IN, A, 0, 12);
-+    if (bytes > 1) { a.cmp_imm(true, IN, 0x1000U - bytes); a.b_cond(Asm::HI, out); }
 +    a.lsr(true, T4, A, 12);
 +    a.ubfx(true, T5, A, 12, 8);
-+    a.mov_imm(9, write ? o_write : o_read);
-+    a.add(true, T6, CPU, 9);
-+    a.add(true, T6, T6, T5, 5);
-+    a.ldp(T5, T7, T6, 0);            // page, run
-+    a.cmp(true, T5, T4);
++    a.add(true, T6, base, T5, 5);
++    a.ldp(T5, T7, T6, low);          // page, run
++    a.field(true, 9, o_run, 8);
++    if (bytes > 1) {
++      a.cmp_imm(true, IN, 0x1000U - bytes);
++      a.w(0xFA400000U | (T4 << 16) | (Asm::LS << 12) | (T5 << 5));   // ccmp x5, x4, #0, ls
++    } else a.cmp(true, T5, T4);
++    a.w(0xFA400000U | (9U << 16) | (Asm::EQ << 12) | (T7 << 5));     // ccmp x7, x9, #0, eq
 +    a.b_cond(Asm::NE, out);
-+    a.field(true, T5, o_run, 8);
-+    a.cmp(true, T7, T5);
-+    a.b_cond(Asm::NE, out);
-+    a.ldp(HA, MK, T6, 16);           // data, mask
++    a.ldp(HA, MK, T6, low + 16);     // data, mask
 +    a.add(true, HA, HA, IN);
 +  };
 +  const auto load = [&](unsigned host, unsigned bytes) {  // mxn_load()
