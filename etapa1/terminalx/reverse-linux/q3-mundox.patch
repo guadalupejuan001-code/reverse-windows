@@ -2200,7 +2200,7 @@ index 0000000..27ba1b3
 +  return bad_forms ? 1 : 0;
 +}
 diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
-index dfab035..ab6449e 100644
+index dfab035..cb73bb1 100644
 --- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
 +++ b/pc-android/native/tests/x86_ether_fuzz_test.cpp
 @@ -13,6 +13,8 @@
@@ -2241,7 +2241,7 @@ index dfab035..ab6449e 100644
      if (!modrm) { out.insert(out.end(), imm.begin(), imm.end()); return out; }
      if (!memory) {
        out.push_back(std::uint8_t(0xc0 | ((reg & 7) << 3) | (rm & 7)));
-@@ -203,9 +218,208 @@ struct Generator {
+@@ -203,9 +218,209 @@ struct Generator {
    // would write RSP/RBP/RSI/RDI's neighbours' high bytes. Force REX then.
    void byte_safe(Insn& in, unsigned bytes) { if (bytes == 1) in.rex_force = true; }
  
@@ -2384,7 +2384,8 @@ index dfab035..ab6449e 100644
 +  }
 +
    Insn plain() {
-+    if (r.chance(5)) return bmi();
++    static const bool mucho_bmi = std::getenv("FUZZ_BMI") != nullptr;   // FUZZ_BMI=1: más de la mitad son BMI
++    if (r.chance(mucho_bmi ? 60 : 5)) return bmi();
 +    Insn in = plain_legacy();
 +    if (in.opcode.size() < 2 || in.opcode[0] != 0x0f || !in.modrm || !r.chance(40)) return in;
 +    unsigned pp = 0;
@@ -2451,7 +2452,7 @@ index dfab035..ab6449e 100644
      if (pick < 22) {  // MOV
        const unsigned form = r.below(5);
        const unsigned bytes = pick_width(form < 3);
-@@ -364,10 +578,140 @@ struct Generator {
+@@ -364,10 +579,140 @@ struct Generator {
        in.prefixes.push_back(0x66);
        in.modrm = true;
        in.reg = r.below(16);
@@ -2595,7 +2596,7 @@ index dfab035..ab6449e 100644
        else if (form == 3) {  // MOVDQU load/store
          in.prefixes.back() = 0xf3;
          in.opcode = {0x0f, std::uint8_t(r.chance(50) ? 0x6f : 0x7f)};
-@@ -386,16 +730,28 @@ struct Generator {
+@@ -386,16 +731,28 @@ struct Generator {
      }
      // Instructions the translator does not take: they end its blocks and
      // must read and write the exact flag image the translated code left.
@@ -2626,7 +2627,7 @@ index dfab035..ab6449e 100644
        case 7: in.w = r.chance(50); in.opcode = {0xf7}; in.reg = 2 + r.below(2); in.rm = free_reg(); break;
        case 8: {  // XCHG between free registers
          in.w = r.chance(50); in.opcode = {0x87}; in.reg = free_reg(); in.rm = free_reg(); break;
-@@ -619,6 +975,7 @@ struct Initial {
+@@ -619,6 +976,7 @@ struct Initial {
    std::uint32_t eflags = 2;
    std::uint32_t mxcsr = 0x1f80;
    std::array<std::array<std::uint8_t, 16>, 16> xmm{};
@@ -2634,7 +2635,7 @@ index dfab035..ab6449e 100644
    std::vector<std::uint8_t> data;
  };
  
-@@ -632,6 +989,7 @@ Initial random_initial(Rng& r) {
+@@ -632,6 +990,7 @@ Initial random_initial(Rng& r) {
    s.regs[RSP] = kStack;
    s.eflags = 2 | std::uint32_t(r.next() & kArith);
    for (auto& x : s.xmm) for (auto& b : x) b = std::uint8_t(r.chance(20) ? 0 : r.next());
@@ -2642,7 +2643,7 @@ index dfab035..ab6449e 100644
    s.data.resize(kDataBytes);
    for (std::size_t i = 0; i < kDataBytes; i += 8) {
      const auto v = r.chance(25) ? interesting(r) : r.next();
-@@ -640,8 +998,10 @@ Initial random_initial(Rng& r) {
+@@ -640,8 +999,10 @@ Initial random_initial(Rng& r) {
    return s;
  }
  
@@ -2655,7 +2656,7 @@ index dfab035..ab6449e 100644
  
  struct Result {
    bool faulted = false, halted = false;
-@@ -650,6 +1010,7 @@ struct Result {
+@@ -650,6 +1011,7 @@ struct Result {
    std::array<std::uint64_t, 16> regs{};
    std::uint32_t eflags = 0, mxcsr = 0;
    std::array<std::array<std::uint8_t, 16>, 16> xmm{};
@@ -2663,7 +2664,7 @@ index dfab035..ab6449e 100644
    std::vector<std::uint8_t> data;
    std::uint64_t translated_steps = 0, prefix_steps = 0, chain_links = 0, elapsed_ns = 0;
  };
-@@ -665,11 +1026,12 @@ struct Fixture {
+@@ -665,11 +1027,12 @@ struct Fixture {
      if (!cpu.is_long_mode() || !cpu.halted || cpu.fault) throw std::runtime_error("fixture did not reach long mode");
      cpu.use_windows_x64_profile();
      cpu.cr0 = (cpu.cr0 & ~0xcU) | 0x2U;
@@ -2678,7 +2679,7 @@ index dfab035..ab6449e 100644
  #if defined(MUNDO_X_PC_ETHER_NEXT)
      cpu.enable_ether_next();
  #endif
-@@ -690,6 +1052,7 @@ struct Fixture {
+@@ -690,6 +1053,7 @@ struct Fixture {
      cpu.eflags = s.eflags;
      cpu.mxcsr = s.mxcsr;
      cpu.xmm = s.xmm;
@@ -2686,7 +2687,7 @@ index dfab035..ab6449e 100644
      cpu.memory.write_block(kData, s.data.data(), s.data.size());
      auto padded = code;
      padded.resize(code.size() + 32, 0xf4);
-@@ -730,6 +1093,7 @@ struct Fixture {
+@@ -730,6 +1094,7 @@ struct Fixture {
      out.eflags = cpu.eflags;
      out.mxcsr = cpu.mxcsr;
      out.xmm = cpu.xmm;
@@ -2694,7 +2695,7 @@ index dfab035..ab6449e 100644
      out.data.resize(kDataBytes);
      cpu.memory.read_block(kData, out.data.data(), kDataBytes);
      out.translated_steps = cpu.ether_arm64_stats().steps - native_before;
-@@ -753,6 +1117,7 @@ std::string difference(const Result& a, const Result& b) {
+@@ -753,6 +1118,7 @@ std::string difference(const Result& a, const Result& b) {
    if ((a.eflags & mask) != (b.eflags & mask)) out << " eflags ref=" << (a.eflags & mask) << " got=" << (b.eflags & mask);
    if (a.mxcsr != b.mxcsr) out << " mxcsr ref=" << a.mxcsr << " got=" << b.mxcsr;
    for (unsigned i = 0; i < 16; ++i) if (a.xmm[i] != b.xmm[i]) out << " xmm" << std::dec << i << std::hex;
@@ -2702,7 +2703,7 @@ index dfab035..ab6449e 100644
    for (std::size_t i = 0; i < a.data.size(); ++i) {
      if (a.data[i] == b.data[i]) continue;
      out << " memory@" << (kData + i) << " ref=" << unsigned(a.data[i]) << " got=" << unsigned(b.data[i]);
-@@ -788,21 +1153,79 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
+@@ -788,21 +1154,79 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
  int main(int argc, char** argv) {
    std::uint64_t seed = 0x45746865724655ULL, programs = 400;
    unsigned show = 4;
@@ -2784,7 +2785,7 @@ index dfab035..ab6449e 100644
      for (std::uint64_t n = 0; n < programs; ++n) {
        Rng program_rng{rng.next()};
        Generator generator(program_rng);
-@@ -823,6 +1246,7 @@ int main(int argc, char** argv) {
+@@ -823,6 +1247,7 @@ int main(int argc, char** argv) {
          prefix += got.prefix_steps;
          chain_links += got.chain_links;
          candidate_ns += got.elapsed_ns;
@@ -2792,7 +2793,7 @@ index dfab035..ab6449e 100644
          ++compared;
          const auto diff = difference(expected, got);
          if (diff.empty()) continue;
-@@ -849,7 +1273,31 @@ int main(int argc, char** argv) {
+@@ -849,7 +1274,31 @@ int main(int argc, char** argv) {
                << " reference_steps=" << steps << " translated_steps=" << translated
                << " arm64_blocks=" << (Cpu::ether_arm64_host() ? "yes" : "no")
                << " prefix_steps=" << prefix << " chain_links=" << chain_links << " reference_ns=" << reference_ns
@@ -6072,10 +6073,10 @@ index 0df3bdc..cfab46b 100644
      wim_stop_=0;
 diff --git a/pc-android/native/x86_mundo_x_arm64.inc b/pc-android/native/x86_mundo_x_arm64.inc
 new file mode 100644
-index 0000000..dc17e33
+index 0000000..de29609
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_arm64.inc
-@@ -0,0 +1,2103 @@
+@@ -0,0 +1,2166 @@
 +// Núcleo Mundo X nativo: a plan that keeps coming back is emitted once as ARM64 code and from
 +// then on runs on the phone's processor itself, with nothing dispatching its operations one by one.
 +//
@@ -6260,7 +6261,9 @@ index 0000000..dc17e33
 +  v.twin = op; v.twin.vex = 0; v.twin.vsrc = 0;
 +  if (op.vex & 4U) {
 +    // De registros generales: las que no tocan banderas van con una instrucción del chip; las demás, al camino exacto.
-+    v.ok = v.general = (op.opcode == 0x0f38 && op.sub == 0xf7 && pre != 0) || op.opcode == 0x0f3a;
++    // SHLX/SHRX/SARX y RORX (sin banderas); ANDN, BLSR/BLSMSK/BLSI, BZHI y BEXTR (con sus banderas).
++    v.ok = v.general = op.opcode == 0x0f3a || (op.opcode == 0x0f38 && (op.sub == 0xf7 || op.sub == 0xf2 ||
++        (op.sub == 0xf3 && op.group >= 1 && op.group <= 3) || (op.sub == 0xf5 && pre == 0)));
 +    return v;
 +  }
 +  bool fits = false, single = false;   // single: sólo de 128 bits
@@ -6826,7 +6829,9 @@ index 0000000..dc17e33
 +        }
 +        break;
 +      }
-+      case MxKind::ScalarOp: break;       // la única que toca banderas (comparar decimales) las deja en receta
++      case MxKind::ScalarOp:               // comparar decimales deja sus banderas en receta; las BMI las escriben ya
++        if (op.vex & 4U) settle();
++        break;
 +      case MxKind::Cmov: case MxKind::Setcc:
 +        if (paired(op.alu).cond < 0) settle();
 +        break;
@@ -7197,6 +7202,65 @@ index 0000000..dc17e33
 +          const unsigned sz = w64 ? 8U : 4U;
 +          if (real.mem) { address(real, true); resolve(false, sz, here_out); load(R, sz); }
 +          else a.field(true, R, o_regs + 8U * real.rm, sz);
++          const bool flagged = real.opcode == 0x0f38 && (real.sub == 0xf2 || real.sub == 0xf3 || real.sub == 0xf5 || (real.sub == 0xf7 && !real.alu));
++          if (flagged) {
++            // Valor en A (el operando r/m), fuente en B; resultado en R, acarreo en F0. Banderas como el camino exacto:
++            // CF, OF = 0, ZF y SF (BEXTR deja SF como estaba); PF y AF no se tocan.
++            const unsigned bits = 8U * sz;
++            const std::uint32_t x = w64 ? 0x80000000U : 0U;
++            a.mov(w64, A, R);
++            unsigned dst = real.reg;
++            bool carry = true, sign = true;
++            if (real.sub == 0xf2) {                                      // ANDN
++              a.field(true, B, o_regs + 8U * real.vsrc, sz);
++              a.bic(w64, R, A, B);
++              carry = false;
++            } else if (real.sub == 0xf3) {                               // BLSR, BLSMSK, BLSI
++              dst = real.vsrc;
++              if (real.group == 3) a.w(x | 0x4B0003E0U | (A << 16) | T4);            // neg
++              else a.w(x | 0x51000400U | (A << 5) | T4);                              // sub #1
++              if (real.group == 2) a.eor(w64, R, A, T4);
++              else a.w(x | 0x0A000000U | (T4 << 16) | (A << 5) | R);                  // and
++              a.w(x | 0x7100001FU | (A << 5));                                        // cmp A, #0
++              a.cset(F0, real.group == 3 ? 1U : 0U);
++            } else if (real.sub == 0xf5) {                               // BZHI
++              a.field(true, B, o_regs + 8U * real.vsrc, sz);
++              a.ubfx(true, T5, B, 0, 8);
++              a.mov_imm(T4, 1);
++              a.lslv(true, T4, T4, T5);
++              a.w(0xD1000400U | (T4 << 5) | T4);
++              a.w(0x8A000000U | (T4 << 16) | (A << 5) | R);
++              a.w(0xF100001FU | (bits << 10) | (T5 << 5));                            // cmp cuenta, #bits
++              a.cset(F0, 2U);
++              a.w(0x9A800000U | (R << 16) | (2U << 12) | (A << 5) | R);               // csel R, A, R, hs
++            } else {                                                     // BEXTR
++              a.field(true, B, o_regs + 8U * real.vsrc, sz);
++              a.ubfx(true, T5, B, 0, 8);
++              a.ubfx(true, T6, B, 8, 8);
++              a.lsrv(true, R, A, T5);
++              a.w(0xF100001FU | (bits << 10) | (T5 << 5));
++              a.w(0x9A800000U | (31U << 16) | (3U << 12) | (R << 5) | R);             // csel R, R, xzr, lo
++              a.mov_imm(T4, 1);
++              a.lslv(true, T4, T4, T6);
++              a.w(0xD1000400U | (T4 << 5) | T4);
++              a.w(0xF100001FU | (bits << 10) | (T6 << 5));
++              a.w(0xDA800000U | (31U << 16) | (3U << 12) | (T4 << 5) | T4);           // csinv T4, T4, xzr, lo
++              a.w(0x8A000000U | (T4 << 16) | (R << 5) | R);
++              carry = false; sign = false;
++            }
++            if (!w64) a.mov(false, R, R);
++            a.w(x | 0x7100001FU | (R << 5));                                          // cmp R, #0
++            a.cset(F1, 0U);
++            a.field(true, EF, o_flags, 4);
++            a.mov_imm(T4, CF | OF | ZF | (sign ? std::uint64_t(SF) : 0U));
++            a.bic(false, EF, EF, T4);
++            if (carry) a.orr(false, EF, EF, F0);
++            a.orr(false, EF, EF, F1, 0, 6);
++            if (sign) { a.ubfx(true, F3, R, bits - 1U, 1); a.orr(false, EF, EF, F3, 0, 7); }
++            a.field(false, EF, o_flags, 4);
++            a.field(false, R, o_regs + 8U * dst, 8);
++            break;
++          }
 +          if (real.opcode == 0x0f3a) {                                   // RORX: girar a la derecha por un número
 +            const unsigned c = unsigned(real.imm) & (w64 ? 63U : 31U);
 +            if (c) a.w((w64 ? 0x93C00000U : 0x13800000U) | (R << 16) | (c << 10) | (R << 5) | R);
