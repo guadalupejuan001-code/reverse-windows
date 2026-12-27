@@ -2200,7 +2200,7 @@ index 0000000..27ba1b3
 +  return bad_forms ? 1 : 0;
 +}
 diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
-index dfab035..aae788d 100644
+index dfab035..12c9b7d 100644
 --- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
 +++ b/pc-android/native/tests/x86_ether_fuzz_test.cpp
 @@ -13,6 +13,8 @@
@@ -2241,7 +2241,7 @@ index dfab035..aae788d 100644
      if (!modrm) { out.insert(out.end(), imm.begin(), imm.end()); return out; }
      if (!memory) {
        out.push_back(std::uint8_t(0xc0 | ((reg & 7) << 3) | (rm & 7)));
-@@ -203,9 +218,379 @@ struct Generator {
+@@ -203,9 +218,396 @@ struct Generator {
    // would write RSP/RBP/RSI/RDI's neighbours' high bytes. Force REX then.
    void byte_safe(Insn& in, unsigned bytes) { if (bytes == 1) in.rex_force = true; }
  
@@ -2537,7 +2537,24 @@ index dfab035..aae788d 100644
 +    return in;
 +  }
 +
++  // Comparaciones de decimales: los 32 criterios, de varios y de uno, con lo que las rodea.
++  Insn compara() {
++    if (r.chance(35)) return r.chance(50) ? fma() : r.chance(50) ? mezcla() : minmax();
++    Insn in;
++    in.modrm = true; in.vex = true; in.vl = r.chance(60) ? 1U : 0U;
++    in.reg = r.below(7); in.vv = r.below(7);
++    in.opcode = {0x0f, 0xc2};
++    const auto q = r.below(8);
++    if (q < 2) in.prefixes.clear(); else if (q < 4) in.prefixes = {0x66};
++    else { in.prefixes = {std::uint8_t(q < 6 ? 0xf2 : 0xf3)}; in.vl = 0; }
++    if (r.chance(40)) { in.memory = true; in.mem = memory(q > 3 ? 8 : in.vl ? 32 : 16); } else in.rm = r.chance(15) ? in.vv : r.below(7);
++    push_imm(in, r.chance(90) ? r.below(32) : r.next(), 1);
++    return in;
++  }
++
    Insn plain() {
++    static const bool mucho_compara = std::getenv("FUZZ_COMPARA") != nullptr;   // FUZZ_COMPARA=1: casi todo comparaciones
++    if (r.chance(mucho_compara ? 85 : 3)) return compara();
 +    static const bool mucho_minmax = std::getenv("FUZZ_MINMAX") != nullptr;   // FUZZ_MINMAX=1: casi todo mínimo y máximo
 +    if (r.chance(mucho_minmax ? 85 : 3)) return minmax();
 +    static const bool mucho_mezcla = std::getenv("FUZZ_MEZCLA") != nullptr;   // FUZZ_MEZCLA=1: casi todo mezclas
@@ -2622,7 +2639,7 @@ index dfab035..aae788d 100644
      if (pick < 22) {  // MOV
        const unsigned form = r.below(5);
        const unsigned bytes = pick_width(form < 3);
-@@ -364,10 +749,140 @@ struct Generator {
+@@ -364,10 +766,140 @@ struct Generator {
        in.prefixes.push_back(0x66);
        in.modrm = true;
        in.reg = r.below(16);
@@ -2766,7 +2783,7 @@ index dfab035..aae788d 100644
        else if (form == 3) {  // MOVDQU load/store
          in.prefixes.back() = 0xf3;
          in.opcode = {0x0f, std::uint8_t(r.chance(50) ? 0x6f : 0x7f)};
-@@ -386,16 +901,28 @@ struct Generator {
+@@ -386,16 +918,28 @@ struct Generator {
      }
      // Instructions the translator does not take: they end its blocks and
      // must read and write the exact flag image the translated code left.
@@ -2797,7 +2814,7 @@ index dfab035..aae788d 100644
        case 7: in.w = r.chance(50); in.opcode = {0xf7}; in.reg = 2 + r.below(2); in.rm = free_reg(); break;
        case 8: {  // XCHG between free registers
          in.w = r.chance(50); in.opcode = {0x87}; in.reg = free_reg(); in.rm = free_reg(); break;
-@@ -619,6 +1146,7 @@ struct Initial {
+@@ -619,6 +1163,7 @@ struct Initial {
    std::uint32_t eflags = 2;
    std::uint32_t mxcsr = 0x1f80;
    std::array<std::array<std::uint8_t, 16>, 16> xmm{};
@@ -2805,7 +2822,7 @@ index dfab035..aae788d 100644
    std::vector<std::uint8_t> data;
  };
  
-@@ -632,16 +1160,58 @@ Initial random_initial(Rng& r) {
+@@ -632,16 +1177,58 @@ Initial random_initial(Rng& r) {
    s.regs[RSP] = kStack;
    s.eflags = 2 | std::uint32_t(r.next() & kArith);
    for (auto& x : s.xmm) for (auto& b : x) b = std::uint8_t(r.chance(20) ? 0 : r.next());
@@ -2828,7 +2845,7 @@ index dfab035..aae788d 100644
 +    for (auto& x : s.ymm) if (r.chance(50)) fill(x.data(), 16);
 +    for (std::size_t i = 0; i + 32 <= s.data.size(); i += 32) if (r.chance(50)) fill(s.data.data() + i, 32);
 +  }
-+  static const bool decimales = std::getenv("FUZZ_FMA") != nullptr || std::getenv("FUZZ_PERMUTA") != nullptr || std::getenv("FUZZ_PARTES") != nullptr || std::getenv("FUZZ_DIFUNDE") != nullptr || std::getenv("FUZZ_MEZCLA") != nullptr || std::getenv("FUZZ_MINMAX") != nullptr;
++  static const bool decimales = std::getenv("FUZZ_FMA") != nullptr || std::getenv("FUZZ_PERMUTA") != nullptr || std::getenv("FUZZ_PARTES") != nullptr || std::getenv("FUZZ_DIFUNDE") != nullptr || std::getenv("FUZZ_MEZCLA") != nullptr || std::getenv("FUZZ_MINMAX") != nullptr || std::getenv("FUZZ_COMPARA") != nullptr;
 +  if (decimales && r.chance(40)) {   // los modos que un programa cambia: diminutos a cero, y a veces otro redondeo
 +    s.mxcsr |= r.chance(70) ? 0x8040U : r.chance(50) ? 0x40U : 0x8000U;
 +    if (r.chance(15)) s.mxcsr |= (1U + r.below(3)) << 13;
@@ -2866,7 +2883,7 @@ index dfab035..aae788d 100644
  
  struct Result {
    bool faulted = false, halted = false;
-@@ -650,6 +1220,7 @@ struct Result {
+@@ -650,6 +1237,7 @@ struct Result {
    std::array<std::uint64_t, 16> regs{};
    std::uint32_t eflags = 0, mxcsr = 0;
    std::array<std::array<std::uint8_t, 16>, 16> xmm{};
@@ -2874,7 +2891,7 @@ index dfab035..aae788d 100644
    std::vector<std::uint8_t> data;
    std::uint64_t translated_steps = 0, prefix_steps = 0, chain_links = 0, elapsed_ns = 0;
  };
-@@ -665,11 +1236,12 @@ struct Fixture {
+@@ -665,11 +1253,12 @@ struct Fixture {
      if (!cpu.is_long_mode() || !cpu.halted || cpu.fault) throw std::runtime_error("fixture did not reach long mode");
      cpu.use_windows_x64_profile();
      cpu.cr0 = (cpu.cr0 & ~0xcU) | 0x2U;
@@ -2889,7 +2906,7 @@ index dfab035..aae788d 100644
  #if defined(MUNDO_X_PC_ETHER_NEXT)
      cpu.enable_ether_next();
  #endif
-@@ -690,6 +1262,7 @@ struct Fixture {
+@@ -690,6 +1279,7 @@ struct Fixture {
      cpu.eflags = s.eflags;
      cpu.mxcsr = s.mxcsr;
      cpu.xmm = s.xmm;
@@ -2897,7 +2914,7 @@ index dfab035..aae788d 100644
      cpu.memory.write_block(kData, s.data.data(), s.data.size());
      auto padded = code;
      padded.resize(code.size() + 32, 0xf4);
-@@ -730,6 +1303,7 @@ struct Fixture {
+@@ -730,6 +1320,7 @@ struct Fixture {
      out.eflags = cpu.eflags;
      out.mxcsr = cpu.mxcsr;
      out.xmm = cpu.xmm;
@@ -2905,7 +2922,7 @@ index dfab035..aae788d 100644
      out.data.resize(kDataBytes);
      cpu.memory.read_block(kData, out.data.data(), kDataBytes);
      out.translated_steps = cpu.ether_arm64_stats().steps - native_before;
-@@ -753,6 +1327,7 @@ std::string difference(const Result& a, const Result& b) {
+@@ -753,6 +1344,7 @@ std::string difference(const Result& a, const Result& b) {
    if ((a.eflags & mask) != (b.eflags & mask)) out << " eflags ref=" << (a.eflags & mask) << " got=" << (b.eflags & mask);
    if (a.mxcsr != b.mxcsr) out << " mxcsr ref=" << a.mxcsr << " got=" << b.mxcsr;
    for (unsigned i = 0; i < 16; ++i) if (a.xmm[i] != b.xmm[i]) out << " xmm" << std::dec << i << std::hex;
@@ -2913,7 +2930,7 @@ index dfab035..aae788d 100644
    for (std::size_t i = 0; i < a.data.size(); ++i) {
      if (a.data[i] == b.data[i]) continue;
      out << " memory@" << (kData + i) << " ref=" << unsigned(a.data[i]) << " got=" << unsigned(b.data[i]);
-@@ -788,21 +1363,306 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
+@@ -788,21 +1380,358 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
  int main(int argc, char** argv) {
    std::uint64_t seed = 0x45746865724655ULL, programs = 400;
    unsigned show = 4;
@@ -2933,6 +2950,58 @@ index dfab035..aae788d 100644
 +    Cpu::set_mundo_x_native_after(0);
 +    if (const char* after = std::getenv("FUZZ_NATIVE_AFTER")) Cpu::set_mundo_x_native_after(std::uint32_t(std::strtoul(after, nullptr, 0)));
 +    Cpu::set_mundo_x_measure_emits(true);
++    if (std::getenv("PRUEBA_COMPARA")) {
++      // Una por una: los 32 criterios en ps, pd, ss, sd y ps de 128, con números normales y con NaN, contra la referencia.
++      Fixture reference(Mode::Reference), nucleus(Mode::Nucleus);
++      unsigned done = 0, wrong = 0;
++      for (const bool nans : {false, true}) for (const std::uint8_t second : {0xf4, 0xf5, 0xf2, 0xf3, 0xf0}) for (unsigned c = 0; c < 32; ++c) {
++        // mov ecx, 4112; vmovups ymm1, [rbx]; vcmp ymm2, ymm1, [rbp], c; dec ecx; jnz; hlt
++        const std::vector<std::uint8_t> code{0xb9, 0x10, 0x10, 0, 0, 0xc5, 0xfc, 0x10, 0x0b, 0xc5, second, 0xc2, 0x55, 0x00, std::uint8_t(c), 0xff, 0xc9, 0x75, 0xf2, 0xf4};
++        Rng state_rng{seed};
++        auto initial = random_initial(state_rng);
++        initial.mxcsr = 0x1f80;
++        for (std::size_t i = 0; i + 4 <= initial.data.size(); i += 4) {
++          const float v = float(int(i / 4 * 7 % 5) - 2);
++          std::memcpy(initial.data.data() + i, &v, 4);
++          static constexpr std::uint32_t nan = 0x7fc01234U;
++          if (nans && i % 12 == 0) std::memcpy(initial.data.data() + i, &nan, 4);
++        }
++        const auto expected = reference.run(code, initial, 100000), got = nucleus.run(code, initial, 100000);
++        ++done;
++        if (const auto d = difference(expected, got); !d.empty()) { ++wrong; std::cout << "criterio " << c << " forma " << unsigned(second) << d << '\n'; }
++      }
++      std::cout << "criterios: hechos=" << done << " malos=" << wrong << '\n';
++      return wrong ? 1 : 0;
++    }
++    if (std::getenv("BANCO_COMPARA") && bench) {
++      // Tres comparaciones de ocho decimales y quedarse con uno u otro según salga: 24 comparaciones por vuelta.
++      Fixture reference(Mode::Reference), nucleus(Mode::Nucleus);
++      std::vector<std::uint8_t> code{0xb9, 0, 0, 0, 0,
++          0xc5, 0xfc, 0x10, 0x0b,                          // vmovups ymm1, [rbx]
++          0xc5, 0xf4, 0xc2, 0x55, 0x00, 0x01,              // vcmpltps ymm2, ymm1, [rbp]
++          0xc5, 0xf4, 0xc2, 0x5d, 0x20, 0x0d,              // vcmpgeps ymm3, ymm1, [rbp+32]
++          0xc5, 0xf4, 0xc2, 0x63, 0x20, 0x04,              // vcmpneqps ymm4, ymm1, [rbx+32]
++          0xc4, 0xe3, 0x65, 0x4a, 0xec, 0x20,              // vblendvps ymm5, ymm3, ymm4, ymm2
++          0xff, 0xc9, 0x75, 0xe0, 0xf4};                   // dec ecx; jnz; hlt
++      const std::uint32_t turns = std::uint32_t(bench);
++      std::memcpy(code.data() + 1, &turns, 4);
++      Rng state_rng{seed};
++      auto initial = random_initial(state_rng);
++      for (std::size_t i = 0; i + 4 <= initial.data.size(); i += 4) { const float v = float((double(state_rng.below(2001)) - 1000.0) / 777.0); std::memcpy(initial.data.data() + i, &v, 4); }
++      const std::uint64_t limit = 9ULL * turns + 100;
++      const auto expected = reference.run(code, initial, limit);
++      std::uint64_t best = ~std::uint64_t{0};
++      std::string verdict = expected.halted && !expected.faulted ? "igual" : "LA REFERENCIA NO TERMINO";
++      for (unsigned round = 0; round < 5; ++round) {
++        const auto got = nucleus.run(code, initial, limit);
++        best = std::min(best, got.elapsed_ns);
++        if (!difference(expected, got).empty()) verdict = "DISTINTO";
++      }
++      std::cout << "comparaciones: resultado=" << verdict << " vueltas=" << turns << " ns=" << best
++                << " comparaciones_por_segundo_millones=" << 24.0 * turns * 1000.0 / double(best)
++                << " nativo_pasos=" << nucleus.machine.cpu.mundo_x_stats().native_steps << '\n';
++      return verdict == "igual" ? 0 : 1;
++    }
 +    if (std::getenv("BANCO_MINMAX") && bench) {
 +      // Recortar decimales entre un mínimo y un máximo: 24 comparaciones por vuelta.
 +      Fixture reference(Mode::Reference), nucleus(Mode::Nucleus);
@@ -3222,7 +3291,18 @@ index dfab035..aae788d 100644
      for (std::uint64_t n = 0; n < programs; ++n) {
        Rng program_rng{rng.next()};
        Generator generator(program_rng);
-@@ -823,6 +1683,7 @@ int main(int argc, char** argv) {
+@@ -811,6 +1740,10 @@ int main(int argc, char** argv) {
+       const auto initial = random_initial(program_rng);
+       const auto code = assemble(program);
+       const auto expected = reference.run(code, initial, cap);
++      if (!expected.halted && !expected.faulted) {   // un programa al azar más largo que el tope: se salta y se dice
++        std::cout << "program " << n << " es mas largo que el tope: saltado\n";
++        continue;
++      }
+       if (!expected.halted || expected.faulted) {
+         std::cerr << "program " << n << " did not finish in the reference: " << expected.fault << '\n';
+         return 1;
+@@ -823,6 +1756,7 @@ int main(int argc, char** argv) {
          prefix += got.prefix_steps;
          chain_links += got.chain_links;
          candidate_ns += got.elapsed_ns;
@@ -3230,7 +3310,7 @@ index dfab035..aae788d 100644
          ++compared;
          const auto diff = difference(expected, got);
          if (diff.empty()) continue;
-@@ -849,7 +1710,32 @@ int main(int argc, char** argv) {
+@@ -849,7 +1783,32 @@ int main(int argc, char** argv) {
                << " reference_steps=" << steps << " translated_steps=" << translated
                << " arm64_blocks=" << (Cpu::ether_arm64_host() ? "yes" : "no")
                << " prefix_steps=" << prefix << " chain_links=" << chain_links << " reference_ns=" << reference_ns
@@ -6554,10 +6634,10 @@ index 0df3bdc..cfab46b 100644
      wim_stop_=0;
 diff --git a/pc-android/native/x86_mundo_x_arm64.inc b/pc-android/native/x86_mundo_x_arm64.inc
 new file mode 100644
-index 0000000..79a7a54
+index 0000000..e38bb58
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_arm64.inc
-@@ -0,0 +1,3022 @@
+@@ -0,0 +1,3086 @@
 +// Núcleo Mundo X nativo: a plan that keeps coming back is emitted once as ARM64 code and from
 +// then on runs on the phone's processor itself, with nothing dispatching its operations one by one.
 +//
@@ -6721,6 +6801,12 @@ index 0000000..79a7a54
 +#else
 +constexpr bool kMxjRecipe = false;
 +#endif
++// Comparaciones en filas: sólo el banco de medida lo quita, para comparar.
++#if defined(MUNDO_X_MEDIR_SIN_COMPARA)
++constexpr bool kMxjCompare9 = false;
++#else
++constexpr bool kMxjCompare9 = true;
++#endif
 +// Mínimo y máximo en filas: sólo el banco de medida lo quita, para comparar.
 +#if defined(MUNDO_X_MEDIR_SIN_MINMAX)
 +constexpr bool kMxjLeast8 = false;
@@ -6871,6 +6957,7 @@ index 0000000..79a7a54
 +      case 0x51: if (packed) dst1(true); else dst3(false); break;
 +      case 0x58: case 0x59: case 0x5c: case 0x5e: if (packed) dst3(true); else dst3(false); break;
 +      case 0x5d: case 0x5f: if (kMxjLeast8) { v.ok = packed || !wide; return v; } if (!packed) dst3(false); break;   // mínimo y máximo: en fila
++      case 0xc2: if (kMxjCompare9) v.ok = packed || !wide; return v;      // las 32 comparaciones: en fila
 +      case 0x5a: case 0x2a: if (!packed) dst3(false); break;
 +      case 0x2c: case 0x2d: if (!packed) plain(); break;
 +      case 0x2e: case 0x2f: if (packed) plain(); break;
@@ -7382,7 +7469,7 @@ index 0000000..79a7a54
 +  // Las de decimales llevan además la vigilancia de x86 (números diminutos, infinitos nuevos, NaN). No se mira número
 +  // por número: mientras dura la fila el chip trabaja en modo «los diminutos me avisan» y se le pregunta UNA vez al
 +  // final. Si avisó de algo que no sea «redondeé», la fila no pasó y la hace el camino exacto.
-+  enum class Row : std::uint8_t { No, Dot, Load, Two, Sign, Abs, Fma, Fp, Spread, Low, Shift, Move, Into, Half, Value, Keep, Blend, Least };   // Move: permutar; Into: insertar; Half, Value: extraer; Keep: guardar en memoria
++  enum class Row : std::uint8_t { No, Dot, Load, Two, Sign, Abs, Fma, Fp, Spread, Low, Shift, Move, Into, Half, Value, Keep, Blend, Least, Compare };   // Move: permutar; Into: insertar; Half, Value: extraer; Keep: guardar en memoria
 +  const auto row_kind = [&](const MxOp& op) -> Row {
 +    if (op.kind != MxKind::ScalarOp || !(op.vex & 1U) || (op.vex & 4U)) return Row::No;
 +    const unsigned x = op.opcode & 0xffU, pre = op.alu;
@@ -7414,6 +7501,7 @@ index 0000000..79a7a54
 +    if (op.mem && !op.vsrc && ((x == 0x7f && (pre == 0x66 || pre == 0xf3)) || ((x == 0x11 || x == 0x29) && (pre == 0 || pre == 0x66)))) return Row::Keep;
 +    if (x == 0x10 && (pre == 0xf2 || pre == 0xf3) && op.mem && !op.vsrc) return Row::Low;     // VMOVSS/VMOVSD desde memoria
 +    if (kMxjLeast8 && (x == 0x5d || x == 0x5f)) return mxj_vex_shape(op).ok ? Row::Least : Row::No;
++    if (kMxjCompare9 && op.opcode == 0x0fc2) return mxj_vex_shape(op).ok ? Row::Compare : Row::No;
 +    if (x == 0x58 || x == 0x59 || x == 0x5c) return (pre == 0xf2 || pre == 0xf3) && (op.vex & 2U) ? Row::No : Row::Fp;   // sumar, multiplicar, restar
 +    if (x == 0x57 && (pre == 0 || pre == 0x66) && !op.mem && op.rm == op.vsrc) return Row::Two;   // VXORPS consigo mismo: cero
 +    if (pre == 0x66 && (x == 0xef || x == 0xfe || x == 0xdb || x == 0xeb)) return Row::Two;   // XOR, suma de 32 bits, AND, OR
@@ -7443,16 +7531,16 @@ index 0000000..79a7a54
 +      const auto& op = plan.ops[k];
 +      const auto kind = row_kind(op);
 +      if (kind == Row::No) break;
-+      const unsigned is = kind == Row::Fma || kind == Row::Fp || kind == Row::Low || kind == Row::Least ? 2U
++      const unsigned is = kind == Row::Fma || kind == Row::Fp || kind == Row::Low || kind == Row::Least || kind == Row::Compare ? 2U
 +          : kind == Row::Load || kind == Row::Spread || kind == Row::Blend || kind == Row::Move || kind == Row::Into || kind == Row::Half || kind == Row::Value || kind == Row::Keep || (kind == Row::Two && row_zero(op)) ? 0U : 1U;   // mover números no es cuenta: vale en las dos
 +      if (is && mode && is != mode) break;
 +      if (is) mode = is;
 +      std::uint32_t want = 1U << op.reg;
 +      if (!op.mem && !row_general(op, kind)) want |= 1U << op.rm;
-+      if (kind == Row::Dot || kind == Row::Two || kind == Row::Sign || kind == Row::Fma || kind == Row::Fp || kind == Row::Shift || kind == Row::Into || kind == Row::Blend || kind == Row::Least || (kind == Row::Move && row_move_two(op))) want |= 1U << op.vsrc;
++      if (kind == Row::Dot || kind == Row::Two || kind == Row::Sign || kind == Row::Fma || kind == Row::Fp || kind == Row::Shift || kind == Row::Into || kind == Row::Blend || kind == Row::Least || kind == Row::Compare || (kind == Row::Move && row_move_two(op))) want |= 1U << op.vsrc;
 +      const auto picks = row_picks(op, kind);
 +      if (picks & made) break;
-+      if (kind == Row::Fma || kind == Row::Fp || kind == Row::Least) {
++      if (kind == Row::Fma || kind == Row::Fp || kind == Row::Least || kind == Row::Compare) {
 +        // Un resultado de 4 bytes leído como de 8 (o al revés): un NaN dejaría de parecerlo y nadie lo vería. Se corta.
 +        const bool eight = kind == Row::Fma ? (op.rex & 8U) != 0 : op.alu == 0xf2 || op.alu == 0x66;
 +        const std::uint32_t reads = (1U << op.vsrc) | (op.mem ? 0U : 1U << op.rm) | (kind == Row::Fma ? 1U << op.reg : 0U);
@@ -7462,9 +7550,11 @@ index 0000000..79a7a54
 +      used = unsigned(__builtin_popcount(seen | want));
 +      if (used > kRowRegs) break;
 +      {
-+        const std::uint32_t from = (want & ~(1U << op.reg)) | (1U << op.vsrc) | (op.mem ? 0U : 1U << op.rm);
++        std::uint32_t from = (want & ~(1U << op.reg)) | (1U << op.vsrc) | (op.mem ? 0U : 1U << op.rm);
++        // Una comparación da sí o no, no un número: sólo la suelta conserva lo de arriba de su primera fuente.
++        if (kind == Row::Compare) from = op.alu >= 0xf2 ? 1U << op.vsrc : 0U;
 +        const std::uint32_t to = 1U << (kind == Row::Half && !op.mem ? op.rm : op.reg);
-+                const bool counts = kind == Row::Fma || kind == Row::Fp || kind == Row::Least;
++        const bool counts = kind == Row::Fma || kind == Row::Fp || kind == Row::Least;
 +        const bool eight = kind == Row::Fma ? (op.rex & 8U) != 0 : op.alu == 0xf2 || op.alu == 0x66;
 +        const bool four_in = (from & made4) != 0, eight_in = (from & made8) != 0;
 +        if ((counts && !eight) || four_in) made4 |= to; else made4 &= ~to;
@@ -7475,14 +7565,14 @@ index 0000000..79a7a54
 +      ++count;
 +      // Con una cuenta de éstas dentro, lo que la sigue también entra: así su resultado no va a memoria y vuelve.
 +      if (last_dot || kind == Row::Dot || kind == Row::Fma || kind == Row::Shift || kind == Row::Move ||
-+          kind == Row::Into || kind == Row::Half || kind == Row::Value || (kMxjSpread6 && kind == Row::Spread) || kind == Row::Blend || kind == Row::Least) last_dot = count;
++          kind == Row::Into || kind == Row::Half || kind == Row::Value || (kMxjSpread6 && kind == Row::Spread) || kind == Row::Blend || kind == Row::Least || kind == Row::Compare) last_dot = count;
 +      if (row_closes(op, kind)) break;
 +    }
 +    return last_dot;                                                     // 0: no hay ninguna cuenta de éstas
 +  };
 +  const auto row_emit = [&](unsigned first, unsigned count, unsigned leave_row) {
 +    bool fp = false;
-+    for (unsigned k = first; k < first + count; ++k) { const auto kind = row_kind(plan.ops[k]); fp = fp || kind == Row::Fma || kind == Row::Fp || kind == Row::Least; }
++    for (unsigned k = first; k < first + count; ++k) { const auto kind = row_kind(plan.ops[k]); fp = fp || kind == Row::Fma || kind == Row::Fp || kind == Row::Least || kind == Row::Compare; }
 +    const unsigned out = fp ? a.label() : leave_row;
 +    if (fp) {
 +      a.field(true, T5, o_mxcsr, 4);                                     // redondeo normal y todo enmascarado; DAZ y FTZ dan igual:
@@ -7505,7 +7595,7 @@ index 0000000..79a7a54
 +    a.mov_imm(9, off(&ymm_hi)); a.add(true, F2, CPU, 9);
 +    std::array<int, 16> slot; slot.fill(-1);
 +    unsigned next_slot = 0;
-+    std::uint32_t dirty = 0, doubles = 0, singles = 0, computed = 0;                               // computed: lleva resultados de una cuenta de decimales
++    std::uint32_t dirty = 0, doubles = 0, singles = 0, computed = 0, answer4 = 0, answer8 = 0;   // answer: su primer número es un sí/no de una comparación suelta; computed: lleva resultados de una cuenta de decimales
 +    const MxOp* closing = nullptr;                                       // la que saca algo de la fila, si la hay
 +    Row closing_kind = Row::No;
 +    unsigned closing_bytes = 0;
@@ -7526,6 +7616,10 @@ index 0000000..79a7a54
 +      const auto& op = plan.ops[k];
 +      const auto kind = row_kind(op);
 +      const unsigned halves = (op.vex & 2U) ? 2U : 1U;
++      if (!row_closes(op, kind)) {                                       // el destino deja de ser lo que era
++        const std::uint32_t to = 1U << (kind == Row::Half ? op.rm : op.reg);
++        answer4 &= ~to; answer8 &= ~to;
++      }
 +      if (kind == Row::Half || kind == Row::Value || kind == Row::Keep) {
 +        const unsigned from = op.reg, number = unsigned(op.imm);
 +        want(from);
@@ -7600,7 +7694,7 @@ index 0000000..79a7a54
 +      const bool nothing = kind == Row::Two && row_zero(op);               // XOR consigo mismo: cero
 +      const unsigned x8 = op.opcode & 0xffU;
 +      const bool fused = kind == Row::Fma, dbl = fused ? (op.rex & 8U) != 0 : kind == Row::Spread ? false : op.alu == 0xf2 || op.alu == 0x66;
-+      const bool low = kind == Row::Low || (fused && (op.sub & 15U) >= 9U && (op.sub & 1U)) || ((kind == Row::Fp || kind == Row::Least) && op.alu >= 0xf2);   // sólo el primer número
++      const bool low = kind == Row::Low || (fused && (op.sub & 15U) >= 9U && (op.sub & 1U)) || ((kind == Row::Fp || kind == Row::Least || kind == Row::Compare) && op.alu >= 0xf2);   // sólo el primer número
 +      const unsigned n8 = kind != Row::Spread ? (dbl ? 8U : 4U) : op.sub == 0x78 ? 1U : op.sub == 0x79 ? 2U : op.sub == 0x18 || op.sub == 0x58 ? 4U : op.sub == 0x19 || op.sub == 0x59 ? 8U : 16U;
 +      if (op.mem && kind == Row::Spread) {
 +        // De memoria a todo el registro sin pasar por los registros generales (salvo con máscara).
@@ -7679,6 +7773,50 @@ index 0000000..79a7a54
 +          }
 +          computed &= ~(1U << d);
 +        }
++      } else if (kind == Row::Compare) {
++        // x86 tiene 32 comparaciones y el chip tres: igual, mayor o igual, mayor. No se arma la respuesta de un NaN: las
++        // que avisan con NaN usan «mayor», que también avisa, y la fila no pasa; así 24 de las 32 salen con una o dos.
++        // Las calladas usan «igual», que calla ante un NaN tranquilo y avisa ante el que x86 también avisa.
++        want(op.vsrc);
++        enum : unsigned { Eq = 0x4E20E400U, Ge = 0x6E20E400U, Gt = 0x6EA0E400U };
++        const unsigned which = unsigned(op.imm) & 31U, scalar = low ? 0x10000000U : 0U;
++        put_slot(d);
++        for (unsigned h = 0; h < (low ? 1U : halves); ++h) {
++          const unsigned one = lo(op.vsrc) + h, two = src + h, to = low ? 4U : lo(d) + h;
++          const auto ask = [&](unsigned form, unsigned v, unsigned n, unsigned m) { a.w(form | ty | scalar | (m << 16) | (n << 5) | v); };
++          const auto invert = [&](unsigned v, unsigned n) { a.w(0x6E205800U | (n << 5) | v); };   // mvn
++          // Una tabla y no un switch: GCC 13 con -O3 traducía mal ese switch (sus «bit tests») y cinco condiciones iban a otra.
++          enum : std::uint8_t { Same, Above, AboveEq, BelowEq, Below, Ordered, SameOrNan, Always };
++          static constexpr std::uint8_t how[16] = {Same, Above, AboveEq, Ordered, Same, BelowEq, Below, Ordered, SameOrNan, Above, AboveEq, Always, SameOrNan, BelowEq, Below, Always};
++          static constexpr std::uint8_t flip[16] = {0, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1};
++          const unsigned sort = how[which & 15U];
++          const bool warn = (which & 16U) != 0, turn = flip[which & 15U] != 0;
++          if (sort == Above) ask(Gt, to, two, one);                      // menor; no mayor o igual
++          else if (sort == AboveEq) ask(Ge, to, two, one);               // menor o igual; no mayor
++          else if (sort == BelowEq) ask(Ge, to, one, two);               // no menor; mayor o igual
++          else if (sort == Below) ask(Gt, to, one, two);                 // no menor o igual; mayor
++          else if (sort == Always || (warn && sort == Ordered)) {        // siempre sí o siempre no; y hay/no hay NaN, avisando
++            ask(warn ? Ge : Eq, 5, one, two);                            // sólo por el aviso
++            if (turn == (sort == Always)) a.w(0x6F07E7E0U | to); else zero(to);
++          } else if (sort == Same || warn) {                             // igual, distinto
++            if (warn) ask(Ge, 5, one, two);                              // sólo por el aviso
++            const bool differs = turn == (sort == Same);
++            ask(Eq, differs ? 4U : to, one, two);
++            if (differs) invert(to, 4);
++          } else {                                                       // las calladas que distinguen un NaN
++            ask(Eq, 5, one, one); ask(Eq, 6, two, two);
++            a.vec(0x4E201C00U, 5, 5, 6);                                 // los dos son números
++            if (sort == SameOrNan) { ask(Eq, 4, one, two); a.vec(0x4E601C00U, 5, 5, 4); }   // y no son iguales
++            if (turn) invert(to, 5); else mov(to, 5);
++          }
++        }
++        if (low) {
++          if (d != op.vsrc) inherit(op.vsrc, d);
++          mov(lo(d), lo(op.vsrc));
++          a.w((dbl ? 0x6E080400U : 0x6E040400U) | (4U << 5) | lo(d));
++          zero(lo(d) + 1U);
++          (dbl ? answer8 : answer4) |= 1U << d;
++        } else computed &= ~(1U << d);
 +      } else if (kind == Row::Fp) {
 +        want(op.vsrc);
 +        put_slot(d);
@@ -7941,7 +8079,13 @@ index 0000000..79a7a54
 +        if (!(dirty & computed & (1U << r))) continue;
 +        for (unsigned h = 0; h < 2; ++h) for (const bool wide : {false, true}) {
 +          if (!((wide ? doubles : singles) & (1U << r))) continue;
-+          a.vec(wide ? 0x4E60E400U : 0x4E20E400U, any ? 5U : 4U, lo(r) + h, lo(r) + h);   // fcmeq consigo mismo
++          unsigned look = lo(r) + h;
++          if (h == 0 && ((answer4 | answer8) & (1U << r))) {             // un «sí» son todo unos y parece un NaN: ése no se mira
++            mov(6, look);
++            a.w(((answer8 & (1U << r)) ? 0x4E081C00U : 0x4E041C00U) | (31U << 5) | 6U);   // ins v6[0], xzr
++            look = 6;
++          }
++          a.vec(wide ? 0x4E60E400U : 0x4E20E400U, any ? 5U : 4U, look, look);   // fcmeq consigo mismo
 +          if (any) a.vec(0x4E201C00U, 4, 4, 5);
 +          any = true;
 +        }
