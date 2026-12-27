@@ -419,6 +419,7 @@ struct Ctx {
   std::vector<u32> fb, vb, ib, viewport, scissor; float blend_color[4] = {};
   std::vector<u32> consts[2], views[2], samplers[2]; float clip[32] = {}; u32 stipple[32] = {};  // planos de recorte del usuario (8 x 4)
   std::map<u32, int> shader_of;   // nombre que este programa le dio al sombreador -> sombreador traducido
+  struct Trozos { std::string texto; u32 total = 0; }; std::map<u32, Trozos> a_medias;   // sombreadores que aun no llegan enteros
   u32 stencil_ref = 0;            // referencia de plantilla: delante en el byte bajo, atrás en el siguiente
 };
 inline std::map<u32, Ctx> ctxs;
@@ -645,7 +646,18 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
       case VIRGL_CCMD_CREATE_OBJECT:
         if (kind == VIRGL_OBJECT_SHADER && len > 5) {
           const size_t skip = 5 + (p[5] ? 4 + size_t(p[5]) * 2 : 0);
+          if (skip >= len) break;
           const char* text = reinterpret_cast<const char*>(p + 1 + skip); std::string s(text, strnlen(text, (len - skip) * 4));
+          // Un sombreador largo no cabe en un envio: llega en trozos. p[3] = bytes totales en el primero (con su cero final);
+          // en los siguientes, bit alto encendido y el punto exacto donde va. Se traduce cuando ya esta entero.
+          const bool sigue = p[3] & 0x80000000u; const u32 cuanto = p[3] & 0x7fffffffu;
+          if (sigue || s.size() + 1 < cuanto) {
+            auto& t = c.a_medias[p[1]];
+            if (!sigue) { t.texto.clear(); t.total = cuanto; c.shader_of[p[1]] = -1; c.obj[kind & 15][p[1]] = std::vector<u32>(p + 1, p + 1 + len); }
+            else if (!t.total || cuanto != t.texto.size()) { std::fprintf(stderr, "sombreador en trozos: llego el %u y tocaba el %zu\n", cuanto, t.texto.size()); c.a_medias.erase(p[1]); break; }
+            t.texto += s; if (t.texto.size() + 1 < t.total) break;
+            s = std::move(t.texto); c.a_medias.erase(p[1]);
+          }
           if (spv_dir == "-") {
             // Traductor propio: el texto que manda Linux -> SPIR-V, aquí mismo. Lo ya traducido se recuerda por su texto.
             auto it = own_index.find(s);
@@ -659,8 +671,9 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
             if (it == shader_index.end()) std::fprintf(stderr, "sombreador desconocido (%zu bytes)\n", s.size());
           }
         }
-        c.obj[kind & 15][p[1]] = std::vector<u32>(p + 1, p + 1 + len); break;
-      case VIRGL_CCMD_DESTROY_OBJECT: c.obj[kind & 15].erase(p[1]); break;
+        if (kind != VIRGL_OBJECT_SHADER || !(p[3] & 0x80000000u)) c.obj[kind & 15][p[1]] = std::vector<u32>(p + 1, p + 1 + len);
+        break;
+      case VIRGL_CCMD_DESTROY_OBJECT: if (kind == VIRGL_OBJECT_SHADER) c.a_medias.erase(p[1]); c.obj[kind & 15].erase(p[1]); break;
       case VIRGL_CCMD_BIND_OBJECT: c.bound[kind & 15] = p[1]; break;
       case VIRGL_CCMD_BIND_SHADER: if (len >= 2 && p[2] < 6) c.shader[p[2]] = p[1]; break;
       case VIRGL_CCMD_SET_FRAMEBUFFER_STATE: c.fb.assign(p + 1, p + 1 + len); break;
@@ -864,7 +877,8 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
           if (vh && vo != c.obj[VIRGL_OBJECT_SAMPLER_VIEW].end()) { auto r = res.find(rid(vo->second[1])); if (r != res.end() && r->second.img && r->second.kind == want && &r->second != target && &r->second != zs) im[s_].imageView = swizzled_view(r->second, vo->second.size() > 5 ? vo->second[5] : 0x688, vo->second.size() > 4 ? (vo->second[4] & 0xff) : 0, vo->second.size() > 4 ? ((vo->second[4] >> 8) & 0xff) : 255); }  // leer la misma superficie en la que se pinta no está definido: se da blanco
           im[s_].sampler = sampler_for(c, sh);
         }
-        std::string key; key.reserve(2100);
+        const int alto_en = spv_dir == "-" && fs < int(own.size()) ? own[fs].alto_en : -1; const float alto = float(fh);
+        std::string key; key.reserve(2100); if (alto_en >= 0) key.append(reinterpret_cast<const char*>(&alto), 4);
         for (u32 stage_i = 0; stage_i < 2; ++stage_i) { const u32 n = u32(std::min<size_t>(ub_size[stage_i], c.consts[stage_i].size() * 4)); key.append(reinterpret_cast<const char*>(&n), 4); if (n) key.append(reinterpret_cast<const char*>(c.consts[stage_i].data()), n); }
         for (u32 s_ = 0; s_ < 12; ++s_) { key.append(reinterpret_cast<const char*>(&im[s_].imageView), sizeof(VkImageView)); key.append(reinterpret_cast<const char*>(&im[s_].sampler), sizeof(VkSampler)); }
         auto known = contents.find(key);
@@ -879,6 +893,7 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
             const VkDeviceSize at_u = uniform_at; uniform_at += ub_size[stage_i];
             std::memset(uniforms.p + at_u, 0, ub_size[stage_i]);
             if (!c.consts[stage_i].empty()) std::memcpy(uniforms.p + at_u, c.consts[stage_i].data(), std::min<size_t>(ub_size[stage_i], c.consts[stage_i].size() * 4));
+            if (stage_i == 1 && alto_en >= 0) std::memcpy(uniforms.p + at_u + VkDeviceSize(alto_en) * 16, &alto, 4);
             ub[stage_i] = {uniforms.b, at_u, ub_size[stage_i]};
             wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr[nw].dstSet = ds[0]; wr[nw].dstBinding = stage_i; wr[nw].descriptorCount = 1; wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; wr[nw].pBufferInfo = &ub[stage_i]; ++nw;
           }
