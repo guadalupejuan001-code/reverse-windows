@@ -171515,10 +171515,10 @@ index 0000000..5f35899
 +2QMYAQ==
 diff --git a/android/app/src/main/assets/franky/franky-puente.py b/android/app/src/main/assets/franky/franky-puente.py
 new file mode 100644
-index 0000000..657faad
+index 0000000..635b06e
 --- /dev/null
 +++ b/android/app/src/main/assets/franky/franky-puente.py
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,167 @@
 +#!/usr/bin/python3
 +"""franky-puente · une a FRANKY (dentro de Reverse Linux) con la app «franky» del teléfono.
 +
@@ -171539,7 +171539,7 @@ index 0000000..657faad
 +CASA = Path.home()
 +REVERSE = CASA / 'REVERSE'
 +DESPENSA = REVERSE / 'mesa' / 'despensa'
-+VERSION = '1'
++VERSION = '2'
 +
 +
 +def pedir(ruta, datos=None, espera=30):
@@ -171550,7 +171550,12 @@ index 0000000..657faad
 +        return r.status, r.read()
 +
 +
++ultimo = ('despierto', '')
++
++
 +def estado(nombre, detalle=''):
++    global ultimo
++    ultimo = (nombre, detalle)
 +    try: pedir('/franky/estado', {'estado': nombre, 'detalle': detalle, 'puente': VERSION})
 +    except OSError: pass
 +
@@ -171569,23 +171574,43 @@ index 0000000..657faad
 +        self.p = subprocess.Popen(['bash', str(REVERSE / 'iniciar'), '--chat'], stdin=subprocess.PIPE,
 +                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=str(CASA))
 +        os.set_blocking(self.p.stdout.fileno(), False)
-+        return self.leer(primera=20.0)   # el saludo de FRANKY
++        return self.leer(silencio=60.0)   # el saludo de FRANKY
 +
-+    def leer(self, primera=90.0, calma=0.8):
-+        """Lo que FRANKY escribe: espera la primera salida y luego hasta que se calle `calma` segundos."""
-+        partes, fin, hubo = [], time.time() + primera, False
++    def trabajo(self):
++        """Tiempo de procesador que llevan gastado FRANKY y sus hijos (en tics de 10 ms)."""
++        total, pila = 0, [self.p.pid]
++        while pila:
++            pid = pila.pop()
++            try:
++                campos = Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()
++                total += int(campos[11]) + int(campos[12])
++                for t in Path(f'/proc/{pid}/task').iterdir():
++                    pila += [int(h) for h in (t / 'children').read_text().split()]
++            except (OSError, ValueError, IndexError): pass
++        return total
++
++    def leer(self, silencio=20.0, calma=1.0, tope=1800.0):
++        """Lo que FRANKY escribe. No se mide por reloj, porque la máquina puede ir lenta: mientras FRANKY siga
++        gastando procesador, está pensando y se le espera. Terminó cuando ya habló y lleva `calma` segundos callado y
++        quieto. Si no dice nada, se le da por callado tras `silencio` segundos quieto."""
++        partes, ahora = [], time.time()
++        fin, quieto_desde, gastado, latido = ahora + tope, ahora, self.trabajo(), ahora
 +        while True:
-+            espera = (fin - time.time()) if not hubo else calma
-+            if espera <= 0: break
-+            r, _, _ = select.select([self.p.stdout], [], [], espera)
-+            if not r:
-+                if hubo: break
-+                continue
-+            trozo = self.p.stdout.read(65536)
-+            if not trozo:   # FRANKY se cerró
-+                break
-+            partes.append(trozo)
-+            hubo = True
++            r, _, _ = select.select([self.p.stdout], [], [], 0.5)
++            ahora = time.time()
++            if r:
++                trozo = self.p.stdout.read(65536)
++                if not trozo: break   # FRANKY se cerró
++                partes.append(trozo)
++                quieto_desde = ahora
++            va = self.trabajo()
++            if va - gastado > 5:      # más de 50 ms de trabajo desde la última vez: sigue en ello
++                quieto_desde = ahora
++            gastado = va
++            if ahora - quieto_desde >= (calma if partes else silencio) or ahora > fin: break
++            if ahora - latido > 20:   # que la app sepa que sigue aquí
++                latido = ahora
++                estado(*ultimo)
 +        return b''.join(partes).decode('utf-8', 'replace').strip()
 +
 +    def decir(self, linea, chat=None):
@@ -171595,7 +171620,7 @@ index 0000000..657faad
 +        # Cada chat de la app es un hilo: al cambiar de chat, FRANKY empieza un hilo nuevo (/nuevo).
 +        if chat is not None and chat != self.chat:
 +            if self.chat is not None:
-+                self.p.stdin.write(b'/nuevo\n'); self.p.stdin.flush(); self.leer(primera=10.0)
++                self.p.stdin.write(b'/nuevo\n'); self.p.stdin.flush(); self.leer()
 +            self.chat = chat
 +        self.p.stdin.write(linea.replace('\n', ' ').strip().encode() + b'\n')
 +        self.p.stdin.flush()
@@ -171642,6 +171667,7 @@ index 0000000..657faad
 +    while True:
 +        try:
 +            if not franky.vivo():
++                estado('despertando')
 +                saludo = franky.abrir()
 +                estado('despierto', saludo.splitlines()[-1] if saludo else '')
 +            estado('esperando')
@@ -171662,10 +171688,10 @@ index 0000000..657faad
 +    main()
 diff --git a/android/app/src/main/assets/franky/instalar.sh b/android/app/src/main/assets/franky/instalar.sh
 new file mode 100644
-index 0000000..a93fc85
+index 0000000..e3ca786
 --- /dev/null
 +++ b/android/app/src/main/assets/franky/instalar.sh
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,50 @@
 +#!/bin/sh
 +# franky · lo instala la app en Reverse Linux (lo teclea en COM1 una vez, como root):
 +#   wget -qO- http://10.0.2.2:5152/franky/instalar | sh
@@ -171674,6 +171700,10 @@ index 0000000..a93fc85
 +set -eu
 +APP=http://10.0.2.2:5152
 +V=/opt/franky
++# Mientras instala, la app lo sabe: así muestra «instalándose» y no teclea el instalador otra vez encima.
++( while :; do wget -q -T 10 -O /dev/null --header='Content-Type: application/json' --post-data='{"estado":"instalándose","detalle":"primera vez"}' "$APP/franky/estado" || true; sleep 20; done ) &
++latido=$!
++trap 'kill "$latido" 2>/dev/null || true' EXIT
 +id franky >/dev/null 2>&1 || useradd -m -s /bin/bash franky
 +mkdir -p "$V"
 +wget -q -T 60 -O "$V/franky-puente.py" "$APP/franky/puente.py"
