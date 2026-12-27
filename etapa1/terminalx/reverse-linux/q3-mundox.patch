@@ -2200,7 +2200,7 @@ index 0000000..27ba1b3
 +  return bad_forms ? 1 : 0;
 +}
 diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
-index dfab035..9f89643 100644
+index dfab035..782436f 100644
 --- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
 +++ b/pc-android/native/tests/x86_ether_fuzz_test.cpp
 @@ -13,6 +13,8 @@
@@ -2241,7 +2241,7 @@ index dfab035..9f89643 100644
      if (!modrm) { out.insert(out.end(), imm.begin(), imm.end()); return out; }
      if (!memory) {
        out.push_back(std::uint8_t(0xc0 | ((reg & 7) << 3) | (rm & 7)));
-@@ -203,9 +218,209 @@ struct Generator {
+@@ -203,9 +218,231 @@ struct Generator {
    // would write RSP/RBP/RSI/RDI's neighbours' high bytes. Force REX then.
    void byte_safe(Insn& in, unsigned bytes) { if (bytes == 1) in.rex_force = true; }
  
@@ -2383,7 +2383,29 @@ index dfab035..9f89643 100644
 +    return in;
 +  }
 +
++  // Producto punto (AVX-VNNI) y lo que un programa de IA pone alrededor: cargas, ceros, sumas, signo y valor absoluto.
++  Insn dot() {
++    Insn in;
++    in.modrm = true; in.vex = true; in.vl = r.chance(60) ? 1U : 0U;
++    in.prefixes = {0x66};
++    in.reg = r.below(6); in.vv = r.below(6);                 // pocos registros: se repiten y se pisan
++    const unsigned k = r.below(20);
++    if (k < 11) in.opcode = {0x0f, 0x38, std::uint8_t(0x50 + r.below(4))};
++    else if (k == 11) in.opcode = {0x0f, 0xef};
++    else if (k == 12) { in.opcode = {0x0f, 0xef}; in.rm = in.vv; return in; }
++    else if (k == 13) in.opcode = {0x0f, 0xfe};
++    else if (k == 14) in.opcode = {0x0f, 0x38, 0x08};
++    else if (k == 15) { in.opcode = {0x0f, 0x38, 0x1c}; in.vv = 0; }
++    else if (k == 16) in.opcode = {0x0f, std::uint8_t(r.chance(50) ? 0xdb : 0xeb)};
++    else { in.prefixes = {std::uint8_t(r.chance(70) ? 0xf3 : 0x66)}; in.opcode = {0x0f, 0x6f}; in.vv = 0;
++           if (in.prefixes[0] == 0x66) { in.rm = r.below(6); return in; } }
++    if (r.chance(45)) { in.memory = true; in.mem = memory(in.vl ? 32 : 16); } else in.rm = r.below(6);
++    return in;
++  }
++
    Insn plain() {
++    static const bool mucho_punto = std::getenv("FUZZ_PUNTO") != nullptr;   // FUZZ_PUNTO=1: casi todo producto punto
++    if (r.chance(mucho_punto ? 85 : 3)) return dot();
 +    static const bool mucho_bmi = std::getenv("FUZZ_BMI") != nullptr;   // FUZZ_BMI=1: más de la mitad son BMI
 +    if (r.chance(mucho_bmi ? 60 : 5)) return bmi();
 +    Insn in = plain_legacy();
@@ -2452,7 +2474,7 @@ index dfab035..9f89643 100644
      if (pick < 22) {  // MOV
        const unsigned form = r.below(5);
        const unsigned bytes = pick_width(form < 3);
-@@ -364,10 +579,140 @@ struct Generator {
+@@ -364,10 +601,140 @@ struct Generator {
        in.prefixes.push_back(0x66);
        in.modrm = true;
        in.reg = r.below(16);
@@ -2596,7 +2618,7 @@ index dfab035..9f89643 100644
        else if (form == 3) {  // MOVDQU load/store
          in.prefixes.back() = 0xf3;
          in.opcode = {0x0f, std::uint8_t(r.chance(50) ? 0x6f : 0x7f)};
-@@ -386,16 +731,28 @@ struct Generator {
+@@ -386,16 +753,28 @@ struct Generator {
      }
      // Instructions the translator does not take: they end its blocks and
      // must read and write the exact flag image the translated code left.
@@ -2627,7 +2649,7 @@ index dfab035..9f89643 100644
        case 7: in.w = r.chance(50); in.opcode = {0xf7}; in.reg = 2 + r.below(2); in.rm = free_reg(); break;
        case 8: {  // XCHG between free registers
          in.w = r.chance(50); in.opcode = {0x87}; in.reg = free_reg(); in.rm = free_reg(); break;
-@@ -619,6 +976,7 @@ struct Initial {
+@@ -619,6 +998,7 @@ struct Initial {
    std::uint32_t eflags = 2;
    std::uint32_t mxcsr = 0x1f80;
    std::array<std::array<std::uint8_t, 16>, 16> xmm{};
@@ -2635,7 +2657,7 @@ index dfab035..9f89643 100644
    std::vector<std::uint8_t> data;
  };
  
-@@ -632,6 +990,7 @@ Initial random_initial(Rng& r) {
+@@ -632,6 +1012,7 @@ Initial random_initial(Rng& r) {
    s.regs[RSP] = kStack;
    s.eflags = 2 | std::uint32_t(r.next() & kArith);
    for (auto& x : s.xmm) for (auto& b : x) b = std::uint8_t(r.chance(20) ? 0 : r.next());
@@ -2643,7 +2665,7 @@ index dfab035..9f89643 100644
    s.data.resize(kDataBytes);
    for (std::size_t i = 0; i < kDataBytes; i += 8) {
      const auto v = r.chance(25) ? interesting(r) : r.next();
-@@ -640,8 +999,10 @@ Initial random_initial(Rng& r) {
+@@ -640,8 +1021,10 @@ Initial random_initial(Rng& r) {
    return s;
  }
  
@@ -2656,7 +2678,7 @@ index dfab035..9f89643 100644
  
  struct Result {
    bool faulted = false, halted = false;
-@@ -650,6 +1011,7 @@ struct Result {
+@@ -650,6 +1033,7 @@ struct Result {
    std::array<std::uint64_t, 16> regs{};
    std::uint32_t eflags = 0, mxcsr = 0;
    std::array<std::array<std::uint8_t, 16>, 16> xmm{};
@@ -2664,7 +2686,7 @@ index dfab035..9f89643 100644
    std::vector<std::uint8_t> data;
    std::uint64_t translated_steps = 0, prefix_steps = 0, chain_links = 0, elapsed_ns = 0;
  };
-@@ -665,11 +1027,12 @@ struct Fixture {
+@@ -665,11 +1049,12 @@ struct Fixture {
      if (!cpu.is_long_mode() || !cpu.halted || cpu.fault) throw std::runtime_error("fixture did not reach long mode");
      cpu.use_windows_x64_profile();
      cpu.cr0 = (cpu.cr0 & ~0xcU) | 0x2U;
@@ -2679,7 +2701,7 @@ index dfab035..9f89643 100644
  #if defined(MUNDO_X_PC_ETHER_NEXT)
      cpu.enable_ether_next();
  #endif
-@@ -690,6 +1053,7 @@ struct Fixture {
+@@ -690,6 +1075,7 @@ struct Fixture {
      cpu.eflags = s.eflags;
      cpu.mxcsr = s.mxcsr;
      cpu.xmm = s.xmm;
@@ -2687,7 +2709,7 @@ index dfab035..9f89643 100644
      cpu.memory.write_block(kData, s.data.data(), s.data.size());
      auto padded = code;
      padded.resize(code.size() + 32, 0xf4);
-@@ -730,6 +1094,7 @@ struct Fixture {
+@@ -730,6 +1116,7 @@ struct Fixture {
      out.eflags = cpu.eflags;
      out.mxcsr = cpu.mxcsr;
      out.xmm = cpu.xmm;
@@ -2695,7 +2717,7 @@ index dfab035..9f89643 100644
      out.data.resize(kDataBytes);
      cpu.memory.read_block(kData, out.data.data(), kDataBytes);
      out.translated_steps = cpu.ether_arm64_stats().steps - native_before;
-@@ -753,6 +1118,7 @@ std::string difference(const Result& a, const Result& b) {
+@@ -753,6 +1140,7 @@ std::string difference(const Result& a, const Result& b) {
    if ((a.eflags & mask) != (b.eflags & mask)) out << " eflags ref=" << (a.eflags & mask) << " got=" << (b.eflags & mask);
    if (a.mxcsr != b.mxcsr) out << " mxcsr ref=" << a.mxcsr << " got=" << b.mxcsr;
    for (unsigned i = 0; i < 16; ++i) if (a.xmm[i] != b.xmm[i]) out << " xmm" << std::dec << i << std::hex;
@@ -2703,7 +2725,7 @@ index dfab035..9f89643 100644
    for (std::size_t i = 0; i < a.data.size(); ++i) {
      if (a.data[i] == b.data[i]) continue;
      out << " memory@" << (kData + i) << " ref=" << unsigned(a.data[i]) << " got=" << unsigned(b.data[i]);
-@@ -788,21 +1154,79 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
+@@ -788,21 +1176,107 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
  int main(int argc, char** argv) {
    std::uint64_t seed = 0x45746865724655ULL, programs = 400;
    unsigned show = 4;
@@ -2723,6 +2745,34 @@ index dfab035..9f89643 100644
 +    Cpu::set_mundo_x_native_after(0);
 +    if (const char* after = std::getenv("FUZZ_NATIVE_AFTER")) Cpu::set_mundo_x_native_after(std::uint32_t(std::strtoul(after, nullptr, 0)));
 +    Cpu::set_mundo_x_measure_emits(true);
++    if (std::getenv("BANCO_PUNTO") && bench) {
++      // El bucle de una multiplicación de matrices de 8 bits: 64 bytes por 64 bytes en cada vuelta, a dos sumas.
++      Fixture reference(Mode::Reference), nucleus(Mode::Nucleus);
++      std::vector<std::uint8_t> code{0xb9, 0, 0, 0, 0,
++          0xc5, 0xfe, 0x6f, 0x0b,                          // vmovdqu ymm1, [rbx]
++          0xc4, 0xe2, 0x75, 0x50, 0x45, 0x00,              // vpdpbusd ymm0, ymm1, [rbp]
++          0xc5, 0xfe, 0x6f, 0x53, 0x20,                    // vmovdqu ymm2, [rbx+32]
++          0xc4, 0xe2, 0x6d, 0x50, 0x5d, 0x20,              // vpdpbusd ymm3, ymm2, [rbp+32]
++          0xff, 0xc9, 0x75, 0xe7, 0xf4};                   // dec ecx; jnz; hlt
++      const std::uint32_t turns = std::uint32_t(bench);
++      std::memcpy(code.data() + 1, &turns, 4);
++      Rng state_rng{seed};
++      const auto initial = random_initial(state_rng);
++      const std::uint64_t limit = 8ULL * turns + 100;
++      const auto expected = reference.run(code, initial, limit);
++      std::uint64_t best = ~std::uint64_t{0};
++      std::string verdict = expected.halted && !expected.faulted ? "igual" : "LA REFERENCIA NO TERMINO";
++      for (unsigned round = 0; round < 5; ++round) {
++        const auto got = nucleus.run(code, initial, limit);
++        best = std::min(best, got.elapsed_ns);
++        if (!difference(expected, got).empty()) verdict = "DISTINTO";
++      }
++      std::cout << "punto: resultado=" << verdict << " vueltas=" << turns << " ns=" << best
++                << " productos_por_segundo_millones=" << 64.0 * turns * 1000.0 / double(best)
++                << " instrucciones_por_segundo_millones=" << 2.0 * turns * 1000.0 / double(best)
++                << " nativo_pasos=" << nucleus.machine.cpu.mundo_x_stats().native_steps << '\n';
++      return verdict == "igual" ? 0 : 1;
++    }
 +    if (bench) {
 +      // One long loop with a load, a store, arithmetic, a data-dependent branch and LEA: the time
 +      // of the plans alone (Nucleus), to compare their ARM64 code against their interpreter.
@@ -2785,7 +2835,7 @@ index dfab035..9f89643 100644
      for (std::uint64_t n = 0; n < programs; ++n) {
        Rng program_rng{rng.next()};
        Generator generator(program_rng);
-@@ -823,6 +1247,7 @@ int main(int argc, char** argv) {
+@@ -823,6 +1297,7 @@ int main(int argc, char** argv) {
          prefix += got.prefix_steps;
          chain_links += got.chain_links;
          candidate_ns += got.elapsed_ns;
@@ -2793,7 +2843,7 @@ index dfab035..9f89643 100644
          ++compared;
          const auto diff = difference(expected, got);
          if (diff.empty()) continue;
-@@ -849,7 +1274,32 @@ int main(int argc, char** argv) {
+@@ -849,7 +1324,32 @@ int main(int argc, char** argv) {
                << " reference_steps=" << steps << " translated_steps=" << translated
                << " arm64_blocks=" << (Cpu::ether_arm64_host() ? "yes" : "no")
                << " prefix_steps=" << prefix << " chain_links=" << chain_links << " reference_ns=" << reference_ns
@@ -6117,10 +6167,10 @@ index 0df3bdc..cfab46b 100644
      wim_stop_=0;
 diff --git a/pc-android/native/x86_mundo_x_arm64.inc b/pc-android/native/x86_mundo_x_arm64.inc
 new file mode 100644
-index 0000000..47c9a98
+index 0000000..8be49f9
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_arm64.inc
-@@ -0,0 +1,2325 @@
+@@ -0,0 +1,2505 @@
 +// Núcleo Mundo X nativo: a plan that keeps coming back is emitted once as ARM64 code and from
 +// then on runs on the phone's processor itself, with nothing dispatching its operations one by one.
 +//
@@ -6284,6 +6334,16 @@ index 0000000..47c9a98
 +#else
 +constexpr bool kMxjRecipe = false;
 +#endif
++// Producto punto: asimddp (bytes con el mismo signo) e i8mm (sin signo por con signo, la cuenta justa de x86).
++inline bool mxj_host_dot() noexcept { return (mxj_host_caps() & (1UL << 20)) != 0; }
++inline bool mxj_host_i8mm() noexcept {
++#if defined(__aarch64__) && defined(__linux__)
++  static const bool has = (getauxval(AT_HWCAP2) & (1UL << 13)) != 0;
++  return has;
++#else
++  return false;
++#endif
++}
 +inline bool mxj_host_flagm() noexcept { return (mxj_host_caps() & (1UL << 27)) != 0; }
 +inline bool mxj_host_flagm2() noexcept {
 +#if defined(__aarch64__) && defined(__linux__)
@@ -6323,6 +6383,12 @@ index 0000000..47c9a98
 +  if (op.opcode == 0x0f38) {
 +    const unsigned t = op.sub;
 +    if (!p66) return v;
++    if (t >= 0x50 && t <= 0x53) {                                       // producto punto: su pieza es la fila entera
++#if !defined(MUNDO_X_MEDIR_SIN_PUNTO)                                    // sólo el banco de medida lo quita, para comparar
++      v.ok = !(op.rex & 8U) && (t >= 0x52 || mxj_host_dot() || mxj_host_i8mm());
++#endif
++      return v;
++    }
 +    if (t == 0x78 || t == 0x79 || t == 0x58 || t == 0x59) {             // difusiones de un byte, 2, 4 u 8
 +      if (op.vsrc || (op.rex & 8U)) return v;
 +      v.ok = v.spread = v.lanes = true;
@@ -6862,6 +6928,167 @@ index 0000000..47c9a98
 +    a.bind(out);
 +  };
 +
++  // ---- Filas de producto punto ----
++  // Un programa de IA encadena productos punto con cargas, ceros y sumas sobre los mismos registros anchos. Una por
++  // una, cada instrucción saca la suma de memoria y la vuelve a guardar. Aquí la fila entera es UNA pieza: cada
++  // registro se saca una vez, las cuentas van seguidas dentro del chip y al final se guarda lo que cambió. Hasta ese
++  // final nada del invitado se ha tocado: si un dato no está a mano, la fila no pasó y la hace el camino de siempre.
++  enum class Row : std::uint8_t { No, Dot, Load, Two, Sign, Abs };
++  const auto row_kind = [&](const MxOp& op) -> Row {
++    if (op.kind != MxKind::ScalarOp || !(op.vex & 1U) || (op.vex & 4U)) return Row::No;
++    const unsigned x = op.opcode & 0xffU, pre = op.alu;
++    if (op.opcode == 0x0f38) {
++      if (pre != 0x66) return Row::No;
++      if (op.sub >= 0x50 && op.sub <= 0x53) return mxj_vex_shape(op).ok ? Row::Dot : Row::No;
++      if (op.sub == 0x08) return Row::Sign;                             // VPSIGNB: el signo de uno al otro, antes de multiplicar
++      if (op.sub == 0x1c) return op.vsrc ? Row::No : Row::Abs;          // VPABSB
++      return Row::No;
++    }
++    if (op.opcode == 0x0f3a) return Row::No;
++    if (((x == 0x6f && (pre == 0x66 || pre == 0xf3)) || ((x == 0x10 || x == 0x28) && (pre == 0 || pre == 0x66))) && !op.vsrc) return Row::Load;
++    if (pre == 0x66 && (x == 0xef || x == 0xfe || x == 0xdb || x == 0xeb)) return Row::Two;   // XOR, suma de 32 bits, AND, OR
++    return Row::No;
++  };
++  constexpr unsigned kRowRegs = 7;                                       // v16-v29: siete registros anchos dentro del chip
++  const auto row_length = [&](unsigned first) -> unsigned {
++    unsigned used = 0, count = 0, last_dot = 0;
++    std::uint32_t seen = 0;
++    for (unsigned k = first; k < plan.count; ++k) {
++      const auto& op = plan.ops[k];
++      const auto kind = row_kind(op);
++      if (kind == Row::No) break;
++      std::uint32_t want = 1U << op.reg;
++      if (!op.mem) want |= 1U << op.rm;
++      if (kind == Row::Dot || kind == Row::Two || kind == Row::Sign) want |= 1U << op.vsrc;
++      used = unsigned(__builtin_popcount(seen | want));
++      if (used > kRowRegs) break;
++      seen |= want;
++      ++count;
++      if (kind == Row::Dot) last_dot = count;
++    }
++    return last_dot;                                                     // la fila acaba en su último producto punto (0: no hay)
++  };
++  const auto row_emit = [&](unsigned first, unsigned count, unsigned out) {
++    a.field(true, T4, o_gate, 1);
++    a.tbz(T4, 2, false, out);                                            // AVX encendido por el sistema
++    a.tbz(T4, 1, false, out);
++    a.mov_imm(9, off(&xmm)); a.add(true, F1, CPU, 9);
++    a.mov_imm(9, off(&ymm_hi)); a.add(true, F2, CPU, 9);
++    std::array<int, 16> slot; slot.fill(-1);
++    unsigned next_slot = 0;
++    std::uint32_t dirty = 0;
++    const auto lo = [&](unsigned r) { return 16U + 2U * unsigned(slot[r]); };
++    const auto put_slot = [&](unsigned r) { if (slot[r] < 0) slot[r] = int(next_slot++); };
++    const auto want = [&](unsigned r) {
++      if (slot[r] >= 0) return;
++      put_slot(r);
++      a.w(0x3DC00000U | (r << 10) | (F1 << 5) | lo(r));                  // ldr q, [xmm, #16r]
++      a.w(0x3DC00000U | (r << 10) | (F2 << 5) | (lo(r) + 1U));           // ldr q, [ymm alto, #16r]
++    };
++    const auto mov = [&](unsigned d, unsigned n) { if (d != n) a.vec(0x4EA01C00U, d, n, n); };
++    const auto zero = [&](unsigned d) { a.w(0x4F000400U | d); };         // movi v.4s, #0
++    for (unsigned k = first; k < first + count; ++k) {
++      const auto& op = plan.ops[k];
++      const auto kind = row_kind(op);
++      const unsigned halves = (op.vex & 2U) ? 2U : 1U;
++      unsigned src = 0;                                                  // la fuente r/m: v0 y v1, o su registro
++      const bool nothing = (op.opcode & 0xffU) == 0xefU && kind == Row::Two && !op.mem && op.rm == op.vsrc;   // XOR consigo mismo: cero
++      if (op.mem) {
++        address(op, true);
++        const unsigned x = op.opcode & 0xffU;
++        if (kind == Row::Load && (x == 0x28 || (x == 0x6f && op.alu == 0x66))) {   // las alineadas lo exigen
++          a.ubfx(true, T4, A, 0, halves == 2 ? 5 : 4);
++          a.cbnz(true, T4, out);
++        }
++        resolve(false, 16U * halves, out);
++        a.ldr_q(0, HA);
++        if (halves == 2) a.w(0x3DC00400U | (HA << 5) | 1U);
++        const auto plain = a.label();
++        a.cbz(true, MK, plain);
++        a.add(true, T5, MK, IN);
++        a.ldr_q(2, T5); a.vec(0x6E201C00U, 0, 0, 2);
++        if (halves == 2) { a.w(0x3DC00400U | (T5 << 5) | 2U); a.vec(0x6E201C00U, 1, 1, 2); }
++        a.bind(plain);
++        lane_fence();
++      } else if (!nothing) {
++        want(op.rm);
++        src = lo(op.rm);
++      }
++      const unsigned d = op.reg;
++      if (kind == Row::Load || kind == Row::Abs) {
++        put_slot(d);
++        for (unsigned h = 0; h < halves; ++h) {
++          if (kind == Row::Load) mov(lo(d) + h, src + h);
++          else a.w(0x4E20B800U | ((src + h) << 5) | (lo(d) + h));        // abs v.16b
++        }
++      } else if (kind == Row::Two || kind == Row::Sign) {
++        if (!nothing) want(op.vsrc);
++        put_slot(d);
++        for (unsigned h = 0; h < halves; ++h) {
++          if (nothing) { zero(lo(d) + h); continue; }                    // XOR consigo mismo: poner a cero
++          const unsigned n = lo(op.vsrc) + h, m = src + h;
++          if (kind == Row::Sign) {
++            a.w(0x4E20A800U | (m << 5) | 4U);                            // cmlt v4.16b, m, #0
++            a.vec(0x4E208C00U, 5, m, m);                                 // cmtst v5: distinto de cero
++            a.vec(0x6E201C00U, 6, n, 4);
++            a.vec(0x6E208400U, 6, 6, 4);                                 // n o -n
++            a.vec(0x4E201C00U, lo(d) + h, 6, 5);
++          } else {
++            const unsigned x = op.opcode & 0xffU;
++            a.vec(x == 0xef ? 0x6E201C00U : x == 0xfe ? 0x4EA08400U : x == 0xdb ? 0x4E201C00U : 0x4EA01C00U, lo(d) + h, n, m);
++          }
++        }
++      } else {
++        want(op.vsrc);
++        want(d);
++        for (unsigned h = 0; h < halves; ++h) {
++          const unsigned acc = lo(d) + h, n = lo(op.vsrc) + h, m = src + h;
++          if (op.sub <= 0x51) {
++            const bool capped = op.sub == 0x51;                          // la suma tiene tope: la cuenta va aparte y se suma al final
++            const unsigned to = capped ? 4U : acc;
++            if (mxj_host_i8mm()) {
++              if (capped) zero(4);
++              a.vec(0x4E809C00U, to, n, m);                              // usdot: 16 productos y sus sumas, en una
++            } else {
++              // Sin i8mm: u8*s8 = (u8-128)*s8 + 128*s8, con el producto punto con signo.
++              a.w(0x4F04E400U | 5U);                                     // movi v5.16b, #0x80
++              a.vec(0x6E201C00U, 5, n, 5);
++              a.w(0x4F02E400U | 6U);                                     // movi v6.16b, #64
++              mov(7, m);                                                 // por si la suma y la fuente son el mismo registro
++              if (capped) zero(4);
++              a.vec(0x4E809400U, to, 5, 7);
++              a.vec(0x4E809400U, to, 7, 6);
++              a.vec(0x4E809400U, to, 7, 6);
++            }
++            if (capped) a.vec(0x4EA00C00U, acc, acc, 4);                 // sqadd v.4s
++          } else {
++            a.vec(0x0E60C000U, 4, n, m);                                 // smull  v4.4s
++            a.vec(0x4E60C000U, 5, n, m);                                 // smull2 v5.4s
++            if (op.sub == 0x52) {
++              a.vec(0x4EA0BC00U, 4, 4, 5);                               // addp: los productos, de dos en dos
++              a.vec(0x4EA08400U, acc, acc, 4);
++            } else {
++              // Con tope: dos productos ya pueden pasarse de 32 bits, así que se suma en 64 y se recorta una vez.
++              a.w(0x4EA02800U | (4U << 5) | 4U);                         // saddlp v4.2d, v4.4s
++              a.w(0x4EA02800U | (5U << 5) | 5U);
++              a.vec(0x0EA01000U, 4, 4, acc);                             // saddw  v4.2d, v4.2d, acc.2s
++              a.vec(0x4EA01000U, 5, 5, acc);                             // saddw2
++              a.w(0x0EA14800U | (4U << 5) | acc);                        // sqxtn  acc.2s
++              a.w(0x4EA14800U | (5U << 5) | acc);                        // sqxtn2 acc.4s
++            }
++          }
++        }
++      }
++      if (halves == 1) zero(lo(d) + 1U);                                 // de 128 bits: la mitad alta queda a cero
++      dirty |= 1U << d;
++    }
++    for (unsigned r = 0; r < 16; ++r) {
++      if (!(dirty & (1U << r))) continue;
++      a.w(0x3D800000U | (r << 10) | (F1 << 5) | lo(r));
++      a.w(0x3D800000U | (r << 10) | (F2 << 5) | (lo(r) + 1U));
++    }
++  };
++
 +  // ---- the plan ----
 +  unsigned emitted = 0;
 +  bool ended = false;
@@ -6950,7 +7177,8 @@ index 0000000..47c9a98
 +      ended = true;
 +      break;
 +    }
-+    if (!mxj_emits(op)) { leave(i); ended = true; break; }
++    const unsigned row = row_length(i);        // una fila de producto punto: las instrucciones i .. i+row-1, en una pieza
++    if (!row && !mxj_emits(op)) { leave(i); ended = true; break; }
 +    // An op whose flags a later op overwrites, with only operations that cannot leave in between.
 +    bool unobserved = op.flags_by != 0;
 +    for (unsigned k = i + 1; unobserved && k <= op.flags_by; ++k)
@@ -7004,7 +7232,8 @@ index 0000000..47c9a98
 +        break;
 +      default: settle(); break;
 +    }
-+    switch (op.kind) {
++    if (row) row_emit(i, row, here_out);
++    else switch (op.kind) {
 +      case MxKind::Nop: break;
 +      case MxKind::MovRegImm: a.mov_num(R, op.imm); reg_put(R, op.reg, w, rex); break;
 +      case MxKind::MovRmReg:
@@ -8189,8 +8418,9 @@ index 0000000..47c9a98
 +      a.calls.push_back(std::move(call));
 +      exit_used[i] = false;
 +    }
-+    ++emitted;
++    emitted += row ? row : 1U;
 +    if (ended) break;
++    if (row) i += row - 1U;                    // las demás de la fila no tienen entrada propia: at[] queda a cero
 +  }
 +  a.num_apart = false;
 +  if (!ended) go(plan.count, glue ? std::int64_t(glue->offset) + plan.size : -1, glue ? std::int64_t(glue->offset) : 0, plan.count);
@@ -8448,10 +8678,10 @@ index 0000000..47c9a98
 +#endif
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
 new file mode 100644
-index 0000000..d7aeac6
+index 0000000..b2570f0
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
-@@ -0,0 +1,2521 @@
+@@ -0,0 +1,2527 @@
 +// Intérprete Mundo X: lee cada tramo de código una vez, lo guarda como plan y lo
 +// ejecuta sin volver a leer ni descifrar sus bytes y sin el armazón por paso del
 +// intérprete escalar (copia completa de la CPU, oráculos, trazas, clasificación).
@@ -10687,6 +10917,12 @@ index 0000000..d7aeac6
 +            const unsigned reach = (op.vex & 2U) ? 32U : 16U;
 +            std::uint64_t bus;
 +            if (!mx_resolve(segment_linear(seg, offset, reach, access), reach, access, bus)) goto stop;
++            // La página queda a mano para el código nativo. Sin esto, una página que sólo tocan estas formas (los datos
++            // de un programa AVX) no llegaba nunca a estarlo, y su código nativo salía en cada instrucción.
++            if (plain) {
++              const std::uint8_t* unused = nullptr;
++              (void)mxn_at(store ? mx_dwrite_ : mx_dread_, segment_linear(seg, offset, reach, access), reach, access, unused);
++            }
 +          }
 +          ++mx_stats_.scalar_forms[(op.alu == 0xf3 ? 512U : op.alu == 0xf2 ? 768U : op.alu == 0x66 ? 256U : 0U) +
 +                                   (op.opcode & 0xffU) ];

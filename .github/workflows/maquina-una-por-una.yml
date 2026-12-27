@@ -1,0 +1,46 @@
+name: Maquina - una por una (velocidad y exactitud en ARM64 real)
+'on':
+  push:
+    branches: [franky/app-1]
+    paths: [.github/workflows/maquina-una-por-una.yml]
+permissions:
+  contents: read
+jobs:
+  medir:
+    name: Punto 1, producto punto
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      RL: ${{ github.workspace }}/etapa1/terminalx/reverse-linux
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Preparar las fuentes de la maquina
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y cmake ninja-build zlib1g-dev autoconf automake libtool perl pkg-config unzip zip
+        bash "$RL/restaurar-q3.sh"
+    - name: Compilar con y sin la pieza
+      shell: bash
+      run: |
+        set -euo pipefail
+        PRIME="${PRIME:-$RUNNER_TEMP/q3/laplace/salto-1/Q3-Salto-1/Prime}"
+        for k in con sin; do
+          extra=""; [ $k = sin ] && extra="-DCMAKE_CXX_FLAGS=-DMUNDO_X_MEDIR_SIN_PUNTO=1"
+          cmake -S "$PRIME" -B "$RUNNER_TEMP/$k" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON $extra > /dev/null
+          cmake --build "$RUNNER_TEMP/$k" --parallel 4 --target reverse_windows_x86_ether_fuzz_test 2>&1 | tail -3
+        done
+    - name: Velocidad y exactitud
+      shell: bash
+      run: |
+        set -uo pipefail
+        lscpu | grep -i "model name" || true
+        for v in 1 2 3; do for k in sin con; do
+          b=$(find "$RUNNER_TEMP/$k" -name reverse_windows_x86_ether_fuzz_test -type f | head -1)
+          echo "=== $k $v $(BANCO_PUNTO=1 "$b" --bench 200000)"
+        done; done
+        b=$(find "$RUNNER_TEMP/con" -name reverse_windows_x86_ether_fuzz_test -type f | head -1)
+        for s in 401 402 403 404; do FUZZ_PUNTO=1 timeout 600 "$b" --programs 300 --seed $s --show 3 > f.txt 2>&1 || true
+          echo "=== FUZZ $(grep -o 'programs=[0-9]* comparisons=[0-9]* mismatches=[0-9]*' f.txt)"; grep -m2 -A2 "MISMATCH\|did not" f.txt | cut -c1-300 || true; done
