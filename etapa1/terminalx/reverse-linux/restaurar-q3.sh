@@ -22,6 +22,9 @@ git -C "$prime/deps/mundo-X" -c commit.gpgsign=false commit -qm "Mundo X: Éter 
 test "$(git -C "$prime/deps/mundo-X" rev-parse HEAD)" = 9d23e47fedbfa4256c6940be1633cab082d397ff
 git -C "$prime" apply --index --binary "$r/q3-prime.patch"
 git -C "$prime" -c commit.gpgsign=false commit -qm "franky sobre Q3 + Salto: Reverse D Linux, Laplace completo, IA encima y máquina debajo"
+# salida.patch: la gráfica entrega la pantalla y el puntero directo al teléfono (la imagen no pasa por la CPU).
+git -C "$prime" apply --index --binary "$r/salida.patch"
+git -C "$prime" -c commit.gpgsign=false commit -qm "Salida directa: Adreno a pantalla, puntero en la gráfica y orden en la corriente del motor"
 test -z "$(git -C "$prime" status --porcelain)"
 (cd "$prime" && python3 scripts/verify_deps.py)
 echo "PRIME=$prime" >> "${GITHUB_ENV:-/dev/null}"
