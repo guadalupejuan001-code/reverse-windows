@@ -1,0 +1,207 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index c02dba0..ee8dd2f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -863,6 +863,10 @@ if(BUILD_TESTING)
+   target_link_libraries(reverse_windows_puente_salida_test PRIVATE reverse_windows_component_headers)
+   add_test(NAME reverse_windows_puente_salida COMMAND reverse_windows_puente_salida_test)
+   set_tests_properties(reverse_windows_puente_salida PROPERTIES SKIP_RETURN_CODE 77)
++  add_executable(reverse_windows_puente_sombreadores_test tests/puente_sombreadores_test.cpp)
++  target_link_libraries(reverse_windows_puente_sombreadores_test PRIVATE reverse_windows_component_headers)
++  add_test(NAME reverse_windows_puente_sombreadores COMMAND reverse_windows_puente_sombreadores_test)
++  set_tests_properties(reverse_windows_puente_sombreadores PROPERTIES SKIP_RETURN_CODE 77)
+   foreach(puente_test IN ITEMS puente_gpu_qram puente_unificada puente_reverse_gpu puente_placa puente_ventana_qram puente_mundox)
+     add_executable(reverse_windows_${puente_test}_test tests/${puente_test}_test.cpp)
+     target_link_libraries(reverse_windows_${puente_test}_test PRIVATE reverse_windows_component_headers)
+diff --git a/src/puente/mundox_gl/motor_gl.hpp b/src/puente/mundox_gl/motor_gl.hpp
+index eabca6c..45ffe38 100644
+--- a/src/puente/mundox_gl/motor_gl.hpp
++++ b/src/puente/mundox_gl/motor_gl.hpp
+@@ -419,6 +419,7 @@ struct Ctx {
+   std::vector<u32> fb, vb, ib, viewport, scissor; float blend_color[4] = {};
+   std::vector<u32> consts[2], views[2], samplers[2]; float clip[32] = {}; u32 stipple[32] = {};  // planos de recorte del usuario (8 x 4)
+   std::map<u32, int> shader_of;   // nombre que este programa le dio al sombreador -> sombreador traducido
++  struct Trozos { std::string texto; u32 total = 0; }; std::map<u32, Trozos> a_medias;   // sombreadores que aun no llegan enteros
+   u32 stencil_ref = 0;            // referencia de plantilla: delante en el byte bajo, atrás en el siguiente
+ };
+ inline std::map<u32, Ctx> ctxs;
+@@ -645,7 +646,18 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
+       case VIRGL_CCMD_CREATE_OBJECT:
+         if (kind == VIRGL_OBJECT_SHADER && len > 5) {
+           const size_t skip = 5 + (p[5] ? 4 + size_t(p[5]) * 2 : 0);
++          if (skip >= len) break;
+           const char* text = reinterpret_cast<const char*>(p + 1 + skip); std::string s(text, strnlen(text, (len - skip) * 4));
++          // Un sombreador largo no cabe en un envio: llega en trozos. p[3] = bytes totales en el primero (con su cero final);
++          // en los siguientes, bit alto encendido y el punto exacto donde va. Se traduce cuando ya esta entero.
++          const bool sigue = p[3] & 0x80000000u; const u32 cuanto = p[3] & 0x7fffffffu;
++          if (sigue || s.size() + 1 < cuanto) {
++            auto& t = c.a_medias[p[1]];
++            if (!sigue) { t.texto.clear(); t.total = cuanto; c.shader_of[p[1]] = -1; c.obj[kind & 15][p[1]] = std::vector<u32>(p + 1, p + 1 + len); }
++            else if (!t.total || cuanto != t.texto.size()) { std::fprintf(stderr, "sombreador en trozos: llego el %u y tocaba el %zu\n", cuanto, t.texto.size()); c.a_medias.erase(p[1]); break; }
++            t.texto += s; if (t.texto.size() + 1 < t.total) break;
++            s = std::move(t.texto); c.a_medias.erase(p[1]);
++          }
+           if (spv_dir == "-") {
+             // Traductor propio: el texto que manda Linux -> SPIR-V, aquí mismo. Lo ya traducido se recuerda por su texto.
+             auto it = own_index.find(s);
+@@ -659,8 +671,9 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
+             if (it == shader_index.end()) std::fprintf(stderr, "sombreador desconocido (%zu bytes)\n", s.size());
+           }
+         }
+-        c.obj[kind & 15][p[1]] = std::vector<u32>(p + 1, p + 1 + len); break;
+-      case VIRGL_CCMD_DESTROY_OBJECT: c.obj[kind & 15].erase(p[1]); break;
++        if (kind != VIRGL_OBJECT_SHADER || !(p[3] & 0x80000000u)) c.obj[kind & 15][p[1]] = std::vector<u32>(p + 1, p + 1 + len);
++        break;
++      case VIRGL_CCMD_DESTROY_OBJECT: if (kind == VIRGL_OBJECT_SHADER) c.a_medias.erase(p[1]); c.obj[kind & 15].erase(p[1]); break;
+       case VIRGL_CCMD_BIND_OBJECT: c.bound[kind & 15] = p[1]; break;
+       case VIRGL_CCMD_BIND_SHADER: if (len >= 2 && p[2] < 6) c.shader[p[2]] = p[1]; break;
+       case VIRGL_CCMD_SET_FRAMEBUFFER_STATE: c.fb.assign(p + 1, p + 1 + len); break;
+@@ -864,7 +877,8 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
+           if (vh && vo != c.obj[VIRGL_OBJECT_SAMPLER_VIEW].end()) { auto r = res.find(rid(vo->second[1])); if (r != res.end() && r->second.img && r->second.kind == want && &r->second != target && &r->second != zs) im[s_].imageView = swizzled_view(r->second, vo->second.size() > 5 ? vo->second[5] : 0x688, vo->second.size() > 4 ? (vo->second[4] & 0xff) : 0, vo->second.size() > 4 ? ((vo->second[4] >> 8) & 0xff) : 255); }  // leer la misma superficie en la que se pinta no está definido: se da blanco
+           im[s_].sampler = sampler_for(c, sh);
+         }
+-        std::string key; key.reserve(2100);
++        const int alto_en = spv_dir == "-" && fs < int(own.size()) ? own[fs].alto_en : -1; const float alto = float(fh);
++        std::string key; key.reserve(2100); if (alto_en >= 0) key.append(reinterpret_cast<const char*>(&alto), 4);
+         for (u32 stage_i = 0; stage_i < 2; ++stage_i) { const u32 n = u32(std::min<size_t>(ub_size[stage_i], c.consts[stage_i].size() * 4)); key.append(reinterpret_cast<const char*>(&n), 4); if (n) key.append(reinterpret_cast<const char*>(c.consts[stage_i].data()), n); }
+         for (u32 s_ = 0; s_ < 12; ++s_) { key.append(reinterpret_cast<const char*>(&im[s_].imageView), sizeof(VkImageView)); key.append(reinterpret_cast<const char*>(&im[s_].sampler), sizeof(VkSampler)); }
+         auto known = contents.find(key);
+@@ -879,6 +893,7 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
+             const VkDeviceSize at_u = uniform_at; uniform_at += ub_size[stage_i];
+             std::memset(uniforms.p + at_u, 0, ub_size[stage_i]);
+             if (!c.consts[stage_i].empty()) std::memcpy(uniforms.p + at_u, c.consts[stage_i].data(), std::min<size_t>(ub_size[stage_i], c.consts[stage_i].size() * 4));
++            if (stage_i == 1 && alto_en >= 0) std::memcpy(uniforms.p + at_u + VkDeviceSize(alto_en) * 16, &alto, 4);
+             ub[stage_i] = {uniforms.b, at_u, ub_size[stage_i]};
+             wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr[nw].dstSet = ds[0]; wr[nw].dstBinding = stage_i; wr[nw].descriptorCount = 1; wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; wr[nw].pBufferInfo = &ub[stage_i]; ++nw;
+           }
+diff --git a/src/puente/mundox_gl/tgsi_spirv.hpp b/src/puente/mundox_gl/tgsi_spirv.hpp
+index 3cf761d..eba243f 100644
+--- a/src/puente/mundox_gl/tgsi_spirv.hpp
++++ b/src/puente/mundox_gl/tgsi_spirv.hpp
+@@ -13,7 +13,7 @@
+ 
+ namespace mundox_gl {
+ using W = std::uint32_t;
+-struct Shader { std::vector<W> spirv; bool vertex = false; unsigned consts = 0; std::set<unsigned> samplers, inputs, shadow, locations; std::map<unsigned, unsigned> dims; bool color_in = false, writes_psize = false; std::string text; };
++struct Shader { std::vector<W> spirv; bool vertex = false; unsigned consts = 0; int alto_en = -1;  /* casilla de constantes donde el motor pone el alto del lienzo */ std::set<unsigned> samplers, inputs, shadow, locations; std::map<unsigned, unsigned> dims; bool color_in = false, writes_psize = false; std::string text; };
+ 
+ class TgsiSpirv {
+  public:
+@@ -64,7 +64,7 @@ class TgsiSpirv {
+   std::map<std::string, W> vars;  // "T12", "O0", "I1", "A0", "S0", "M3" (inmediato, constante)
+   bool vertex = false; bool terminated = false; bool flat = false; bool has_color_in = false;
+   unsigned alpha_func = 7; float alpha_ref = 0; bool twoside = false; W front_facing = 0, depth_local = 0, depth_out = 0, color0_local = 0;
+-  bool stipple = false; W fragcoord_var = 0;
++  bool stipple = false; W fragcoord_var = 0; bool desde_abajo = false, centro_entero = false;
+   unsigned clip_mask = 0; W clip_out = 0, clip_pc = 0, clipvertex_local = 0, p_pc_f4 = 0, p_out_float = 0; bool clipvertex_pending = false;
+   bool emit_point_size = false; float point_size = 1.0f; std::set<unsigned> fill, io_locations; bool writes_psize = false;
+   W ubo = 0, p_ubo_u4 = 0; unsigned consts = 0; std::map<unsigned, W> samp_var; W t_img = 0, t_simg = 0, t_img_shadow = 0, t_simg_shadow = 0;
+@@ -209,7 +209,11 @@ class TgsiSpirv {
+     std::map<unsigned, std::vector<W>> imms; size_t first_op = lines.size();
+     for (size_t li = 1; li < lines.size(); ++li) {
+       const std::string& s = lines[li];
+-      if (s.rfind("PROPERTY", 0) == 0) continue;
++      if (s.rfind("PROPERTY", 0) == 0) {
++        if (s.find("FS_COORD_ORIGIN LOWER_LEFT") != std::string::npos) desde_abajo = true;
++        if (s.find("FS_COORD_PIXEL_CENTER INTEGER") != std::string::npos) centro_entero = true;
++        continue;
++      }
+       if (s.rfind("DCL ", 0) == 0) {
+         const auto parts = split(s.substr(4)); std::string head = parts[0]; const auto lb = head.find('['); const std::string file = head.substr(0, lb);
+         const std::string range = head.substr(lb + 1, head.find(']') - lb - 1); const auto dots = range.find("..");
+@@ -235,6 +239,8 @@ class TgsiSpirv {
+     // 2) variables de interfaz
+     std::vector<W> head, pre, post;  // cabecera de la función (variables), copias de entrada, copias de salida
+     const W main_fn = id();
++    // El sombreador pregunta en que punto del lienzo esta contando desde abajo: hace falta el alto. Va en una casilla extra.
++    int alto_en = -1; if (!vertex && desde_abajo) for (auto& in : ins) if (in.sem == "POSITION") { alto_en = int(consts++); break; }
+     if (consts) {
+       const W arr = id(); put(types, OpTypeArray, {arr, t_u4, cu(consts)}); put(decos, OpDecorate, {arr, 6, 16});
+       const W st = id(); put(types, OpTypeStruct, {st, arr}); put(decos, OpDecorate, {st, 2}); put(decos, OpMemberDecorate, {st, 0, 35, 0});
+@@ -271,6 +277,12 @@ class TgsiSpirv {
+       const W l = local("I" + std::to_string(in.idx), head); W f = id();
+       if (as_s || as_u) { const W raw = id(); put(pre, OpLoad, {as_s ? t_i4 : t_u4, raw, g}); put(pre, as_s ? OpConvertSToF : OpConvertUToF, {t_f4, f, raw}); }
+       else put(pre, OpLoad, {t_f4, f, g});
++      if (!vertex && in.sem == "POSITION" && (alto_en >= 0 || centro_entero)) {
++        W x = id(), y = id(); put(pre, OpCompositeExtract, {t_float, x, f, 0}); put(pre, OpCompositeExtract, {t_float, y, f, 1});
++        if (alto_en >= 0) { W p = id(); put(pre, OpAccessChain, {p_ubo_u4, p, ubo, cu(0), cu(unsigned(alto_en))}); W v = id(); put(pre, OpLoad, {t_u4, v, p}); W vf = id(); put(pre, OpBitcast, {t_f4, vf, v}); W h = id(); put(pre, OpCompositeExtract, {t_float, h, vf, 0}); W r = id(); put(pre, OpFSub, {t_float, r, h, y}); y = r; }
++        if (centro_entero) { W a = id(), b = id(); put(pre, OpFSub, {t_float, a, x, c_half}); put(pre, OpFSub, {t_float, b, y, c_half}); x = a; y = b; }
++        W g1 = id(), g2 = id(); put(pre, OpCompositeInsert, {t_f4, g1, x, f, 0}); put(pre, OpCompositeInsert, {t_f4, g2, y, g1, 1}); f = g2;
++      }
+       if (!vertex && twoside && in.sem == "COLOR") {
+         const W gb = id(); put(types, OpVariable, {p_in_f4, gb, 1}); iface.push_back(gb); put(decos, OpDecorate, {gb, 30, location("BCOLOR", in.sidx)}); io_locations.insert(location("BCOLOR", in.sidx)); if (flat) put(decos, OpDecorate, {gb, 14});
+         if (!front_facing) { const W p_in_b = id(); put(types, OpTypePointer, {p_in_b, 1, t_bool}); front_facing = id(); put(types, OpVariable, {p_in_b, front_facing, 1}); iface.push_back(front_facing); put(decos, OpDecorate, {front_facing, 11, 17}); }
+@@ -361,7 +373,7 @@ class TgsiSpirv {
+       auto ucmp = [&](W code) { W o = id(); put(fn, code, {t_b4, o, load_u(R(1)), load_u(R(2))}); store_u(R(0), mask(o)); };
+       auto icmp = [&](W code) { W o = id(); put(fn, code, {t_b4, o, load_i(R(1)), load_i(R(2))}); store_u(R(0), mask(o)); };
+       auto ubin = [&](W code) { W o = id(); put(fn, code, {t_u4, o, load_u(R(1)), load_u(R(2))}); store_u(R(0), o); };
+-      if (op == "MOV") { const Reg r = R(1); if (r.neg || r.abs) store_f(R(0), load_f(r)); else store_u(R(0), load_u(r)); }
++      if (op == "MOV") { const Reg r = R(1); if (r.neg || r.abs || saturate) store_f(R(0), load_f(r)); else store_u(R(0), load_u(r)); }
+       else if (op == "MUL") fbin(OpFMul); else if (op == "ADD") fbin(OpFAdd); else if (op == "DIV") fbin(OpFDiv);
+       else if (op == "MAX") fext(40, 2); else if (op == "MIN") fext(37, 2); else if (op == "FRC") fext(10, 1); else if (op == "FLR") fext(8, 1);
+       else if (op == "ABS") fext(4, 1); else if (op == "SQRT") fext(31, 1);
+@@ -490,7 +502,7 @@ class TgsiSpirv {
+     { std::vector<W> a = {vertex ? 0u : 4u, main_fn}; const char n[] = "main"; std::vector<W> sv((sizeof n + 3) / 4, 0); std::memcpy(sv.data(), n, sizeof n); a.insert(a.end(), sv.begin(), sv.end()); a.insert(a.end(), iface.begin(), iface.end()); put(entry, OpEntryPoint, a); }
+     if (!vertex) put(modes, OpExecutionMode, {main_fn, 7});
+     if (depth_out) put(modes, OpExecutionMode, {main_fn, 12});
+-    Shader out; out.vertex = vertex; out.consts = consts; out.color_in = has_color_in; out.text = text; out.shadow = shadow_samplers; out.dims = samp_dim; out.locations = io_locations; out.writes_psize = writes_psize; if (vertex) for (auto& in : ins) out.inputs.insert(in.idx); for (auto& [i, v] : samp_var) out.samplers.insert(i);
++    Shader out; out.vertex = vertex; out.consts = consts; out.alto_en = alto_en; out.color_in = has_color_in; out.text = text; out.shadow = shadow_samplers; out.dims = samp_dim; out.locations = io_locations; out.writes_psize = writes_psize; if (vertex) for (auto& in : ins) out.inputs.insert(in.idx); for (auto& [i, v] : samp_var) out.samplers.insert(i);
+     std::vector<W> body; put(body, OpFunction, {t_void, main_fn, 0, t_fnv}); put(body, OpLabel, {id()});
+     body.insert(body.end(), head.begin(), head.end()); body.insert(body.end(), pre.begin(), pre.end()); body.insert(body.end(), fn.begin(), fn.end());
+     if (terminated) put(body, OpLabel, {id()});
+diff --git a/tests/puente_sombreadores_test.cpp b/tests/puente_sombreadores_test.cpp
+new file mode 100644
+index 0000000..32b5c74
+--- /dev/null
++++ b/tests/puente_sombreadores_test.cpp
+@@ -0,0 +1,50 @@
++// Sombreadores que piden los programas GTK4: largos (llegan en trozos), con recorte 0..1 en una copia (MOV_SAT)
++// y que preguntan en que punto del lienzo estan contando desde ABAJO. Cada punto se compara con su cuenta.
++#include "puente/mundox_gl/motor_gl.hpp"
++#include <cmath>
++#include <random>
++namespace m = mundox_gl::motor; using u32 = std::uint32_t;
++static std::vector<u32> w;
++static void pon(u32 op, u32 obj, std::initializer_list<u32> a) { w.push_back(u32(a.size()) << 16 | obj << 8 | op); w.insert(w.end(), a); }
++static u32 f(float x) { u32 v; std::memcpy(&v, &x, 4); return v; }
++static void envia() { m::submit(1, reinterpret_cast<const std::uint8_t*>(w.data()), w.size() * 4); w.clear(); }
++// como lo manda Linux: el primero lleva el largo total con su cero final; los demas, el bit alto y donde van
++static void sombreador(u32 id, u32 tipo, const std::string& t, size_t trozo) {
++  const size_t total = t.size() + 1;
++  for (size_t en = 0; en < total;) {
++    const size_t n = std::min(trozo, total - en), pal = (n + 3) / 4; w.push_back(u32(5 + pal) << 16 | VIRGL_OBJECT_SHADER << 8 | VIRGL_CCMD_CREATE_OBJECT);
++    w.insert(w.end(), {id, tipo, en ? u32(en) | 0x80000000u : u32(total), 300, 0}); const size_t a = w.size(); w.resize(a + pal, 0); std::memcpy(&w[a], t.c_str() + en, n); en += n; if (en < total) envia();
++  }
++}
++int main() {
++  m::spv_dir = "-"; if (!m::start()) { std::puts("sin Vulkan: no se prueba"); return 77; }
++  std::mt19937 az(7); std::uint64_t puntos = 0, mal = 0; u32 rec = 1, obj = 1;
++  const std::string vs = "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\n  0: MOV OUT[0], IN[0]\n  1: END\n";
++  for (int vuelta = 0; vuelta < 60; ++vuelta) {
++    const u32 W = 8 + az() % 90, H = 8 + az() % 90, H2 = H + 1 + az() % 40, tex = rec++, tex2 = rec++, vb = rec++; const float div = 4.0f + float(az() % 100), resta = float(az() % 5) * 0.25f; const bool abajo = vuelta % 4 != 3, entero = vuelta % 5 == 4, recorta = vuelta % 3 != 2;
++    m::resource_create(tex, 2, VIRGL_FORMAT_R32G32B32A32_FLOAT, 2, W, H); m::resource_create(tex2, 2, VIRGL_FORMAT_R32G32B32A32_FLOAT, 2, W, H2); m::resource_create(vb, 0, VIRGL_FORMAT_R8_UNORM, 16, 64, 1);
++    const float v[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1}; const u32 caja[6] = {0, 0, 0, 48, 1, 1}; m::upload(vb, caja, 0, reinterpret_cast<const std::uint8_t*>(v), 48);
++    char b[2][16]; std::snprintf(b[0], 16, "0x%08x", f(1 / div)); std::snprintf(b[1], 16, "0x%08x", f(-resta));
++    std::string fs = std::string("FRAG\nPROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1\n") + (abajo ? "PROPERTY FS_COORD_ORIGIN LOWER_LEFT\n" : "") + (entero ? "PROPERTY FS_COORD_PIXEL_CENTER INTEGER\n" : "PROPERTY FS_COORD_PIXEL_CENTER HALF_INTEGER\n") +
++      "DCL IN[0], POSITION, LINEAR\nDCL OUT[0], COLOR\nDCL TEMP[0..1]\nIMM[0] FLT32 {" + b[0] + ", " + b[1] + ", 0x00000000, 0x3f800000}\n  0: MUL TEMP[0], IN[0].xyxy, IMM[0].xxxx\n  1: ADD TEMP[0], TEMP[0], IMM[0].yyyy\n";
++    int linea = 2; for (u32 i = az() % 300; i--; ++linea) fs += "  " + std::to_string(linea) + ": MOV TEMP[1].x, IMM[0].wwww\n";   // largo de sobra
++    fs += "  " + std::to_string(linea) + (recorta ? ": MOV_SAT" : ": MOV") + " OUT[0], TEMP[0]\n  " + std::to_string(linea + 1) + ": END\n";
++    const u32 o = obj; obj += 8; pon(1, VIRGL_OBJECT_SURFACE, {o, tex, VIRGL_FORMAT_R32G32B32A32_FLOAT, 0, 0}); pon(1, VIRGL_OBJECT_BLEND, {o + 1, 0, 0, 0xfu << 27, 0, 0, 0, 0, 0, 0, 0});
++    pon(1, VIRGL_OBJECT_RASTERIZER, {o + 2, 2, f(1), 0, 0, f(1), 0, 0, 0}); pon(1, VIRGL_OBJECT_DSA, {o + 3, 0, 0, 0, 0}); pon(1, VIRGL_OBJECT_VERTEX_ELEMENTS, {o + 4, 0, 0, 0, VIRGL_FORMAT_R32G32B32A32_FLOAT});
++    sombreador(o + 5, 0, vs, 4096); sombreador(o + 6, 1, fs, 64 + (az() % 200) * 4); pon(2, VIRGL_OBJECT_BLEND, {o + 1}); pon(2, VIRGL_OBJECT_RASTERIZER, {o + 2}); pon(2, VIRGL_OBJECT_DSA, {o + 3}); pon(2, VIRGL_OBJECT_VERTEX_ELEMENTS, {o + 4});
++    pon(31, 0, {o + 5, 0}); pon(31, 0, {o + 6, 1}); pon(5, 0, {1, 0, o}); pon(4, 0, {0, f(W / 2.f), f(H / 2.f), f(.5f), f(W / 2.f), f(H / 2.f), f(.5f)}); pon(6, 0, {16, 0, vb});
++    pon(8, 0, {0, 3, 4, 0, 1, 0, 0, 0, 0, 0, 2, 0});
++    // otra ventana, con otro alto, el mismo sombreador y en el mismo envio
++    pon(1, VIRGL_OBJECT_SURFACE, {o + 7, tex2, VIRGL_FORMAT_R32G32B32A32_FLOAT, 0, 0}); pon(5, 0, {1, 0, o + 7}); pon(4, 0, {0, f(W / 2.f), f(H2 / 2.f), f(.5f), f(W / 2.f), f(H2 / 2.f), f(.5f)}); pon(8, 0, {0, 3, 4, 0, 1, 0, 0, 0, 0, 0, 2, 0}); envia();
++    for (int cual = 0; cual < 2; ++cual) { const u32 t = cual ? tex2 : tex, H_ = cual ? H2 : H;
++    std::vector<std::uint8_t> px; if (!m::read_box(t, 0, 0, W, H_, px) || px.size() < size_t(W) * H_ * 16) { std::printf("vuelta %d: no se pudo leer\n", vuelta); ++mal; continue; }
++    for (u32 y = 0; y < H_; ++y) for (u32 x = 0; x < W; ++x) {
++      float c[4]; std::memcpy(c, &px[(size_t(y) * W + x) * 16], 16); float ex = float(x) + .5f, ey = abajo ? float(H_) - (float(y) + .5f) : float(y) + .5f; if (entero) ex -= .5f, ey -= .5f;
++      ex = ex / div - resta; ey = ey / div - resta; if (recorta) ex = std::clamp(ex, 0.f, 1.f), ey = std::clamp(ey, 0.f, 1.f); ++puntos;
++      if (std::fabs(c[0] - ex) > 1e-4f || std::fabs(c[1] - ey) > 1e-4f || std::fabs(c[2] - ex) > 1e-4f) { if (++mal < 6) std::printf("vuelta %d (%u,%u) de %ux%u: %g %g, tocaba %g %g\n", vuelta, x, y, W, H_, c[0], c[1], ex, ey); }
++    }
++    }
++    m::resource_destroy(tex); m::resource_destroy(tex2); m::resource_destroy(vb);
++  }
++  std::printf("sombreadores: %llu puntos, %llu mal\n", (unsigned long long)puntos, (unsigned long long)mal); return mal ? 1 : 0;
++}

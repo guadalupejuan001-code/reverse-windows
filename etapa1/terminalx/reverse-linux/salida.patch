@@ -1,0 +1,1023 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index cf99321..c02dba0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -858,6 +858,11 @@ endif()
+ 
+ # Puente gráfico (reverseGPU, memoria GPU sobre QRAM, conexión a la placa).
+ if(BUILD_TESTING)
++  # Salida directa (gráfica -> pantalla): necesita un Vulkan del anfitrión; sin él se salta.
++  add_executable(reverse_windows_puente_salida_test tests/puente_salida_test.cpp)
++  target_link_libraries(reverse_windows_puente_salida_test PRIVATE reverse_windows_component_headers)
++  add_test(NAME reverse_windows_puente_salida COMMAND reverse_windows_puente_salida_test)
++  set_tests_properties(reverse_windows_puente_salida PROPERTIES SKIP_RETURN_CODE 77)
+   foreach(puente_test IN ITEMS puente_gpu_qram puente_unificada puente_reverse_gpu puente_placa puente_ventana_qram puente_mundox)
+     add_executable(reverse_windows_${puente_test}_test tests/${puente_test}_test.cpp)
+     target_link_libraries(reverse_windows_${puente_test}_test PRIVATE reverse_windows_component_headers)
+diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
+index 7ae37cf..fe81eef 100644
+--- a/android/app/src/main/cpp/terminal_native.cpp
++++ b/android/app/src/main/cpp/terminal_native.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <chrono>
+ #include <limits>
+ #include <memory>
+@@ -33,6 +34,7 @@ struct Terminal {
+ std::mutex registry_mutex;
+ std::unordered_map<jlong, std::shared_ptr<Terminal>> registry;
+ jlong next_handle = 1;
++std::atomic<int> desktop_visits{0};
+ 
+ void throw_java(JNIEnv* env, const char* type, const char* message) {
+   if (env->ExceptionCheck()) return;
+@@ -420,6 +422,32 @@ JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_gameSurfac
+   current = window;
+ }
+ 
++// Salida directa del escritorio (Adreno -> pantalla): la app entrega la superficie de su visor, o null cuando se va.
++// Con la máquina abierta la anterior se suelta aquí mismo, antes de que Android la destruya.
++JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_desktopSurface(JNIEnv* env, jclass, jlong handle, jobject surface) {
++  namespace motor = mundox_gl::motor;
++  motor::salida().suelta = [](void* w) { ANativeWindow_release(static_cast<ANativeWindow*>(w)); };
++  motor::salida_ventana(surface ? ANativeWindow_fromSurface(env, surface) : nullptr);
++  std::shared_ptr<Terminal> terminal;
++  { std::lock_guard<std::mutex> lock(registry_mutex); const auto it = registry.find(handle); if (it != registry.end()) terminal = it->second; }
++  if (terminal) {
++    desktop_visits.fetch_add(1);   // la máquina cede el paso: la interfaz no se queda esperando
++    { std::lock_guard<std::mutex> lock(terminal->mutex); motor::salida_gira(); }
++    desktop_visits.fetch_sub(1);
++  }
++}
++
++// Dónde se ve la pantalla de Linux dentro del visor (ampliar y mover con los dedos).
++JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_desktopView(JNIEnv*, jclass, jfloat x, jfloat y, jfloat scale, jfloat width, jboolean smooth) {
++  mundox_gl::motor::salida_vista(x, y, scale, width, smooth == JNI_TRUE);
++}
++
++// Un giro de la salida. 0: la pantalla va por el camino de siempre (video); si no, ancho << 16 | alto de la que va directa.
++JNIEXPORT jint JNICALL Java_com_reversewindows_android_TerminalNative_desktop(JNIEnv* env, jclass, jlong handle) {
++  for (int i = 0; i < 400 && desktop_visits.load() > 0; ++i) std::this_thread::sleep_for(std::chrono::microseconds(50));
++  return guarded<jint>(env, 0, [&] { return with_terminal(handle, [](Session&) { mundox_gl::motor::salida_gira(); return jint(mundox_gl::motor::salida_tam()); }); });
++}
++
+ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_gamePresents(JNIEnv*, jclass) {
+   auto get = mundox_dx_lib() ? reinterpret_cast<std::uint64_t (*)()>(dlsym(mundox_dx_lib(), "mxdx_presents")) : nullptr;
+   return get ? jlong(get()) : 0;
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
+index 1bab227..8a253a5 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalActivity.java
+@@ -62,6 +62,8 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+     // Pantalla de juego: el traductor DirectX Mundo X presenta aquí directo (Adreno → pantalla),
+     // sin pasar por Linux. Aparece mientras llegan cuadros y se va 3 s después del último.
+     private android.view.SurfaceView juego;
++    // El escritorio: la gráfica entrega aquí cada cuadro (Adreno → pantalla) y la CPU no carga la imagen.
++    private android.view.SurfaceView escritorio;
+     private long juegoCuadros = 0, juegoUltimo = 0;
+     private TextView status, tabTerminal, tabScreen, velocimetro;
+     private Button ctrl, alt;
+@@ -98,6 +100,15 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+             @Override public void surfaceDestroyed(android.view.SurfaceHolder h) { TerminalNative.gameSurface(null); }
+         });
+         middle.addView(juego, new FrameLayout.LayoutParams(-1, -1));
++        escritorio = new android.view.SurfaceView(this);
++        escritorio.setVisibility(View.GONE);
++        escritorio.getHolder().addCallback(new android.view.SurfaceHolder.Callback() {
++            @Override public void surfaceCreated(android.view.SurfaceHolder h) { }
++            @Override public void surfaceChanged(android.view.SurfaceHolder h, int f, int w, int hh) { machine.desktopSurface(h.getSurface()); }
++            @Override public void surfaceDestroyed(android.view.SurfaceHolder h) { machine.desktopSurface(null); }
++        });
++        middle.addView(escritorio, new FrameLayout.LayoutParams(-1, -1));
++        screen.setVista(machine::desktopView);
+         // la pantalla de Linux queda encima (transparente mientras hay juego): los toques siguen yendo a Linux
+         middle.addView(screen, new FrameLayout.LayoutParams(-1, -1));
+         // La velocidad siempre a la vista, en vertical y en horizontal: una placa chica sobre el monitor.
+@@ -401,6 +412,13 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+ 
+     @Override public void video(int[] frame) { main.post(() -> screen.apply(frame)); }
+ 
++    @Override public void desktop(int width, int height) { main.post(() -> screen.direct(width, height)); }
++
++    /** La superficie del escritorio solo existe con la pestaña Pantalla a la vista y sin un juego encima. */
++    private void mostrarEscritorio() {
++        escritorio.setVisibility(screenMode && juego.getVisibility() != View.VISIBLE ? View.VISIBLE : View.GONE);
++    }
++
+     @Override public void stopped() { output(); }
+ 
+     @Override public void notice(String text) {
+@@ -612,6 +630,7 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+         screenMode = on;
+         machine.setScreenMode(on);
+         screen.setVisibility(on ? View.VISIBLE : View.GONE);
++        mostrarEscritorio();
+         paintTabs();
+         view.requestFocus();
+         if (on && prefs.getInt("ayuda-pantalla", 0) < 2) {
+@@ -928,11 +947,13 @@ public final class TerminalActivity extends Activity implements TerminalMachine.
+                 juego.setVisibility(View.VISIBLE);
+                 screen.setAlpha(0f);
+                 view.setAlpha(0f);
++                mostrarEscritorio();
+             }
+         } else if (juego.getVisibility() == View.VISIBLE && ahora - juegoUltimo > 3000) {
+             juego.setVisibility(View.GONE);
+             screen.setAlpha(1f);
+             view.setAlpha(1f);
++            mostrarEscritorio();
+         }
+     }
+ }
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
+index 92025fe..8893009 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
+@@ -55,6 +55,8 @@ final class TerminalMachine {
+         void output();
+         void status(String text);
+         void video(int[] frame);
++        /** La pantalla sale directa de la gráfica con este tamaño; 0×0 = vuelve a llegar por video(). */
++        default void desktop(int width, int height) { }
+         void stopped();
+         /** Un aviso corto para el usuario (archivo recibido o guardado). */
+         default void notice(String text) { }
+@@ -131,6 +133,18 @@ final class TerminalMachine {
+         if (listener == l) listener = null;
+     }
+ 
++    /** La superficie donde la gráfica entrega el escritorio; null cuando el visor se va. */
++    void desktopSurface(android.view.Surface surface) {
++        TerminalNative.desktopSurface(openHandle, surface);
++        wake();
++    }
++
++    void desktopView(float x, float y, float scale, float width, boolean smooth) {
++        TerminalNative.desktopView(x, y, scale, width, smooth);
++        wake();
++    }
++    private volatile long openHandle;
++
+     void setScreenMode(boolean on) {
+         screenMode = on;
+         screenFull = true;
+@@ -427,6 +441,7 @@ final class TerminalMachine {
+             files = null;
+             if (gate != null) gate.stop();
+             if (audio != null) audio.stop();
++            openHandle = 0;
+             if (handle != 0) TerminalNative.close(handle);
+             if (iso != null) try { iso.close(); } catch (IOException ignored) { }
+             running = false;
+@@ -458,6 +473,9 @@ final class TerminalMachine {
+         boolean ready = linuxReady;
+         String tail = "";
+         long sleepDeadline = 0;
++        int desktopShown = 0;
++        Listener desktopTold = null;
++        openHandle = handle;
+         while (running) {
+             if (sleepRequested && sleepDeadline == 0) {
+                 sleepDeadline = SystemClock.elapsedRealtime() + SLEEP_WAIT_MS;
+@@ -509,7 +527,15 @@ final class TerminalMachine {
+                 try { l.snapshot(TerminalNative.diagnostic(handle)); }
+                 catch (RuntimeException | OutOfMemoryError e) { notice("No se pudo leer el diagnóstico"); }
+             }
+-            if (screenMode && l != null && tick - lastScreen >= 100) {
++            // Salida directa: la gráfica entrega el cuadro ella misma; aquí solo se le da su giro y se sabe si va directa.
++            final int directo = TerminalNative.desktop(handle);
++            if (l != null && (directo != desktopShown || l != desktopTold)) {
++                if (directo == 0) screenFull = true;
++                desktopShown = directo;
++                desktopTold = l;
++                l.desktop(directo >>> 16, directo & 0xffff);
++            }
++            if (directo == 0 && screenMode && l != null && tick - lastScreen >= 100) {
+                 lastScreen = tick;
+                 final int[] video = TerminalNative.video(handle, screenFull);
+                 screenFull = false;
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
+index d6fe2f2..ebf33a7 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalNative.java
+@@ -70,4 +70,9 @@ final class TerminalNative {
+     // cuadros lleva presentados (la pantalla aparece mientras crecen).
+     static native void gameSurface(android.view.Surface surface);
+     static native long gamePresents();
++    // Salida directa del escritorio (Adreno a pantalla): superficie del visor, cómo se ve en él y tamaño
++    // (ancho << 16 | alto; 0 = la pantalla va por video()).
++    static native void desktopSurface(long handle, android.view.Surface surface);
++    static native void desktopView(float x, float y, float scale, float width, boolean smooth);
++    static native int desktop(long handle);
+ }
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalScreen.java b/android/app/src/main/java/com/reversewindows/android/TerminalScreen.java
+index ba84461..c4aa496 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalScreen.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalScreen.java
+@@ -29,6 +29,36 @@ final class TerminalScreen extends View {
+     private int frames;
+     private float zoom = 1f, panX, panY;  // zoom sobre el ajuste; pan = esquina del cuadro en la vista
+     private Runnable tap;
++    // Salida directa: la imagen la pone la gráfica en la superficie de abajo; esta vista solo lleva los dedos.
++    private int directWidth, directHeight;
++
++    interface Vista { void cambia(float x, float y, float escala, float ancho, boolean suave); }
++    private Vista vista;
++    void setVista(Vista v) { vista = v; }
++
++    /** La pantalla llega directa de la gráfica con ese tamaño; 0 = vuelve a pintarse aquí. */
++    void direct(int width, int height) {
++        if (width == directWidth && height == directHeight) return;
++        boolean antes = frame != null || directWidth > 0;
++        int w = fw(), h = fh();
++        directWidth = width; directHeight = height;
++        setBackgroundColor(width > 0 ? 0 : 0xff000000);
++        if (!antes || fw() != w || fh() != h) zoom = 1f;
++        clampPan();
++        mueve();
++    }
++    boolean isDirect() { return directWidth > 0; }
++    private int fw() { return directWidth > 0 ? directWidth : frame == null ? 0 : frame.getWidth(); }
++    private int fh() { return directWidth > 0 ? directHeight : frame == null ? 0 : frame.getHeight(); }
++
++    /** Se movió o amplió: directa, se lo dice a la gráfica; si no, se repinta aquí. */
++    private void mueve() {
++        if (directWidth > 0 && vista != null && getWidth() > 0) {
++            float s = fit() * zoom;
++            vista.cambia(panX, panY, s, getWidth(), s < 1.5f);
++        }
++        invalidate();
++    }
+ 
+     TerminalScreen(Context context) {
+         super(context);
+@@ -45,9 +75,9 @@ final class TerminalScreen extends View {
+                 return true;
+             }
+             @Override public boolean onDoubleTap(MotionEvent e) {
+-                if (frame == null) return true;
++                if (fw() == 0) return true;
+                 // Ajustado -> ancho del teléfono (o el doble si ya lo llena); ampliado -> ajustado.
+-                float fitWidth = getWidth() / (frame.getWidth() * fit());
++                float fitWidth = getWidth() / (fw() * fit());
+                 float next = zoom > 1.05f ? 1f : Math.max(2f, fitWidth);
+                 zoomAround(next, e.getX(), e.getY());
+                 return true;
+@@ -55,7 +85,7 @@ final class TerminalScreen extends View {
+             @Override public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
+                 panX -= dx; panY -= dy;
+                 clampPan();
+-                invalidate();
++                mueve();
+                 return true;
+             }
+         });
+@@ -64,12 +94,12 @@ final class TerminalScreen extends View {
+     void setOnTap(Runnable action) { tap = action; }
+ 
+     int frames() { return frames; }
+-    int frameWidth() { return frame == null ? 0 : frame.getWidth(); }
+-    int frameHeight() { return frame == null ? 0 : frame.getHeight(); }
++    int frameWidth() { return fw(); }
++    int frameHeight() { return fh(); }
+     float zoom() { return zoom; }
+ 
+     /** Vuelve a "toda la pantalla". */
+-    void resetZoom() { zoom = 1f; clampPan(); invalidate(); }
++    void resetZoom() { zoom = 1f; clampPan(); mueve(); }
+ 
+     /** Aplica un paquete de TerminalNative.video(); en el hilo de la interfaz. */
+     void apply(int[] video) {
+@@ -97,12 +127,12 @@ final class TerminalScreen extends View {
+ 
+     /** Escala que hace caber el cuadro entero en la vista. */
+     private float fit() {
+-        if (frame == null || getWidth() == 0 || getHeight() == 0) return 1f;
+-        return Math.min(getWidth() / (float) frame.getWidth(), getHeight() / (float) frame.getHeight());
++        if (fw() == 0 || getWidth() == 0 || getHeight() == 0) return 1f;
++        return Math.min(getWidth() / (float) fw(), getHeight() / (float) fh());
+     }
+ 
+     private void zoomAround(float next, float fx, float fy) {
+-        if (frame == null) return;
++        if (fw() == 0) return;
+         next = Math.max(1f, Math.min(MAX_ZOOM, next));
+         float before = fit() * zoom, after = fit() * next;
+         // El punto del cuadro bajo los dedos se queda bajo los dedos.
+@@ -111,18 +141,18 @@ final class TerminalScreen extends View {
+         panX = fx - u * after;
+         panY = fy - v * after;
+         clampPan();
+-        invalidate();
++        mueve();
+     }
+ 
+     private void clampPan() {
+-        if (frame == null) return;
++        if (fw() == 0) return;
+         float s = fit() * zoom;
+-        float w = frame.getWidth() * s, h = frame.getHeight() * s;
++        float w = fw() * s, h = fh() * s;
+         panX = w <= getWidth() ? (getWidth() - w) / 2f : Math.max(getWidth() - w, Math.min(0f, panX));
+         panY = h <= getHeight() ? (getHeight() - h) / 2f : Math.max(getHeight() - h, Math.min(0f, panY));
+     }
+ 
+-    @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) { clampPan(); }
++    @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) { clampPan(); mueve(); }
+ 
+     @Override public boolean onTouchEvent(MotionEvent event) {
+         pinch.onTouchEvent(event);
+@@ -131,7 +161,7 @@ final class TerminalScreen extends View {
+     }
+ 
+     @Override protected void onDraw(Canvas canvas) {
+-        if (frame == null) return;
++        if (frame == null || directWidth > 0) return;
+         float s = fit() * zoom;
+         target.set(panX, panY, panX + frame.getWidth() * s, panY + frame.getHeight() * s);
+         // De cerca se ven los píxeles tal cual (texto nítido); de lejos, suavizado.
+diff --git a/src/puente/motor_mundox.hpp b/src/puente/motor_mundox.hpp
+index cd58a68..b433b11 100644
+--- a/src/puente/motor_mundox.hpp
++++ b/src/puente/motor_mundox.hpp
+@@ -56,6 +56,13 @@ class MotorMundoX final : public Motor3D {
+   bool gl_lee(std::uint32_t id, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h, std::vector<std::uint8_t>& out) override { return mundox_gl::motor::read_box(id, x, y, w, h, out); }
+   bool gl_lee_en(std::uint32_t id, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h, std::uint8_t* dst, std::size_t paso) override { return mundox_gl::motor::read_into(id, x, y, w, h, dst, paso); }
+   bool gl_lee_cambios(std::uint32_t id, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h, std::uint8_t* base, std::size_t paso, std::uint32_t* caja) override { return mundox_gl::motor::read_changed(id, x, y, w, h, base, paso, caja) != 0; }
++  bool salida_sirve() override { return gl_on_ && mundox_gl::motor::salida_sirve(); }
++  void salida_enciende(std::uint32_t id) override { mundox_gl::motor::salida_enciende(id); }
++  void salida_apaga() override { mundox_gl::motor::salida_apaga(); }
++  void salida_muestra(std::uint32_t id, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h) override { mundox_gl::motor::salida_muestra(id, x, y, w, h); }
++  void salida_puntero_imagen(const std::uint8_t* px, std::uint32_t w, std::uint32_t h) override { mundox_gl::motor::salida_puntero_imagen(px, w, h); }
++  void salida_puntero_en(std::int64_t x, std::int64_t y) override { mundox_gl::motor::salida_puntero_en(x, y); }
++  void salida_gira() override { mundox_gl::motor::salida_gira(); }
+   void gl_toca_todo(std::uint32_t id) override { if (gl_on_) mundox_gl::motor::touch_all(id); }
+   void gl_niveles(std::uint32_t n) override { mundox_gl::motor::next_levels = n; }
+   void gl_paso_capa(std::uint32_t n) override { mundox_gl::motor::next_layer_stride = n; }
+diff --git a/src/puente/mundox_gl/motor_gl.hpp b/src/puente/mundox_gl/motor_gl.hpp
+index bb18931..eabca6c 100644
+--- a/src/puente/mundox_gl/motor_gl.hpp
++++ b/src/puente/mundox_gl/motor_gl.hpp
+@@ -281,8 +281,23 @@ inline std::map<std::uint64_t, std::vector<u32>> q_slots; inline std::uint64_t q
+ inline void q_before_pass(VkCommandBuffer cmd) { if (!q_active || !q_pool) return; if (q_next >= q_size) q_next = 0; q_slot = q_next++; vkCmdResetQueryPool(cmd, q_pool, q_slot, 1); }
+ inline void q_after_begin(VkCommandBuffer cmd) { if (!q_active || !q_pool) return; vkCmdBeginQuery(cmd, q_pool, q_slot, q_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0); q_open = true; q_slots[q_active].push_back(q_slot); }
+ inline void q_before_end(VkCommandBuffer cmd) { if (q_open) { vkCmdEndQuery(cmd, q_pool, q_slot); q_open = false; } }
++// Orden dentro de la corriente: lo que se escribe (subir, copiar, limpiar, pintar) termina antes de que lo siguiente lo use.
++// Sin esto una gráfica por mosaicos como el Adreno puede leer una textura a medio subir.
++inline void ordena(VkCommandBuffer c) {
++  VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++  b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++  const VkPipelineStageFlags pinta = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
++  vkCmdPipelineBarrier(c, pinta, pinta | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
++}
++inline bool salida_en_vuelo = false, salida_leyo = false;  // la salida está leyendo una superficie / la leyó desde la última corriente
++inline void salida_espera_turnos();
+ inline VkCommandBuffer stream(bool outside_pass) {
+-  if (!flow) flow = begin_cmd();
++  if (!flow) {
++    flow = begin_cmd();
++    if (salida_leyo) {  // lo nuevo se pinta después de que la salida terminó de leer el cuadro anterior
++      VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; vkCmdPipelineBarrier(flow, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, nullptr, 0, nullptr); salida_leyo = false;
++    }
++  }
+   if (outside_pass && flow_pass) { q_before_end(flow); vkCmdEndRenderPass(flow); flow_pass = VK_NULL_HANDLE; }
+   ++flow_work; return flow;
+ }
+@@ -317,6 +332,7 @@ inline void use_range(u32 id, Res& r, VkDeviceSize lo, VkDeviceSize hi) {
+   else { r.used_lo = std::min(r.used_lo, lo); r.used_hi = std::max(r.used_hi, hi); }
+ }
+ inline void drop_garbage() {
++  if (salida_en_vuelo && !garbage.empty()) salida_espera_turnos();
+   for (auto& g : garbage) {
+     if (g.fb) vkDestroyFramebuffer(dev, g.fb, nullptr);
+     for (auto f : g.fbs) vkDestroyFramebuffer(dev, f, nullptr);
+@@ -365,8 +381,8 @@ inline void make_texture(Res& r) {
+   VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}; b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+   b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = r.img; b.subresourceRange = vi.subresourceRange; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+   vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+-  if (r.depth) { VkClearDepthStencilValue zero{1.0f, 0}; vkCmdClearDepthStencilImage(c, r.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &vi.subresourceRange); }
+-  else { VkClearColorValue zero{}; vkCmdClearColorImage(c, r.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &vi.subresourceRange); }
++  if (r.depth) { VkClearDepthStencilValue zero{1.0f, 0}; ordena(c), vkCmdClearDepthStencilImage(c, r.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &vi.subresourceRange); }
++  else { VkClearColorValue zero{}; ordena(c), vkCmdClearColorImage(c, r.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &vi.subresourceRange); }
+   if (lineal) flow_close(waits_lineal);
+ }
+ // El marco de un dibujo: este color con (o sin) esa profundidad. Se hace una vez y se recuerda.
+@@ -680,7 +696,7 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
+         if (in_pass != frame) {
+           leave();
+           VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; bi.renderPass = pass_for(f.cf, f.df); bi.framebuffer = frame; bi.renderArea = {{0, 0}, {fw, fh}};
+-          q_before_pass(cmd); vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE); in_pass = frame; q_after_begin(cmd);
++          q_before_pass(cmd); ordena(cmd), vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE); in_pass = frame; q_after_begin(cmd);
+         }
+         VkClearAttachment at[2]; u32 n = 0; const u32 what = p[1];
+         if (f.color && (what & 0x3fc)) { at[n].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; at[n].colorAttachment = 0; std::memcpy(at[n].clearValue.color.float32, p + 2, 16); ++n; }
+@@ -728,14 +744,14 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
+           Res t = scratch_like(S, tw, th); cmd = stream(true);
+           VkImageCopy c1{}; c1.srcSubresource = bl.srcSubresource; c1.dstSubresource = {bl.srcSubresource.aspectMask, 0, 0, 1}; c1.srcOffset = {int(x0), int(y0), 0}; c1.extent = {tw, th, 1};
+           if (S.depth) c1.srcSubresource.aspectMask = c1.dstSubresource.aspectMask = aspect_of(S);
+-          vkCmdCopyImage(cmd, S.img, VK_IMAGE_LAYOUT_GENERAL, t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c1);
++          ordena(cmd), vkCmdCopyImage(cmd, S.img, VK_IMAGE_LAYOUT_GENERAL, t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c1);
+           VkImageBlit b2 = bl; b2.srcSubresource.mipLevel = 0; b2.srcOffsets[0].x -= int(x0); b2.srcOffsets[1].x -= int(x0); b2.srcOffsets[0].y -= int(y0); b2.srcOffsets[1].y -= int(y0);
+-          vkCmdBlitImage(cmd, t.img, VK_IMAGE_LAYOUT_GENERAL, D.img, VK_IMAGE_LAYOUT_GENERAL, 1, &b2, (!S.depth && ((p[1] >> 8) & 3) == 1) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST); ++blits;
++          ordena(cmd), vkCmdBlitImage(cmd, t.img, VK_IMAGE_LAYOUT_GENERAL, D.img, VK_IMAGE_LAYOUT_GENERAL, 1, &b2, (!S.depth && ((p[1] >> 8) & 3) == 1) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST); ++blits;
+           free_resource(t);
+           if (dl == 0) D.touch(u32(std::min(bl.dstOffsets[0].x, bl.dstOffsets[1].x)), u32(std::min(bl.dstOffsets[0].y, bl.dstOffsets[1].y)), u32(std::max(bl.dstOffsets[0].x, bl.dstOffsets[1].x)), u32(std::max(bl.dstOffsets[0].y, bl.dstOffsets[1].y)));
+           break;
+         }
+-        vkCmdBlitImage(cmd, S.img, VK_IMAGE_LAYOUT_GENERAL, D.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, (!S.depth && ((p[1] >> 8) & 3) == 1) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST); ++blits;
++        ordena(cmd), vkCmdBlitImage(cmd, S.img, VK_IMAGE_LAYOUT_GENERAL, D.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, (!S.depth && ((p[1] >> 8) & 3) == 1) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST); ++blits;
+         if (dl == 0) D.touch(u32(std::min(bl.dstOffsets[0].x, bl.dstOffsets[1].x)), u32(std::min(bl.dstOffsets[0].y, bl.dstOffsets[1].y)), u32(std::max(bl.dstOffsets[0].x, bl.dstOffsets[1].x)), u32(std::max(bl.dstOffsets[0].y, bl.dstOffsets[1].y)));
+         break;
+       }
+@@ -758,18 +774,18 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
+           if (p[8] == p[3] && p[9] == p[4]) break;
+           Res t = scratch_like(S, w, h); cmd = stream(true);
+           VkImageCopy c1{}; c1.srcSubresource = {aspect_of(S), 0, 0, 1}; c1.dstSubresource = {aspect_of(t), 0, 0, 1}; c1.srcOffset = {int(p[8]), int(p[9]), 0}; c1.extent = {w, h, 1};
+-          vkCmdCopyImage(cmd, S.img, VK_IMAGE_LAYOUT_GENERAL, t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c1);
++          ordena(cmd), vkCmdCopyImage(cmd, S.img, VK_IMAGE_LAYOUT_GENERAL, t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c1);
+           VkImageCopy c2{}; c2.srcSubresource = c1.dstSubresource; c2.dstSubresource = c1.srcSubresource; c2.dstOffset = {int(p[3]), int(p[4]), 0}; c2.extent = {w, h, 1};
+-          vkCmdCopyImage(cmd, t.img, VK_IMAGE_LAYOUT_GENERAL, D.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c2);
++          ordena(cmd), vkCmdCopyImage(cmd, t.img, VK_IMAGE_LAYOUT_GENERAL, D.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c2);
+           free_resource(t); D.touch(p[3], p[4], p[3] + w, p[4] + h); ++copies; break;
+         }
+         if (vkfmt(D.format) == vkfmt(S.format)) {
+           VkImageCopy cp{}; cp.srcSubresource = {aspect_of(S), 0, 0, 1}; cp.dstSubresource = {aspect_of(D), 0, 0, 1}; cp.srcOffset = {int(p[8]), int(p[9]), 0}; cp.dstOffset = {int(p[3]), int(p[4]), 0}; cp.extent = {w, h, 1};
+-          vkCmdCopyImage(cmd, S.img, VK_IMAGE_LAYOUT_GENERAL, D.img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
++          ordena(cmd), vkCmdCopyImage(cmd, S.img, VK_IMAGE_LAYOUT_GENERAL, D.img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+         } else if (!S.depth) {
+           VkImageBlit bl{}; bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+           bl.srcOffsets[0] = {int(p[8]), int(p[9]), 0}; bl.srcOffsets[1] = {int(p[8] + w), int(p[9] + h), 1}; bl.dstOffsets[0] = {int(p[3]), int(p[4]), 0}; bl.dstOffsets[1] = {int(p[3] + w), int(p[4] + h), 1};
+-          vkCmdBlitImage(cmd, S.img, VK_IMAGE_LAYOUT_GENERAL, D.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
++          ordena(cmd), vkCmdBlitImage(cmd, S.img, VK_IMAGE_LAYOUT_GENERAL, D.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
+         }
+         D.touch(p[3], p[4], p[3] + w, p[4] + h);
+         ++copies;
+@@ -791,7 +807,7 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
+         if (in_pass != frame) {
+           leave();
+           VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; bi.renderPass = pass_for(f.cf, f.df); bi.framebuffer = frame; bi.renderArea = {{0, 0}, {fw, fh}};
+-          q_before_pass(cmd); vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE); in_pass = frame; q_after_begin(cmd);
++          q_before_pass(cmd); ordena(cmd), vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE); in_pass = frame; q_after_begin(cmd);
+         }
+         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+         { const auto& rs_ = c.obj[VIRGL_OBJECT_RASTERIZER][c.bound[VIRGL_OBJECT_RASTERIZER]]; if (can_clip && rs_.size() > 4 && (rs_[4] >> 24) & 0xff) vkCmdPushConstants(cmd, playout, VK_SHADER_STAGE_VERTEX_BIT, 0, 128, c.clip);
+@@ -1047,8 +1063,8 @@ inline void resource_create_raw(u32 id, u32 target, u32 format, u32 bind, u32 w,
+       const u32 target_ = x.target, bind_ = x.bind; x = known->second; x.target = target_; x.bind = bind_; shapes.erase(known);
+       shapes_bytes -= VkDeviceSize(x.w) * x.h * bpp(x.format); ++shape_hits;
+       auto cb = stream(true); VkImageSubresourceRange all{aspect_of(x), 0, x.levels, 0, 1};
+-      if (x.depth) { VkClearDepthStencilValue one{1.0f, 0}; vkCmdClearDepthStencilImage(cb, x.img, VK_IMAGE_LAYOUT_GENERAL, &one, 1, &all); }
+-      else { VkClearColorValue zero{}; vkCmdClearColorImage(cb, x.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all); }
++      if (x.depth) { VkClearDepthStencilValue one{1.0f, 0}; ordena(cb), vkCmdClearDepthStencilImage(cb, x.img, VK_IMAGE_LAYOUT_GENERAL, &one, 1, &all); }
++      else { VkClearColorValue zero{}; ordena(cb), vkCmdClearColorImage(cb, x.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all); }
+       if (lineal) flow_close(waits_lineal);
+     } else { make_texture(x); ++shape_new; }
+     x.touch_all();
+@@ -1071,8 +1087,8 @@ inline void upload_depth(Res& x, u32 level, const u32 box[6], size_t salto, cons
+     else std::memcpy(zb.p + (size_t(row) * w + col) * zpunto, q, zpunto);
+   }
+   auto c = stream(true); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, level, 0, 1}; rg.imageOffset = {int(box[0]), int(box[1]), 0}; rg.imageExtent = {w, h, 1};
+-  vkCmdCopyBufferToImage(c, zb.b, x.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+-  if (has_s) { rg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT; vkCmdCopyBufferToImage(c, sb.b, x.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg); }
++  ordena(c), vkCmdCopyBufferToImage(c, zb.b, x.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
++  if (has_s) { rg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT; ordena(c), vkCmdCopyBufferToImage(c, sb.b, x.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg); }
+   Garbage g; g.buf = zb.b; g.bmem = zb.m; garbage.push_back(std::move(g)); if (has_s) { Garbage g2; g2.buf = sb.b; g2.bmem = sb.m; garbage.push_back(std::move(g2)); }
+   flow_staging += size_t(w) * h * 5; if (lineal) flow_close(waits_lineal); else if (flow_staging > (96u << 20)) flow_close(waits_full);
+ }
+@@ -1081,8 +1097,8 @@ inline bool read_depth(Res& x, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::
+   const bool z24 = x.format == VIRGL_FORMAT_Z24_UNORM_S8_UINT || x.format == VIRGL_FORMAT_Z24X8_UNORM; const bool has_s = (aspect_of(x) & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+   Buf zb = make_buf(size_t(bw) * bh * zpunto + 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT); Buf sb{}; if (has_s) sb = make_buf(size_t(bw) * bh + 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   auto c = stream(true); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}; rg.imageOffset = {int(bx), int(by), 0}; rg.imageExtent = {bw, bh, 1};
+-  vkCmdCopyImageToBuffer(c, x.img, VK_IMAGE_LAYOUT_GENERAL, zb.b, 1, &rg);
+-  if (has_s) { rg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT; vkCmdCopyImageToBuffer(c, x.img, VK_IMAGE_LAYOUT_GENERAL, sb.b, 1, &rg); }
++  ordena(c), vkCmdCopyImageToBuffer(c, x.img, VK_IMAGE_LAYOUT_GENERAL, zb.b, 1, &rg);
++  if (has_s) { rg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT; ordena(c), vkCmdCopyImageToBuffer(c, x.img, VK_IMAGE_LAYOUT_GENERAL, sb.b, 1, &rg); }
+   flow_close(waits_read);
+   out.assign(size_t(bw) * bh * punto, 0);
+   for (size_t i = 0; i < size_t(bw) * bh; ++i) {
+@@ -1126,7 +1142,7 @@ inline void upload_raw(u32 id, const u32 box[6], u32 paso, const std::uint8_t* d
+   }
+   for (u32 row = 0; row < box[4]; ++row) std::memcpy(st.p + st_at + row * fila, dat + row * salto, fila);
+   auto c = stream(true); VkBufferImageCopy rg{}; rg.bufferOffset = st_at; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, x.kind == 1 ? box[2] : 0, 1}; rg.imageOffset = {int(box[0]), int(box[1]), x.kind == 2 ? int(box[2]) : 0}; rg.imageExtent = {box[3], box[4], 1};
+-  vkCmdCopyBufferToImage(c, st.b, x.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
++  ordena(c), vkCmdCopyBufferToImage(c, st.b, x.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+   if (level == 0) x.touch(box[0], box[1], box[0] + box[3], box[1] + box[4]);
+   if (big) { Garbage g; g.buf = st.b; g.bmem = st.m; garbage.push_back(std::move(g)); flow_staging += need; }
+   if (lineal) flow_close(waits_lineal); else if (flow_staging > (96u << 20)) flow_close(waits_full);
+@@ -1147,7 +1163,7 @@ inline bool read_box_raw(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std
+   }
+   // la copia de vuelta va al final de la misma corriente: una sola espera para lo pintado y para la lectura
+   auto c = stream(true); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rg.imageOffset = {int(bx), int(by), 0}; rg.imageExtent = {bw, bh, 1};
+-  vkCmdCopyImageToBuffer(c, x.img, VK_IMAGE_LAYOUT_GENERAL, read_stage.b, 1, &rg);
++  ordena(c), vkCmdCopyImageToBuffer(c, x.img, VK_IMAGE_LAYOUT_GENERAL, read_stage.b, 1, &rg);
+   flow_close(waits_read);  // quien lee necesita lo pintado: aquí, y sólo aquí, se espera
+   if (read_dst) { const size_t fila = size_t(bw) * bpp(x.format); for (u32 row = 0; row < bh; ++row) std::memcpy(read_dst + size_t(row) * read_dst_stride, read_stage.p + size_t(row) * fila, fila); }
+   else out.assign(read_stage.p, read_stage.p + bytes);
+@@ -1205,77 +1221,17 @@ inline void context_destroy(u32 ctx) {
+   } catch (const std::exception& e) { fail(e); }
+ }
+ // Para el informe de la app: qué hizo el motor.
+-// ---- Pantalla directa -------------------------------------------------------------------------------------
+-// La superficie que Linux usa como pantalla se entrega a la pantalla del teléfono DESDE la gráfica: una copia dentro
+-// de la gráfica (con cambio de tamaño si hace falta) y a presentar. Nada vuelve a la memoria del procesador.
+-inline VkSurfaceKHR d_surface = VK_NULL_HANDLE; inline VkSwapchainKHR d_swap = VK_NULL_HANDLE; inline std::vector<VkImage> d_images; inline VkExtent2D d_extent{}; inline VkFence d_fence = VK_NULL_HANDLE;
+-inline void* d_window_now = nullptr; inline std::atomic<void*> d_window{nullptr}; inline std::atomic<bool> d_window_changed{false};
+-inline std::uint64_t presents_direct = 0, presents_failed = 0; inline std::uint64_t waits_present = 0; inline bool d_test = false;
+-inline void set_window(void* w) { d_window.store(w); d_window_changed.store(true); }   // la app avisa: hay (o ya no hay) pantalla
++// La salida directa a la pantalla vive en salida.hpp.
+ template <class F> inline F wsi(const char* name) { return reinterpret_cast<F>(dlsym(vk_lib(), name)); }
+-inline void direct_drop() {
+-  if (d_swap) { vkDeviceWaitIdle(dev); wsi<void (*)(VkDevice, VkSwapchainKHR, const VkAllocationCallbacks*)>("vkDestroySwapchainKHR")(dev, d_swap, nullptr); d_swap = VK_NULL_HANDLE; }
+-  if (d_surface) { wsi<void (*)(VkInstance, VkSurfaceKHR, const VkAllocationCallbacks*)>("vkDestroySurfaceKHR")(inst, d_surface, nullptr); d_surface = VK_NULL_HANDLE; }
+-  d_images.clear(); d_window_now = nullptr;
+-}
+-inline bool direct_make(u32 want_w, u32 want_h) {
+-  if (!can_swap) return false;
+-  if (wsi_android && d_window_now) {
+-    struct Info { VkStructureType sType; const void* pNext; u32 flags; void* window; } ci{VkStructureType(1000008000), nullptr, 0, d_window_now};
+-    auto mk = wsi<VkResult (*)(VkInstance, const Info*, const VkAllocationCallbacks*, VkSurfaceKHR*)>("vkCreateAndroidSurfaceKHR");
+-    if (!mk || mk(inst, &ci, nullptr, &d_surface) != VK_SUCCESS) return false;
+-  } else if (wsi_headless && d_test) {
+-    struct Info { VkStructureType sType; const void* pNext; u32 flags; } ci{VkStructureType(1000256000), nullptr, 0};
+-    auto mk = wsi<VkResult (*)(VkInstance, const Info*, const VkAllocationCallbacks*, VkSurfaceKHR*)>("vkCreateHeadlessSurfaceEXT");
+-    if (!mk || mk(inst, &ci, nullptr, &d_surface) != VK_SUCCESS) return false;
+-  } else return false;
+-  VkBool32 ok = VK_FALSE; wsi<VkResult (*)(VkPhysicalDevice, u32, VkSurfaceKHR, VkBool32*)>("vkGetPhysicalDeviceSurfaceSupportKHR")(phys, qfam, d_surface, &ok); if (!ok) { direct_drop(); return false; }
+-  VkSurfaceCapabilitiesKHR caps{}; wsi<VkResult (*)(VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR*)>("vkGetPhysicalDeviceSurfaceCapabilitiesKHR")(phys, d_surface, &caps);
+-  u32 nf = 0; auto fmts = wsi<VkResult (*)(VkPhysicalDevice, VkSurfaceKHR, u32*, VkSurfaceFormatKHR*)>("vkGetPhysicalDeviceSurfaceFormatsKHR"); fmts(phys, d_surface, &nf, nullptr); std::vector<VkSurfaceFormatKHR> sf(nf); if (nf) fmts(phys, d_surface, &nf, sf.data());
+-  if (sf.empty() || !(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) { direct_drop(); return false; }
+-  VkSurfaceFormatKHR pick = sf[0]; for (auto& f : sf) if (f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) { pick = f; break; }
+-  d_extent = caps.currentExtent; if (d_extent.width == 0xffffffffu || !d_extent.width) d_extent = {std::clamp(want_w, std::max<u32>(1, caps.minImageExtent.width), std::max<u32>(1, caps.maxImageExtent.width)), std::clamp(want_h, std::max<u32>(1, caps.minImageExtent.height), std::max<u32>(1, caps.maxImageExtent.height))};
+-  VkSwapchainCreateInfoKHR sc{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR}; sc.surface = d_surface; sc.minImageCount = std::max<u32>(caps.minImageCount, 2); if (caps.maxImageCount && sc.minImageCount > caps.maxImageCount) sc.minImageCount = caps.maxImageCount;
+-  sc.imageFormat = pick.format; sc.imageColorSpace = pick.colorSpace; sc.imageExtent = d_extent; sc.imageArrayLayers = 1; sc.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+-  sc.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE; sc.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
+-  sc.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR; sc.presentMode = VK_PRESENT_MODE_FIFO_KHR; sc.clipped = VK_TRUE;
+-  if (wsi<VkResult (*)(VkDevice, const VkSwapchainCreateInfoKHR*, const VkAllocationCallbacks*, VkSwapchainKHR*)>("vkCreateSwapchainKHR")(dev, &sc, nullptr, &d_swap) != VK_SUCCESS) { d_swap = VK_NULL_HANDLE; direct_drop(); return false; }
+-  u32 ni = 0; auto imgs = wsi<VkResult (*)(VkDevice, VkSwapchainKHR, u32*, VkImage*)>("vkGetSwapchainImagesKHR"); imgs(dev, d_swap, &ni, nullptr); d_images.resize(ni); imgs(dev, d_swap, &ni, d_images.data());
+-  if (!d_fence) { VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; VK(vkCreateFence(dev, &fi, nullptr, &d_fence)); }
+-  return !d_images.empty();
+-}
+-// Entrega la superficie `id` a la pantalla. Devuelve false si no hay pantalla directa (entonces sigue el camino de siempre).
+-inline bool present_direct_raw(u32 id) {
+-  if (d_window_changed.exchange(false)) { void* w = d_window.load(); if (w != d_window_now) { direct_drop(); d_window_now = w; } }
+-  auto it = res.find(id); if (it == res.end() || !it->second.img || it->second.depth || it->second.kind) return false; Res& x = it->second;
+-  if (!d_swap && !direct_make(x.w, x.h)) return false;
+-  u32 index = 0; VK(vkResetFences(dev, 1, &d_fence));
+-  const VkResult ar = wsi<VkResult (*)(VkDevice, VkSwapchainKHR, std::uint64_t, VkSemaphore, VkFence, u32*)>("vkAcquireNextImageKHR")(dev, d_swap, 2000000000ull, VK_NULL_HANDLE, d_fence, &index);
+-  if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) { direct_drop(); ++presents_failed; return false; }   // la pantalla cambió: se rehace en el siguiente cuadro
+-  VK(vkWaitForFences(dev, 1, &d_fence, VK_TRUE, 2000000000ull));
+-  auto c = stream(true);
+-  VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}; b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = d_images[index]; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+-  b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+-  vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+-  VkImageBlit bl{}; bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; bl.dstSubresource = bl.srcSubresource; bl.srcOffsets[1] = {int(x.w), int(x.h), 1}; bl.dstOffsets[1] = {int(d_extent.width), int(d_extent.height), 1};
+-  vkCmdBlitImage(c, x.img, VK_IMAGE_LAYOUT_GENERAL, d_images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, (x.w == d_extent.width && x.h == d_extent.height) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+-  b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = 0;
+-  vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+-  flow_close(waits_present);
+-  VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; pi.swapchainCount = 1; pi.pSwapchains = &d_swap; pi.pImageIndices = &index;
+-  const VkResult pr = wsi<VkResult (*)(VkQueue, const VkPresentInfoKHR*)>("vkQueuePresentKHR")(queue, &pi);
+-  if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR) { direct_drop(); ++presents_failed; return false; }
+-  x.dx0 = x.dy0 = x.dx1 = x.dy1 = 0; ++presents_direct; return true;
+-}
+-inline bool present_direct(u32 id) { if (broken) return false; Clock k{ns_read}; try { return present_direct_raw(id); } catch (const std::exception& e) { std::fprintf(stderr, "pantalla directa: %s\n", e.what()); direct_drop(); ++presents_failed; return false; } }
+-inline bool direct_on() { return d_swap != VK_NULL_HANDLE || (can_swap && ((wsi_android && d_window.load()) || (wsi_headless && d_test))); }
+-inline std::string direct_json() { char b[200]; std::snprintf(b, sizeof b, "{\"puede\":%d,\"android\":%d,\"sin_monitor\":%d,\"activa\":%d,\"presentados\":%llu,\"fallidos\":%llu}", int(can_swap), int(wsi_android), int(wsi_headless), int(d_swap != VK_NULL_HANDLE), (unsigned long long)presents_direct, (unsigned long long)presents_failed); return b; }
++inline std::uint64_t waits_present = 0;
++inline std::string salida_json();
+ inline std::string stats_json() {
+   std::string why; for (char ch : broken_why) why.push_back(ch == '"' || ch == '\\' || ch < 32 ? ' ' : ch);
+   std::string sk; for (auto& [l, n] : skip_at) sk += std::to_string(l) + ":" + std::to_string(n) + " ";
+-  char b[1900]; std::snprintf(b, sizeof b, "{\"on\":%d,\"broken\":%d,\"why\":\"%s\",\"draws\":%llu,\"skipped\":%llu,\"recipes\":%zu,\"shaders_translated\":%llu,\"shaders_known\":%llu,\"unmade\":%llu,\"waits_read\":%llu,\"waits_full\":%llu,\"versions\":%llu,\"shape_hits\":%llu,\"shape_new\":%llu,\"content_hits\":%llu,\"content_new\":%llu,\"ms_submit\":%llu,\"ms_upload\":%llu,\"ms_read\":%llu,\"ms_create\":%llu,\"reads\":%llu,\"read_mb\":%llu,\"clears\":%llu,\"blits\":%llu,\"copies\":%llu,\"inline_writes\":%llu,\"reads_saved\":%llu,\"skips\":\"%s\"}",
++  char b[2600]; std::snprintf(b, sizeof b, "{\"on\":%d,\"broken\":%d,\"why\":\"%s\",\"draws\":%llu,\"skipped\":%llu,\"recipes\":%zu,\"shaders_translated\":%llu,\"shaders_known\":%llu,\"unmade\":%llu,\"waits_read\":%llu,\"waits_full\":%llu,\"versions\":%llu,\"shape_hits\":%llu,\"shape_new\":%llu,\"content_hits\":%llu,\"content_new\":%llu,\"ms_submit\":%llu,\"ms_upload\":%llu,\"ms_read\":%llu,\"ms_create\":%llu,\"reads\":%llu,\"read_mb\":%llu,\"clears\":%llu,\"blits\":%llu,\"copies\":%llu,\"inline_writes\":%llu,\"reads_saved\":%llu,\"skips\":\"%s\",\"salida\":%s}",
+     int(started), int(broken), why.c_str(), (unsigned long long)draws, (unsigned long long)skipped, pipelines.size(), (unsigned long long)own_translated, (unsigned long long)own_recalled, (unsigned long long)unmade,
+-    (unsigned long long)waits_read, (unsigned long long)waits_full, (unsigned long long)versions, (unsigned long long)shape_hits, (unsigned long long)shape_new, (unsigned long long)content_hits, (unsigned long long)content_new, (unsigned long long)(ns_submit / 1000000), (unsigned long long)(ns_upload / 1000000), (unsigned long long)(ns_read / 1000000), (unsigned long long)(ns_create / 1000000), (unsigned long long)n_read, (unsigned long long)(read_bytes >> 20), (unsigned long long)clears, (unsigned long long)blits, (unsigned long long)copies, (unsigned long long)inline_writes, (unsigned long long)reads_saved, sk.c_str());
++    (unsigned long long)waits_read, (unsigned long long)waits_full, (unsigned long long)versions, (unsigned long long)shape_hits, (unsigned long long)shape_new, (unsigned long long)content_hits, (unsigned long long)content_new, (unsigned long long)(ns_submit / 1000000), (unsigned long long)(ns_upload / 1000000), (unsigned long long)(ns_read / 1000000), (unsigned long long)(ns_create / 1000000), (unsigned long long)n_read, (unsigned long long)(read_bytes >> 20), (unsigned long long)clears, (unsigned long long)blits, (unsigned long long)copies, (unsigned long long)inline_writes, (unsigned long long)reads_saved, sk.c_str(), salida_json().c_str());
+   return b;
+ }
+ }  // namespace mundox_gl::motor
++#include "salida.hpp"
+diff --git a/src/puente/mundox_gl/salida.hpp b/src/puente/mundox_gl/salida.hpp
+new file mode 100644
+index 0000000..b7d60dd
+--- /dev/null
++++ b/src/puente/mundox_gl/salida.hpp
+@@ -0,0 +1,207 @@
++// Salida Mundo X: la gráfica -> la pantalla del teléfono. La CPU ordena; la imagen nunca vuelve a su memoria.
++//
++// Una sola pasada: la pantalla de Linux y el puntero se componen dentro de la gráfica, con el acercamiento que
++// pide el visor, sobre la imagen que la pantalla va a mostrar. Mover el puntero no toca la pantalla de Linux.
++// La máquina no espera nunca a la pantalla: si no hay imagen libre, el cuadro queda anotado y sale en el
++// siguiente giro (siempre el más nuevo). Se incluye al final de motor_gl.hpp.
++#pragma once
++#include <mutex>
++
++namespace mundox_gl::motor {
++inline const std::uint32_t kSalidaVert[] = {0x7230203,0x10000,0x8000b,0x2c,0x0,0x20011,0x1,0x6000b,0x1,0x4c534c47,0x6474732e,0x3035342e,0x0,0x3000e,0x0,0x1,0x7000f,0x0,0x4,0x6e69616d,0x0,0xc,0x1d,0x40047,0xc,0xb,0x2a,0x30047,0x1b,0x2,0x50048,0x1b,0x0,0xb,0x0,0x50048,0x1b,0x1,0xb,0x1,0x50048,0x1b,0x2,0xb,0x3,0x50048,0x1b,0x3,0xb,0x4,0x20013,0x2,0x30021,0x3,0x2,0x30016,0x6,0x20,0x40017,0x7,0x6,0x2,0x40015,0xa,0x20,0x1,0x40020,0xb,0x1,0xa,0x4003b,0xb,0xc,0x1,0x4002b,0xa,0xe,0x1,0x4002b,0xa,0x10,0x2,0x40017,0x17,0x6,0x4,0x40015,0x18,0x20,0x0,0x4002b,0x18,0x19,0x1,0x4001c,0x1a,0x6,0x19,0x6001e,0x1b,0x17,0x6,0x1a,0x1a,0x40020,0x1c,0x3,0x1b,0x4003b,0x1c,0x1d,0x3,0x4002b,0xa,0x1e,0x0,0x4002b,0x6,0x20,0x40000000,0x4002b,0x6,0x22,0x3f800000,0x4002b,0x6,0x25,0x0,0x40020,0x29,0x3,0x17,0x5002c,0x7,0x2b,0x22,0x22,0x50036,0x2,0x4,0x0,0x3,0x200f8,0x5,0x4003d,0xa,0xd,0xc,0x500c4,0xa,0xf,0xd,0xe,0x500c7,0xa,0x11,0xf,0x10,0x4006f,0x6,0x12,0x11,0x500c7,0xa,0x14,0xd,0x10,0x4006f,0x6,0x15,0x14,0x50050,0x7,0x16,0x12,0x15,0x5008e,0x7,0x21,0x16,0x20,0x50083,0x7,0x24,0x21,0x2b,0x50051,0x6,0x26,0x24,0x0,0x50051,0x6,0x27,0x24,0x1,0x70050,0x17,0x28,0x26,0x27,0x25,0x22,0x50041,0x29,0x2a,0x1d,0x1e,0x3003e,0x2a,0x28,0x100fd,0x10038};
++inline const std::uint32_t kSalidaFrag[] = {0x7230203,0x10000,0x8000b,0xcd,0x0,0x20011,0x1,0x6000b,0x1,0x4c534c47,0x6474732e,0x3035342e,0x0,0x3000e,0x0,0x1,0x7000f,0x4,0x4,0x6e69616d,0x0,0xc,0x44,0x30010,0x4,0x7,0x40047,0xc,0xb,0xf,0x30047,0x10,0x2,0x50048,0x10,0x0,0x23,0x0,0x50048,0x10,0x1,0x23,0x8,0x50048,0x10,0x2,0x23,0x10,0x50048,0x10,0x3,0x23,0x18,0x50048,0x10,0x4,0x23,0x20,0x50048,0x10,0x5,0x23,0x24,0x40047,0x44,0x1e,0x0,0x40047,0x56,0x21,0x0,0x40047,0x56,0x22,0x0,0x40047,0x97,0x21,0x1,0x40047,0x97,0x22,0x0,0x20013,0x2,0x30021,0x3,0x2,0x30016,0x6,0x20,0x40017,0x7,0x6,0x2,0x40017,0xa,0x6,0x4,0x40020,0xb,0x1,0xa,0x4003b,0xb,0xc,0x1,0x40015,0xf,0x20,0x1,0x8001e,0x10,0x7,0x7,0x7,0x7,0x6,0xf,0x40020,0x11,0x9,0x10,0x4003b,0x11,0x12,0x9,0x4002b,0xf,0x13,0x0,0x40020,0x14,0x9,0x7,0x4002b,0xf,0x18,0x4,0x40020,0x19,0x9,0x6,0x20014,0x1e,0x40015,0x1f,0x20,0x0,0x4002b,0x1f,0x20,0x0,0x4002b,0x6,0x24,0x0,0x4002b,0x1f,0x29,0x1,0x4002b,0xf,0x33,0x1,0x40020,0x43,0x3,0xa,0x4003b,0x43,0x44,0x3,0x4002b,0x6,0x45,0x3f800000,0x7002c,0xa,0x46,0x24,0x24,0x24,0x45,0x40017,0x48,0x6,0x3,0x4002b,0xf,0x4b,0x5,0x40020,0x4c,0x9,0xf,0x90019,0x53,0x6,0x1,0x0,0x0,0x0,0x1,0x0,0x3001b,0x54,0x53,0x40020,0x55,0x0,0x54,0x4003b,0x55,0x56,0x0,0x40017,0x61,0xf,0x2,0x4002b,0xf,0x69,0x2,0x4002b,0xf,0x6d,0x3,0x4003b,0x55,0x97,0x0,0x4002b,0x6,0xcb,0x3b800000,0x5002c,0x7,0xcc,0xcb,0xcb,0x50036,0x2,0x4,0x0,0x3,0x200f8,0x5,0x300f7,0xb3,0x0,0x300fb,0x20,0xb4,0x200f8,0xb4,0x4003d,0xa,0xd,0xc,0x7004f,0x7,0xe,0xd,0xd,0x0,0x1,0x50041,0x14,0x15,0x12,0x13,0x4003d,0x7,0x16,0x15,0x50083,0x7,0x17,0xe,0x16,0x50041,0x19,0x1a,0x12,0x18,0x4003d,0x6,0x1b,0x1a,0x50050,0x7,0x1c,0x1b,0x1b,0x50088,0x7,0x1d,0x17,0x1c,0x50051,0x6,0x23,0x1d,0x0,0x500b8,0x1e,0x25,0x23,0x24,0x400a8,0x1e,0x26,0x25,0x300f7,0x28,0x0,0x400fa,0x26,0x27,0x28,0x200f8,0x27,0x50051,0x6,0x2b,0x1d,0x1,0x500b8,0x1e,0x2c,0x2b,0x24,0x200f9,0x28,0x200f8,0x28,0x700f5,0x1e,0x2d,0x25,0xb4,0x2c,0x27,0x400a8,0x1e,0x2e,0x2d,0x300f7,0x30,0x0,0x400fa,0x2e,0x2f,0x30,0x200f8,0x2f,0x60041,0x19,0x34,0x12,0x33,0x20,0x4003d,0x6,0x35,0x34,0x500be,0x1e,0x36,0x23,0x35,0x200f9,0x30,0x200f8,0x30,0x700f5,0x1e,0x37,0x2d,0x28,0x36,0x2f,0x400a8,0x1e,0x38,0x37,0x300f7,0x3a,0x0,0x400fa,0x38,0x39,0x3a,0x200f8,0x39,0x50051,0x6,0x3c,0x1d,0x1,0x60041,0x19,0x3d,0x12,0x33,0x29,0x4003d,0x6,0x3e,0x3d,0x500be,0x1e,0x3f,0x3c,0x3e,0x200f9,0x3a,0x200f8,0x3a,0x700f5,0x1e,0x40,0x37,0x30,0x3f,0x39,0x300f7,0x42,0x0,0x400fa,0x40,0x41,0x42,0x200f8,0x41,0x3003e,0x44,0x46,0x200f9,0xb3,0x200f8,0x42,0x50041,0x4c,0x4d,0x12,0x4b,0x4003d,0xf,0x4e,0x4d,0x500ab,0x1e,0x4f,0x4e,0x13,0x300f7,0x52,0x0,0x400fa,0x4f,0x51,0x5e,0x200f8,0x51,0x4003d,0x54,0x57,0x56,0x50041,0x14,0x59,0x12,0x33,0x4003d,0x7,0x5a,0x59,0x50088,0x7,0x5b,0x1d,0x5a,0x70058,0xa,0x5c,0x57,0x5b,0x2,0x24,0x8004f,0x48,0x5d,0x5c,0x5c,0x0,0x1,0x2,0x200f9,0x52,0x200f8,0x5e,0x4003d,0x54,0x5f,0x56,0x4006e,0x61,0x62,0x1d,0x40064,0x53,0x63,0x5f,0x7005f,0xa,0x64,0x63,0x62,0x2,0x13,0x8004f,0x48,0x65,0x64,0x64,0x0,0x1,0x2,0x200f9,0x52,0x200f8,0x52,0x700f5,0x48,0xc2,0x5d,0x51,0x65,0x5e,0x50041,0x14,0x6a,0x12,0x69,0x4003d,0x7,0x6b,0x6a,0x50083,0x7,0x6c,0x1d,0x6b,0x60041,0x19,0x6e,0x12,0x6d,0x20,0x4003d,0x6,0x6f,0x6e,0x500ba,0x1e,0x70,0x6f,0x24,0x300f7,0x72,0x0,0x400fa,0x70,0x71,0x72,0x200f8,0x71,0x50051,0x6,0x74,0x6c,0x0,0x500be,0x1e,0x75,0x74,0x24,0x200f9,0x72,0x200f8,0x72,0x700f5,0x1e,0x76,0x70,0x52,0x75,0x71,0x300f7,0x78,0x0,0x400fa,0x76,0x77,0x78,0x200f8,0x77,0x50051,0x6,0x7a,0x6c,0x1,0x500be,0x1e,0x7b,0x7a,0x24,0x200f9,0x78,0x200f8,0x78,0x700f5,0x1e,0x7c,0x76,0x72,0x7b,0x77,0x300f7,0x7e,0x0,0x400fa,0x7c,0x7d,0x7e,0x200f8,0x7d,0x50051,0x6,0x80,0x6c,0x0,0x500b8,0x1e,0x83,0x80,0x6f,0x200f9,0x7e,0x200f8,0x7e,0x700f5,0x1e,0x84,0x7c,0x78,0x83,0x7d,0x300f7,0x86,0x0,0x400fa,0x84,0x85,0x86,0x200f8,0x85,0x50051,0x6,0x88,0x6c,0x1,0x60041,0x19,0x89,0x12,0x6d,0x29,0x4003d,0x6,0x8a,0x89,0x500b8,0x1e,0x8b,0x88,0x8a,0x200f9,0x86,0x200f8,0x86,0x700f5,0x1e,0x8c,0x84,0x7e,0x8b,0x85,0x300f7,0x8e,0x0,0x400fa,0x8c,0x8d,0x8e,0x200f8,0x8d,0x300f7,0x96,0x0,0x400fa,0x4f,0x95,0x9e,0x200f8,0x95,0x4003d,0x54,0x98,0x97,0x50085,0x7,0x9c,0x6c,0xcc,0x70058,0xa,0x9d,0x98,0x9c,0x2,0x24,0x200f9,0x96,0x200f8,0x9e,0x4003d,0x54,0x9f,0x97,0x4006e,0x61,0xa1,0x6c,0x40064,0x53,0xa2,0x9f,0x7005f,0xa,0xa3,0xa2,0xa1,0x2,0x13,0x200f9,0x96,0x200f8,0x96,0x700f5,0xa,0xc3,0x9d,0x95,0xa3,0x9e,0x8004f,0x48,0xa6,0xc3,0xc3,0x0,0x1,0x2,0x50051,0x6,0xaa,0xc3,0x3,0x50083,0x6,0xab,0x45,0xaa,0x5008e,0x48,0xac,0xc2,0xab,0x50081,0x48,0xad,0xa6,0xac,0x200f9,0x8e,0x200f8,0x8e,0x700f5,0x48,0xc9,0xc2,0x86,0xad,0x96,0x50051,0x6,0xaf,0xc9,0x0,0x50051,0x6,0xb0,0xc9,0x1,0x50051,0x6,0xb1,0xc9,0x2,0x70050,0xa,0xb2,0xaf,0xb0,0xb1,0x45,0x3003e,0x44,0xb2,0x200f9,0xb3,0x200f8,0xb3,0x100fd,0x10038};
++inline constexpr u32 kPuntero = 256;   // lado mayor de un puntero
++
++#define MXGL_SALIDA(X) X(vkGetFenceStatus) X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkDestroyRenderPass) X(vkResetCommandBuffer) \
++  X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkGetPhysicalDeviceSurfaceFormatsKHR) \
++  X(vkGetPhysicalDeviceSurfacePresentModesKHR) X(vkDestroySurfaceKHR) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) \
++  X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR) X(vkQueuePresentKHR)
++
++struct Salida {
++#define X(n) PFN_##n n = nullptr;
++  MXGL_SALIDA(X)
++#undef X
++  // Lo que llega desde la interfaz (otro hilo): la ventana y el acercamiento.
++  std::mutex puerta; void* nueva = nullptr; bool hay_nueva = false; float nx = 0, ny = 0, nescala = 0, nancho = 0; bool nsuave = false, hay_vista = false;
++  void (*suelta)(void*) = nullptr;      // cómo se suelta una ventana (ANativeWindow_release en Android)
++  void* ventana = nullptr;
++  float vx = 0, vy = 0, vescala = 0, vancho = 0; bool vsuave = false;  // escala 0: toda la pantalla, centrada
++
++  bool lista = false, rendida = false, encendida = false, sucia = false; u32 id = 0; unsigned tropiezos = 0;
++  VkSurfaceKHR sup = VK_NULL_HANDLE; VkSwapchainKHR cadena = VK_NULL_HANDLE; VkExtent2D tam{}; VkFormat formato = VK_FORMAT_UNDEFINED; bool leible = false, rehacer = false;
++  std::vector<VkImage> imagenes; std::vector<VkImageView> vistas; std::vector<VkFramebuffer> marcos; std::vector<VkSemaphore> hechas;
++  std::map<VkFormat, std::pair<VkRenderPass, VkPipeline>> recetas;
++  VkDescriptorSetLayout dl = VK_NULL_HANDLE; VkPipelineLayout pl = VK_NULL_HANDLE; VkDescriptorPool dp = VK_NULL_HANDLE; VkSampler ms = VK_NULL_HANDLE; VkShaderModule mv = VK_NULL_HANDLE, mf = VK_NULL_HANDLE;
++  struct Turno { VkCommandBuffer c = VK_NULL_HANDLE; VkFence f = VK_NULL_HANDLE; VkSemaphore libre = VK_NULL_HANDLE; VkDescriptorSet ds = VK_NULL_HANDLE; Buf subida; bool vuela = false; };
++  std::array<Turno, 3> turnos; u32 turno = 0;
++  // Puntero
++  VkImage pi = VK_NULL_HANDLE; VkDeviceMemory pm = VK_NULL_HANDLE; VkImageView pv = VK_NULL_HANDLE; bool pi_nueva = true;
++  std::vector<std::uint8_t> px; u32 pw = 0, ph = 0; std::int64_t cx = 0, cy = 0; bool px_cambio = false;
++  // Cuentas (salen en el informe de la app)
++  std::uint64_t cuadros = 0, sin_hueco = 0, sin_ventana = 0, ventanas = 0, fallos = 0, ns = 0;
++  std::string porque;
++  bool prueba = false; Buf captura; bool capturar = false;   // banco: guarda lo que de verdad se entregó
++};
++inline Salida& salida() { static Salida s; return s; }
++
++// ¿La pantalla puede ir directa? En el teléfono sí aunque ahora no haya ventana (nadie mira: no se copia nada).
++inline bool salida_sirve() { auto& s = salida(); return started && !broken && can_swap && !s.rendida && (wsi_android || (wsi_headless && s.prueba)); }
++
++// La interfaz entrega su ventana (o nullptr: se fue). La salida se queda con esa referencia y la suelta.
++inline void salida_ventana(void* w) { auto& s = salida(); std::lock_guard<std::mutex> l(s.puerta); if (s.hay_nueva && s.nueva && s.suelta) s.suelta(s.nueva); s.nueva = w; s.hay_nueva = true; }
++// Dónde cae la pantalla de Linux dentro de la vista (en puntos de la vista) y a qué tamaño.
++inline void salida_vista(float x, float y, float escala, float ancho, bool suave) { auto& s = salida(); std::lock_guard<std::mutex> l(s.puerta); s.nx = x; s.ny = y; s.nescala = escala; s.nancho = ancho; s.nsuave = suave; s.hay_vista = true; }
++
++inline void salida_espera_turnos() { auto& s = salida(); for (auto& t : s.turnos) if (t.vuela) { vkWaitForFences(dev, 1, &t.f, VK_TRUE, ~0ull); t.vuela = false; } salida_en_vuelo = false; }
++inline void salida_suelta_cadena() {
++  auto& s = salida(); if (!dev) return;
++  if (s.cadena || s.sup) { salida_espera_turnos(); vkQueueWaitIdle(queue); }
++  for (auto f : s.marcos) vkDestroyFramebuffer(dev, f, nullptr); for (auto v : s.vistas) vkDestroyImageView(dev, v, nullptr); for (auto h : s.hechas) s.vkDestroySemaphore(dev, h, nullptr);
++  s.marcos.clear(); s.vistas.clear(); s.hechas.clear(); s.imagenes.clear();
++  if (s.cadena) s.vkDestroySwapchainKHR(dev, s.cadena, nullptr); s.cadena = VK_NULL_HANDLE;
++  if (s.sup) s.vkDestroySurfaceKHR(inst, s.sup, nullptr); s.sup = VK_NULL_HANDLE;
++}
++inline VkShaderModule salida_modulo(const std::uint32_t* w, std::size_t n) { VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; ci.codeSize = n; ci.pCode = w; VkShaderModule m; VK(vkCreateShaderModule(dev, &ci, nullptr, &m)); return m; }
++inline void salida_prepara() {
++  auto& s = salida(); if (s.lista) return;
++#define X(n) s.n = reinterpret_cast<PFN_##n>(dlsym(vk_lib(), #n)); if (!s.n) throw std::runtime_error("falta " #n);
++  MXGL_SALIDA(X)
++#undef X
++  VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
++  VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; li.bindingCount = 2; li.pBindings = b; VK(vkCreateDescriptorSetLayout(dev, &li, nullptr, &s.dl));
++  VkPushConstantRange pr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 40}; VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pi.setLayoutCount = 1; pi.pSetLayouts = &s.dl; pi.pushConstantRangeCount = 1; pi.pPushConstantRanges = &pr; VK(vkCreatePipelineLayout(dev, &pi, nullptr, &s.pl));
++  const u32 n = u32(s.turnos.size()); VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * n}; VkDescriptorPoolCreateInfo di{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; di.maxSets = n; di.poolSizeCount = 1; di.pPoolSizes = &ps; VK(vkCreateDescriptorPool(dev, &di, nullptr, &s.dp));
++  VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO}; si.magFilter = si.minFilter = VK_FILTER_LINEAR; si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; VK(vkCreateSampler(dev, &si, nullptr, &s.ms));
++  s.mv = salida_modulo(kSalidaVert, sizeof kSalidaVert); s.mf = salida_modulo(kSalidaFrag, sizeof kSalidaFrag);
++  VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO}; ii.imageType = VK_IMAGE_TYPE_2D; ii.format = VK_FORMAT_B8G8R8A8_UNORM; ii.extent = {kPuntero, kPuntero, 1}; ii.mipLevels = ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++  VK(vkCreateImage(dev, &ii, nullptr, &s.pi)); VkMemoryRequirements mr; vkGetImageMemoryRequirements(dev, s.pi, &mr); VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ma.allocationSize = mr.size; ma.memoryTypeIndex = mem_type(mr.memoryTypeBits, 0); VK(vkAllocateMemory(dev, &ma, nullptr, &s.pm)); VK(vkBindImageMemory(dev, s.pi, s.pm, 0));
++  VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; vi.image = s.pi; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = ii.format; vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}; VK(vkCreateImageView(dev, &vi, nullptr, &s.pv));
++  for (auto& t : s.turnos) {
++    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; ai.commandPool = pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1; VK(vkAllocateCommandBuffers(dev, &ai, &t.c));
++    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; VK(vkCreateFence(dev, &fi, nullptr, &t.f)); VkSemaphoreCreateInfo se{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; VK(s.vkCreateSemaphore(dev, &se, nullptr, &t.libre));
++    VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; da.descriptorPool = s.dp; da.descriptorSetCount = 1; da.pSetLayouts = &s.dl; VK(vkAllocateDescriptorSets(dev, &da, &t.ds));
++    t.subida = make_buf(VkDeviceSize(kPuntero) * kPuntero * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
++  }
++  s.lista = true;
++}
++inline std::pair<VkRenderPass, VkPipeline> salida_receta(VkFormat f) {
++  auto& s = salida(); auto it = s.recetas.find(f); if (it != s.recetas.end()) return it->second;
++  VkAttachmentDescription ad{}; ad.format = f; ad.samples = VK_SAMPLE_COUNT_1_BIT; ad.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; ad.storeOp = VK_ATTACHMENT_STORE_OP_STORE; ad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; ad.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; ad.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; ad.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++  VkAttachmentReference ar{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}; VkSubpassDescription sp{}; sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sp.colorAttachmentCount = 1; sp.pColorAttachments = &ar;
++  VkSubpassDependency de[2]{}; de[0] = {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0};
++  de[1] = {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, 0};
++  VkRenderPassCreateInfo ri{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO}; ri.attachmentCount = 1; ri.pAttachments = &ad; ri.subpassCount = 1; ri.pSubpasses = &sp; ri.dependencyCount = 2; ri.pDependencies = de; VkRenderPass rp; VK(vkCreateRenderPass(dev, &ri, nullptr, &rp));
++  VkPipelineShaderStageCreateInfo st[2]{}; st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, s.mv, "main", nullptr}; st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, s.mf, "main", nullptr};
++  VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO}; VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO}; ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
++  VkPipelineViewportStateCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO}; vs.viewportCount = vs.scissorCount = 1; VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; rs.polygonMode = VK_POLYGON_MODE_FILL; rs.lineWidth = 1;
++  VkPipelineMultisampleStateCreateInfo mu{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; mu.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT; VkPipelineColorBlendAttachmentState ba{}; ba.colorWriteMask = 15; VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO}; cb.attachmentCount = 1; cb.pAttachments = &ba;
++  VkDynamicState dy[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR}; VkPipelineDynamicStateCreateInfo dn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; dn.dynamicStateCount = 2; dn.pDynamicStates = dy;
++  VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO}; gi.stageCount = 2; gi.pStages = st; gi.pVertexInputState = &vi; gi.pInputAssemblyState = &ia; gi.pViewportState = &vs; gi.pRasterizationState = &rs; gi.pMultisampleState = &mu; gi.pColorBlendState = &cb; gi.pDynamicState = &dn; gi.layout = s.pl; gi.renderPass = rp;
++  VkPipeline p; VK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gi, nullptr, &p)); return s.recetas[f] = {rp, p};
++}
++// Arma la cadena de imágenes de la pantalla para la ventana actual. false: esta ventana no se puede usar (queda dicho por qué).
++inline bool salida_arma(u32 w, u32 h) {
++  auto& s = salida(); salida_prepara();
++  if (wsi_android) {
++    if (!s.ventana) return false;
++    struct Info { VkStructureType sType; const void* pNext; u32 flags; void* window; } ci{VkStructureType(1000008000), nullptr, 0, s.ventana};
++    auto mk = wsi<VkResult (*)(VkInstance, const Info*, const VkAllocationCallbacks*, VkSurfaceKHR*)>("vkCreateAndroidSurfaceKHR");
++    if (!mk || mk(inst, &ci, nullptr, &s.sup) != VK_SUCCESS) { s.sup = VK_NULL_HANDLE; s.porque = "sin superficie"; return false; }
++  } else {
++    struct Info { VkStructureType sType; const void* pNext; u32 flags; } ci{VkStructureType(1000256000), nullptr, 0};
++    auto mk = wsi<VkResult (*)(VkInstance, const Info*, const VkAllocationCallbacks*, VkSurfaceKHR*)>("vkCreateHeadlessSurfaceEXT");
++    if (!mk || mk(inst, &ci, nullptr, &s.sup) != VK_SUCCESS) { s.sup = VK_NULL_HANDLE; s.porque = "sin superficie"; return false; }
++  }
++  auto no = [&](const char* q) { s.porque = q; salida_suelta_cadena(); return false; };
++  VkBool32 ok = VK_FALSE; s.vkGetPhysicalDeviceSurfaceSupportKHR(phys, qfam, s.sup, &ok); if (!ok) return no("la cola no presenta");
++  VkSurfaceCapabilitiesKHR caps{}; if (s.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, s.sup, &caps) != VK_SUCCESS) return no("sin datos de la superficie");
++  u32 n = 0; s.vkGetPhysicalDeviceSurfaceFormatsKHR(phys, s.sup, &n, nullptr); std::vector<VkSurfaceFormatKHR> sf(n); if (n) s.vkGetPhysicalDeviceSurfaceFormatsKHR(phys, s.sup, &n, sf.data());
++  const VkSurfaceFormatKHR* pick = nullptr; for (auto& f : sf) if (f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) { pick = &f; break; } if (!pick) return no("sin formato exacto de 8 bits");
++  n = 0; s.vkGetPhysicalDeviceSurfacePresentModesKHR(phys, s.sup, &n, nullptr); std::vector<VkPresentModeKHR> pm(n); if (n) s.vkGetPhysicalDeviceSurfacePresentModesKHR(phys, s.sup, &n, pm.data());
++  VkPresentModeKHR modo = VK_PRESENT_MODE_FIFO_KHR; for (auto m : pm) if (m == VK_PRESENT_MODE_MAILBOX_KHR) modo = m;  // siempre el cuadro más nuevo, sin hacer cola
++  s.tam = caps.currentExtent; if (s.tam.width == 0xffffffffu) s.tam = {std::clamp(w, std::max<u32>(1, caps.minImageExtent.width), caps.maxImageExtent.width), std::clamp(h, std::max<u32>(1, caps.minImageExtent.height), caps.maxImageExtent.height)};
++  if (!s.tam.width || !s.tam.height) return no("ventana vacía");
++  VkSwapchainCreateInfoKHR sc{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR}; sc.surface = s.sup; sc.minImageCount = std::max<u32>(caps.minImageCount + 1, 3); if (caps.maxImageCount) sc.minImageCount = std::min(sc.minImageCount, caps.maxImageCount);
++  s.leible = s.prueba && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
++  sc.imageFormat = pick->format; sc.imageColorSpace = pick->colorSpace; sc.imageExtent = s.tam; sc.imageArrayLayers = 1; sc.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (s.leible ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0); sc.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
++  sc.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
++  sc.compositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR; for (auto a : {VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR}) if (caps.supportedCompositeAlpha & a) { sc.compositeAlpha = a; break; }
++  sc.presentMode = modo; sc.clipped = VK_TRUE;
++  if (s.vkCreateSwapchainKHR(dev, &sc, nullptr, &s.cadena) != VK_SUCCESS) { s.cadena = VK_NULL_HANDLE; return no("sin cadena de imágenes"); }
++  s.formato = pick->format; n = 0; s.vkGetSwapchainImagesKHR(dev, s.cadena, &n, nullptr); s.imagenes.resize(n); s.vkGetSwapchainImagesKHR(dev, s.cadena, &n, s.imagenes.data());
++  const auto [rp, tubo] = salida_receta(s.formato); (void)tubo;
++  for (auto im : s.imagenes) {
++    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; vi.image = im; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = s.formato; vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}; VkImageView v; VK(vkCreateImageView(dev, &vi, nullptr, &v)); s.vistas.push_back(v);
++    VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO}; fi.renderPass = rp; fi.attachmentCount = 1; fi.pAttachments = &v; fi.width = s.tam.width; fi.height = s.tam.height; fi.layers = 1; VkFramebuffer f; VK(vkCreateFramebuffer(dev, &fi, nullptr, &f)); s.marcos.push_back(f);
++    VkSemaphoreCreateInfo se{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; VkSemaphore h_; VK(s.vkCreateSemaphore(dev, &se, nullptr, &h_)); s.hechas.push_back(h_);
++  }
++  s.rehacer = false; ++s.ventanas; return true;
++}
++inline void salida_tropieza() { auto& s = salida(); ++s.fallos; if (++s.tropiezos >= 5) { s.rendida = true; std::fprintf(stderr, "salida directa: no se puede en esta pantalla (%s); vuelve el camino de siempre\n", s.porque.c_str()); } }
++// Un giro: recoge lo que dejó la interfaz y, si hay algo nuevo que mostrar, lo entrega. Nunca espera a la pantalla.
++inline void salida_gira_raw() {
++  auto& s = salida();
++  { std::unique_lock<std::mutex> l(s.puerta);
++    if (s.hay_nueva) { void* w = s.nueva; s.nueva = nullptr; s.hay_nueva = false; l.unlock(); salida_suelta_cadena(); if (s.ventana && s.suelta) s.suelta(s.ventana); s.ventana = w; s.sucia = true; s.tropiezos = 0; s.rendida = false; l.lock(); }
++    if (s.hay_vista) { s.vx = s.nx; s.vy = s.ny; s.vescala = s.nescala; s.vancho = s.nancho; s.vsuave = s.nsuave; s.hay_vista = false; s.sucia = true; } }
++  if (!s.encendida || !s.sucia || !salida_sirve()) return;
++  if (wsi_android && !s.ventana) { ++s.sin_ventana; return; }
++  auto it = res.find(s.id); if (it == res.end() || !it->second.img || it->second.depth || it->second.kind) return; Res& x = it->second;
++  if (s.rehacer) salida_suelta_cadena();
++  if (!s.cadena && !salida_arma(x.w, x.h)) { salida_tropieza(); return; }
++  auto& t = s.turnos[s.turno];
++  if (t.vuela) { if (s.vkGetFenceStatus(dev, t.f) != VK_SUCCESS) { ++s.sin_hueco; return; } t.vuela = false; }
++  u32 k = 0; const VkResult ar = s.vkAcquireNextImageKHR(dev, s.cadena, 0, t.libre, VK_NULL_HANDLE, &k);
++  if (ar == VK_NOT_READY || ar == VK_TIMEOUT) { ++s.sin_hueco; return; }
++  if (ar == VK_SUBOPTIMAL_KHR) s.rehacer = true;
++  else if (ar != VK_SUCCESS) { s.porque = "la pantalla cambió"; s.rehacer = true; salida_tropieza(); return; }
++  flow_close(waits_present);   // lo pintado hasta aquí va antes que este cuadro
++  VK(vkResetFences(dev, 1, &t.f)); VK(s.vkResetCommandBuffer(t.c, 0));
++  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT; VK(vkBeginCommandBuffer(t.c, &bi));
++  if (s.pi_nueva || s.px_cambio) {   // la imagen del puntero solo sube cuando Linux la cambia
++    std::memset(t.subida.p, 0, t.subida.size); for (u32 r = 0; r < s.ph; ++r) std::memcpy(t.subida.p + std::size_t(r) * kPuntero * 4, s.px.data() + std::size_t(r) * s.pw * 4, std::size_t(s.pw) * 4);
++    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}; b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = s.pi; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}; b.oldLayout = s.pi_nueva ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL; b.newLayout = VK_IMAGE_LAYOUT_GENERAL; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    vkCmdPipelineBarrier(t.c, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
++    VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rg.imageExtent = {kPuntero, kPuntero, 1}; vkCmdCopyBufferToImage(t.c, t.subida.b, s.pi, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
++    s.pi_nueva = s.px_cambio = false;
++  }
++  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++  vkCmdPipelineBarrier(t.c, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
++  VkDescriptorImageInfo di[2] = {{s.ms, x.view, VK_IMAGE_LAYOUT_GENERAL}, {s.ms, s.pv, VK_IMAGE_LAYOUT_GENERAL}}; VkWriteDescriptorSet wr[2]{};
++  for (u32 i = 0; i < 2; ++i) { wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr[i].dstSet = t.ds; wr[i].dstBinding = i; wr[i].descriptorCount = 1; wr[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wr[i].pImageInfo = &di[i]; } vkUpdateDescriptorSets(dev, 2, wr, 0, nullptr);
++  struct { float ox, oy, tw, th, cx, cy, cw, ch, escala; std::int32_t suave; } v{};
++  const float W = float(s.tam.width), H = float(s.tam.height), razon = s.vancho > 0 ? W / s.vancho : 1.0f;
++  v.tw = float(x.w); v.th = float(x.h); if (s.vescala > 0) { v.escala = s.vescala * razon; v.ox = s.vx * razon; v.oy = s.vy * razon; v.suave = s.vsuave; } else { v.escala = std::min(W / v.tw, H / v.th); v.ox = std::floor((W - v.tw * v.escala) / 2); v.oy = std::floor((H - v.th * v.escala) / 2); v.suave = 1; }
++  if (std::fabs(v.escala - 1.0f) < 1e-6f && v.ox == std::floor(v.ox) && v.oy == std::floor(v.oy)) v.suave = 0;   // punto por punto: exacto
++  v.cx = float(s.cx); v.cy = float(s.cy); v.cw = float(s.pw); v.ch = float(s.ph);
++  const auto [rp, tubo] = salida_receta(s.formato); VkRenderPassBeginInfo ri{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; ri.renderPass = rp; ri.framebuffer = s.marcos[k]; ri.renderArea = {{0, 0}, s.tam}; vkCmdBeginRenderPass(t.c, &ri, VK_SUBPASS_CONTENTS_INLINE);
++  vkCmdBindPipeline(t.c, VK_PIPELINE_BIND_POINT_GRAPHICS, tubo); VkViewport vp{0, 0, W, H, 0, 1}; vkCmdSetViewport(t.c, 0, 1, &vp); VkRect2D sc{{0, 0}, s.tam}; vkCmdSetScissor(t.c, 0, 1, &sc);
++  vkCmdBindDescriptorSets(t.c, VK_PIPELINE_BIND_POINT_GRAPHICS, s.pl, 0, 1, &t.ds, 0, nullptr); vkCmdPushConstants(t.c, s.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof v, &v); vkCmdDraw(t.c, 3, 1, 0, 0); vkCmdEndRenderPass(t.c);
++  if (s.capturar && s.leible) {   // solo en el banco
++    const VkDeviceSize need = VkDeviceSize(s.tam.width) * s.tam.height * 4; if (s.captura.size < need) { salida_espera_turnos(); if (s.captura.b) { vkDestroyBuffer(dev, s.captura.b, nullptr); vkFreeMemory(dev, s.captura.m, nullptr); } s.captura = make_buf(need, VK_BUFFER_USAGE_TRANSFER_DST_BIT); }
++    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}; b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = s.imagenes[k]; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}; b.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    vkCmdPipelineBarrier(t.c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rg.imageExtent = {s.tam.width, s.tam.height, 1}; vkCmdCopyImageToBuffer(t.c, s.imagenes[k], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.captura.b, 1, &rg);
++    b.srcAccessMask = 0; b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; b.dstAccessMask = 0; vkCmdPipelineBarrier(t.c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
++  }
++  VK(vkEndCommandBuffer(t.c)); const VkPipelineStageFlags en = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT; VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.waitSemaphoreCount = 1; si.pWaitSemaphores = &t.libre; si.pWaitDstStageMask = &en; si.commandBufferCount = 1; si.pCommandBuffers = &t.c; si.signalSemaphoreCount = 1; si.pSignalSemaphores = &s.hechas[k];
++  VK(vkQueueSubmit(queue, 1, &si, t.f)); t.vuela = true; salida_en_vuelo = salida_leyo = true; s.turno = (s.turno + 1) % u32(s.turnos.size());
++  VkPresentInfoKHR pr{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR}; pr.waitSemaphoreCount = 1; pr.pWaitSemaphores = &s.hechas[k]; pr.swapchainCount = 1; pr.pSwapchains = &s.cadena; pr.pImageIndices = &k; const VkResult q = s.vkQueuePresentKHR(queue, &pr);
++  if (q == VK_SUBOPTIMAL_KHR) s.rehacer = true; else if (q != VK_SUCCESS) { s.porque = "la pantalla no aceptó el cuadro"; s.rehacer = true; salida_tropieza(); return; }
++  s.sucia = false; s.tropiezos = 0; ++s.cuadros;
++}
++inline void salida_gira() { auto& s = salida(); if (!started || broken) return; Clock k{s.ns}; try { salida_gira_raw(); } catch (const std::exception& e) { fail(e); } }
++// Lo que dice la tarjeta.
++inline void salida_enciende(u32 id) { auto& s = salida(); s.encendida = true; s.id = id; s.sucia = true; }
++inline void salida_apaga() { auto& s = salida(); s.encendida = false; s.id = 0; s.px.clear(); s.pw = s.ph = 0; s.px_cambio = true; }
++// Linux avisa que esa caja de su pantalla está lista. Si nada cambió ahí, no se entrega nada.
++inline void salida_muestra(u32 id, u32 bx, u32 by, u32 bw, u32 bh) {
++  auto& s = salida(); auto it = res.find(id); if (it == res.end()) return; Res& x = it->second; if (s.id != id) { s.id = id; x.touch_all(); }
++  const bool toca = x.dx1 > x.dx0 && x.dy1 > x.dy0 && std::max(bx, x.dx0) < std::min(bx + bw, x.dx1) && std::max(by, x.dy0) < std::min(by + bh, x.dy1);
++  if (!toca) { ++reads_saved; return; } x.dx0 = x.dy0 = x.dx1 = x.dy1 = 0; s.sucia = true; salida_gira();
++}
++inline void salida_puntero_imagen(const std::uint8_t* px, u32 w, u32 h) { auto& s = salida(); if (px && w && h && w <= kPuntero && h <= kPuntero) { s.px.assign(px, px + std::size_t(w) * h * 4); s.pw = w; s.ph = h; } else { s.px.clear(); s.pw = s.ph = 0; } s.px_cambio = s.sucia = true; }
++inline void salida_puntero_en(std::int64_t x, std::int64_t y) { auto& s = salida(); if (s.cx == x && s.cy == y) return; s.cx = x; s.cy = y; if (s.pw) s.sucia = true; }
++// Tamaño de la pantalla que va directa; 0 si ahora no va (ancho << 16 | alto).
++inline u32 salida_tam() { auto& s = salida(); if (!s.encendida || !salida_sirve()) return 0; u32 w = 0, h = 0; return size_of(s.id, w, h) ? (w << 16 | h) : 0; }
++inline std::string salida_json() { auto& s = salida(); char b[420]; std::snprintf(b, sizeof b, "{\"puede\":%d,\"encendida\":%d,\"rendida\":%d,\"ventana\":%d,\"cuadros\":%llu,\"sin_hueco\":%llu,\"sin_ventana\":%llu,\"ventanas\":%llu,\"fallos\":%llu,\"ms\":%llu,\"ancho\":%u,\"alto\":%u,\"porque\":\"%s\"}", int(can_swap), int(s.encendida), int(s.rendida), int(s.ventana != nullptr), (unsigned long long)s.cuadros, (unsigned long long)s.sin_hueco, (unsigned long long)s.sin_ventana, (unsigned long long)s.ventanas, (unsigned long long)s.fallos, (unsigned long long)(s.ns / 1000000), s.tam.width, s.tam.height, s.porque.c_str()); return b; }
++}  // namespace mundox_gl::motor
+diff --git a/src/puente/reverse_gpu.hpp b/src/puente/reverse_gpu.hpp
+index 8d8ea42..f82e154 100644
+--- a/src/puente/reverse_gpu.hpp
++++ b/src/puente/reverse_gpu.hpp
+@@ -83,6 +83,14 @@ class Motor3D {
+   virtual bool gl_lee_en(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint8_t*, std::size_t) { return false; }
+   virtual bool gl_lee_cambios(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint8_t*, std::size_t, std::uint32_t*) { return false; }
+   virtual void gl_toca_todo(std::uint32_t) {}
++  // Salida directa: la gráfica entrega la pantalla (y el puntero) al teléfono; la imagen no pasa por la CPU.
++  virtual bool salida_sirve() { return false; }
++  virtual void salida_enciende(std::uint32_t) {}
++  virtual void salida_apaga() {}
++  virtual void salida_muestra(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {}
++  virtual void salida_puntero_imagen(const std::uint8_t*, std::uint32_t, std::uint32_t) {}
++  virtual void salida_puntero_en(std::int64_t, std::int64_t) {}
++  virtual void salida_gira() {}
+   // Recursos que el motor escribe en cada giro (anillos, respuestas): vuelven al invitado.
+   virtual void touched(std::vector<std::uint32_t>& out) { out.clear(); }
+   // ¿Puede la GPU escribir este recurso? Si no, nunca se revisa de vuelta hacia el invitado.
+@@ -144,7 +152,8 @@ class ReverseGpu {
+     dirty_ = std::move(dirty); acknowledge_ = std::move(acknowledge);
+   }
+   // El motor 3D real (Venus sobre el Adreno) se conecta cuando el teléfono lo tiene listo.
+-  void attach_motor(std::shared_ptr<Motor3D> motor) { motor_ = std::move(motor); }
++  void attach_motor(std::shared_ptr<Motor3D> motor) { motor_ = std::move(motor); if (motor_) motor_->salida_apaga(); directa_ = false; }
++  bool direct_output() const noexcept { return directa_; }
+   std::uint64_t hostmem_bytes() const noexcept { return hostmem_bytes_; }
+   void set_presenter(Present present) { present_ = std::move(present); }
+   void set_scanout_mode(std::uint32_t w, std::uint32_t h) { scanout_.width = w; scanout_.height = h; }
+@@ -228,6 +237,8 @@ class ReverseGpu {
+     isr_ = 0; pba_ = 0; msix_config_ = 0xffff; events_ = 0;
+     for (auto& q : queues_) q = Queue{};
+     resources_.clear(); contexts_.clear(); scanout_.resource = 0;
++    if (directa_ && motor_) motor_->salida_apaga();
++    directa_ = false; entera_ = false; cursor_ = Cursor{};
+   }
+ 
+  private:
+@@ -450,6 +461,14 @@ class ReverseGpu {
+     bool drawn = false; std::uint32_t dx = 0, dy = 0, dw = 0, dh = 0;   // rectángulo pintado ahora mismo
+   };
+   Cursor cursor_;
++  bool directa_ = false, entera_ = false;  // la pantalla sale de la gráfica / al volver del camino directo, el primer cuadro va entero
++  void salida_entra(std::uint32_t id) {
++    if (directa_) return;
++    cursor_hide(); directa_ = true; motor_->salida_enciende(id);
++    motor_->salida_puntero_imagen(cursor_.px.empty() ? nullptr : cursor_.px.data(), cursor_.w, cursor_.h);
++    motor_->salida_puntero_en(cursor_.x - cursor_.hot_x, cursor_.y - cursor_.hot_y);
++  }
++  void salida_deja() { if (!directa_) return; directa_ = false; entera_ = true; motor_->salida_apaga(); motor_->gl_toca_todo(scanout_.resource); }
+   Resource* screen() { auto* s = find(scanout_.resource); return (s && s->width && s->host.size() == std::size_t(s->width) * s->height * 4) ? s : nullptr; }
+   void cursor_hide() {
+     if (!cursor_.drawn) return; cursor_.drawn = false; auto* s = screen();
+@@ -487,6 +506,12 @@ class ReverseGpu {
+       } else cursor_.px.clear();   // sin imagen: puntero oculto
+     }
+     cursor_.x = get<std::uint32_t>(r, B + 4); cursor_.y = get<std::uint32_t>(r, B + 8);
++    if (directa_) {   // el puntero lo compone la gráfica al entregar: aquí no se toca ni un punto
++      if (h.type == vgpu::UPDATE_CURSOR) motor_->salida_puntero_imagen(cursor_.px.empty() ? nullptr : cursor_.px.data(), cursor_.w, cursor_.h);
++      motor_->salida_puntero_en(cursor_.x - cursor_.hot_x, cursor_.y - cursor_.hot_y);
++      motor_->salida_gira(); ++stats_.cursor_presents;
++      return reply(h, vgpu::OK_NODATA);
++    }
+     cursor_show(); if (cursor_.drawn) cursor_present();
+     return reply(h, vgpu::OK_NODATA);
+   }
+@@ -697,6 +722,14 @@ class ReverseGpu {
+     if (!motor_) return;
+     sync_to_gpu();
+     motor_->pulse();
++    if (directa_) {
++      motor_->salida_gira();
++      if (!motor_->salida_sirve()) {   // esta pantalla no se deja: la imagen vuelve entera por el camino de siempre
++        salida_deja();
++        std::vector<std::uint8_t> r(sizeof(Hdr) + 24, 0); auto* s = find(scanout_.resource);
++        if (s) { put<std::uint32_t>(r, sizeof(Hdr) + 8, s->width); put<std::uint32_t>(r, sizeof(Hdr) + 12, s->height); put<std::uint32_t>(r, sizeof(Hdr) + 16, scanout_.resource); flush(Hdr{}, r); }
++      }
++    }
+     std::vector<std::uint32_t> touched;
+     motor_->touched(touched);
+     if (fences_ready_.empty()) sync_to_guest(&touched);
+@@ -820,11 +853,18 @@ class ReverseGpu {
+   }
+   std::vector<std::uint8_t> flush(const Hdr& h, const std::vector<std::uint8_t>& r) {
+     constexpr std::size_t B = sizeof(Hdr);
+-    const auto x = get<std::uint32_t>(r, B), y = get<std::uint32_t>(r, B + 4), w = get<std::uint32_t>(r, B + 8), hh = get<std::uint32_t>(r, B + 12);
++    auto x = get<std::uint32_t>(r, B), y = get<std::uint32_t>(r, B + 4), w = get<std::uint32_t>(r, B + 8), hh = get<std::uint32_t>(r, B + 12);
+     auto* res = find(get<std::uint32_t>(r, B + 16));
+     if (!res) return reply(h, vgpu::ERR_INVALID_RESOURCE_ID);
+     if (x + w > res->width || y + hh > res->height) return reply(h, vgpu::ERR_INVALID_PARAMETER);
++    if (scanout_.resource == get<std::uint32_t>(r, B + 16) && w && hh && res->gl && motor_ && motor_->gl_vivo() && motor_->salida_sirve()) {
++      salida_entra(scanout_.resource);
++      motor_->salida_muestra(scanout_.resource, x, y, w, hh);
++      return reply(h, vgpu::OK_NODATA);
++    }
+     if (scanout_.resource == get<std::uint32_t>(r, B + 16) && present_ && w && hh) {
++      salida_deja();
++      if (entera_) { entera_ = false; x = y = 0; w = res->width; hh = res->height; }
+       cursor_hide();   // la pantalla va a cambiar: el puntero se retira y se vuelve a poner encima de lo nuevo
+       if (res->gl && motor_ && motor_->gl_vivo() && res->host.size() == std::size_t(res->width) * res->height * 4) {
+         // La pantalla la pintó la gráfica: de la caja que pide Linux sólo se trae (y sólo se muestra) lo que cambió.
+diff --git a/tests/puente_salida_test.cpp b/tests/puente_salida_test.cpp
+new file mode 100644
+index 0000000..ed0ace7
+--- /dev/null
++++ b/tests/puente_salida_test.cpp
+@@ -0,0 +1,102 @@
++// Salida directa: la gráfica entrega la pantalla sin que la imagen vuelva a la CPU. La tarjeta de verdad, con órdenes
++// al azar como las de Linux; cada punto que sale por la pantalla se compara con la cuenta exacta.
++//   VK_ICD_FILENAMES=...lvp_icd.json  puente_salida_test [rondas] [semilla]
++#include "puente/motor_mundox.hpp"
++#include "puente_driver.hpp"
++#include "sparse_ram.hpp"
++
++#include <cstdio>
++#include <random>
++using namespace reverse_windows::puente;
++using Ram = cosmic_pc::SparseRam;
++namespace motor = mundox_gl::motor;
++using Bytes = std::vector<std::uint8_t>;
++static int fallos = 0;
++#define CHECK(c, ...) do { if (!(c)) { if (++fallos < 12) { std::printf("FALLA: "); std::printf(__VA_ARGS__); std::printf("\n"); } } } while (0)
++
++int main(int argc, char** argv) {
++  const int rondas = argc > 1 ? std::atoi(argv[1]) : 400; std::mt19937 az(argc > 2 ? std::atoi(argv[2]) : 1);
++  auto al = [&](int a, int b) { return int(a + az() % unsigned(b - a + 1)); };
++  Ram ram(64ull << 30, 1ull << 30);
++  ReverseGpu<Ram> gpu(ram, [](std::uint64_t, std::uint16_t) { return true; }, nullptr);
++  gpu.place_bars(0xF0000000u, 0x400000000ull);
++  auto m = std::make_shared<MotorMundoX>(); motor::salida().prueba = motor::salida().capturar = true;
++  gpu.attach_motor(m);
++  std::uint32_t W = 0, H = 0; Bytes vieja; std::uint64_t copias = 0;   // el camino de siempre
++  gpu.set_presenter([&](const std::uint8_t* p, std::uint32_t paso, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h) {
++    ++copias; if (vieja.size() != std::size_t(W) * H * 4) vieja.assign(std::size_t(W) * H * 4, 0);
++    for (std::uint32_t r = 0; r < h; ++r) std::memcpy(&vieja[(std::size_t(y + r) * W + x) * 4], p + std::size_t(y + r) * paso + std::size_t(x) * 4, std::size_t(w) * 4); });
++  using C = puente_prueba::Conductor<ReverseGpu<Ram>, Ram>; C c{gpu, ram, 0x10000000, 0x20000000}; c.bring_up(gpu.bar0());
++  namespace vg = vgpu;
++  m->capsets(); if (!m->gl_vivo() || !motor::can_swap) { std::printf("sin Vulkan con pantalla de prueba: %s\n", motor::broken_why.c_str()); return 77; }
++  CHECK(m->capsets().size() == 4 && m->gl_vivo(), "el motor no arranca: %s", motor::broken_why.c_str()); if (fallos) return 1;
++  std::uint16_t av1 = 0;
++  auto cola1 = [&](const Bytes& q) { const std::uint64_t b = c.ring + 0x10000, d = 0x28000000; ram.write_block(d, q.data(), q.size());
++    auto put = [&](std::uint64_t a, auto v) { ram.write_block(a, reinterpret_cast<const std::uint8_t*>(&v), sizeof v); };
++    put(b, d); put(b + 8, std::uint32_t(q.size())); put(b + 12, std::uint16_t(0)); put(b + 14, std::uint16_t(0)); put(b + 0x4000 + 4 + 2 * (av1 % 64), std::uint16_t(0)); ++av1; put(b + 0x4000 + 2, av1); gpu.write32(gpu.bar0() + 0x3000 + 4, 1); gpu.write32(gpu.bar0() + 0x3000, 1); };
++  auto manda = [&](Bytes q) { const auto t = C::type(c.send(q, 24)); CHECK(t == vg::OK_NODATA, "orden %x -> %x", *reinterpret_cast<std::uint32_t*>(q.data()), t); };
++  struct Sup { std::uint32_t id, w, h; Bytes px; std::uint64_t mem; }; std::map<std::uint32_t, Sup> sup; std::uint32_t sig = 10;
++  { auto q = C::cmd(vg::CTX_CREATE, 1); C::add(q, std::uint32_t(4)); C::add(q, std::uint32_t(vg::CAPSET_VIRGL2)); q.resize(q.size() + 64); manda(q); }
++  auto respaldo = [&](std::uint32_t id, std::uint64_t mem, std::uint32_t n) { auto q = C::cmd(vg::RESOURCE_ATTACH_BACKING); C::add(q, id); C::add(q, std::uint32_t(1)); C::add(q, mem); C::add(q, n); C::add(q, std::uint32_t(0)); manda(q); };
++  auto crea = [&](std::uint32_t w, std::uint32_t h) { const auto id = sig++; auto q = C::cmd(vg::RESOURCE_CREATE_3D); for (std::uint32_t v : {id, 2u, 1u, 0x4000au, w, h, 1u, 1u, 0u, 0u, 1u, 0u}) C::add(q, v); manda(q);
++    Sup s{id, w, h, Bytes(std::size_t(w) * h * 4, 0), 0x40000000ull + std::uint64_t(id % 64) * 0x2000000}; respaldo(id, s.mem, w * h * 4); sup[id] = s; return id; };
++  auto sube = [&](Sup& s) { std::uint32_t x = al(0, s.w - 1), y = al(0, s.h - 1), w = al(1, s.w - x), h = al(1, s.h - y); const std::uint32_t tono = az();
++    for (std::uint32_t r = 0; r < h; ++r) for (std::uint32_t k = 0; k < w; ++k) { std::uint32_t v = tono + r * 2654435761u + k * 40503u; std::memcpy(&s.px[(std::size_t(y + r) * s.w + x + k) * 4], &v, 4); }
++    for (std::uint32_t r = 0; r < h; ++r) ram.write_block(s.mem + (std::uint64_t(y + r) * s.w + x) * 4, &s.px[(std::size_t(y + r) * s.w + x) * 4], w * 4);
++    auto q = C::cmd(vg::TRANSFER_TO_HOST_3D, 1); for (std::uint32_t v : {x, y, 0u, w, h, 1u}) C::add(q, v); C::add(q, (std::uint64_t(y) * s.w + x) * 4); for (std::uint32_t v : {s.id, 0u, s.w * 4, 0u}) C::add(q, v); manda(q); };
++  // Un dibujo de la gráfica: limpiar entera con un color (CREATE surface, SET_FRAMEBUFFER, CLEAR).
++  std::uint32_t objeto = 100;
++  auto pinta = [&](Sup& s) { const std::uint8_t b[4] = {std::uint8_t(az()), std::uint8_t(az()), std::uint8_t(az()), 255}; const auto o = objeto++; std::vector<std::uint32_t> w;
++    auto pon = [&](std::uint32_t op, std::uint32_t k, std::initializer_list<std::uint32_t> v) { w.push_back(op | k << 8 | std::uint32_t(v.size()) << 16); w.insert(w.end(), v); }; auto fl = [](float f) { std::uint32_t u; std::memcpy(&u, &f, 4); return u; };
++    pon(1, 8, {o, s.id, 1, 0, 0}); pon(5, 0, {1, 0, o}); pon(7, 0, {4, fl(b[2] / 255.f), fl(b[1] / 255.f), fl(b[0] / 255.f), fl(1), 0, 0, 0}); pon(3, 8, {o});
++    auto q = C::cmd(vg::SUBMIT_3D, 1); C::add(q, std::uint32_t(w.size() * 4)); C::add(q, std::uint32_t(0)); const auto at = q.size(); q.resize(at + w.size() * 4); std::memcpy(&q[at], w.data(), w.size() * 4); manda(q);
++    for (std::size_t i = 0; i < s.px.size(); i += 4) std::memcpy(&s.px[i], b, 4); };
++  std::uint32_t pan = 0; auto pantalla = [&](std::uint32_t id) { auto q = C::cmd(vg::SET_SCANOUT); for (std::uint32_t v : {0u, 0u, W, H, 0u, id}) C::add(q, v); manda(q); pan = id; };
++  auto avisa = [&] { auto q = C::cmd(vg::RESOURCE_FLUSH); for (std::uint32_t v : {0u, 0u, W, H, pan, 0u}) C::add(q, v); manda(q); };
++  Bytes cur; int cw = 0, ch = 0, hx = 0, hy = 0, mx = 0, my = 0; std::uint32_t curid = 0;
++  auto puntero = [&](bool imagen) { mx = al(-3, int(W) + 3) < 0 ? 0 : al(0, W + 2); my = al(0, H + 2);
++    if (imagen) { if (curid) { auto q = C::cmd(vg::RESOURCE_UNREF); C::add(q, curid); C::add(q, std::uint32_t(0)); manda(q); } curid = 0; cur.clear(); cw = ch = 0;
++      if (al(0, 6)) { curid = sig++; cw = ch = al(0, 2) ? 64 : al(1, 128); hx = al(0, cw - 1); hy = al(0, ch - 1); cur.resize(std::size_t(cw) * ch * 4);
++        for (std::size_t i = 0; i < cur.size(); i += 4) { const int a = al(0, 3) ? (al(0, 1) ? 255 : 0) : al(0, 255); cur[i + 3] = a; for (int k = 0; k < 3; ++k) cur[i + k] = a ? al(0, a) : 0; }
++        auto q = C::cmd(vg::RESOURCE_CREATE_2D); for (std::uint32_t v : {curid, 1u, std::uint32_t(cw), std::uint32_t(ch)}) C::add(q, v); manda(q); respaldo(curid, 0x3C000000, cw * ch * 4); ram.write_block(0x3C000000, cur.data(), cur.size());
++        q = C::cmd(vg::TRANSFER_TO_HOST_2D); for (std::uint32_t v : {0u, 0u, std::uint32_t(cw), std::uint32_t(ch)}) C::add(q, v); C::add(q, std::uint64_t(0)); C::add(q, curid); C::add(q, std::uint32_t(0)); manda(q); } }
++    auto q = C::cmd(imagen ? vg::UPDATE_CURSOR : vg::MOVE_CURSOR); for (std::uint32_t v : {0u, std::uint32_t(mx), std::uint32_t(my), 0u, curid, std::uint32_t(hx), std::uint32_t(hy), 0u}) C::add(q, v); cola1(q); };
++  // La cuenta exacta: la pantalla de Linux con el puntero encima (color ya multiplicado por su transparencia).
++  auto espera = [&] { Bytes o = sup[pan].px; for (std::size_t i = 3; i < o.size(); i += 4) o[i] = 255;
++    for (int r = 0; r < ch; ++r) for (int k = 0; k < cw; ++k) { const int x = mx - hx + k, y = my - hy + r; if (x < 0 || y < 0 || x >= int(W) || y >= int(H)) continue; const auto* p = &cur[(std::size_t(r) * cw + k) * 4]; auto* d = &o[(std::size_t(y) * W + x) * 4]; for (int j = 0; j < 3; ++j) d[j] = std::uint8_t(std::min(255, p[j] + (d[j] * (255 - p[3]) + 127) / 255)); } return o; };
++  auto& s = motor::salida(); std::uint64_t vistos = 0, mal = 0, zooms = 0, idas = 0, ventanas = 0, cambios = 0, copias_directo = 0;
++  auto mira = [&](const char* que, int ronda, int z = 0, int zx = 0, int zy = 0) {
++    for (int i = 0; i < 2000 && s.sucia; ++i) { gpu.pulse(); if (s.sucia) usleep(100); }
++    CHECK(!s.sucia, "ronda %d %s: el cuadro no salió (%s)", ronda, que, motor::salida_json().c_str()); motor::salida_espera_turnos();
++    const Bytes e = espera(); const auto* g = s.captura.p; const bool rgba = s.formato == VK_FORMAT_R8G8B8A8_UNORM; std::uint64_t dif = 0;
++    for (std::uint32_t y = 0; y < H; ++y) for (std::uint32_t x = 0; x < W; ++x) { std::uint8_t t[4] = {0, 0, 0, 255}; int ix = x, iy = y; if (z) { ix = int(std::floor((double(x) + .5 - zx) / z)); iy = int(std::floor((double(y) + .5 - zy) / z)); }
++      if (ix >= 0 && iy >= 0 && ix < int(W) && iy < int(H)) std::memcpy(t, &e[(std::size_t(iy) * W + ix) * 4], 4); const auto* p = g + (std::size_t(y) * W + x) * 4; dif += p[rgba ? 2 : 0] != t[0] || p[1] != t[1] || p[rgba ? 0 : 2] != t[2] || p[3] != 255; }
++    vistos += std::uint64_t(W) * H; mal += dif; CHECK(!dif, "ronda %d %s: %llu puntos distintos", ronda, que, (unsigned long long)dif); };
++  W = 317; H = 203; for (int i = 0; i < 3; ++i) crea(W, H);
++  pantalla(sup.begin()->first); for (auto& [k, x] : sup) sube(x); avisa(); mira("primera", -1);
++  for (int r = 0; r < rondas; ++r) {
++    const auto c0 = copias; const auto l0 = motor::n_read; const int que = al(0, 15); const char* n = "";
++    if (que < 5) { n = "subida"; sube(sup[pan]); if (al(0, 1)) sube(sup[pan]); avisa(); mira(n, r); }
++    else if (que < 7) { n = "dibujo"; pinta(sup[pan]); if (al(0, 1)) sube(sup[pan]); avisa(); mira(n, r); }
++    else if (que < 10) { n = "puntero"; puntero(false); mira(n, r); }
++    else if (que == 10) { n = "imagen del puntero"; puntero(true); mira(n, r); }
++    else if (que == 11) { n = "otra pantalla"; auto it = sup.begin(); std::advance(it, al(0, int(sup.size()) - 1)); pantalla(it->first); avisa(); mira(n, r); ++cambios; }
++    else if (que == 12) { n = "superficie nueva y vieja fuera"; auto it = sup.begin(); std::advance(it, al(0, int(sup.size()) - 1)); const auto viejo = it->first; const auto id = crea(W, H); sube(sup[id]); pantalla(id); avisa(); if (viejo != id) { auto q = C::cmd(vg::RESOURCE_UNREF); C::add(q, viejo); C::add(q, std::uint32_t(0)); manda(q); sup.erase(viejo); } while (sup.size() < 3) crea(W, H); mira(n, r); ++cambios; }
++    else if (que == 13) { n = "ventana nueva"; motor::salida_ventana(nullptr); gpu.pulse(); mira(n, r); ++ventanas; }
++    else if (que == 14) { n = "ampliada"; const int z = al(2, 5), zx = -al(0, W), zy = -al(0, H); motor::salida_vista(zx, zy, z, W, false); gpu.pulse(); mira(n, r, z, zx, zy); motor::salida_vista(0, 0, 1, W, true); gpu.pulse(); mira("ajustada", r); ++zooms; }
++    else if (al(0, 1)) { n = "consola de texto";   // superficie 2D: la escribe la CPU de Linux, no la gráfica; avisa solo de un pedazo
++      const auto antes = pan, id = sig++; auto q = C::cmd(vg::RESOURCE_CREATE_2D); for (std::uint32_t v : {id, 1u, W, H}) C::add(q, v); manda(q); Sup t{id, W, H, Bytes(std::size_t(W) * H * 4, 0), 0x3D000000}; respaldo(id, t.mem, W * H * 4);
++      for (auto& b : t.px) b = std::uint8_t(az()); ram.write_block(t.mem, t.px.data(), t.px.size()); q = C::cmd(vg::TRANSFER_TO_HOST_2D); for (std::uint32_t v : {0u, 0u, W, H}) C::add(q, v); C::add(q, std::uint64_t(0)); C::add(q, id); C::add(q, 0u); manda(q);
++      sup[id] = t; pantalla(id); q = C::cmd(vg::RESOURCE_FLUSH); for (std::uint32_t v : {1u, 1u, 8u, 16u, id, 0u}) C::add(q, v); manda(q); if (al(0, 1)) puntero(al(0, 1));
++      const Bytes e = espera(); std::uint64_t dif = 0; for (std::size_t i = 0; i < e.size(); ++i) if (i % 4 != 3) dif += vieja[i] != e[i]; CHECK(!dif && !gpu.direct_output(), "ronda %d: la consola difiere en %llu", r, (unsigned long long)dif); mal += dif; vistos += W * H; ++idas;
++      pantalla(antes); sup.erase(id); q = C::cmd(vg::RESOURCE_UNREF); C::add(q, id); C::add(q, 0u); manda(q); avisa(); mira("de la consola al escritorio", r); CHECK(gpu.direct_output(), "no volvió a directa"); continue; }
++    else { n = "sin salida directa"; s.prueba = false; sube(sup[pan]); avisa(); if (al(0, 1)) { puntero(al(0, 1)); } const Bytes e = espera(); std::uint64_t dif = 0; for (std::size_t i = 0; i < e.size(); ++i) if (i % 4 != 3) dif += vieja[i] != e[i]; CHECK(!dif, "ronda %d: el camino de siempre difiere en %llu", r, (unsigned long long)dif); mal += dif; vistos += W * H; ++idas;
++      s.prueba = true; sube(sup[pan]); avisa(); mira("de vuelta a directa", r); continue; }
++    copias_directo += (copias - c0) + (motor::n_read - l0); if (motor::broken || fallos > 20) break;
++  }
++  CHECK(!motor::broken, "motor detenido: %s", motor::broken_why.c_str()); CHECK(!copias_directo, "la CPU tocó la imagen %llu veces", (unsigned long long)copias_directo);
++  // La ventana que no se deja usar: se rinde sola y la imagen vuelve entera por el camino de siempre.
++  s.prueba = false; vieja.clear(); gpu.pulse(); { const Bytes e = espera(); std::uint64_t dif = vieja.size() != e.size(); for (std::size_t i = 0; !vieja.empty() && i < e.size(); ++i) if (i % 4 != 3) dif += vieja[i] != e[i]; CHECK(!dif && !gpu.direct_output(), "al rendirse la imagen no volvió entera"); }
++  std::printf("salida: %d rondas, %llu cuadros entregados, %llu puntos comparados, %llu distintos, copias de la CPU en directo %llu, pantallas %llu, ventanas %llu, zoom %llu, idas y vueltas %llu, fallos %d\n%s\n", rondas, (unsigned long long)s.cuadros, (unsigned long long)vistos, (unsigned long long)mal, (unsigned long long)copias_directo, (unsigned long long)cambios, (unsigned long long)ventanas, (unsigned long long)zooms, (unsigned long long)idas, fallos, motor::salida_json().c_str());
++  return fallos != 0;
++}

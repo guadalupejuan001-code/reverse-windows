@@ -1,7 +1,7 @@
 name: franky · APK (IA + máquina con Reverse Linux)
 on:
   push:
-    branches: [franky/app-1]
+    branches: [franky/app-1, gpu/salida-directa]
     paths:
       - .github/workflows/reverse-linux-maquina.yml
       - etapa1/terminalx/reverse-linux/**
@@ -53,3 +53,28 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 30
+  salida-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Salida directa en ARM real (Vulkan por software, con validación)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-validationlayers
+          bash "$RL/restaurar-q3.sh"
+          cd "$RUNNER_TEMP/q3/laplace/salto-1/Q3-Salto-1/Prime"
+          g++ -std=c++20 -O2 -Isrc -Itests -Isrc/puente/mundox/vulkan-headers -Isrc/puente/mundox/generado -Isrc/puente/mundox/generado/proto \
+            -Isrc/puente/mundox/shim -Ideps/mundo-X/pc-android/native tests/puente_salida_test.cpp -o /tmp/salida -ldl -lpthread
+          export VK_ICD_FILENAMES="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)"
+          g++ -std=c++20 -O2 -Isrc -Isrc/puente/mundox/vulkan-headers tests/puente_sombreadores_test.cpp -o /tmp/sombreadores -ldl
+          VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT /tmp/sombreadores > /tmp/somb.log 2>&1
+          grep '^sombreadores' /tmp/somb.log
+          ! grep -E 'SYNC-HAZARD|VUID' /tmp/somb.log
+          for s in 1 2 3; do
+            VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT /tmp/salida 3000 $s > /tmp/s$s.log 2>&1
+            grep '^salida' /tmp/s$s.log
+            ! grep -E 'SYNC-HAZARD|VUID' /tmp/s$s.log
+          done

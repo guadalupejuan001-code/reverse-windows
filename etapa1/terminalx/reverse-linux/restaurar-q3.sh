@@ -22,6 +22,11 @@ git -C "$prime/deps/mundo-X" -c commit.gpgsign=false commit -qm "Mundo X: Éter 
 test "$(git -C "$prime/deps/mundo-X" rev-parse HEAD)" = 8f146b4944c2c4dfbfe2ae203a1c076035729fa0
 git -C "$prime" apply --index --binary "$r/q3-prime.patch"
 git -C "$prime" -c commit.gpgsign=false commit -qm "franky sobre Q3 + Salto: Reverse D Linux, Laplace completo, IA encima y máquina debajo"
+# salida.patch: la gráfica entrega la pantalla y el puntero directo al teléfono (la imagen no pasa por la CPU).
+git -C "$prime" apply --index --binary "$r/salida.patch"
+# sombreadores.patch: el motor OpenGL entiende a los programas GTK4 (sombreadores largos, recorte 0..1, puntos contados desde abajo).
+git -C "$prime" apply --index --binary "$r/sombreadores.patch"
+git -C "$prime" -c commit.gpgsign=false commit -qm "Salida directa: Adreno a pantalla, puntero en la gráfica y orden en la corriente del motor"
 test -z "$(git -C "$prime" status --porcelain)"
 (cd "$prime" && python3 scripts/verify_deps.py)
 echo "PRIME=$prime" >> "${GITHUB_ENV:-/dev/null}"

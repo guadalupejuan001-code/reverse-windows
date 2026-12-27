@@ -13,7 +13,7 @@
 
 namespace mundox_gl {
 using W = std::uint32_t;
-struct Shader { std::vector<W> spirv; bool vertex = false; unsigned consts = 0; std::set<unsigned> samplers, inputs, shadow, locations; std::map<unsigned, unsigned> dims; bool color_in = false, writes_psize = false; std::string text; };
+struct Shader { std::vector<W> spirv; bool vertex = false; unsigned consts = 0; int alto_en = -1;  /* casilla de constantes donde el motor pone el alto del lienzo */ std::set<unsigned> samplers, inputs, shadow, locations; std::map<unsigned, unsigned> dims; bool color_in = false, writes_psize = false; std::string text; };
 
 class TgsiSpirv {
  public:
@@ -64,7 +64,7 @@ class TgsiSpirv {
   std::map<std::string, W> vars;  // "T12", "O0", "I1", "A0", "S0", "M3" (inmediato, constante)
   bool vertex = false; bool terminated = false; bool flat = false; bool has_color_in = false;
   unsigned alpha_func = 7; float alpha_ref = 0; bool twoside = false; W front_facing = 0, depth_local = 0, depth_out = 0, color0_local = 0;
-  bool stipple = false; W fragcoord_var = 0;
+  bool stipple = false; W fragcoord_var = 0; bool desde_abajo = false, centro_entero = false;
   unsigned clip_mask = 0; W clip_out = 0, clip_pc = 0, clipvertex_local = 0, p_pc_f4 = 0, p_out_float = 0; bool clipvertex_pending = false;
   bool emit_point_size = false; float point_size = 1.0f; std::set<unsigned> fill, io_locations; bool writes_psize = false;
   W ubo = 0, p_ubo_u4 = 0; unsigned consts = 0; std::map<unsigned, W> samp_var; W t_img = 0, t_simg = 0, t_img_shadow = 0, t_simg_shadow = 0;
@@ -209,7 +209,11 @@ class TgsiSpirv {
     std::map<unsigned, std::vector<W>> imms; size_t first_op = lines.size();
     for (size_t li = 1; li < lines.size(); ++li) {
       const std::string& s = lines[li];
-      if (s.rfind("PROPERTY", 0) == 0) continue;
+      if (s.rfind("PROPERTY", 0) == 0) {
+        if (s.find("FS_COORD_ORIGIN LOWER_LEFT") != std::string::npos) desde_abajo = true;
+        if (s.find("FS_COORD_PIXEL_CENTER INTEGER") != std::string::npos) centro_entero = true;
+        continue;
+      }
       if (s.rfind("DCL ", 0) == 0) {
         const auto parts = split(s.substr(4)); std::string head = parts[0]; const auto lb = head.find('['); const std::string file = head.substr(0, lb);
         const std::string range = head.substr(lb + 1, head.find(']') - lb - 1); const auto dots = range.find("..");
@@ -235,6 +239,8 @@ class TgsiSpirv {
     // 2) variables de interfaz
     std::vector<W> head, pre, post;  // cabecera de la función (variables), copias de entrada, copias de salida
     const W main_fn = id();
+    // El sombreador pregunta en que punto del lienzo esta contando desde abajo: hace falta el alto. Va en una casilla extra.
+    int alto_en = -1; if (!vertex && desde_abajo) for (auto& in : ins) if (in.sem == "POSITION") { alto_en = int(consts++); break; }
     if (consts) {
       const W arr = id(); put(types, OpTypeArray, {arr, t_u4, cu(consts)}); put(decos, OpDecorate, {arr, 6, 16});
       const W st = id(); put(types, OpTypeStruct, {st, arr}); put(decos, OpDecorate, {st, 2}); put(decos, OpMemberDecorate, {st, 0, 35, 0});
@@ -271,6 +277,12 @@ class TgsiSpirv {
       const W l = local("I" + std::to_string(in.idx), head); W f = id();
       if (as_s || as_u) { const W raw = id(); put(pre, OpLoad, {as_s ? t_i4 : t_u4, raw, g}); put(pre, as_s ? OpConvertSToF : OpConvertUToF, {t_f4, f, raw}); }
       else put(pre, OpLoad, {t_f4, f, g});
+      if (!vertex && in.sem == "POSITION" && (alto_en >= 0 || centro_entero)) {
+        W x = id(), y = id(); put(pre, OpCompositeExtract, {t_float, x, f, 0}); put(pre, OpCompositeExtract, {t_float, y, f, 1});
+        if (alto_en >= 0) { W p = id(); put(pre, OpAccessChain, {p_ubo_u4, p, ubo, cu(0), cu(unsigned(alto_en))}); W v = id(); put(pre, OpLoad, {t_u4, v, p}); W vf = id(); put(pre, OpBitcast, {t_f4, vf, v}); W h = id(); put(pre, OpCompositeExtract, {t_float, h, vf, 0}); W r = id(); put(pre, OpFSub, {t_float, r, h, y}); y = r; }
+        if (centro_entero) { W a = id(), b = id(); put(pre, OpFSub, {t_float, a, x, c_half}); put(pre, OpFSub, {t_float, b, y, c_half}); x = a; y = b; }
+        W g1 = id(), g2 = id(); put(pre, OpCompositeInsert, {t_f4, g1, x, f, 0}); put(pre, OpCompositeInsert, {t_f4, g2, y, g1, 1}); f = g2;
+      }
       if (!vertex && twoside && in.sem == "COLOR") {
         const W gb = id(); put(types, OpVariable, {p_in_f4, gb, 1}); iface.push_back(gb); put(decos, OpDecorate, {gb, 30, location("BCOLOR", in.sidx)}); io_locations.insert(location("BCOLOR", in.sidx)); if (flat) put(decos, OpDecorate, {gb, 14});
         if (!front_facing) { const W p_in_b = id(); put(types, OpTypePointer, {p_in_b, 1, t_bool}); front_facing = id(); put(types, OpVariable, {p_in_b, front_facing, 1}); iface.push_back(front_facing); put(decos, OpDecorate, {front_facing, 11, 17}); }
@@ -361,7 +373,7 @@ class TgsiSpirv {
       auto ucmp = [&](W code) { W o = id(); put(fn, code, {t_b4, o, load_u(R(1)), load_u(R(2))}); store_u(R(0), mask(o)); };
       auto icmp = [&](W code) { W o = id(); put(fn, code, {t_b4, o, load_i(R(1)), load_i(R(2))}); store_u(R(0), mask(o)); };
       auto ubin = [&](W code) { W o = id(); put(fn, code, {t_u4, o, load_u(R(1)), load_u(R(2))}); store_u(R(0), o); };
-      if (op == "MOV") { const Reg r = R(1); if (r.neg || r.abs) store_f(R(0), load_f(r)); else store_u(R(0), load_u(r)); }
+      if (op == "MOV") { const Reg r = R(1); if (r.neg || r.abs || saturate) store_f(R(0), load_f(r)); else store_u(R(0), load_u(r)); }
       else if (op == "MUL") fbin(OpFMul); else if (op == "ADD") fbin(OpFAdd); else if (op == "DIV") fbin(OpFDiv);
       else if (op == "MAX") fext(40, 2); else if (op == "MIN") fext(37, 2); else if (op == "FRC") fext(10, 1); else if (op == "FLR") fext(8, 1);
       else if (op == "ABS") fext(4, 1); else if (op == "SQRT") fext(31, 1);
@@ -490,7 +502,7 @@ class TgsiSpirv {
     { std::vector<W> a = {vertex ? 0u : 4u, main_fn}; const char n[] = "main"; std::vector<W> sv((sizeof n + 3) / 4, 0); std::memcpy(sv.data(), n, sizeof n); a.insert(a.end(), sv.begin(), sv.end()); a.insert(a.end(), iface.begin(), iface.end()); put(entry, OpEntryPoint, a); }
     if (!vertex) put(modes, OpExecutionMode, {main_fn, 7});
     if (depth_out) put(modes, OpExecutionMode, {main_fn, 12});
-    Shader out; out.vertex = vertex; out.consts = consts; out.color_in = has_color_in; out.text = text; out.shadow = shadow_samplers; out.dims = samp_dim; out.locations = io_locations; out.writes_psize = writes_psize; if (vertex) for (auto& in : ins) out.inputs.insert(in.idx); for (auto& [i, v] : samp_var) out.samplers.insert(i);
+    Shader out; out.vertex = vertex; out.consts = consts; out.alto_en = alto_en; out.color_in = has_color_in; out.text = text; out.shadow = shadow_samplers; out.dims = samp_dim; out.locations = io_locations; out.writes_psize = writes_psize; if (vertex) for (auto& in : ins) out.inputs.insert(in.idx); for (auto& [i, v] : samp_var) out.samplers.insert(i);
     std::vector<W> body; put(body, OpFunction, {t_void, main_fn, 0, t_fnv}); put(body, OpLabel, {id()});
     body.insert(body.end(), head.begin(), head.end()); body.insert(body.end(), pre.begin(), pre.end()); body.insert(body.end(), fn.begin(), fn.end());
     if (terminated) put(body, OpLabel, {id()});
