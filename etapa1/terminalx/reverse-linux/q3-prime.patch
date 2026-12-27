@@ -171515,10 +171515,10 @@ index 0000000..5f35899
 +2QMYAQ==
 diff --git a/android/app/src/main/assets/franky/franky-puente.py b/android/app/src/main/assets/franky/franky-puente.py
 new file mode 100644
-index 0000000..635b06e
+index 0000000..b8d2b97
 --- /dev/null
 +++ b/android/app/src/main/assets/franky/franky-puente.py
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,182 @@
 +#!/usr/bin/python3
 +"""franky-puente · une a FRANKY (dentro de Reverse Linux) con la app «franky» del teléfono.
 +
@@ -171539,7 +171539,7 @@ index 0000000..635b06e
 +CASA = Path.home()
 +REVERSE = CASA / 'REVERSE'
 +DESPENSA = REVERSE / 'mesa' / 'despensa'
-+VERSION = '2'
++VERSION = '3'
 +
 +
 +def pedir(ruta, datos=None, espera=30):
@@ -171572,9 +171572,16 @@ index 0000000..635b06e
 +    def abrir(self):
 +        env = dict(os.environ, LANG='es_MX.UTF-8', TERM='dumb', NO_COLOR='1')
 +        self.p = subprocess.Popen(['bash', str(REVERSE / 'iniciar'), '--chat'], stdin=subprocess.PIPE,
-+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=str(CASA))
++                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=str(CASA), start_new_session=True)
 +        os.set_blocking(self.p.stdout.fileno(), False)
 +        return self.leer(silencio=60.0)   # el saludo de FRANKY
++
++    def pausar(self, si):
++        """Mientras nadie le habla, FRANKY se queda en pausa. Despierto revisa todos sus archivos cada 30 s: en un PC no
++        se nota, pero aquí son unos 10 s de procesador cada vez. No pierde esa revisión: la hace al despertar."""
++        if self.vivo():
++            try: os.killpg(self.p.pid, signal.SIGSTOP if si else signal.SIGCONT)
++            except OSError: pass
 +
 +    def trabajo(self):
 +        """Tiempo de procesador que llevan gastado FRANKY y sus hijos (en tics de 10 ms)."""
@@ -171661,8 +171668,14 @@ index 0000000..635b06e
 +
 +
 +def main():
-+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 +    franky = Franky()
++
++    def salir(*_):   # systemd lo apaga: FRANKY se despierta y se cierra también
++        if franky.vivo():
++            try: os.killpg(franky.p.pid, signal.SIGTERM); os.killpg(franky.p.pid, signal.SIGCONT)
++            except OSError: pass
++        sys.exit(0)
++    signal.signal(signal.SIGTERM, salir)
 +    pausa = 1
 +    while True:
 +        try:
@@ -171670,11 +171683,13 @@ index 0000000..635b06e
 +                estado('despertando')
 +                saludo = franky.abrir()
 +                estado('despierto', saludo.splitlines()[-1] if saludo else '')
++            franky.pausar(True)
 +            estado('esperando')
 +            codigo, cuerpo = pedir('/franky/siguiente', espera=40)
 +            pausa = 1
 +            if codigo == 204 or not cuerpo: continue
 +            t = json.loads(cuerpo)
++            franky.pausar(False)
 +            try:
 +                texto, ok = atender(franky, t), True
 +            except Exception as e:   # noqa: BLE001 — X ve el error tal cual en su chat
@@ -177689,10 +177704,10 @@ index 0000000..2986b9f
 +}
 diff --git a/android/app/src/main/java/com/reversewindows/android/FrankyGate.java b/android/app/src/main/java/com/reversewindows/android/FrankyGate.java
 new file mode 100644
-index 0000000..49fed1e
+index 0000000..bee679b
 --- /dev/null
 +++ b/android/app/src/main/java/com/reversewindows/android/FrankyGate.java
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,260 @@
 +package com.reversewindows.android;
 +
 +import android.content.Context;
@@ -177945,7 +177960,8 @@ index 0000000..49fed1e
 +                instaladoEn = ahora;
 +                estado = "instalándose";
 +                m.serial(("\n# franky: instalo a FRANKY y su puente (solo la primera vez)\n"
-+                        + "wget -qO- http://10.0.2.2:" + PORT + "/franky/instalar | sh\n").getBytes(StandardCharsets.UTF_8));
++                        + "for i in $(seq 60); do wget -T 10 -qO /tmp/franky.sh http://10.0.2.2:" + PORT
++                        + "/franky/instalar && sh /tmp/franky.sh && break; sleep 3; done\n").getBytes(StandardCharsets.UTF_8));
 +                Escucha e = escucha;
 +                if (e != null) main.post(() -> e.estado(estado, "primera vez"));
 +            }
