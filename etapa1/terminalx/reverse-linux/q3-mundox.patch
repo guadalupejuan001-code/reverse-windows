@@ -6073,10 +6073,10 @@ index 0df3bdc..cfab46b 100644
      wim_stop_=0;
 diff --git a/pc-android/native/x86_mundo_x_arm64.inc b/pc-android/native/x86_mundo_x_arm64.inc
 new file mode 100644
-index 0000000..de29609
+index 0000000..cbbc19c
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_arm64.inc
-@@ -0,0 +1,2166 @@
+@@ -0,0 +1,2199 @@
 +// Núcleo Mundo X nativo: a plan that keeps coming back is emitted once as ARM64 code and from
 +// then on runs on the phone's processor itself, with nothing dispatching its operations one by one.
 +//
@@ -6262,8 +6262,9 @@ index 0000000..de29609
 +  if (op.vex & 4U) {
 +    // De registros generales: las que no tocan banderas van con una instrucción del chip; las demás, al camino exacto.
 +    // SHLX/SHRX/SARX y RORX (sin banderas); ANDN, BLSR/BLSMSK/BLSI, BZHI y BEXTR (con sus banderas).
-+    v.ok = v.general = op.opcode == 0x0f3a || (op.opcode == 0x0f38 && (op.sub == 0xf7 || op.sub == 0xf2 ||
-+        (op.sub == 0xf3 && op.group >= 1 && op.group <= 3) || (op.sub == 0xf5 && pre == 0)));
++    // PDEP, PEXT y MULX tampoco tocan banderas.
++    v.ok = v.general = op.opcode == 0x0f3a || (op.opcode == 0x0f38 && (op.sub == 0xf7 || op.sub == 0xf2 || op.sub == 0xf5 || op.sub == 0xf6 ||
++        (op.sub == 0xf3 && op.group >= 1 && op.group <= 3)));
 +    return v;
 +  }
 +  bool fits = false, single = false;   // single: sólo de 128 bits
@@ -7202,6 +7203,38 @@ index 0000000..de29609
 +          const unsigned sz = w64 ? 8U : 4U;
 +          if (real.mem) { address(real, true); resolve(false, sz, here_out); load(R, sz); }
 +          else a.field(true, R, o_regs + 8U * real.rm, sz);
++          if (real.opcode == 0x0f38 && real.sub == 0xf6) {              // MULX: RDX por el operando, las dos mitades, sin banderas
++            a.field(true, B, o_regs + 8U * EDX, sz);
++            a.w(0x9B007C00U | (B << 16) | (R << 5) | T4);                // mul
++            if (w64) a.w(0x9BC07C00U | (B << 16) | (R << 5) | T5);       // umulh
++            else { a.w(0xD360FC00U | (T4 << 5) | T5); a.mov(false, T4, T4); }   // lsr #32
++            a.field(false, T4, o_regs + 8U * real.vsrc, 8);
++            a.field(false, T5, o_regs + 8U * real.reg, 8);                // la mitad alta se guarda la última
++            break;
++          }
++          if (real.opcode == 0x0f38 && real.sub == 0xf5 && real.alu) { // PDEP (F2) y PEXT (F3): bit a bit de la máscara
++            const bool deposit = real.alu == 0xf2;
++            const auto top = a.label(), skip = a.label(), done = a.label();
++            a.mov(true, A, R);                                           // la máscara (el operando r/m)
++            a.field(true, B, o_regs + 8U * real.vsrc, sz);
++            a.mov_imm(R, 0);
++            a.mov_imm(T5, 1);
++            a.bind(top);
++            a.cbz(true, A, done);
++            a.w(0xCB0003E0U | (A << 16) | T4);                           // neg
++            a.w(0x8A000000U | (T4 << 16) | (A << 5) | T4);               // el bit más bajo de la máscara
++            a.w(0x8A000000U | ((deposit ? T5 : T4) << 16) | (B << 5) | T6);
++            a.cbz(true, T6, skip);
++            a.orr(true, R, R, deposit ? T4 : T5);
++            a.bind(skip);
++            a.add(true, T5, T5, T5);
++            a.w(0xD1000400U | (A << 5) | T6);
++            a.w(0x8A000000U | (T6 << 16) | (A << 5) | A);
++            a.cbnz(true, A, top);
++            a.bind(done);
++            a.field(false, R, o_regs + 8U * real.reg, 8);
++            break;
++          }
 +          const bool flagged = real.opcode == 0x0f38 && (real.sub == 0xf2 || real.sub == 0xf3 || real.sub == 0xf5 || (real.sub == 0xf7 && !real.alu));
 +          if (flagged) {
 +            // Valor en A (el operando r/m), fuente en B; resultado en R, acarreo en F0. Banderas como el camino exacto:
