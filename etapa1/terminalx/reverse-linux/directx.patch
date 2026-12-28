@@ -1,0 +1,105 @@
+diff --git a/src/puente/mundox_dx/dxvk-mundox.patch b/src/puente/mundox_dx/dxvk-mundox.patch
+index 5c95f94..29203ae 100644
+--- a/src/puente/mundox_dx/dxvk-mundox.patch
++++ b/src/puente/mundox_dx/dxvk-mundox.patch
+@@ -1,5 +1,5 @@
+ diff --git a/meson.build b/meson.build
+-index 27e7098..562e59c 100644
++index 27e7098a..562e59c6 100644
+ --- a/meson.build
+ +++ b/meson.build
+ @@ -145,6 +145,10 @@ else
+@@ -22,8 +22,28 @@ index 27e7098..562e59c 100644
+    
+    dxvk_name_prefix = 'dxvk_'
+    dxvk_pkg_prefix = 'dxvk-'
++diff --git a/src/d3d9/d3d9_main.cpp b/src/d3d9/d3d9_main.cpp
++index 3fe778a3..bd093a83 100644
++--- a/src/d3d9/d3d9_main.cpp
+++++ b/src/d3d9/d3d9_main.cpp
++@@ -20,7 +20,14 @@ namespace dxvk {
++     if (!ppDirect3D9Ex)
++       return D3DERR_INVALIDCALL;
++ 
++-    *ppDirect3D9Ex = ref(new D3D9InterfaceEx(Extended, pOverrideList, OverrideCount));
+++    // Mundo X: una grafica que no alcanza se responde con un no (como D3D11); si la excepcion sale de aqui, cae la maquina.
+++    try {
+++      *ppDirect3D9Ex = ref(new D3D9InterfaceEx(Extended, pOverrideList, OverrideCount));
+++    } catch (const DxvkError& e) {
+++      Logger::err(str::format("Direct3DCreate9: ", e.message()));
+++      *ppDirect3D9Ex = nullptr;
+++      return D3DERR_NOTAVAILABLE;
+++    }
++     return D3D_OK;
++   }
++ }
+ diff --git a/src/wsi/meson.build b/src/wsi/meson.build
+-index 854de61..2464fb1 100644
++index 854de61e..2464fb10 100644
+ --- a/src/wsi/meson.build
+ +++ b/src/wsi/meson.build
+ @@ -15,6 +15,7 @@ wsi_src = [
+@@ -36,7 +56,7 @@ index 854de61..2464fb1 100644
+  wsi_deps = [ dep_displayinfo ]
+ diff --git a/src/wsi/mundox/wsi_platform_mundox.cpp b/src/wsi/mundox/wsi_platform_mundox.cpp
+ new file mode 100644
+-index 0000000..d7fb43c
++index 00000000..d7fb43cf
+ --- /dev/null
+ +++ b/src/wsi/mundox/wsi_platform_mundox.cpp
+ @@ -0,0 +1,153 @@
+@@ -194,7 +214,7 @@ index 0000000..d7fb43c
+ +  w.width = width; w.height = height;
+ +}
+ diff --git a/src/wsi/wsi_platform.cpp b/src/wsi/wsi_platform.cpp
+-index f575462..fa9e618 100644
++index f5754622..fa9e6184 100644
+ --- a/src/wsi/wsi_platform.cpp
+ +++ b/src/wsi/wsi_platform.cpp
+ @@ -26,6 +26,9 @@ namespace dxvk::wsi {
+@@ -208,7 +228,7 @@ index f575462..fa9e618 100644
+    };
+  
+ diff --git a/src/wsi/wsi_platform.h b/src/wsi/wsi_platform.h
+-index 2dfd928..fc7399c 100644
++index 2dfd9280..fc7399cb 100644
+ --- a/src/wsi/wsi_platform.h
+ +++ b/src/wsi/wsi_platform.h
+ @@ -129,6 +129,9 @@ namespace dxvk::wsi {
+diff --git a/src/puente/mundox_dx/mxdx/mx_dx_card_lib.cpp b/src/puente/mundox_dx/mxdx/mx_dx_card_lib.cpp
+index 3ac1543..b2d3f0b 100644
+--- a/src/puente/mundox_dx/mxdx/mx_dx_card_lib.cpp
++++ b/src/puente/mundox_dx/mxdx/mx_dx_card_lib.cpp
+@@ -4,6 +4,9 @@
+ 
+ #include <dlfcn.h>
+ #include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <exception>
+ #include <string>
+ 
+ namespace {
+@@ -34,6 +37,9 @@ Lib::~Lib() {
+ }
+ 
+ extern "C" __attribute__((visibility("default"))) void* mxdx_card_create(const char* motor) {
++  // La salida de los motores es la de Mundo X. Va aquí y no en quien abre la tarjeta: sin ella no arranca ninguno
++  // (en la app nadie la ponía; sólo los guiones del banco).
++  setenv("DXVK_WSI_DRIVER", "MundoX", 0);
+   auto* l = new Lib;
+   l->dxgi = open_lib(motor, "libdxvk_dxgi.so");
+   l->d3d = open_lib(motor, "libdxvk_d3d11.so");
+@@ -56,7 +62,11 @@ extern "C" __attribute__((visibility("default"))) int mxdx_card_process(void* c,
+                                                                        size_t* reply_len) {
+   auto* l = static_cast<Lib*>(c);
+   l->reply.b.clear();
+-  const bool ok = l->card.process(data, n, l->reply);
++  // Un motor que no puede con esta gráfica lo dice con una excepción: el juego recibe un no, la máquina sigue.
++  bool ok = false;
++  try { ok = l->card.process(data, n, l->reply); }
++  catch (const std::exception& e) { l->reply.b.clear(); std::fprintf(stderr, "tarjeta DirectX: el motor no pudo: %s\n", e.what()); }
++  catch (...) { l->reply.b.clear(); std::fprintf(stderr, "tarjeta DirectX: el motor no pudo con ese lote\n"); }
+   *reply = l->reply.b.data();
+   *reply_len = l->reply.b.size();
+   return ok ? 1 : 0;

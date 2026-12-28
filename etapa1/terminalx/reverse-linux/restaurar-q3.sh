@@ -36,6 +36,8 @@ git -C "$prime" apply --index --binary "$r/lienzos.patch"
 git -C "$prime" apply --index --binary "$r/recetas.patch"
 # grupo.patch: el motor reúne completo lo que va a un lienzo antes de escribirlo; el paso transforma (grupo.hpp) lo recibe entero.
 git -C "$prime" apply --index --binary "$r/grupo.patch"
+# directx.patch: la tarjeta DirectX pone su salida (en la app nadie la ponía y ningún motor arrancaba) y un motor que no puede no tumba la máquina.
+git -C "$prime" apply --index --binary "$r/directx.patch"
 git -C "$prime" -c commit.gpgsign=false commit -qm "Salida directa: Adreno a pantalla, puntero en la gráfica y orden en la corriente del motor"
 test -z "$(git -C "$prime" status --porcelain)"
 (cd "$prime" && python3 scripts/verify_deps.py)
