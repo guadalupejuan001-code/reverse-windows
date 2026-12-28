@@ -99,7 +99,7 @@ inline std::pair<VkRenderPass, VkPipeline> salida_receta(VkFormat f) {
   VkPipelineMultisampleStateCreateInfo mu{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; mu.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT; VkPipelineColorBlendAttachmentState ba{}; ba.colorWriteMask = 15; VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO}; cb.attachmentCount = 1; cb.pAttachments = &ba;
   VkDynamicState dy[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR}; VkPipelineDynamicStateCreateInfo dn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; dn.dynamicStateCount = 2; dn.pDynamicStates = dy;
   VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO}; gi.stageCount = 2; gi.pStages = st; gi.pVertexInputState = &vi; gi.pInputAssemblyState = &ia; gi.pViewportState = &vs; gi.pRasterizationState = &rs; gi.pMultisampleState = &mu; gi.pColorBlendState = &cb; gi.pDynamicState = &dn; gi.layout = s.pl; gi.renderPass = rp;
-  VkPipeline p; VK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gi, nullptr, &p)); return s.recetas[f] = {rp, p};
+  return s.recetas[f] = {rp, prepara_receta(gi)};
 }
 // Arma la cadena de imágenes de la pantalla para la ventana actual. false: esta ventana no se puede usar (queda dicho por qué).
 inline bool salida_arma(u32 w, u32 h) {
