@@ -1,0 +1,46 @@
+name: Perfil - abrir programas (ARM64 real)
+'on':
+  push:
+    branches: [franky/app-1]
+    paths: [.github/workflows/maquina-perfil.yml]
+permissions:
+  contents: read
+jobs:
+  perfil:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    env:
+      RL: ${{ github.workspace }}/etapa1/terminalx/reverse-linux
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Preparar
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y cmake ninja-build zlib1g-dev autoconf automake libtool perl pkg-config unzip zip libegl-dev libgles-dev libegl1 libgles2 mesa-vulkan-drivers linux-tools-generic linux-tools-$(uname -r) || true
+        bash "$RL/restaurar-q3.sh"
+        PRIME="${PRIME:-$RUNNER_TEMP/q3/laplace/salto-1/Q3-Salto-1/Prime}"
+        cmake -S "$PRIME" -B "$RUNNER_TEMP/con" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
+        cmake --build "$RUNNER_TEMP/con" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu 2>&1 | tail -3
+    - name: Perfil
+      shell: bash
+      run: |
+        set -uo pipefail
+        sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.perf_event_mlock_kb=16384
+        P=$(find /usr/lib -name perf -type f | head -1); echo "=== perf $P"
+        p=$(find "$RUNNER_TEMP/con" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
+        I="$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso"
+        export PROBE_CORES=1 PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether
+        corre() { n=$1; rm -rf $n; timeout 300 "$p" "$I" "$PWD/$n" 90000000000 'root@mundo-x' "$2 echo LIS\"\"TO|" LISTO > $n.log 2>&1; }
+        corre base ""
+        corre cuenta 'i=0; while [ $i -lt 1000 ]; do (true); i=$((i+1)); done;'
+        for z in base cuenta; do echo "=== DATOS $z"; tr -d '\r' < $z.log | grep -aE "^\[(mx|escalar|pt|qram|bus|espera|carril|escribe|hlt|vigia|reloj|turno|probe)" | cut -c1-900 | sed "s/^/=== $z /"; done
+        corre perf 'echo EMP""IEZA; i=0; while [ $i -lt 1500 ]; do (true); i=$((i+1)); done;' &
+        for i in $(seq 1 900); do grep -aq EMPIEZA perf.log 2>/dev/null && break; sleep 0.2; done; sleep 1
+        "$P" record -F 1999 -g -p $(pgrep -f reverse_windows_linux_boot_probe | tail -1) -o y.perf -- sleep 10 2>&1 | tail -1
+        wait
+        echo "=== HILOS"; "$P" report -i y.perf --no-children -g none --sort tid,dso --percent-limit 0.5 --stdio 2>/dev/null | grep -v "^#" | grep . | head -20 | sed 's/^/=== /'
+        echo "=== FUNCIONES"; "$P" report -i y.perf --no-children -g none --sort dso,sym --percent-limit 0.4 --stdio 2>/dev/null | grep -v "^#" | grep . | cut -c1-190 | grep -v "0x0000f" | head -45 | sed 's/^/=== /'
+        for f in $("$P" report -i y.perf --no-children -g none --sort sym --percent-limit 3 --stdio 2>/dev/null | grep "\[\.\] [a-z_]*cosmic" | sed 's/^[^]]*\] //; s/ *$//; s/ /@/g' | head -5); do f="${f//@/ }"; echo "=== PUNTOS $f"; "$P" annotate -i y.perf --stdio -s "$f" 2>/dev/null | grep -E "^ +[0-9]+\.[0-9]+ " | sort -rn | head -14 | cut -c1-140 | sed 's/^/=== /'; done
