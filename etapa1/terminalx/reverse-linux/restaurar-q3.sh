@@ -26,6 +26,8 @@ git -C "$prime" -c commit.gpgsign=false commit -qm "franky sobre Q3 + Salto: Rev
 git -C "$prime" apply --index --binary "$r/salida.patch"
 # sombreadores.patch: el motor OpenGL entiende a los programas GTK4 (sombreadores largos, recorte 0..1, puntos contados desde abajo).
 git -C "$prime" apply --index --binary "$r/sombreadores.patch"
+# giro.patch: la CPU prepara mientras la gráfica pinta (sin esperar tras cada entrega; memoria de trabajo circular).
+git -C "$prime" apply --index --binary "$r/giro.patch"
 git -C "$prime" -c commit.gpgsign=false commit -qm "Salida directa: Adreno a pantalla, puntero en la gráfica y orden en la corriente del motor"
 test -z "$(git -C "$prime" status --porcelain)"
 (cd "$prime" && python3 scripts/verify_deps.py)
