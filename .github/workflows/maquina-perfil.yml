@@ -22,30 +22,19 @@ jobs:
         sudo apt-get install -y cmake ninja-build zlib1g-dev autoconf automake libtool perl pkg-config unzip zip libegl-dev libgles-dev libegl1 libgles2 mesa-vulkan-drivers linux-tools-generic linux-tools-$(uname -r) || true
         bash "$RL/restaurar-q3.sh"
         PRIME="${PRIME:-$RUNNER_TEMP/q3/laplace/salto-1/Q3-Salto-1/Prime}"
-        cmake -S "$PRIME" -B "$RUNNER_TEMP/con" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
-        cmake --build "$RUNNER_TEMP/con" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu 2>&1 | tail -3
+        E="$RL/experimento"; git -C "$PRIME/deps/mundo-X" apply "$E/mundox.patch"; git -C "$PRIME" apply "$E/prime.patch"
+        compila() { CXXFLAGS="$2" cmake -S "$PRIME" -B "$RUNNER_TEMP/$1" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
+          cmake --build "$RUNNER_TEMP/$1" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu 2>&1 | tail -2; }
+        compila nada "-DMUNDO_X_MEDIR_SIN_TABLAS=1 -DMUNDO_X_MEDIR_SIN_PUERTAS=1"
+        compila tablas "-DMUNDO_X_MEDIR_SIN_PUERTAS=1"
+        compila paginas "-DMUNDO_X_MEDIR_SIN_TABLAS=1"
+        compila ambas ""
     - name: Perfil
       shell: bash
       run: |
-        set -uo pipefail
         set +e
-        sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.perf_event_mlock_kb=16384
-        P=$(find /usr/lib -name perf -type f | head -1); echo "=== perf $P"
-        p=$(find "$RUNNER_TEMP/con" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
-        I="$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso"
-        export PROBE_CORES=1 PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether
-        corre() { n=$1; rm -rf $n; timeout 300 "$p" "$I" "$PWD/$n" 90000000000 'root@mundo-x' "$2 echo LIS\"\"TO|" LISTO > $n.log 2>&1; }
-        true
-        corre cuenta 'i=0; while [ $i -lt 1000 ]; do (true); i=$((i+1)); done;'
-        for z in cuenta; do echo "=== DATOS $z"; tr -d '\r' < $z.log | grep -aE "^\[(mx|escalar|pt|qram|bus|espera|carril|escribe|hlt|vigia|reloj|turno|probe)" | cut -c1-900 | sed "s/^/=== $z /"; done
-        corre perf 'echo EMP""IEZA; i=0; while [ $i -lt 1500 ]; do (true); i=$((i+1)); done;' &
-        for i in $(seq 1 900); do grep -aq EMPIEZA perf.log 2>/dev/null && break; sleep 0.2; done; sleep 1
-        "$P" record -F 1999 -g -p $(pgrep -f reverse_windows_linux_boot_probe | tail -1) -o y.perf -- sleep 10 2>&1 | tail -1
-        wait
-        "$P" report -i y.perf --no-children -g none --sort dso --stdio 2>&1 | grep "%" | head | sed 's/^/=== DSO /'
-        "$P" report -i y.perf --no-children -g none --sort tid --stdio 2>&1 | grep "%" | head | sed 's/^/=== TID /'
-        "$P" report -i y.perf --no-children -g caller,0.5,callee --max-stack 6 --percent-limit 2 --stdio 2>/dev/null | grep -v "^#" | grep . | cut -c1-150 | head -150 | sed 's/^/=== ARBOL /'
-        "$P" script -i y.perf -F ip,sym,dso 2>/dev/null | awk 'NF==0{getline; print}' | grep -v "reverse_windows\|kernel\|\.so" | awk '{print substr($1,1,length($1)-2)}' | sort | uniq -c | sort -rn | head -40 | sed 's/^/=== NATIVO /'
-        export PROBE_MUESTRAS=1; corre mues 'i=0; while [ $i -lt 2000 ]; do (true); i=$((i+1)); done;'; unset PROBE_MUESTRAS
-        grep -a "muestra cpu" mues.log | sed 's/^/=== /'
+        for v in 1 2; do for k in nada tablas paginas ambas; do
+          p=$(find "$RUNNER_TEMP/$k" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
+          bash "$RL/experimento/fases.sh" "$p" $k$v "$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso" | sed 's/^/=== /'
+        done; done
         true
