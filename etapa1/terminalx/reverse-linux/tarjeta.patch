@@ -1,0 +1,1635 @@
+diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
+index 2ec31a8..bb8db75 100644
+--- a/android/app/src/main/cpp/terminal_native.cpp
++++ b/android/app/src/main/cpp/terminal_native.cpp
+@@ -103,7 +103,9 @@ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_open(
+     const std::filesystem::path dir(utf8(env, folder));
+     // RAM pages Android cannot keep resident go to this folder (a phone with little free RAM).
+     std::filesystem::create_directories(dir / "ram");
+-    { static std::once_flag una; std::call_once(una, [&] { mundox_gl::motor::recetas_en = (dir / "grafica-recetas.bin").string(); }); }   // lo que la gráfica ya preparó, para el próximo arranque
++    { static std::once_flag una; std::call_once(una, [&] { mundox_gl::motor::recetas_en = (dir / "grafica-recetas.bin").string();
++        // el motor gráfico propio, si la app lo dejó preparado (carpeta gpu-…)
++        std::error_code nada; for (const auto& c : std::filesystem::directory_iterator(dir, nada)) if (c.is_directory(nada) && !c.path().filename().string().rfind("gpu-", 0)) mundo_x::vulkan::carpeta = c.path().string() + "/"; }); }   // lo que la gráfica ya preparó, para el próximo arranque
+     auto profile = Session::terminal_ram_profile(std::uint64_t(available), std::uint64_t(threshold),
+                                                  low_memory == JNI_TRUE);
+     // El disco NVMe de Linux se conserva entre arranques: solo se crea la primera vez.
+@@ -399,6 +401,7 @@ JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_close(JNIE
+     }
+     std::lock_guard<std::mutex> lock(terminal->mutex);
+     terminal->machine.reset();
++    mundo_x::vulkan::cierre_normal();
+     return true;
+   });
+ }
+diff --git a/android/app/src/main/java/com/reversewindows/android/MotorGrafico.java b/android/app/src/main/java/com/reversewindows/android/MotorGrafico.java
+new file mode 100644
+index 0000000..fb4f71c
+--- /dev/null
++++ b/android/app/src/main/java/com/reversewindows/android/MotorGrafico.java
+@@ -0,0 +1,69 @@
++package com.reversewindows.android;
++
++import android.content.Context;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipFile;
++
++/**
++ * El controlador gráfico Mundo X viaja dentro del APK. Android sólo deja abrir un controlador propio desde un archivo de
++ * verdad, así que se copia una vez a la carpeta de la máquina: gpu-(huella)/. La huella sale del propio APK: otra versión
++ * es otra carpeta (y empieza sin los vetos de la anterior). Si algo falla, no hay carpeta y se usa el del teléfono.
++ */
++final class MotorGrafico {
++    private static final String[] PIEZAS = {"libvulkan_mundox.so", "libhook_impl.so", "libmain_hook.so"};
++
++    static void prepara(Context app, File work) {
++        try (ZipFile apk = new ZipFile(app.getApplicationInfo().sourceDir)) {
++            StringBuilder huella = new StringBuilder("gpu-");
++            for (String p : PIEZAS) {
++                ZipEntry e = apk.getEntry("lib/arm64-v8a/" + p);
++                if (e == null) return;
++                huella.append(Long.toHexString(e.getCrc() ^ (e.getSize() << 32)));
++            }
++            File lista = new File(work, huella.toString());
++            File[] viejas = work.listFiles((d, n) -> n.startsWith("gpu-") && !n.equals(lista.getName()));
++            if (viejas != null) for (File v : viejas) borra(v);
++            if (lista.isDirectory()) { unaCaida(app, lista); return; }
++            File nueva = new File(work, "nueva-" + huella);
++            borra(nueva);
++            if (!nueva.mkdirs()) throw new IOException("no se pudo crear " + nueva);
++            byte[] b = new byte[1 << 16];
++            for (String p : PIEZAS) {
++                File f = new File(nueva, p);
++                try (InputStream in = apk.getInputStream(apk.getEntry("lib/arm64-v8a/" + p)); OutputStream out = new FileOutputStream(f)) {
++                    for (int n; (n = in.read(b)) > 0; ) out.write(b, 0, n);
++                }
++                if (!f.setReadOnly()) throw new IOException("no se pudo cerrar " + f);
++            }
++            if (!nueva.renameTo(lista)) throw new IOException("no se pudo dejar listo " + lista);
++        } catch (IOException | RuntimeException e) {
++            android.util.Log.w("TerminalX", "motor gráfico propio: se usa el del teléfono", e);
++        }
++    }
++
++    /** Sólo una caída de verdad cuenta en contra: que cierren la app o que Android la quite por memoria no dice nada del motor. */
++    private static void unaCaida(Context app, File lista) {
++        if (android.os.Build.VERSION.SDK_INT < 30) return;
++        android.app.ActivityManager am = (android.app.ActivityManager) app.getSystemService(Context.ACTIVITY_SERVICE);
++        java.util.List<android.app.ApplicationExitInfo> ultimas = am.getHistoricalProcessExitReasons(null, 0, 1);
++        if (ultimas.isEmpty()) return;
++        int r = ultimas.get(0).getReason();
++        boolean caida = r == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE || r == android.app.ApplicationExitInfo.REASON_ANR;
++        if (!caida && new File(lista, "abriendo").delete())
++            android.util.Log.i("TerminalX", "motor gráfico propio: el cierre anterior no fue una caída");
++    }
++
++    private static void borra(File f) {
++        File[] dentro = f.listFiles();
++        if (dentro != null) for (File d : dentro) borra(d);
++        f.delete();
++    }
++
++    private MotorGrafico() { }
++}
+diff --git a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
+index 8893009..bad160a 100644
+--- a/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
++++ b/android/app/src/main/java/com/reversewindows/android/TerminalMachine.java
+@@ -413,6 +413,7 @@ final class TerminalMachine {
+             File work = new File(app.getFilesDir(), "linux");
+             workDir = work;
+             new File(work, "linux-vram.rqvd").delete();
++            MotorGrafico.prepara(app, work);
+             ActivityManager am = (ActivityManager) app.getSystemService(Context.ACTIVITY_SERVICE);
+             ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+             am.getMemoryInfo(memory);
+diff --git a/scripts/construir-apk.sh b/scripts/construir-apk.sh
+index 4612d7e..ef46bbc 100755
+--- a/scripts/construir-apk.sh
++++ b/scripts/construir-apk.sh
+@@ -362,6 +362,10 @@ PY
+     cp "$app/assets/prime-ntfs-2tb.rwntfs" "$app/assets/prime-esp-2tb.rwfat" "$package/assets/"
+     # Terminal-X: the Linux ISO travels uncompressed, like the seed images.
+     if [[ -d "$app/assets/linux" ]]; then cp -r "$app/assets/linux" "$package/assets/"; fi
++    if [[ -f "$source_root/src/puente/mundox_gpu/LICENCIAS.txt" ]]; then
++        mkdir -p "$package/assets/third-party"
++        cp "$source_root/src/puente/mundox_gpu/LICENCIAS.txt" "$package/assets/third-party/GPU-Mundo-X-LICENCIAS.txt"
++    fi
+     if [[ -d "$app/assets/franky" ]]; then cp -r "$app/assets/franky" "$package/assets/"; fi
+     if [[ -n "$crypto_root" ]]; then
+         mkdir -p "$package/assets/third-party"
+diff --git a/src/puente/motor_mundox.hpp b/src/puente/motor_mundox.hpp
+index 566eb15..1de91f5 100644
+--- a/src/puente/motor_mundox.hpp
++++ b/src/puente/motor_mundox.hpp
+@@ -214,6 +214,8 @@ class MotorMundoX final : public Motor3D {
+       a.process = reinterpret_cast<int (*)(void*, const std::uint8_t*, std::size_t, const std::uint8_t**, std::size_t*)>(dlsym(h, "mxdx_card_process"));
+       a.destroy = reinterpret_cast<void (*)(void*)>(dlsym(h, "mxdx_card_destroy"));
+       if (!a.create || !a.process || !a.destroy) a = DxApi{};
++      // La misma gráfica que OpenGL y Vulkan: los motores DirectX no abren otra por su cuenta.
++      else if (auto unico = reinterpret_cast<void (*)(void*)>(dlsym(h, "mxdx_set_vulkan")); unico && mundo_x::vulkan::puerta().gipa) unico(reinterpret_cast<void*>(&mundo_x::vulkan::dame));
+       return a;
+     }();
+     return api;
+diff --git a/src/puente/mundox/mx_motor.hpp b/src/puente/mundox/mx_motor.hpp
+index 4855629..b2ea3b5 100644
+--- a/src/puente/mundox/mx_motor.hpp
++++ b/src/puente/mundox/mx_motor.hpp
+@@ -33,6 +33,7 @@
+ #include <vector>
+ 
+ #include "mx_venus_exec.hpp"
++#include "../vulkan_unico.hpp"
+ extern "C" {
+ #include "vn_protocol_driver_info.h"
+ }
+@@ -220,9 +221,7 @@ class Context : public mx_venus::Objects {
+     // the guest encodes with the protocol extensions the card announced (all of them)
+     std::memset(vn_cs_renderer_extensions, 1, sizeof(vn_cs_renderer_extensions));
+     vn_cs_renderer_api_version = VK_API_VERSION_1_4;
+-    vulkan_ = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+-    if (!vulkan_) vulkan_ = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+-    if (vulkan_) get_instance_proc_ = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(vulkan_, "vkGetInstanceProcAddr"));
++    if (mundo_x::vulkan::puerta().gipa) get_instance_proc_ = &mundo_x::vulkan::dame;   // una sola gráfica para las tres familias
+     reload(VK_NULL_HANDLE);
+     std::size_t n = 0;
+     const auto* t = mx_exec_table<Context>(&n);
+@@ -1001,7 +1000,6 @@ class Context : public mx_venus::Objects {
+   std::vector<uint8_t> record_, flow_kind_;
+   uint32_t bind_pipeline_type_ = 0;
+   ResourceLookup lookup_;
+-  void* vulkan_ = nullptr;
+   PFN_vkGetInstanceProcAddr get_instance_proc_ = nullptr;
+   std::vector<Exec> exec_;
+   std::vector<const mx_command_info*> info_;
+diff --git a/src/puente/mundox_dx/dxvk-mundox.patch b/src/puente/mundox_dx/dxvk-mundox.patch
+index 29203ae..0e4599e 100644
+--- a/src/puente/mundox_dx/dxvk-mundox.patch
++++ b/src/puente/mundox_dx/dxvk-mundox.patch
+@@ -42,6 +42,34 @@ index 3fe778a3..bd093a83 100644
+      return D3D_OK;
+    }
+  }
++diff --git a/src/vulkan/vulkan_loader.cpp b/src/vulkan/vulkan_loader.cpp
++index a9d8ffb9..a0234068 100644
++--- a/src/vulkan/vulkan_loader.cpp
+++++ b/src/vulkan/vulkan_loader.cpp
++@@ -1,4 +1,7 @@
++ #include <tuple>
+++#ifndef _WIN32
+++#include <dlfcn.h>
+++#endif
++ 
++ #include "vulkan_loader.h"
++ 
++@@ -23,6 +26,15 @@ namespace dxvk::vk {
++ #endif
++     };
++ 
+++#ifndef _WIN32
+++    // Mundo X: la tarjeta tiene una sola gráfica; si ya la abrió, este motor entra por la misma puerta.
+++    if (void* card = ::dlopen("libmundox_dx.so", RTLD_NOW | RTLD_NOLOAD)) {
+++      auto get = reinterpret_cast<void* (*)()>(::dlsym(card, "mxdx_vulkan"));
+++      if (auto proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(get ? get() : nullptr))
+++        return std::make_pair(HMODULE(nullptr), proc);
+++    }
+++#endif
+++
++     for (auto dllName : dllNames) {
++       HMODULE library = LoadLibraryA(dllName);
++ 
+ diff --git a/src/wsi/meson.build b/src/wsi/meson.build
+ index 854de61e..2464fb10 100644
+ --- a/src/wsi/meson.build
+diff --git a/src/puente/mundox_dx/mxdx/mx_dx_card_api.h b/src/puente/mundox_dx/mxdx/mx_dx_card_api.h
+index 5750b65..183bbb1 100644
+--- a/src/puente/mundox_dx/mxdx/mx_dx_card_api.h
++++ b/src/puente/mundox_dx/mxdx/mx_dx_card_api.h
+@@ -21,6 +21,9 @@ uint64_t mxdx_presents(void);
+ /* Pantalla de juego (opción A): la ANativeWindow donde el motor presenta directo, o NULL. */
+ void mxdx_set_window(void* window);
+ void* mxdx_window(void);
++/* La gráfica única de la tarjeta (vkGetInstanceProcAddr): la pone quien carga esta biblioteca; NULL = la del sistema. */
++void mxdx_set_vulkan(void* get_instance_proc_addr);
++void* mxdx_vulkan(void);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/puente/mundox_dx/mxdx/mx_dx_card_lib.cpp b/src/puente/mundox_dx/mxdx/mx_dx_card_lib.cpp
+index b2d3f0b..ab59bdf 100644
+--- a/src/puente/mundox_dx/mxdx/mx_dx_card_lib.cpp
++++ b/src/puente/mundox_dx/mxdx/mx_dx_card_lib.cpp
+@@ -83,7 +83,9 @@ extern "C" __attribute__((visibility("default"))) void mxdx_card_destroy(void* c
+   delete l;   // los objetos se sueltan antes que el motor (el motor queda cargado)
+ }
+ 
+-namespace { std::atomic<void*> g_window{nullptr}; }
++namespace { std::atomic<void*> g_window{nullptr}, g_vulkan{nullptr}; }
++extern "C" __attribute__((visibility("default"))) void mxdx_set_vulkan(void* g) { g_vulkan.store(g); }
++extern "C" __attribute__((visibility("default"))) void* mxdx_vulkan(void) { return g_vulkan.load(); }
+ extern "C" __attribute__((visibility("default"))) uint64_t mxdx_presents(void) { return mxdx::presents_total().load(); }
+ extern "C" __attribute__((visibility("default"))) void mxdx_set_window(void* w) { g_window.store(w); }
+ extern "C" __attribute__((visibility("default"))) void* mxdx_window(void) { return g_window.load(); }
+diff --git a/src/puente/mundox_dx/vkd3d-mundox.patch b/src/puente/mundox_dx/vkd3d-mundox.patch
+index abb3074..8474bf3 100644
+--- a/src/puente/mundox_dx/vkd3d-mundox.patch
++++ b/src/puente/mundox_dx/vkd3d-mundox.patch
+@@ -1,8 +1,20 @@
+ diff --git a/libs/d3d12core/main.c b/libs/d3d12core/main.c
+-index fa299e3..f2ad6f1 100644
++index fa299e33..5154e494 100644
+ --- a/libs/d3d12core/main.c
+ +++ b/libs/d3d12core/main.c
+-@@ -589,6 +589,9 @@ static HRESULT vkd3d_create_instance_global(struct vkd3d_instance **out_instance
++@@ -358,6 +358,11 @@ static void load_modules_once(void)
++             }
++         }
++ #else
+++        /* Mundo X: la tarjeta tiene una sola gráfica; si ya la abrió, este motor entra por la misma puerta. */
+++        void *card = dlopen("libmundox_dx.so", RTLD_NOW | RTLD_NOLOAD);
+++        void *(*get)(void) = card ? (void *(*)(void))dlsym(card, "mxdx_vulkan") : NULL;
+++        if (get && (vulkan_vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)get()))
+++            return;
++         vulkan_module = dlopen(SONAME_LIBVULKAN, RTLD_LAZY);
++         vulkan_vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(vulkan_module, "vkGetInstanceProcAddr");
++ #endif
++@@ -589,6 +594,9 @@ static HRESULT vkd3d_create_instance_global(struct vkd3d_instance **out_instance
+          "VK_KHR_xcb_surface",
+          "VK_KHR_xlib_surface",
+          "VK_KHR_wayland_surface",
+@@ -12,7 +24,7 @@ index fa299e3..f2ad6f1 100644
+  #endif
+      };
+  
+-@@ -682,9 +685,12 @@ static HRESULT STDMETHODCALLTYPE d3d12core_CreateDeviceFromFactory(
++@@ -682,9 +690,12 @@ static HRESULT STDMETHODCALLTYPE d3d12core_CreateDeviceFromFactory(
+  
+      passthrough_unix_environment("VKD3D_UNIX_ENV");
+  #else
+@@ -28,7 +40,7 @@ index fa299e3..f2ad6f1 100644
+  #endif
+  
+      if (FAILED(hr = vkd3d_create_instance_global(&instance)))
+-@@ -721,9 +727,15 @@ static HRESULT STDMETHODCALLTYPE d3d12core_CreateDeviceFromFactory(
++@@ -721,9 +732,15 @@ static HRESULT STDMETHODCALLTYPE d3d12core_CreateDeviceFromFactory(
+          device_create_info.device_extensions = (const char *const *)extensions;
+          device_create_info.device_extension_count = len;
+      }
+@@ -45,7 +57,7 @@ index fa299e3..f2ad6f1 100644
+  
+  #ifdef _WIN32
+ diff --git a/libs/vkd3d/swapchain.c b/libs/vkd3d/swapchain.c
+-index 14e8f01..c318011 100644
++index 14e8f01c..c3180112 100644
+ --- a/libs/vkd3d/swapchain.c
+ +++ b/libs/vkd3d/swapchain.c
+ @@ -679,6 +679,8 @@ static HRESULT STDMETHODCALLTYPE dxgi_vk_swap_chain_GetAdapter(IDXGIVkSwapChain2
+diff --git a/src/puente/mundox_gl/motor_gl.hpp b/src/puente/mundox_gl/motor_gl.hpp
+index a66606f..0fd3644 100644
+--- a/src/puente/mundox_gl/motor_gl.hpp
++++ b/src/puente/mundox_gl/motor_gl.hpp
+@@ -3,6 +3,7 @@
+ // grabaciones (motor.cpp) y la tarjeta. Un motor por proceso.
+ #pragma once
+ #include "idioma.hpp"
++#include "../vulkan_unico.hpp"
+ #include <vulkan/vulkan.h>
+ #include <dlfcn.h>
+ #include "tgsi_spirv.hpp"
+@@ -32,17 +33,17 @@ using u32 = std::uint32_t;
+ #define X(n) inline PFN_##n n = nullptr;
+ MXGL_VK(X)
+ #undef X
+-inline void* vk_lib() { static void* lib = [] { void* l = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL); if (!l) l = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL); return l; }(); return lib; }
++inline bool broken = false; inline std::string broken_why;   // un fallo de la gráfica nunca tumba la máquina: se anota y el motor se detiene solo
++inline void* vk_sim(const char* n) { return mundo_x::vulkan::simbolo(n); }   // la misma puerta para todos: vulkan_unico.hpp
+ inline bool load_vulkan() {
+-  void* lib = vk_lib();
+-  if (!lib) return false;
+-#define X(n) n = reinterpret_cast<PFN_##n>(dlsym(lib, #n)); if (!n) return false;
++  if (!mundo_x::vulkan::puerta().lib) return false;
++  mundo_x::vulkan::roto = [] { return broken; };
++#define X(n) n = reinterpret_cast<PFN_##n>(vk_sim(#n)); if (!n) return false;
+   MXGL_VK(X)
+ #undef X
+   return true;
+ }
+ // Un fallo de la gráfica nunca tumba la máquina: se anota y el motor se detiene solo (quien lo llama lo ve en `broken`).
+-inline bool broken = false; inline std::string broken_why;
+ #define VK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) throw std::runtime_error(std::string("Vulkan ") + std::to_string(int(r_)) + " en " #x); } while (0)
+ 
+ inline VkInstance inst; inline VkPhysicalDevice phys; inline VkDevice dev; inline VkQueue queue; inline u32 qfam = 0;
+@@ -1093,7 +1094,7 @@ inline bool start_raw() {
+   // Pantalla directa: si la instalación de Vulkan trae superficies, se piden (la de Android en el teléfono; la "sin
+   // monitor" sirve para probar el mismo camino en un servidor).
+   std::vector<const char*> iexts; {
+-    auto enum_i = reinterpret_cast<VkResult (*)(const char*, u32*, VkExtensionProperties*)>(dlsym(vk_lib(), "vkEnumerateInstanceExtensionProperties"));
++    auto enum_i = reinterpret_cast<VkResult (*)(const char*, u32*, VkExtensionProperties*)>(vk_sim("vkEnumerateInstanceExtensionProperties"));
+     u32 ne = 0; if (enum_i) enum_i(nullptr, &ne, nullptr); std::vector<VkExtensionProperties> ie(ne); if (enum_i && ne) enum_i(nullptr, &ne, ie.data());
+     bool s0 = false, sa = false, sh = false; for (auto& e : ie) { if (!std::strcmp(e.extensionName, "VK_KHR_surface")) s0 = true; if (!std::strcmp(e.extensionName, "VK_KHR_android_surface")) sa = true; if (!std::strcmp(e.extensionName, "VK_EXT_headless_surface")) sh = true; }
+     if (s0 && (sa || sh)) { iexts.push_back("VK_KHR_surface"); if (sa) iexts.push_back("VK_KHR_android_surface"); if (sh) iexts.push_back("VK_EXT_headless_surface"); wsi_android = sa; wsi_headless = sh; }
+@@ -1350,7 +1351,7 @@ inline void context_destroy(u32 ctx) {
+ }
+ // Para el informe de la app: qué hizo el motor.
+ // La salida directa a la pantalla vive en salida.hpp.
+-template <class F> inline F wsi(const char* name) { return reinterpret_cast<F>(dlsym(vk_lib(), name)); }
++template <class F> inline F wsi(const char* name) { return reinterpret_cast<F>(vk_sim(name)); }
+ inline std::uint64_t waits_present = 0;
+ inline std::string salida_json();
+ inline std::string stats_json() {
+diff --git a/src/puente/mundox_gl/salida.hpp b/src/puente/mundox_gl/salida.hpp
+index 3c8a7db..23e066a 100644
+--- a/src/puente/mundox_gl/salida.hpp
++++ b/src/puente/mundox_gl/salida.hpp
+@@ -66,7 +66,7 @@ inline void salida_suelta_cadena() {
+ inline VkShaderModule salida_modulo(const std::uint32_t* w, std::size_t n) { VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; ci.codeSize = n; ci.pCode = w; VkShaderModule m; VK(vkCreateShaderModule(dev, &ci, nullptr, &m)); return m; }
+ inline void salida_prepara() {
+   auto& s = salida(); if (s.lista) return;
+-#define X(n) s.n = reinterpret_cast<PFN_##n>(dlsym(vk_lib(), #n)); if (!s.n) throw std::runtime_error("falta " #n);
++#define X(n) s.n = reinterpret_cast<PFN_##n>(vk_sim(#n)); if (!s.n) throw std::runtime_error("falta " #n);
+   MXGL_SALIDA(X)
+ #undef X
+   VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+diff --git a/src/puente/mundox_gpu/LICENCIAS.txt b/src/puente/mundox_gpu/LICENCIAS.txt
+new file mode 100644
+index 0000000..473f281
+--- /dev/null
++++ b/src/puente/mundox_gpu/LICENCIAS.txt
+@@ -0,0 +1,64 @@
++Controlador gráfico Mundo X — de quién es cada parte
++
++Mesa / Turnip (licencia MIT): Copyright © The Mesa 3D authors, Google, Igalia, Valve, Jonathan Marek, Connor Abbott, Danylo Piliaiev,
++Rob Clark y otros. Los avisos completos están en cada archivo de https://gitlab.freedesktop.org/mesa/mesa (versión 25.2.8).
++Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files
++(the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge,
++publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so,
++subject to the following conditions: The above copyright notice and this permission notice (including the next paragraph) shall be
++included in all copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
++OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
++EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT
++OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++
++libadrenotools:
++BSD 2-Clause License
++
++Copyright (c) 2021, Billy Laws
++
++Redistribution and use in source and binary forms, with or without
++modification, are permitted provided that the following conditions are met:
++
++1. Redistributions of source code must retain the above copyright notice, this
++   list of conditions and the following disclaimer.
++
++2. Redistributions in binary form must reproduce the above copyright notice,
++   this list of conditions and the following disclaimer in the documentation
++   and/or other materials provided with the distribution.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++linkernsbypass:
++BSD 2-Clause License
++
++Copyright (c) 2021, Billy Laws
++
++Redistribution and use in source and binary forms, with or without
++modification, are permitted provided that the following conditions are met:
++
++1. Redistributions of source code must retain the above copyright notice, this
++   list of conditions and the following disclaimer.
++
++2. Redistributions in binary form must reproduce the above copyright notice,
++   this list of conditions and the following disclaimer in the documentation
++   and/or other materials provided with the distribution.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+diff --git a/src/puente/mundox_gpu/abre.cpp b/src/puente/mundox_gpu/abre.cpp
+new file mode 100644
+index 0000000..0d13c34
+--- /dev/null
++++ b/src/puente/mundox_gpu/abre.cpp
+@@ -0,0 +1,7 @@
++// libmundox_vulkan.so: abre el controlador Mundo X en el teléfono. Android sólo carga el controlador de su fabricante; libadrenotools
++// (BSD-2, Billy Laws) le presenta el nuestro al cargador de Vulkan del sistema, que sigue siendo quien habla con la pantalla.
++#include <adrenotools/driver.h>
++#include <dlfcn.h>
++extern "C" __attribute__((visibility("default"))) void* mundox_vulkan_abre(const char* dir) {
++  return adrenotools_open_libvulkan(RTLD_NOW | RTLD_LOCAL, ADRENOTOOLS_DRIVER_CUSTOM, dir, dir, dir, "libvulkan_mundox.so", nullptr, nullptr);
++}
+diff --git a/src/puente/mundox_gpu/construir-android.sh b/src/puente/mundox_gpu/construir-android.sh
+new file mode 100755
+index 0000000..04a8dea
+--- /dev/null
++++ b/src/puente/mundox_gpu/construir-android.sh
+@@ -0,0 +1,66 @@
++#!/usr/bin/env bash
++# Controlador gráfico Mundo X para el teléfono (Adreno 7xx, arm64). Base: Turnip (Mesa 25.2.8, MIT) con mesa-mundox.patch
++# encima; se abre con libadrenotools (BSD-2). Uso: construir-android.sh SALIDA [CARPETA_DE_TRABAJO]
++set -euo pipefail
++here=$(cd "$(dirname "$0")" && pwd)
++ndk=${ANDROID_NDK_ROOT:?falta ANDROID_NDK_ROOT}
++out=$(mkdir -p "${1:?falta la carpeta de salida}" && cd "$1" && pwd)
++work=${2:-${RUNNER_TEMP:-/tmp}/mundox-gpu}
++mesa_sha=097842f3e49d996868b38688db87b006f7d4541e93ce86d2f341d8b3e7be7c93
++adt_commit=8fae8ce254dfc1344527e05301e43f37dea2df80
++tc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
++rm -rf "$work" && mkdir -p "$work"
++for u in https://archive.mesa3d.org/mesa-25.2.8.tar.xz \
++         https://archive.mesa3d.org/older-versions/25.x/mesa-25.2.8.tar.xz \
++         https://archive.ubuntu.com/ubuntu/pool/main/m/mesa/mesa_25.2.8.orig.tar.xz \
++         https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/mesa/25.2.8-0ubuntu0.24.04.1/mesa_25.2.8.orig.tar.xz; do
++  curl -fsSL --retry 3 -o "$work/mesa.tar.xz" "$u" || continue
++  echo "$mesa_sha  $work/mesa.tar.xz" | sha256sum -c - && break || rm -f "$work/mesa.tar.xz"
++done
++[[ -f "$work/mesa.tar.xz" ]] || { echo "no se pudo bajar la fuente de Mesa con la suma esperada"; exit 1; }
++mkdir "$work/mesa" && tar -xJf "$work/mesa.tar.xz" -C "$work/mesa" --strip-components=1
++(cd "$work/mesa" && patch -p1 --no-backup-if-mismatch < "$here/mesa-mundox.patch")
++cat > "$work/android.ini" <<INI
++[binaries]
++c = '$tc/aarch64-linux-android31-clang'
++cpp = '$tc/aarch64-linux-android31-clang++'
++ar = '$tc/llvm-ar'
++strip = '$tc/llvm-strip'
++pkg-config = '/usr/bin/false'
++[host_machine]
++system = 'android'
++cpu_family = 'aarch64'
++cpu = 'armv8-a'
++endian = 'little'
++[built-in options]
++c_link_args = ['-Wl,-z,max-page-size=16384']
++cpp_link_args = ['-static-libstdc++', '-Wl,-z,max-page-size=16384']
++INI
++meson setup "$work/b" "$work/mesa" --cross-file "$work/android.ini" --buildtype=release -Db_ndebug=true \
++  -Dplatforms=android -Dplatform-sdk-version=34 -Dandroid-stub=true -Dandroid-libbacktrace=disabled \
++  -Dvulkan-drivers=freedreno -Dgallium-drivers= -Dfreedreno-kmds=kgsl -Dvulkan-layers= -Dtools= \
++  -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dllvm=disabled \
++  -Dvideo-codecs= -Dzstd=disabled -Dshader-cache=disabled -Dxmlconfig=disabled -Dexpat=disabled
++ninja -C "$work/b" src/freedreno/vulkan/libvulkan_freedreno.so
++cp "$work/b/src/freedreno/vulkan/libvulkan_freedreno.so" "$out/libvulkan_mundox.so"
++
++git clone -q https://github.com/bylaws/libadrenotools.git "$work/adt"
++git -C "$work/adt" checkout -q "$adt_commit"
++git -C "$work/adt" submodule update --init --recursive -q
++a="$work/adt"; cxx="$tc/aarch64-linux-android28-clang++"; cc="$tc/aarch64-linux-android28-clang"
++inc=(-I"$a" -I"$a/include" -I"$a/src" -I"$a/lib/linkernsbypass"); f=(-O2 -fPIC -fvisibility=hidden); l=(-static-libstdc++ -Wl,-z,max-page-size=16384)
++"$cxx" -std=c++20 "${f[@]}" "${inc[@]}" -c "$a/lib/linkernsbypass/android_linker_ns.cpp" -o "$work/ns.o"
++"$cxx" -std=c++20 "${f[@]}" "${inc[@]}" -c "$a/lib/linkernsbypass/elf_soname_patcher.cpp" -o "$work/elf.o"
++"$cxx" -std=c++20 "${f[@]}" "${inc[@]}" -c "$a/src/driver.cpp" -o "$work/driver.o"
++"$cxx" -std=c++20 "${f[@]}" "${inc[@]}" -c "$here/abre.cpp" -o "$work/abre.o"
++"$cxx" -std=c++20 "${f[@]}" "${inc[@]}" -c "$a/src/hook/hook_impl.cpp" -o "$work/hook.o"
++"$cxx" -shared "${l[@]}" -Wl,-soname,libmundox_vulkan.so "$work/abre.o" "$work/driver.o" "$work/ns.o" "$work/elf.o" -o "$out/libmundox_vulkan.so" -landroid -llog -ldl
++"$cxx" -shared "${l[@]}" -Wl,-soname,libhook_impl.so "$work/hook.o" "$work/ns.o" "$work/elf.o" -o "$out/libhook_impl.so" -landroid -llog -ldl
++"$cc" -shared "${f[@]}" -Wl,-z,max-page-size=16384 -Wl,-z,global -Wl,-soname,libmain_hook.so "$a/src/hook/main_hook.c" "$out/libhook_impl.so" -o "$out/libmain_hook.so"
++"$tc/llvm-strip" --strip-unneeded "$out/libvulkan_mundox.so"
++for x in libvulkan_mundox.so libmundox_vulkan.so libhook_impl.so libmain_hook.so; do
++  "$tc/llvm-readelf" -d "$out/$x" | grep -E 'NEEDED|SONAME' | sed "s|^|$x: |"
++done
++"$tc/llvm-readelf" -s --dyn-syms "$out/libvulkan_mundox.so" | grep -w HMI     # sin esto Android no lo reconoce como controlador
++"$tc/llvm-readelf" -s --dyn-syms "$out/libmundox_vulkan.so" | grep -w mundox_vulkan_abre
++ls -la "$out"/lib{vulkan_mundox,mundox_vulkan,hook_impl,main_hook}.so
+diff --git a/src/puente/mundox_gpu/mesa-mundox.patch b/src/puente/mundox_gpu/mesa-mundox.patch
+new file mode 100644
+index 0000000..24beda1
+--- /dev/null
++++ b/src/puente/mundox_gpu/mesa-mundox.patch
+@@ -0,0 +1,926 @@
++diff --git a/src/compiler/nir/nir_mundox_8bit.h b/src/compiler/nir/nir_mundox_8bit.h
++new file mode 100644
++index 0000000..8fead52
++--- /dev/null
+++++ b/src/compiler/nir/nir_mundox_8bit.h
++@@ -0,0 +1,37 @@
+++/* Mundo X: memoria de 8 en 8 bits en una grafica que solo sabe de 32 en 32.
+++ *
+++ * El Adreno 730 no tiene la orden de escribir un byte suelto en un bufer. Aqui se construye con las que si tiene, exacta:
+++ *   leer un byte     -> leer la palabra de 32 bits que lo contiene y sacarlo de su sitio
+++ *   escribir un byte -> dos ordenes atomicas sobre esa palabra: borrar solo ese byte y poner el nuevo
+++ * Las atomicas hacen que dos hilos puedan escribir bytes vecinos de la misma palabra sin pisarse. Los tramos ya
+++ * alineados de 4 bytes van en una sola orden de 32 bits.
+++ */
+++#ifndef NIR_MUNDOX_8BIT_H
+++#define NIR_MUNDOX_8BIT_H
+++#include "nir.h"
+++
+++static inline nir_mem_access_size_align
+++nir_mundox_8bit_cb(nir_intrinsic_op op, uint8_t bytes, uint8_t bit_size, uint32_t align_mul, uint32_t align_offset,
+++                   bool offset_is_const, enum gl_access_qualifier access, const void *cb_data)
+++{
+++   const uint32_t align = nir_combined_align(align_mul, align_offset);
+++   if (bit_size != 8)
+++      return (nir_mem_access_size_align){ .num_components = (uint8_t)(bytes / (bit_size / 8)), .bit_size = bit_size, .align = (uint16_t)MIN2(align, 1u << 14) };
+++   const bool guarda = op == nir_intrinsic_store_ssbo;
+++   if (align >= 4 && bytes >= 4)
+++      return (nir_mem_access_size_align){ .num_components = (uint8_t)MIN2(bytes / 4, 4), .bit_size = 32, .align = 4 };
+++   (void)guarda;   /* un pedazo de palabra: el paso lo hace con lectura desplazada o con las dos atomicas */
+++   return (nir_mem_access_size_align){ .num_components = 1, .bit_size = 32, .align = 4 };
+++}
+++
+++static inline bool
+++nir_mundox_lower_8bit_ssbo(nir_shader *nir)
+++{
+++   const nir_lower_mem_access_bit_sizes_options o = {
+++      .callback = nir_mundox_8bit_cb,
+++      .modes = nir_var_mem_ssbo,
+++      .may_lower_unaligned_stores_to_atomics = true,
+++   };
+++   return nir_lower_mem_access_bit_sizes(nir, &o);
+++}
+++#endif
++diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
++index a3788c4..a57a3a7 100644
++--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
++@@ -891,8 +891,8 @@ tu6_apply_depth_bounds_workaround(struct tu_device *device,
++                      A6XX_RB_DEPTH_CNTL_ZFUNC(FUNC_ALWAYS);
++ }
++ 
++-static void
++-tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
+++static uint32_t
+++tu_draw_state_enable_mask(const struct tu_device *dev, uint32_t id)
++ {
++    uint32_t enable_mask;
++    switch (id) {
++@@ -920,7 +920,7 @@ tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
++        * longer depends on dynamic state, so we reuse the gmem state for
++        * everything:
++        */
++-      if (cs->device->physical_device->info->a6xx.has_coherent_ubwc_flag_caches) {
+++      if (dev->physical_device->info->a6xx.has_coherent_ubwc_flag_caches) {
++          enable_mask = CP_SET_DRAW_STATE__0_GMEM |
++                        CP_SET_DRAW_STATE__0_SYSMEM |
++                        CP_SET_DRAW_STATE__0_BINNING;
++@@ -932,7 +932,7 @@ tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
++       enable_mask = CP_SET_DRAW_STATE__0_SYSMEM;
++       break;
++    case TU_DRAW_STATE_DYNAMIC + TU_DYNAMIC_STATE_PRIM_MODE_SYSMEM:
++-      if (!cs->device->physical_device->info->a6xx.has_coherent_ubwc_flag_caches) {
+++      if (!dev->physical_device->info->a6xx.has_coherent_ubwc_flag_caches) {
++          /* By also applying the state during binning we ensure that there
++          * is no rotation applied, by previous A6XX_GRAS_SC_CNTL::rotation.
++          */
++@@ -954,6 +954,14 @@ tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
++       break;
++    }
++ 
+++   return enable_mask;
+++}
+++
+++static void
+++tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state, bool fuerza = false)
+++{
+++   uint32_t enable_mask = tu_draw_state_enable_mask(cs->device, id);
+++
++    STATIC_ASSERT(TU_DRAW_STATE_COUNT <= 32);
++ 
++    /* We need to reload the descriptors every time the descriptor sets
++@@ -984,7 +992,7 @@ tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
++        id == TU_DRAW_STATE_GS ||
++        id == TU_DRAW_STATE_GS_BINNING ||
++        id == TU_DRAW_STATE_FS ||
++-       state.writeable)
+++       state.writeable || fuerza)
++       enable_mask |= CP_SET_DRAW_STATE__0_DIRTY;
++ 
++    tu_cs_emit(cs, CP_SET_DRAW_STATE__0_COUNT(state.size) |
++@@ -3516,7 +3524,6 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
++                          const VkDeviceSize *pStrides)
++ {
++    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
++-   struct tu_cs cs;
++ 
++    cmd->state.max_vbs_bound = MAX2(
++       cmd->state.max_vbs_bound, firstBinding + bindingCount);
++@@ -3526,9 +3533,6 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
++                                         pStrides);
++    }
++ 
++-   cmd->state.vertex_buffers.iova =
++-      tu_cs_draw_state(&cmd->sub_cs, &cs, 4 * cmd->state.max_vbs_bound).iova;
++-
++    for (uint32_t i = 0; i < bindingCount; i++) {
++       if (pBuffers[i] == VK_NULL_HANDLE) {
++          cmd->state.vb[firstBinding + i].base = 0;
++@@ -3541,12 +3545,6 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
++       }
++    }
++ 
++-   for (uint32_t i = 0; i < cmd->state.max_vbs_bound; i++) {
++-      tu_cs_emit_regs(&cs,
++-                      A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = cmd->state.vb[i].base),
++-                      A6XX_VFD_VERTEX_BUFFER_SIZE(i, cmd->state.vb[i].size));
++-   }
++-
++    cmd->state.dirty |= TU_CMD_DIRTY_VERTEX_BUFFERS;
++ }
++ 
++@@ -3606,22 +3604,19 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
++       tu_get_descriptors_state(cmd, bind_point);
++    uint32_t sp_bindless_base_reg, hlsq_bindless_base_reg;
++    struct tu_cs *cs, state_cs;
+++   uint32_t pieza[64];
++ 
++    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
++       sp_bindless_base_reg = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<CHIP>(0, {}).reg;
++       hlsq_bindless_base_reg = REG_A6XX_HLSQ_BINDLESS_BASE(0);
++ 
++-      if (CHIP == A6XX) {
++-         cmd->state.desc_sets =
++-            tu_cs_draw_state(&cmd->sub_cs, &state_cs,
++-                             4 + 4 * descriptors_state->max_sets_bound +
++-                             (descriptors_state->max_dynamic_offset_size ? 6 : 0));
++-      } else {
++-         cmd->state.desc_sets =
++-            tu_cs_draw_state(&cmd->sub_cs, &state_cs,
++-                             3 + 2 * descriptors_state->max_sets_bound +
++-                             (descriptors_state->max_dynamic_offset_size ? 3 : 0));
++-      }
+++      const uint32_t n = CHIP == A6XX ?
+++         4 + 4 * descriptors_state->max_sets_bound + (descriptors_state->max_dynamic_offset_size ? 6 : 0) :
+++         3 + 2 * descriptors_state->max_sets_bound + (descriptors_state->max_dynamic_offset_size ? 3 : 0);
+++      assert(n <= ARRAY_SIZE(pieza));
+++      tu_cs_init_external(&state_cs, cmd->device, pieza, pieza + n, 0, false);
+++      tu_cs_begin(&state_cs);
+++      tu_cs_reserve_space(&state_cs, n);
++       cs = &state_cs;
++    } else {
++       assert(bind_point == VK_PIPELINE_BIND_POINT_COMPUTE);
++@@ -3659,13 +3654,7 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
++ 
++    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
++       assert(cs->cur == cs->end); /* validate draw state size */
++-      /* note: this also avoids emitting draw states before renderpass clears,
++-       * which may use the 3D clear path (for MSAA cases)
++-       */
++-      if (!(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
++-         tu_cs_emit_pkt7(&cmd->draw_cs, CP_SET_DRAW_STATE, 3);
++-         tu_cs_emit_draw_state(&cmd->draw_cs, TU_DRAW_STATE_DESC_SETS, cmd->state.desc_sets);
++-      }
+++      cmd->state.desc_sets = mx_guarda(&cmd->sub_cs, pieza, cs->cur - cs->start, cmd->state.desc_sets);
++    }
++ }
++ 
++@@ -4432,7 +4421,7 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
++ 
++    vk_cmd_set_dynamic_graphics_state(&cmd->vk,
++                                      &gfx_pipeline->dynamic_state);
++-   cmd->state.program = pipeline->program;
+++   cmd->state.program = &pipeline->program;
++ 
++    cmd->state.load_state = pipeline->load_state;
++    cmd->state.prim_order_gmem = pipeline->prim_order.state_gmem;
++@@ -4462,30 +4451,7 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
++       cmd->state.bandwidth = pipeline->bandwidth;
++    cmd->state.pipeline_bandwidth = pipeline->bandwidth.valid;
++ 
++-   struct tu_cs *cs = &cmd->draw_cs;
++-
++-   /* note: this also avoids emitting draw states before renderpass clears,
++-    * which may use the 3D clear path (for MSAA cases)
++-    */
++-   if (!(cmd->state.dirty & TU_CMD_DIRTY_DRAW_STATE)) {
++-      uint32_t mask = pipeline->set_state_mask;
++-
++-      tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * (10 + util_bitcount(mask)));
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PROGRAM_CONFIG, pipeline->program.config_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS, pipeline->program.vs_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_BINNING, pipeline->program.vs_binning_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_HS, pipeline->program.hs_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DS, pipeline->program.ds_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS, pipeline->program.gs_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS_BINNING, pipeline->program.gs_binning_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS, pipeline->program.fs_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VPC, pipeline->program.vpc_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PRIM_MODE_GMEM, pipeline->prim_order.state_gmem);
++-
++-      u_foreach_bit(i, mask)
++-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i, pipeline->dynamic_state[i]);
++-   }
++-
+++   /* Mundo X: la receta no manda sus piezas aqui; al dibujar se mandan las que cambien (mx_pon_cambios). */
++    cmd->state.pipeline_draw_states = pipeline->set_state_mask;
++    u_foreach_bit(i, pipeline->set_state_mask)
++       cmd->state.dynamic_state[i] = pipeline->dynamic_state[i];
++@@ -6160,7 +6126,7 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
++    uint32_t dwords = 0;
++    const struct tu_push_constant_range *shared_consts =
++       compute ? &cmd->state.shaders[MESA_SHADER_COMPUTE]->const_state.push_consts :
++-      &cmd->state.program.shared_consts;
+++      &cmd->state.program->shared_consts;
++ 
++    dwords = tu6_const_size(cmd, shared_consts, compute);
++ 
++@@ -6168,7 +6134,16 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
++       return (struct tu_draw_state) {};
++ 
++    struct tu_cs cs;
++-   tu_cs_begin_sub_stream(&cmd->sub_cs, dwords, &cs);
+++   uint32_t pieza[MX_PIEZA];
+++   const bool compacta = !compute && dwords <= MX_PIEZA &&
+++      !cmd->device->physical_device->info->a7xx.load_inline_uniforms_via_preamble_ldgk;
+++   if (compacta) {
+++      tu_cs_init_external(&cs, cmd->device, pieza, pieza + dwords, 0, false);
+++      tu_cs_begin(&cs);
+++      tu_cs_reserve_space(&cs, dwords);
+++   } else {
+++      tu_cs_begin_sub_stream(&cmd->sub_cs, dwords, &cs);
+++   }
++ 
++    if (shared_consts->type == IR3_PUSH_CONSTS_SHARED) {
++       tu6_emit_shared_consts(&cs, shared_consts, cmd->push_constants, compute);
++@@ -6192,7 +6167,7 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
++          tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
++       for (uint32_t type = MESA_SHADER_VERTEX; type <= MESA_SHADER_FRAGMENT; type++) {
++          const struct tu_program_descriptor_linkage *link =
++-            &cmd->state.program.link[type];
+++            &cmd->state.program->link[type];
++          tu6_emit_per_stage_push_consts(&cs, &link->tu_const_state,
++                                         &link->const_state,
++                                         (gl_shader_stage) type,
++@@ -6203,6 +6178,8 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
++       }
++    }
++ 
+++   if (compacta)
+++      return mx_guarda(&cmd->sub_cs, pieza, cs.cur - cs.start, cmd->state.shader_const);
++    return tu_cs_end_draw_state(&cmd->sub_cs, &cs);
++ }
++ 
++@@ -6404,7 +6381,7 @@ static uint32_t
++ fs_params_offset(struct tu_cmd_buffer *cmd)
++ {
++    const struct tu_program_descriptor_linkage *link =
++-      &cmd->state.program.link[MESA_SHADER_FRAGMENT];
+++      &cmd->state.program->link[MESA_SHADER_FRAGMENT];
++    const struct ir3_const_state *const_state = &link->const_state;
++ 
++    if (const_state->num_driver_params <= IR3_DP_FS_DYNAMIC)
++@@ -6423,7 +6400,7 @@ static uint32_t
++ fs_params_size(struct tu_cmd_buffer *cmd)
++ {
++    const struct tu_program_descriptor_linkage *link =
++-      &cmd->state.program.link[MESA_SHADER_FRAGMENT];
+++      &cmd->state.program->link[MESA_SHADER_FRAGMENT];
++    const struct ir3_const_state *const_state = &link->const_state;
++ 
++    return DIV_ROUND_UP(const_state->num_driver_params - IR3_DP_FS_DYNAMIC, 4);
++@@ -6620,6 +6597,86 @@ tu_flush_dynamic_input_attachments(struct tu_cmd_buffer *cmd)
++    }
++ }
++ 
+++/* Mundo X: estado minimo compacto, la mitad de mandar.
+++ *
+++ * Hay dos tablas: lo que este dibujo quiere y lo que el Adreno tiene puesto. Se manda solo la diferencia, en un paquete.
+++ * En una pantalla partida en mosaicos esta lista de ordenes se repite una vez por mosaico y otra mas para repartir los
+++ * puntos: cada pieza que no se manda se ahorra todas esas veces.
+++ *
+++ * Una sola regla de orden: al cambiar cualquier parte del programa el Adreno olvida sus constantes, asi que el programa va
+++ * entero y con el todo lo que vive en esa memoria. Esas piezas llevan ademas la marca de "ejecutar aunque sea la misma
+++ * direccion", porque ahora una pieza repetida SI conserva su direccion y el firmware la saltaria. */
+++static const uint32_t mx_programa =
+++   BIT(TU_DRAW_STATE_PROGRAM_CONFIG) | BIT(TU_DRAW_STATE_VS) | BIT(TU_DRAW_STATE_VS_BINNING) | BIT(TU_DRAW_STATE_HS) |
+++   BIT(TU_DRAW_STATE_DS) | BIT(TU_DRAW_STATE_GS) | BIT(TU_DRAW_STATE_GS_BINNING) | BIT(TU_DRAW_STATE_VPC) | BIT(TU_DRAW_STATE_FS);
+++static const uint32_t mx_del_programa =
+++   BIT(TU_DRAW_STATE_CONST) | BIT(TU_DRAW_STATE_DESC_SETS) | BIT(TU_DRAW_STATE_DESC_SETS_LOAD) | BIT(TU_DRAW_STATE_VS_PARAMS) |
+++   BIT(TU_DRAW_STATE_FS_PARAMS) | BIT(TU_DRAW_STATE_DYNAMIC + TU_DYNAMIC_STATE_PATCH_CONTROL_POINTS);
+++
+++/* donde guarda cmd->state lo que se quiere en cada grupo */
+++#define MX_EN(campo) (uint16_t) offsetof(struct tu_cmd_state, campo)
+++#define MX_PR(campo) (uint16_t) offsetof(struct tu_program_state, campo)
+++static const uint16_t mx_en[TU_DRAW_STATE_DYNAMIC] = {
+++   MX_PR(config_state), MX_PR(vs_state), MX_PR(vs_binning_state), MX_PR(hs_state),
+++   MX_PR(ds_state), MX_PR(gs_state), MX_PR(gs_binning_state), MX_PR(vpc_state),
+++   MX_PR(fs_state), MX_EN(vertex_buffers), MX_EN(shader_const), MX_EN(desc_sets), MX_EN(load_state),
+++   MX_EN(vs_params), MX_EN(fs_params), 0, 0, MX_EN(lrz_and_depth_plane_state), MX_EN(prim_order_gmem),
+++};
+++static_assert(TU_DRAW_STATE_FS == 8 && TU_DRAW_STATE_VB == 9 && TU_DRAW_STATE_FS_PARAMS == 14 &&
+++              TU_DRAW_STATE_LRZ_AND_DEPTH_PLANE == 17 && TU_DRAW_STATE_PRIM_MODE_GMEM == 18 && TU_DRAW_STATE_DYNAMIC == 19,
+++              "mx_en va en el orden de tu_draw_state_group_id");
+++
+++static inline const struct tu_draw_state *
+++mx_quiere(const struct tu_cmd_state *e, uint32_t i)
+++{
+++   if (i >= TU_DRAW_STATE_DYNAMIC)
+++      return &e->dynamic_state[i - TU_DRAW_STATE_DYNAMIC];
+++   const char *de = i <= TU_DRAW_STATE_FS ? (const char *) e->program : (const char *) e;
+++   return (const struct tu_draw_state *) (de + mx_en[i]);
+++}
+++
+++/* mira: los grupos que alguien toco desde el dibujo anterior; los demas ya estan puestos y ni se comparan. */
+++static void
+++mx_pon_cambios(struct tu_cmd_buffer *cmd, struct tu_cs *cs, uint32_t mira, bool todo)
+++{
+++   struct tu_cmd_state *e = &cmd->state;
+++   uint32_t manda = 0;
+++   if (todo) {
+++      /* las dos de adjuntos de entrada las pone el pase, no el dibujo */
+++      manda = BITFIELD_MASK(TU_DRAW_STATE_COUNT) &
+++         ~(BIT(TU_DRAW_STATE_INPUT_ATTACHMENTS_GMEM) | BIT(TU_DRAW_STATE_INPUT_ATTACHMENTS_SYSMEM));
+++   } else {
+++      u_foreach_bit (i, mira)
+++         if (!mx_misma(mx_quiere(e, i), &e->mx_puesto[i]))
+++            manda |= BIT(i);
+++      if ((manda & mx_programa) || e->mx_todo)
+++         manda |= mx_programa | mx_del_programa;
+++      if (manda & BIT(TU_DRAW_STATE_DESC_SETS))
+++         manda |= BIT(TU_DRAW_STATE_DESC_SETS_LOAD);
+++   }
+++   e->mx_todo = false;
+++   if (!manda)
+++      return;
+++
+++   const bool olvida = manda & BIT(TU_DRAW_STATE_PROGRAM_CONFIG);
+++   tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * util_bitcount(manda));
+++   /* Al empezar un mosaico se ejecuta todo: el anterior (o el reparto de puntos) pudo acabar con esta misma pieza puesta
+++    * pero sin ejecutar, y su direccion ahora se repite. */
+++   const uint32_t fuerza = todo ? ~0u : olvida ? mx_programa | mx_del_programa : BIT(TU_DRAW_STATE_DESC_SETS_LOAD);
+++   uint32_t *p = cs->cur;
+++   u_foreach_bit (i, manda) {
+++      const struct tu_draw_state *q = mx_quiere(e, i);
+++      const bool vacia = !q->size || !q->iova;
+++      p[0] = CP_SET_DRAW_STATE__0_COUNT(q->size) | CP_SET_DRAW_STATE__0_GROUP_ID(i) | cmd->device->mx_modo[i] |
+++             (vacia ? CP_SET_DRAW_STATE__0_DISABLE : (fuerza & BIT(i)) || q->writeable ? CP_SET_DRAW_STATE__0_DIRTY : 0);
+++      p[1] = (uint32_t) q->iova;
+++      p[2] = (uint32_t) (q->iova >> 32);
+++      p += 3;
+++      e->mx_puesto[i] = *q;
+++   }
+++   cs->cur = p;
+++}
+++
++ template <chip CHIP>
++ static VkResult
++ tu6_draw_common(struct tu_cmd_buffer *cmd,
++@@ -6628,16 +6685,16 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
++                 /* note: draw_count is 0 for indirect */
++                 uint32_t draw_count)
++ {
++-   const struct tu_program_state *program = &cmd->state.program;
+++   const struct tu_program_state *program = cmd->state.program;
++    struct tu_render_pass_state *rp = &cmd->state.rp;
++ 
++    trace_start_draw(
++       &cmd->rp_trace, &cmd->draw_cs, cmd, draw_count,
++-      cmd->state.program.stage_sha1[MESA_SHADER_VERTEX],
++-      cmd->state.program.stage_sha1[MESA_SHADER_TESS_CTRL],
++-      cmd->state.program.stage_sha1[MESA_SHADER_TESS_EVAL],
++-      cmd->state.program.stage_sha1[MESA_SHADER_GEOMETRY],
++-      cmd->state.program.stage_sha1[MESA_SHADER_FRAGMENT]);
+++      (char *) cmd->state.program->stage_sha1[MESA_SHADER_VERTEX],
+++      (char *) cmd->state.program->stage_sha1[MESA_SHADER_TESS_CTRL],
+++      (char *) cmd->state.program->stage_sha1[MESA_SHADER_TESS_EVAL],
+++      (char *) cmd->state.program->stage_sha1[MESA_SHADER_GEOMETRY],
+++      (char *) cmd->state.program->stage_sha1[MESA_SHADER_FRAGMENT]);
++ 
++    /* Emit state first, because it's needed for bandwidth calculations */
++    uint32_t dynamic_draw_state_dirty = 0;
++@@ -6717,7 +6774,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
++    }
++ 
++    if (cmd->device->physical_device->info->a7xx.has_rt_workaround &&
++-       cmd->state.program.uses_ray_intersection) {
+++       cmd->state.program->uses_ray_intersection) {
++       tu_cs_emit_pkt7(cs, CP_SET_MARKER, 1);
++       tu_cs_emit(cs, A6XX_CP_SET_MARKER_0_SHADER_USES_RT);
++    }
++@@ -6754,11 +6811,14 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
++                       (cmd->device->physical_device->info->a6xx.lrz_track_quirk ? 2 : 0) +
++                       (CHIP >= A7XX ? 2 : 0); // A7XX has extra packets from LRZ_CNTL2.
++ 
++-      cmd->state.lrz_and_depth_plane_state =
++-         tu_cs_draw_state(&cmd->sub_cs, &cs, size);
+++      uint32_t pieza[16];
+++      tu_cs_init_external(&cs, cmd->device, pieza, pieza + size, 0, false);
+++      tu_cs_begin(&cs);
+++      tu_cs_reserve_space(&cs, size);
++       tu6_update_simplified_stencil_state(cmd);
++       tu6_emit_lrz<CHIP>(cmd, &cs);
++       tu6_build_depth_plane_z_mode(cmd, &cs);
+++      cmd->state.lrz_and_depth_plane_state = mx_guarda(&cmd->sub_cs, pieza, cs.cur - cs.start, cmd->state.lrz_and_depth_plane_state);
++    }
++ 
++    if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
++@@ -6781,6 +6841,26 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
++       dirty |= TU_CMD_DIRTY_VERTEX_BUFFERS;
++    }
++ 
+++   if (dirty & TU_CMD_DIRTY_VERTEX_BUFFERS) {
+++      /* Los puntos: la pieza se escribe al dibujar, no en cada vkCmdBindVertexBuffers. */
+++      uint32_t pieza[4 * MAX_VBS];
+++      const uint32_t cuantos = MIN2(MAX2(cmd->state.max_vbs_bound, DIV_ROUND_UP(cmd->state.vertex_buffers.size, 4)), MAX_VBS);
+++      const uint16_t largo = MIN2(cmd->state.vertex_buffers.size, 4 * cuantos);
+++      if (largo) {
+++         struct tu_cs v;
+++         tu_cs_init_external(&v, cmd->device, pieza, pieza + 4 * cuantos, 0, false);
+++         tu_cs_begin(&v);
+++         tu_cs_reserve_space(&v, 4 * cuantos);
+++         for (uint32_t i = 0; i < cuantos; i++) {
+++            tu_cs_emit_regs(&v,
+++                            A6XX_VFD_VERTEX_BUFFER_BASE(i, .qword = cmd->state.vb[i].base),
+++                            A6XX_VFD_VERTEX_BUFFER_SIZE(i, cmd->state.vb[i].size));
+++         }
+++         cmd->state.vertex_buffers = mx_guarda(&cmd->sub_cs, pieza, largo, cmd->state.vb_pieza);
+++         cmd->state.vb_pieza = cmd->state.vertex_buffers;
+++      }
+++   }
+++
++    if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
++       cmd->state.shader_const = tu_emit_consts(cmd, false);
++ 
++@@ -6822,67 +6902,26 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
++     * buffer doesn't have a state ib to restore it, and not re-emitting them
++     * is OK since CmdClearAttachments won't disable/overwrite them
++     */
++-   if (dirty & TU_CMD_DIRTY_DRAW_STATE) {
+++   if (dirty & TU_CMD_DIRTY_DRAW_STATE)
++       tu_pipeline_update_rp_state(&cmd->state);
++ 
++-      tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * (TU_DRAW_STATE_COUNT - 2));
++-
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PROGRAM_CONFIG, program->config_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS, program->vs_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_BINNING, program->vs_binning_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_HS, program->hs_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DS, program->ds_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS, program->gs_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_GS_BINNING, program->gs_binning_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS, program->fs_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VPC, program->vpc_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_PRIM_MODE_GMEM, cmd->state.prim_order_gmem);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_CONST, cmd->state.shader_const);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DESC_SETS, cmd->state.desc_sets);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DESC_SETS_LOAD, cmd->state.load_state);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VB, cmd->state.vertex_buffers);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, cmd->state.vs_params);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS_PARAMS, cmd->state.fs_params);
++-      tu_cs_emit_draw_state(cs, TU_DRAW_STATE_LRZ_AND_DEPTH_PLANE, cmd->state.lrz_and_depth_plane_state);
++-
++-      for (uint32_t i = 0; i < ARRAY_SIZE(cmd->state.dynamic_state); i++) {
++-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i,
++-                               cmd->state.dynamic_state[i]);
++-      }
++-   } else {
++-      /* emit draw states that were just updated */
++-      uint32_t draw_state_count =
++-         util_bitcount(dynamic_draw_state_dirty) +
++-         ((dirty & TU_CMD_DIRTY_SHADER_CONSTS) ? 1 : 0) +
++-         ((dirty & TU_CMD_DIRTY_DESC_SETS) ? 1 : 0) +
++-         ((dirty & TU_CMD_DIRTY_VERTEX_BUFFERS) ? 1 : 0) +
++-         ((dirty & TU_CMD_DIRTY_VS_PARAMS) ? 1 : 0) +
++-         (dirty_fs_params ? 1 : 0) +
++-         (dirty_lrz ? 1 : 0);
++-
++-      if (draw_state_count > 0)
++-         tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3 * draw_state_count);
++-
++-      if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
++-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_CONST, cmd->state.shader_const);
++-      if (dirty & TU_CMD_DIRTY_DESC_SETS) {
++-         /* tu6_emit_descriptor_sets emitted the cmd->state.desc_sets draw state. */
++-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DESC_SETS_LOAD, cmd->state.load_state);
++-      }
++-      if (dirty & TU_CMD_DIRTY_VERTEX_BUFFERS)
++-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VB, cmd->state.vertex_buffers);
++-      u_foreach_bit (i, dynamic_draw_state_dirty) {
++-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_DYNAMIC + i,
++-                               cmd->state.dynamic_state[i]);
++-      }
++-      if (dirty & TU_CMD_DIRTY_VS_PARAMS)
++-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, cmd->state.vs_params);
++-      if (dirty_fs_params)
++-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_FS_PARAMS, cmd->state.fs_params);
++-      if (dirty_lrz) {
++-         tu_cs_emit_draw_state(cs, TU_DRAW_STATE_LRZ_AND_DEPTH_PLANE, cmd->state.lrz_and_depth_plane_state);
++-      }
++-   }
+++   uint32_t mira = dynamic_draw_state_dirty << TU_DRAW_STATE_DYNAMIC;
+++   if (dirty & TU_CMD_DIRTY_PROGRAM)
+++      mira |= mx_programa | mx_del_programa | BIT(TU_DRAW_STATE_PRIM_MODE_GMEM) |
+++              (cmd->state.pipeline_draw_states << TU_DRAW_STATE_DYNAMIC);
+++   if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
+++      mira |= BIT(TU_DRAW_STATE_CONST);
+++   if (dirty & TU_CMD_DIRTY_DESC_SETS)
+++      mira |= BIT(TU_DRAW_STATE_DESC_SETS) | BIT(TU_DRAW_STATE_DESC_SETS_LOAD);
+++   if (dirty & TU_CMD_DIRTY_VERTEX_BUFFERS)
+++      mira |= BIT(TU_DRAW_STATE_VB);
+++   if (dirty & TU_CMD_DIRTY_VS_PARAMS)
+++      mira |= BIT(TU_DRAW_STATE_VS_PARAMS);
+++   if (dirty_fs_params)
+++      mira |= BIT(TU_DRAW_STATE_FS_PARAMS);
+++   if (dirty_lrz)
+++      mira |= BIT(TU_DRAW_STATE_LRZ_AND_DEPTH_PLANE);
+++   mx_pon_cambios(cmd, cs, mira, dirty & TU_CMD_DIRTY_DRAW_STATE);
++ 
++    tu_cs_sanity_check(cs);
++ 
++@@ -6939,7 +6978,7 @@ static uint32_t
++ vs_params_offset(struct tu_cmd_buffer *cmd)
++ {
++    const struct tu_program_descriptor_linkage *link =
++-      &cmd->state.program.link[MESA_SHADER_VERTEX];
+++      &cmd->state.program->link[MESA_SHADER_VERTEX];
++    const struct ir3_const_state *const_state = &link->const_state;
++ 
++    uint32_t param_offset =
++@@ -6977,6 +7016,7 @@ tu6_emit_empty_vs_params(struct tu_cmd_buffer *cmd)
++        */
++       tu_cs_emit_regs(&cs, SP_UPDATE_CNTL(CHIP,
++          .vs_state = true));
+++      cmd->state.mx_todo = true;
++       assert(cs.cur == cs.end);
++    } else {
++       cmd->state.vs_params = (struct tu_draw_state) {};
++@@ -7007,6 +7047,16 @@ tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
++       return;
++    }
++ 
+++   const uint32_t dice[] = { offset, offset ? draw_id : 0, vertex_offset, first_instance };
+++   const uint64_t firma = mx_firma(dice, 4);
+++   if (!cmd->state.last_vs_params.empty && cmd->state.vs_params.firma == firma) {
+++      cmd->state.last_vs_params.vertex_offset = vertex_offset;
+++      cmd->state.last_vs_params.first_instance = first_instance;
+++      cmd->state.last_vs_params.draw_id = draw_id;
+++      cmd->state.dirty |= TU_CMD_DIRTY_VS_PARAMS;
+++      return;
+++   }
+++
++    uint64_t consts_iova = 0;
++    if (offset) {
++       struct tu_cs_memory consts;
++@@ -7055,7 +7105,7 @@ tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
++    cmd->state.last_vs_params.empty = false;
++ 
++    struct tu_cs_entry entry = tu_cs_end_sub_stream(&cmd->sub_cs, &cs);
++-   cmd->state.vs_params = (struct tu_draw_state) {entry.bo->iova + entry.offset, entry.size / 4};
+++   cmd->state.vs_params = (struct tu_draw_state) {entry.bo->iova + entry.offset, (uint16_t) (entry.size / 4), false, firma};
++ 
++    cmd->state.dirty |= TU_CMD_DIRTY_VS_PARAMS;
++ }
++@@ -7119,6 +7169,7 @@ tu_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
++       if (cmd->state.dirty & TU_CMD_DIRTY_VS_PARAMS) {
++          tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
++          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, cmd->state.vs_params);
+++         cmd->state.mx_puesto[TU_DRAW_STATE_VS_PARAMS] = cmd->state.vs_params;
++          cmd->state.dirty &= ~TU_CMD_DIRTY_VS_PARAMS;
++       }
++ 
++@@ -7198,6 +7249,7 @@ tu_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
++       if (cmd->state.dirty & TU_CMD_DIRTY_VS_PARAMS) {
++          tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
++          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, cmd->state.vs_params);
+++         cmd->state.mx_puesto[TU_DRAW_STATE_VS_PARAMS] = cmd->state.vs_params;
++          cmd->state.dirty &= ~TU_CMD_DIRTY_VS_PARAMS;
++       }
++ 
++@@ -8507,3 +8559,11 @@ tu_flush_buffer_write_cp(VkCommandBuffer commandBuffer)
++    struct tu_cache_state *cache = &cmd->state.cache;
++    tu_flush_for_access(cache, TU_ACCESS_CP_WRITE, (enum tu_cmd_access_mask)0);
++ }
+++
+++/* en que pasadas vale cada grupo: no cambia nunca, se calcula al abrir la grafica */
+++void
+++mx_modos(struct tu_device *dev)
+++{
+++   for (uint32_t i = 0; i < TU_DRAW_STATE_COUNT; i++)
+++      dev->mx_modo[i] = tu_draw_state_enable_mask(dev, i);
+++}
++diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
++index 6f095f4..62da453 100644
++--- a/src/freedreno/vulkan/tu_cmd_buffer.h
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
++@@ -432,7 +432,9 @@ struct tu_cmd_state
++ 
++    struct tu_shader *shaders[MESA_SHADER_STAGES];
++ 
++-   struct tu_program_state program;
+++   /* Mundo X: la receta puesta tiene que seguir viva mientras viva esta lista (lo pide Vulkan): basta con apuntarla. Copiarla
+++    * en cada vkCmdBindPipeline era lo mas caro de anotar un dibujo. */
+++   const struct tu_program_state *program;
++ 
++    struct tu_render_pass_state rp;
++ 
++@@ -476,6 +478,7 @@ struct tu_cmd_state
++    /* saved states to re-emit in TU_CMD_DIRTY_DRAW_STATE case */
++    struct tu_draw_state dynamic_state[TU_DYNAMIC_STATE_COUNT];
++    struct tu_draw_state vertex_buffers;
+++   struct tu_draw_state vb_pieza;
++    struct tu_draw_state shader_const;
++    struct tu_draw_state desc_sets;
++    struct tu_draw_state load_state;
++@@ -485,6 +488,10 @@ struct tu_cmd_state
++    struct tu_draw_state vs_params;
++    struct tu_draw_state fs_params;
++ 
+++   /* Mundo X: lo que el Adreno tiene puesto ahora mismo en cada grupo (ver mx_pon_cambios). */
+++   struct tu_draw_state mx_puesto[TU_DRAW_STATE_COUNT];
+++   bool mx_todo;   /* algo le hizo olvidar sus constantes: el siguiente dibujo repone el programa entero */
+++
++    /* Index buffer */
++    uint64_t index_va;
++    uint32_t max_index_count;
++diff --git a/src/freedreno/vulkan/tu_cs.cc b/src/freedreno/vulkan/tu_cs.cc
++index 47de2dc..6c4ec9f 100644
++--- a/src/freedreno/vulkan/tu_cs.cc
+++++ b/src/freedreno/vulkan/tu_cs.cc
++@@ -619,3 +619,36 @@ tu_cs_trace_end(struct u_trace_context *utctx, void *cs, const char *fmt, ...)
++    tu_cs_emit_debug_magic_strv((struct tu_cs *) cs, CP_NOP_END, fmt, args);
++    va_end(args);
++ }
+++
+++struct tu_draw_state
+++mx_guarda(struct tu_cs *donde, const uint32_t *p, uint32_t n, struct tu_draw_state antes)
+++{
+++   struct tu_draw_state e = {};
+++   if (!n)
+++      return e;
+++   e.size = n;
+++   e.firma = mx_firma(p, n);
+++   if (mx_misma(&e, &antes))
+++      return antes;
+++   struct tu_cs_memory m;
+++   if (tu_cs_alloc(donde, n, 1, &m) != VK_SUCCESS)
+++      return (struct tu_draw_state) {};
+++   memcpy(m.map, p, n * sizeof(uint32_t));
+++   e.iova = m.iova;
+++   return e;
+++}
+++
+++void
+++mx_firma_pieza(const struct tu_cs *cs, struct tu_draw_state *pieza)
+++{
+++   if (!pieza->size || pieza->writeable || pieza->firma)
+++      return;
+++   const struct tu_bo *bo = tu_cs_current_bo(cs);
+++   if (pieza->iova < bo->iova || pieza->iova + pieza->size * 4 > bo->iova + bo->size)
+++      return;   /* vive en otra parte (una biblioteca de recetas): se compara por su sitio */
+++   uint32_t copia[MX_PIEZA];
+++   if (pieza->size > MX_PIEZA)
+++      return;
+++   memcpy(copia, (const char *) bo->map + (pieza->iova - bo->iova), pieza->size * 4);
+++   pieza->firma = mx_firma(copia, pieza->size);
+++}
++diff --git a/src/freedreno/vulkan/tu_cs.h b/src/freedreno/vulkan/tu_cs.h
++index 0c5bfc9..7d95c9d 100644
++--- a/src/freedreno/vulkan/tu_cs.h
+++++ b/src/freedreno/vulkan/tu_cs.h
++@@ -11,6 +11,10 @@
++ #include "freedreno_pm4.h"
++ 
++ #include "tu_knl.h"
+++#ifndef XXH_INLINE_ALL
+++#define XXH_INLINE_ALL
+++#endif
+++#include "util/xxhash.h"
++ 
++ /* For breadcrumbs we may open a network socket based on the envvar,
++  * it's not something that should be enabled by default.
++@@ -69,8 +73,25 @@ struct tu_draw_state {
++    uint64_t iova;
++    uint16_t size;
++    bool writeable;
+++   /* Mundo X: firma de lo que dice esta pieza (0 = no se sabe). Dos piezas con el mismo largo y la misma firma son la
+++    * misma aunque esten en sitios distintos de la memoria: ver mx_misma(). */
+++   uint64_t firma;
++ };
++ 
+++static inline uint64_t
+++mx_firma(const uint32_t *p, uint32_t n)
+++{
+++   return XXH64(p, n * sizeof(uint32_t), 0) | 1;
+++}
+++
+++static inline bool
+++mx_misma(const struct tu_draw_state *a, const struct tu_draw_state *b)
+++{
+++   if (a->size != b->size || (a->writeable | b->writeable))
+++      return false;
+++   return a->iova == b->iova || (a->firma && a->firma == b->firma) || a->size == 0;
+++}
+++
++ struct tu_bo_array {
++    struct tu_bo **bos;
++    uint32_t bo_count;
++@@ -177,6 +198,17 @@ tu_cs_end_draw_state(struct tu_cs *cs, struct tu_cs *sub_cs)
++    };
++ }
++ 
+++/* Mundo X: estado minimo compacto, la mitad de guardar. Una pieza de estado se escribe primero en memoria de la CPU; si
+++ * dice lo mismo que la que ya habia, se usa la que ya habia y no se gasta memoria de la grafica. */
+++#define MX_PIEZA 512   /* palabras de la pieza mas larga que pasa por aqui; las mayores van por el camino de siempre */
+++
+++struct tu_draw_state
+++mx_guarda(struct tu_cs *donde, const uint32_t *p, uint32_t n, struct tu_draw_state antes);
+++
+++/* Pone la firma a una pieza ya escrita en \a cs (las recetas, al crearse). */
+++void
+++mx_firma_pieza(const struct tu_cs *cs, struct tu_draw_state *pieza);
+++
++ VkResult
++ tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size);
++ 
++diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
++index 5150165..ff70a38 100644
++--- a/src/freedreno/vulkan/tu_device.cc
+++++ b/src/freedreno/vulkan/tu_device.cc
++@@ -166,7 +166,7 @@ get_device_extensions(const struct tu_physical_device *device,
++       (!device->info->a7xx.has_sw_fuse || device->has_raytracing);
++ 
++    *ext = (struct vk_device_extension_table) { .table = {
++-      .KHR_8bit_storage = device->info->a7xx.storage_8bit,
+++      .KHR_8bit_storage = true,   /* Mundo X: donde el chip no la trae, se construye (nir_mundox_8bit.h) */
++       .KHR_16bit_storage = device->info->a6xx.storage_16bit,
++       .KHR_acceleration_structure = has_raytracing,
++       .KHR_bind_memory2 = true,
++@@ -435,7 +435,7 @@ tu_get_features(struct tu_physical_device *pdevice,
++    /* Vulkan 1.2 */
++    features->samplerMirrorClampToEdge            = true;
++    features->drawIndirectCount                   = true;
++-   features->storageBuffer8BitAccess             = pdevice->info->a7xx.storage_8bit;
+++   features->storageBuffer8BitAccess             = true;
++    features->uniformAndStorageBuffer8BitAccess   = false;
++    features->storagePushConstant8                = false;
++    features->shaderBufferInt64Atomics =
++@@ -2611,6 +2611,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
++ 
++    device->instance = physical_device->instance;
++    device->physical_device = physical_device;
+++   mx_modos(device);
++    device->device_idx = device->physical_device->device_count++;
++ 
++    result = tu_drm_device_init(device);
++diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
++index 0961f52..12257c0 100644
++--- a/src/freedreno/vulkan/tu_device.h
+++++ b/src/freedreno/vulkan/tu_device.h
++@@ -278,9 +278,13 @@ struct tu_pvtmem_bo {
++ struct tu_virtio_device;
++ struct tu_queue;
++ 
+++void
+++mx_modos(struct tu_device *dev);
+++
++ struct tu_device
++ {
++    struct vk_device vk;
+++   uint32_t mx_modo[32];   /* Mundo X: ver mx_modos() */
++    struct tu_instance *instance;
++ 
++    struct tu_queue *queues[TU_MAX_QUEUE_FAMILIES];
++diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
++index a25576d..a41d67a 100644
++--- a/src/freedreno/vulkan/tu_pipeline.cc
+++++ b/src/freedreno/vulkan/tu_pipeline.cc
++@@ -2698,7 +2698,7 @@ tu6_emit_viewport_fdm(struct tu_cs *cs, struct tu_cmd_buffer *cmd,
++    tu_create_fdm_bin_patchpoint(cmd, cs, size, TU_FDM_NONE,
++                                 fdm_apply_viewports, state);
++    cmd->state.rp.shared_viewport |= !cmd->state.per_view_viewport &&
++-      !cmd->state.program.per_layer_viewport;
+++      !cmd->state.program->per_layer_viewport;
++ }
++ 
++ static const enum mesa_vk_dynamic_graphics_state tu_scissor_state[] = {
++@@ -3931,6 +3931,7 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
++ {
++    struct tu_cs cs;
++    uint32_t dirty_draw_states = 0;
+++   uint32_t pieza[MX_PIEZA];
++ 
++ #define EMIT_STATE(name)                                                      \
++    emit_draw_state(&cmd->vk.dynamic_graphics_state, tu_##name##_state,        \
++@@ -3939,11 +3940,19 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
++    if ((EMIT_STATE(name) || (extra_cond)) &&                                  \
++        !(cmd->state.pipeline_draw_states & (1u << id))) {                     \
++       unsigned size = tu6_##name##_size<CHIP>(cmd->device, __VA_ARGS__);      \
++-      if (size > 0) {                                                         \
+++      if (size > MX_PIEZA) {                                                  \
++          tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);                     \
++          tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                             \
++          cmd->state.dynamic_state[id] =                                       \
++             tu_cs_end_draw_state(&cmd->sub_cs, &cs);                          \
+++      } else if (size > 0) {                                                  \
+++         tu_cs_init_external(&cs, cmd->device, pieza, pieza + size, 0, false);\
+++         tu_cs_begin(&cs);                                                    \
+++         tu_cs_reserve_space(&cs, size);                                      \
+++         tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                             \
+++         cmd->state.dynamic_state[id] =                                       \
+++            mx_guarda(&cmd->sub_cs, pieza, cs.cur - cs.start,                 \
+++                      cmd->state.dynamic_state[id]);                          \
++       } else {                                                                \
++          cmd->state.dynamic_state[id] = {};                                   \
++       }                                                                       \
++@@ -3961,21 +3970,23 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
++             tu_cs_end_draw_state(&cmd->sub_cs, &cs);                          \
++          tu_cs_set_writeable(&cmd->sub_cs, false);                            \
++       } else {                                                                \
++-         unsigned size = tu6_##name##_size<CHIP>(cmd->device, __VA_ARGS__);   \
++-         if (size > 0) {                                                      \
++-            tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);                  \
++-            tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                          \
++-            cmd->state.dynamic_state[id] =                                    \
++-               tu_cs_end_draw_state(&cmd->sub_cs, &cs);                       \
++-         } else {                                                             \
++-            cmd->state.dynamic_state[id] = {};                                \
++-         }                                                                    \
++-         tu_cs_begin_sub_stream(&cmd->sub_cs,                                 \
++-                                tu6_##name##_size<CHIP>(cmd->device, __VA_ARGS__),  \
++-                                &cs);                                         \
+++      unsigned size = tu6_##name##_size<CHIP>(cmd->device, __VA_ARGS__);      \
+++      if (size > MX_PIEZA) {                                                  \
+++         tu_cs_begin_sub_stream(&cmd->sub_cs, size, &cs);                     \
++          tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                             \
++          cmd->state.dynamic_state[id] =                                       \
++             tu_cs_end_draw_state(&cmd->sub_cs, &cs);                          \
+++      } else if (size > 0) {                                                  \
+++         tu_cs_init_external(&cs, cmd->device, pieza, pieza + size, 0, false);\
+++         tu_cs_begin(&cs);                                                    \
+++         tu_cs_reserve_space(&cs, size);                                      \
+++         tu6_emit_##name<CHIP>(&cs, __VA_ARGS__);                             \
+++         cmd->state.dynamic_state[id] =                                       \
+++            mx_guarda(&cmd->sub_cs, pieza, cs.cur - cs.start,                 \
+++                      cmd->state.dynamic_state[id]);                          \
+++      } else {                                                                \
+++         cmd->state.dynamic_state[id] = {};                                   \
+++      }                                                                       \
++       }                                                                       \
++       dirty_draw_states |= (1u << id);                                        \
++    }
++@@ -4054,9 +4065,9 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
++                cmd->state.dirty & (TU_CMD_DIRTY_SUBPASS | TU_CMD_DIRTY_SHADING_RATE),
++                &cmd->vk.dynamic_graphics_state.fsr,
++                cmd->state.subpass->fsr_attachment != VK_ATTACHMENT_UNUSED,
++-               cmd->state.program.writes_shading_rate,
++-               cmd->state.program.reads_shading_rate,
++-               cmd->state.program.accesses_smask);
+++               cmd->state.program->writes_shading_rate,
+++               cmd->state.program->reads_shading_rate,
+++               cmd->state.program->accesses_smask);
++    }
++    DRAW_STATE_COND(rast, TU_DYNAMIC_STATE_RAST,
++                    cmd->state.dirty & (TU_CMD_DIRTY_SUBPASS |
++@@ -4082,7 +4093,7 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
++                    cmd->state.shaders[MESA_SHADER_VERTEX],
++                    cmd->state.shaders[MESA_SHADER_TESS_CTRL],
++                    cmd->state.shaders[MESA_SHADER_TESS_EVAL],
++-                   &cmd->state.program,
+++                   cmd->state.program,
++                    cmd->vk.dynamic_graphics_state.ts.patch_control_points);
++    if (!cmd->device->physical_device->info->a6xx.has_coherent_ubwc_flag_caches) {
++       DRAW_STATE_COND(prim_mode_sysmem,
++@@ -4352,6 +4363,20 @@ tu_pipeline_builder_build(struct tu_pipeline_builder *builder,
++ 
++    tu_pipeline_builder_emit_state<CHIP>(builder, *pipeline);
++ 
+++   /* Mundo X: cada pieza lleva su firma desde que nace; al dibujar solo se comparan firmas. */
+++   if ((*pipeline)->bo.bo) {
+++      struct tu_program_state *pr = &(*pipeline)->program;
+++      struct tu_draw_state *piezas[] = {
+++         &pr->config_state, &pr->vs_state, &pr->vs_binning_state, &pr->hs_state, &pr->ds_state, &pr->gs_state,
+++         &pr->gs_binning_state, &pr->vpc_state, &pr->fs_state, &(*pipeline)->load_state,
+++         &(*pipeline)->prim_order.state_gmem,
+++      };
+++      for (struct tu_draw_state *p : piezas)
+++         mx_firma_pieza(&(*pipeline)->cs, p);
+++      for (struct tu_draw_state &p : (*pipeline)->dynamic_state)
+++         mx_firma_pieza(&(*pipeline)->cs, &p);
+++   }
+++
++    if ((*pipeline)->type == TU_PIPELINE_GRAPHICS_LIB) {
++       struct tu_graphics_lib_pipeline *library =
++          tu_pipeline_to_graphics_lib(*pipeline);
++diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
++index 24935e6..17ce51d 100644
++--- a/src/freedreno/vulkan/tu_shader.cc
+++++ b/src/freedreno/vulkan/tu_shader.cc
++@@ -7,6 +7,7 @@
++ 
++ #include "spirv/nir_spirv.h"
++ #include "util/mesa-sha1.h"
+++#include "nir/nir_mundox_8bit.h"
++ #include "nir/nir_xfb_info.h"
++ #include "vk_nir.h"
++ #include "vk_nir_convert_ycbcr.h"
++@@ -2797,6 +2798,9 @@ tu_shader_create(struct tu_device *dev,
++       NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &options);
++    }
++ 
+++   if (!dev->physical_device->info->a7xx.storage_8bit)
+++      NIR_PASS(_, nir, nir_mundox_lower_8bit_ssbo);
+++
++    struct ir3_const_allocations const_allocs = {};
++    NIR_PASS(_, nir, tu_lower_io, dev, shader, layout,
++             key->read_only_input_attachments, key->dynamic_renderpass,
+diff --git a/src/puente/vulkan_unico.hpp b/src/puente/vulkan_unico.hpp
+new file mode 100644
+index 0000000..4747cfc
+--- /dev/null
++++ b/src/puente/vulkan_unico.hpp
+@@ -0,0 +1,133 @@
++// La tarjeta tiene UNA gráfica. OpenGL, Vulkan y DirectX (9, 10, 11 y 12) entran por aquí y salen por el mismo sitio.
++//
++//   · Motor propio: el controlador que viaja en el APK (carpeta gpu-…, la prepara la app). Es una sola pieza para las tres
++//     familias y trae Vulkan 1.4; DirectX lo necesita y el del teléfono no llega.
++//   · Si no abre, si esta gráfica no es la suya o si tumbó la app dos arranques seguidos, se usa el del teléfono y todo
++//     sigue. Un veto dura diez arranques: después se le da otra oportunidad.
++//   · Identidad: quien pregunte qué gráfica es recibe "GPU Mundo X". Sobre el controlador del teléfono el nombre lo dice,
++//     para saber a simple vista con cuál se está pintando.
++#pragma once
++#include <dlfcn.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <vulkan/vulkan.h>
++
++namespace mundo_x::vulkan {
++#ifndef MXVK_CALMA_S
++#define MXVK_CALMA_S 45                          // vivo este rato con el motor propio puesto: el arranque fue bueno
++#endif
++inline std::string carpeta;                      // donde está el motor propio, con "/" al final; vacío = sólo el del teléfono
++inline bool (*roto)() = nullptr;                 // quien pinta lo pone: un motor que se paró solo no llegó a la calma
++inline constexpr const char* kNombre = "GPU Mundo X";
++inline constexpr const char* kNombreTelefono = "GPU Mundo X (controlador del telefono)";
++
++struct Puerta { void* lib = nullptr; PFN_vkGetInstanceProcAddr gipa = nullptr; bool propio = false; std::string porque; };
++
++namespace dentro {
++inline int cuenta(const char* que, int pon) {    // pon < 0: sólo leer; 0: borrar; > 0: escribir
++  const std::string t = carpeta + que; if (pon == 0) { std::remove(t.c_str()); return 0; }
++  int n = 0; if (std::FILE* f = std::fopen(t.c_str(), "rb")) { n = std::max(0, std::fgetc(f)); std::fclose(f); }
++  if (pon > 0) if (std::FILE* f = std::fopen(t.c_str(), "wb")) { std::fputc(std::min(pon, 99), f); std::fflush(f); fsync(fileno(f)); std::fclose(f); }
++  return n;
++}
++// Abrir no basta: tiene que haber una gráfica que lo acepte, con lo que DirectX pide, y dejarse encender.
++inline bool sirve(void* lib, std::string& porque) {
++  auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(lib, "vkGetInstanceProcAddr")); if (!gipa) { porque = "sin entrada"; return false; }
++  auto crea = reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance")); if (!crea) { porque = "sin entrada"; return false; }
++  VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO}; ai.apiVersion = VK_API_VERSION_1_1; VkInstanceCreateInfo ii{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ii.pApplicationInfo = &ai; VkInstance in = VK_NULL_HANDLE;
++  if (crea(&ii, nullptr, &in) != VK_SUCCESS) { porque = "no enciende"; return false; }
++#define MXVK_I(n) auto n##_ = reinterpret_cast<PFN_##n>(gipa(in, #n))
++  MXVK_I(vkDestroyInstance); MXVK_I(vkEnumeratePhysicalDevices); MXVK_I(vkGetPhysicalDeviceProperties); MXVK_I(vkGetPhysicalDeviceQueueFamilyProperties); MXVK_I(vkCreateDevice); MXVK_I(vkGetDeviceProcAddr);
++#undef MXVK_I
++  bool ok = false; std::uint32_t n = 1; VkPhysicalDevice ph = VK_NULL_HANDLE; vkEnumeratePhysicalDevices_(in, &n, &ph);
++  if (!n || !ph) porque = "esta grafica no es la suya";
++  else {
++    VkPhysicalDeviceProperties p{}; vkGetPhysicalDeviceProperties_(ph, &p); std::uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties_(ph, &nq, nullptr); std::vector<VkQueueFamilyProperties> q(nq); vkGetPhysicalDeviceQueueFamilyProperties_(ph, &nq, q.data());
++    std::uint32_t k = 0; while (k < nq && !(q[k].queueFlags & VK_QUEUE_GRAPHICS_BIT)) ++k;
++    if (p.apiVersion < VK_API_VERSION_1_3) porque = "Vulkan demasiado viejo"; else if (k == nq) porque = "sin cola de dibujo";
++    else {
++      const float uno = 1; VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qi.queueFamilyIndex = k; qi.queueCount = 1; qi.pQueuePriorities = &uno; VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi;
++      VkDevice d = VK_NULL_HANDLE; if (vkCreateDevice_(ph, &di, nullptr, &d) != VK_SUCCESS) porque = "la grafica no abre";
++      else { ok = true; reinterpret_cast<PFN_vkDestroyDevice>(vkGetDeviceProcAddr_(d, "vkDestroyDevice"))(d, nullptr); }
++    }
++  }
++  vkDestroyInstance_(in, nullptr); return ok;
++}
++inline void vigila() {                           // en cuanto lleva un rato vivo y pintando, el arranque cuenta como bueno
++  std::thread([] { std::this_thread::sleep_for(std::chrono::seconds(MXVK_CALMA_S)); if (!roto || !roto()) cuenta("abriendo", 0); }).detach();
++}
++inline void* motor_propio(std::string& porque) {
++  if (carpeta.empty()) { porque = "no viene en esta app"; return nullptr; }
++  if (const int v = cuenta("vetado", -1)) { cuenta("vetado", v - 1); if (v == 1) { std::remove((carpeta + "vetado").c_str()); cuenta("abriendo", 1); } porque = "vetado: se cayo dos veces seguidas (" + std::to_string(v - 1) + " arranques mas)"; return nullptr; }
++  if (const int a = cuenta("abriendo", -1); a >= 2) { cuenta("vetado", 10); cuenta("abriendo", 0); porque = "se cayo dos veces seguidas"; return nullptr; } else cuenta("abriendo", a + 1);
++  const char* cual = std::getenv("MUNDOX_VULKAN_LIB"); void* c = dlopen(cual && *cual ? cual : "libmundox_vulkan.so", RTLD_NOW | RTLD_LOCAL);
++  auto abre = c ? reinterpret_cast<void* (*)(const char*)>(dlsym(c, "mundox_vulkan_abre")) : nullptr; void* lib = abre ? abre(carpeta.c_str()) : nullptr;
++  if (!lib) porque = "no abre"; else if (sirve(lib, porque)) { vigila(); return lib; }
++  cuenta("abriendo", 0); return nullptr;         // dijo que no sin caerse: no es motivo de veto
++}
++inline Puerta abre() {
++  Puerta p;
++#ifdef __ANDROID__
++  const bool intenta = true;
++#else
++  const bool intenta = std::getenv("MUNDOX_VULKAN_LIB") != nullptr;   // banco: sólo si se pide
++#endif
++  if (intenta) if (void* l = motor_propio(p.porque)) { p.lib = l; p.propio = true; }
++  if (!p.lib) p.lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
++  if (!p.lib) p.lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
++  if (p.lib) p.gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(p.lib, "vkGetInstanceProcAddr"));
++  return p;
++}
++}  // namespace dentro
++inline Puerta& puerta() { static Puerta p = dentro::abre(); return p; }
++
++// Al apagar la máquina con normalidad: este arranque no cuenta en contra aunque durara poco.
++inline void cierre_normal() { if (!carpeta.empty() && puerta().propio && (!roto || !roto())) dentro::cuenta("abriendo", 0); }
++
++// ---- identidad
++inline void firma(VkPhysicalDeviceProperties& p) { std::memset(p.deviceName, 0, sizeof p.deviceName); std::strncpy(p.deviceName, puerta().propio ? kNombre : kNombreTelefono, sizeof p.deviceName - 1); }
++inline void firma_motor(char (&nombre)[VK_MAX_DRIVER_NAME_SIZE], char (&info)[VK_MAX_DRIVER_INFO_SIZE]) {
++  std::memset(nombre, 0, sizeof nombre); std::memset(info, 0, sizeof info); std::strcpy(nombre, "Mundo X"); std::strcpy(info, puerta().propio ? "motor propio" : "controlador del telefono");
++}
++namespace dentro {
++inline std::atomic<PFN_vkGetPhysicalDeviceProperties> props{nullptr}; inline std::atomic<PFN_vkGetPhysicalDeviceProperties2> props2{nullptr}, props2k{nullptr};
++inline void firma2(VkPhysicalDeviceProperties2* p) {
++  firma(p->properties);
++  for (auto* e = static_cast<VkBaseOutStructure*>(p->pNext); e; e = e->pNext) {
++    if (e->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES) { auto* d = reinterpret_cast<VkPhysicalDeviceDriverProperties*>(e); firma_motor(d->driverName, d->driverInfo); }
++    if (e->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) { auto* d = reinterpret_cast<VkPhysicalDeviceVulkan12Properties*>(e); firma_motor(d->driverName, d->driverInfo); }
++  }
++}
++inline VKAPI_ATTR void VKAPI_CALL da_props(VkPhysicalDevice ph, VkPhysicalDeviceProperties* p) { props.load()(ph, p); firma(*p); }
++inline VKAPI_ATTR void VKAPI_CALL da_props2(VkPhysicalDevice ph, VkPhysicalDeviceProperties2* p) { props2.load()(ph, p); firma2(p); }
++inline VKAPI_ATTR void VKAPI_CALL da_props2k(VkPhysicalDevice ph, VkPhysicalDeviceProperties2* p) { props2k.load()(ph, p); firma2(p); }
++template <class P> PFN_vkVoidFunction pon(std::atomic<P>& donde, PFN_vkVoidFunction f, P mia) { if (!f) return nullptr; donde = reinterpret_cast<P>(f); return reinterpret_cast<PFN_vkVoidFunction>(mia); }
++}  // namespace dentro
++// Lo que se le da a todos en lugar de vkGetInstanceProcAddr.
++inline VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL dame(VkInstance in, const char* n) {
++  auto g = puerta().gipa; if (!g || !n) return nullptr;
++  if (!std::strcmp(n, "vkGetInstanceProcAddr")) return reinterpret_cast<PFN_vkVoidFunction>(&dame);
++  PFN_vkVoidFunction f = g(in, n); if (std::strncmp(n, "vkGetPhysicalDeviceProperties", 29)) return f;
++  if (!n[29]) return dentro::pon(dentro::props, f, &dentro::da_props);
++  if (!std::strcmp(n + 29, "2")) return dentro::pon(dentro::props2, f, &dentro::da_props2);
++  if (!std::strcmp(n + 29, "2KHR")) return dentro::pon(dentro::props2k, f, &dentro::da_props2k);
++  return f;
++}
++// Lo mismo para quien las pide por nombre a la biblioteca.
++inline void* simbolo(const char* n) {
++  if (!puerta().lib) return nullptr; void* f = dlsym(puerta().lib, n);
++  if (f && !std::strcmp(n, "vkGetPhysicalDeviceProperties")) return reinterpret_cast<void*>(dentro::pon(dentro::props, reinterpret_cast<PFN_vkVoidFunction>(f), &dentro::da_props));
++  return f;
++}
++}  // namespace mundo_x::vulkan
+diff --git a/tests/puente_unico_test.cpp b/tests/puente_unico_test.cpp
+new file mode 100644
+index 0000000..df8cdea
+--- /dev/null
++++ b/tests/puente_unico_test.cpp
+@@ -0,0 +1,46 @@
++// La puerta única de Vulkan: elige motor, aguanta uno que se cae, no deja a nadie sin gráfica y firma con su nombre.
++// g++ -std=c++20 -O2 -DMXVK_CALMA_S=1 -Isrc -Isrc/puente/mundox/vulkan-headers tests/puente_unico_test.cpp -o unico -ldl -lpthread
++// Sin argumentos se prueba entera: se vuelve a llamar a sí misma como "arranque" (cada uno es un proceso, igual que en el teléfono).
++#include "puente/vulkan_unico.hpp"
++#include <sys/wait.h>
++#include <cassert>
++#include <csignal>
++#include <filesystem>
++namespace mv = mundo_x::vulkan;
++// Motor propio de mentira (esta misma pieza, cargada como biblioteca): "bueno", "nulo", "cae" al abrir o "ajeno" (abre, pero no es Vulkan).
++extern "C" __attribute__((visibility("default"))) void* mundox_vulkan_abre(const char* dir) {
++  assert(dir && dir[std::strlen(dir) - 1] == '/'); const std::string m = std::getenv("MOTOR_FALSO");
++  if (m == "cae") { std::signal(SIGABRT, SIG_DFL); std::abort(); } if (m == "nulo") return nullptr; if (m == "ajeno") return dlopen("libm.so.6", RTLD_NOW);
++  return dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
++}
++#ifndef SOLO_MOTOR
++static int arranque(const char* dir, int vive_ms, bool cierra) {
++  mv::carpeta = dir; auto& p = mv::puerta(); if (!p.lib || !p.gipa) return 90;
++  auto crea = reinterpret_cast<PFN_vkCreateInstance>(mv::dame(nullptr, "vkCreateInstance")); VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO}; ai.apiVersion = VK_API_VERSION_1_2; VkInstanceCreateInfo ii{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ii.pApplicationInfo = &ai; VkInstance in; if (crea(&ii, nullptr, &in)) return 91;
++  assert(mv::dame(in, "vkGetInstanceProcAddr") == reinterpret_cast<PFN_vkVoidFunction>(&mv::dame)); assert(!mv::dame(in, "vkNoExiste"));
++  std::uint32_t n = 1; VkPhysicalDevice ph; reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(mv::dame(in, "vkEnumeratePhysicalDevices"))(in, &n, &ph); if (!n) return 92;
++  VkPhysicalDeviceProperties a{}; reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(mv::dame(in, "vkGetPhysicalDeviceProperties"))(ph, &a); VkPhysicalDeviceProperties b{}; reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(mv::simbolo("vkGetPhysicalDeviceProperties"))(ph, &b);
++  VkPhysicalDeviceVulkan12Properties v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES}; VkPhysicalDeviceVulkan11Properties v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, &v12}; VkPhysicalDeviceProperties2 c{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &v11}; reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(mv::dame(in, "vkGetPhysicalDeviceProperties2"))(ph, &c);
++  const char* q = p.propio ? mv::kNombre : mv::kNombreTelefono; const bool ok = !std::strcmp(a.deviceName, q) && !std::strcmp(b.deviceName, q) && !std::strcmp(c.properties.deviceName, q) && !std::strcmp(v12.driverName, "Mundo X") && a.vendorID == c.properties.vendorID && a.apiVersion >= VK_API_VERSION_1_1;
++  if (!ok) return 93; std::this_thread::sleep_for(std::chrono::milliseconds(vive_ms)); if (cierra) mv::cierre_normal(); return p.propio ? 1 : 0;
++}
++static int lanza(const char* yo, const char* dir, const char* motor, int vive, int cierra) {
++  setenv("MOTOR_FALSO", motor, 1); std::fflush(stdout); const pid_t h = fork(); if (!h) { execl(yo, yo, "arranque", dir, std::to_string(vive).c_str(), std::to_string(cierra).c_str(), nullptr); _exit(99); }
++  int s = 0; waitpid(h, &s, 0); return WIFEXITED(s) ? WEXITSTATUS(s) : -WTERMSIG(s);
++}
++#define ES(x, y) do { const int r_ = (x); if (r_ != (y)) { std::printf("FALLA linea %d: %d y no %d\n", __LINE__, r_, (y)); return 1; } ++casos; } while (0)
++int main(int n, char** v) {
++  if (n > 4) return arranque(v[2], std::atoi(v[3]), std::atoi(v[4])); int casos = 0;
++  if (!std::getenv("MUNDOX_VULKAN_LIB")) { std::printf("falta MUNDOX_VULKAN_LIB (esta prueba compilada con -shared -fPIC -DSOLO_MOTOR)\n"); return 2; }
++  const std::string d = "/tmp/unico." + std::to_string(getpid()) + "/"; auto limpia = [&] { std::filesystem::remove_all(d); std::filesystem::create_directories(d); };
++  auto L = [&](const char* m, int vive, int cierra) { return lanza(v[0], d.c_str(), m, vive, cierra); }; auto hay = [&](const char* q) { return int(std::filesystem::exists(d + q)); };
++  limpia(); for (int i = 0; i < 4; ++i) ES(L("bueno", 0, 1), 1);                       // abrir y cerrar pronto, muchas veces: nunca cuenta en contra
++  ES(hay("abriendo"), 0); ES(L("bueno", 1400, 0), 1); ES(hay("abriendo"), 0);         // Android la mata sin avisar, pero ya había llegado a la calma
++  limpia(); for (int i = 0; i < 3; ++i) { ES(L("nulo", 0, 0), 0); ES(L("ajeno", 0, 0), 0); } ES(hay("abriendo") + hay("vetado"), 0);   // dice que no: se usa el del teléfono, sin veto
++  limpia(); ES(L("cae", 0, 0), -SIGABRT); ES(L("cae", 0, 0), -SIGABRT); ES(L("cae", 0, 0), 0); ES(hay("vetado"), 1);                    // se cae dos veces: a la tercera la máquina arranca
++  for (int i = 0; i < 10; ++i) ES(L("cae", 0, 0), 0); ES(hay("vetado"), 0); ES(L("cae", 0, 0), -SIGABRT); ES(L("cae", 0, 0), 0);        // tras diez arranques, una sola oportunidad
++  for (int i = 0; i < 10; ++i) ES(L("bueno", 0, 1), 0); ES(L("bueno", 0, 1), 1); ES(L("bueno", 0, 1), 1);                             // si ya está bien, vuelve
++  limpia(); ES(L("cae", 0, 0), -SIGABRT); ES(L("bueno", 1400, 0), 1); ES(L("cae", 0, 0), -SIGABRT); ES(L("bueno", 0, 1), 1);           // una caída suelta no veta
++  ES(lanza(v[0], "", "bueno", 0, 0), 0); std::filesystem::remove_all(d); std::printf("unico: %d casos, 0 fallas\n", casos); return 0;
++}
++#endif

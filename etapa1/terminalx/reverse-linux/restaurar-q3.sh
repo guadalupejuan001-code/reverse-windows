@@ -38,6 +38,9 @@ git -C "$prime" apply --index --binary "$r/recetas.patch"
 git -C "$prime" apply --index --binary "$r/grupo.patch"
 # directx.patch: la tarjeta DirectX pone su salida (en la app nadie la ponía y ningún motor arrancaba) y un motor que no puede no tumba la máquina.
 git -C "$prime" apply --index --binary "$r/directx.patch"
+# tarjeta.patch: GPU Mundo X. Una sola puerta de Vulkan para OpenGL, Vulkan y DirectX; detrás, el controlador propio (Turnip reconstruido:
+# memoria de 8 bits, estado mínimo compacto) y, si no puede, el del teléfono.
+git -C "$prime" apply --index --binary "$r/tarjeta.patch"
 git -C "$prime" -c commit.gpgsign=false commit -qm "Salida directa: Adreno a pantalla, puntero en la gráfica y orden en la corriente del motor"
 test -z "$(git -C "$prime" status --porcelain)"
 (cd "$prime" && python3 scripts/verify_deps.py)
