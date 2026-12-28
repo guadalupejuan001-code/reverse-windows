@@ -30,6 +30,8 @@ git -C "$prime" apply --index --binary "$r/sombreadores.patch"
 git -C "$prime" apply --index --binary "$r/giro.patch"
 # lista.patch: Linux anota el pedido y sigue; el motor OpenGL lo hace en su propio hilo, fuera del bus de la máquina.
 git -C "$prime" apply --index --binary "$r/lista.patch"
+# lienzos.patch: varios lienzos abiertos a la vez; volver a uno ya no lo cierra y lo abre otra vez.
+git -C "$prime" apply --index --binary "$r/lienzos.patch"
 git -C "$prime" -c commit.gpgsign=false commit -qm "Salida directa: Adreno a pantalla, puntero en la gráfica y orden en la corriente del motor"
 test -z "$(git -C "$prime" status --porcelain)"
 (cd "$prime" && python3 scripts/verify_deps.py)
