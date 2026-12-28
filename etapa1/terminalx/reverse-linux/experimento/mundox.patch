@@ -1,38 +1,5 @@
-diff --git a/pc-android/native/memory_fabric.hpp b/pc-android/native/memory_fabric.hpp
-index 3dffe81..61d0a89 100644
---- a/pc-android/native/memory_fabric.hpp
-+++ b/pc-android/native/memory_fabric.hpp
-@@ -6,6 +6,7 @@
- #include "sparse_ram.hpp"
- #include "ether_state_ram.hpp"
- 
-+#include <map>
- #include <algorithm>
- #include <array>
- #include <atomic>
-@@ -42,6 +43,10 @@ inline std::atomic<std::uint64_t> code_revision{1};
- // Measurement: watched code pages that pushed another one out of its slot (the other loses its
- // version: its tramos are read and translated again, its origin is gone), and pages newly watched.
- inline std::atomic<std::uint64_t> code_watch_evictions{0}, code_watch_new{0};
-+#if defined(MUNDO_X_MEDIR_CODIGO)
-+inline std::map<std::uint64_t, std::uint64_t> code_written;
-+inline std::uint64_t code_written_at = 0, code_written_bytes = 0;
-+#endif
- 
- class MemoryFabric {
-  public:
-@@ -1279,6 +1284,9 @@ class MemoryFabric {
-         auto& slot = slots_[index(page)];
-         if (slot.page == page && slot.version) {
-           slot.version = 0;
-+#if defined(MUNDO_X_MEDIR_CODIGO)
-+          ++code_written[page]; code_written_at = offset; code_written_bytes = count;
-+#endif
-           code_revision.fetch_add(1, std::memory_order_relaxed);
-         }
-       }
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index cd4ae2f..580c24f 100644
+index cd4ae2f..5468594 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -169,6 +169,7 @@ struct CpuTopology {
@@ -88,7 +55,22 @@ index cd4ae2f..580c24f 100644
    // A small compressed buffer and a disjoint, power-of-two chunk in the
    // four Win64 argument slots deserve observation even between samples.
    // This checks registers only. No guest IP or decoder is assumed.
-@@ -3107,6 +3131,11 @@ class Cpu {
+@@ -1429,6 +1453,14 @@ class Cpu {
+     return p >= 0x10000 && q >= 0x10000 && p <= (1ULL << 47) - a && q <= (1ULL << 47) - b &&
+            (p + a <= q || q + b <= p);
+   }
++  // La misma cuenta que laplace_codec_call, para una llamada que Laplace no va a mirar: cierto si con contarla basta.
++  // Falso: no se ha contado nada y la llamada la hace C++, que decide.
++  bool codec_call_quiet() noexcept {
++    if (codec_watch_.active && instructions - codec_watch_.start <= 400'000'000ULL) return true;
++    if (codec_countdown_ <= 1 || codec_learning_ || codec_chunk_args()) return false;
++    --codec_countdown_;
++    return true;
++  }
+   void laplace_codec_call(std::uint64_t target, std::uint64_t return_ip) {
+     if (codec_watch_.active && instructions - codec_watch_.start <= 400'000'000ULL) return;
+     const bool due = --codec_countdown_ == 0;
+@@ -3107,6 +3139,11 @@ class Cpu {
  #else
    static constexpr bool kMxShortXchg51 = true, kMxAccess65 = true;
  #endif
@@ -100,12 +82,14 @@ index cd4ae2f..580c24f 100644
  #if defined(MUNDO_X_MEDIR_SIN_LLAMADAS)
    static constexpr bool kMxSystem26 = false;
  #else
-@@ -3260,6 +3289,27 @@ class Cpu {
+@@ -3260,6 +3297,29 @@ class Cpu {
    std::uint32_t mxj_lz_meta_ = 0;
    void* mxj_mat_ = nullptr;        // el código que arma las banderas, llamado desde el código nativo
    void* mxj_settle_fn_ = nullptr;
 +  void* mxj_fill_ = nullptr;       // el que busca una página que falta sin dejar el código nativo
 +  void* mxj_fill_fn_ = nullptr;
++  void* mxj_quiet_ = nullptr;      // el que cuenta las llamadas de un programa para Laplace, también desde dentro
++  void* mxj_quiet_fn_ = nullptr;
 +  std::uint64_t mxj_fill_who_ = 0;
 +  unsigned mxj_fill_again_ = 0;
 +  // Da a mano la página de `linear`. Falso: que salga a C++ (cruza de página, falta permiso, es de un aparato, o
@@ -128,7 +112,7 @@ index cd4ae2f..580c24f 100644
    void mxj_flags_settle() noexcept {
      const auto meta = mxj_lz_meta_;
      if (!meta) return;
-@@ -3328,11 +3378,14 @@ class Cpu {
+@@ -3328,11 +3388,14 @@ class Cpu {
      const MxjRegion* region = nullptr;
      std::uint64_t index = 0;
    };
@@ -145,7 +129,7 @@ index cd4ae2f..580c24f 100644
      std::vector<void*> entries;
      std::vector<std::array<std::uint16_t, kMxOps>> ats;   // de cada tramo: en qué palabra empieza cada instrucción
      std::deque<MxjLink> links;              // sus saltos hacia otras páginas (el código guarda la dirección de cada uno)
-@@ -3341,8 +3394,9 @@ class Cpu {
+@@ -3341,8 +3404,9 @@ class Cpu {
    // El contexto en que vale un enlace: las tablas de páginas y versiones de código (mx_stamp_), el programa (CR3),
    // el privilegio y las páginas nativas que hay (mxj_epoch_). Cada combinación distinta recibe un número que no se repite.
    std::uint64_t mxj_ctx_ = 0, mxj_ctx_next_ = 0, mxj_epoch_ = 1;
@@ -157,7 +141,7 @@ index cd4ae2f..580c24f 100644
    // Adónde va cada RIP al que se llega por una llamada, un retorno o un salto por registro: una tabla por RIP que
    // llena C++ cada vez que entra a una página nativa, y que el código consulta para seguir sin volver.
    static constexpr unsigned kMxjFar = 8192;
-@@ -3355,17 +3409,20 @@ class Cpu {
+@@ -3355,17 +3419,20 @@ class Cpu {
    MxjLink* mxj_r_link_ = nullptr;           // el enlace que falló al salir: se llena cuando se sepa adónde iba
    std::uint64_t mxj_link_target_ = 0, mxj_link_epoch_ = 0;
    void mxj_ctx_now() {
@@ -181,7 +165,7 @@ index cd4ae2f..580c24f 100644
    std::unordered_map<std::uint64_t, MxjSeen> mxj_seen_;
    std::uint32_t mxj_more_ = 0, mxj_more_left_ = 0;   // un REP retira un paso por elemento: los que van de más, y cuántos se le permiten
    std::uint32_t mxj_r_left_ = 0, mxj_r_done_ = 0, mxj_r_at_ = 0;   // turno que queda, pasos hechos en tramos ya cerrados, tramo en curso
-@@ -3410,7 +3467,10 @@ class Cpu {
+@@ -3410,7 +3477,10 @@ class Cpu {
      std::uint8_t* data = nullptr;
      const std::uint8_t* mask = nullptr;
    };
@@ -194,7 +178,7 @@ index cd4ae2f..580c24f 100644
    // RIP -> its plan. Valid under the same page-table epoch (stamp), CR3 and privilege, while
    // the code page keeps the version the plan was read under.
 diff --git a/pc-android/native/x86_mundo_x_arm64.inc b/pc-android/native/x86_mundo_x_arm64.inc
-index 1ef479a..05f492a 100644
+index 1ef479a..5fe369a 100644
 --- a/pc-android/native/x86_mundo_x_arm64.inc
 +++ b/pc-android/native/x86_mundo_x_arm64.inc
 @@ -118,7 +118,15 @@ struct Asm {
@@ -237,6 +221,29 @@ index 1ef479a..05f492a 100644
      a.ldp(HA, MK, T6, low + 16);     // data, mask
      a.add(true, HA, HA, IN);
    };
+@@ -786,7 +802,7 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+       MxjLink* cell = &glue->links->back();
+       const auto miss = a.label(), plain = a.label();
+       a.field(true, T4, o_gate, 1);
+-      a.tbz(T4, 0, false, plain);                                        // con Laplace mirando, decide C++
++      a.tbz(T4, 3, false, plain);                                        // con el lector de WIM mirando, decide C++
+       a.mov_imm(T5, std::uint64_t(reinterpret_cast<std::uintptr_t>(cell)));
+       a.ldp(T6, T7, T5, 0);
+       a.field(true, T4, o_rip, 8);
+@@ -848,10 +864,10 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+     if (true) return;
+ #endif
+     const auto miss = a.label(), out = a.label();
+-    // Con Laplace mirando las llamadas de un programa (bit 0 de la compuerta), hay RIP en los que la máquina debe
+-    // pararse; esos los conoce C++, así que ahí no se sigue por enlace.
++    // Los RIP en que Laplace espera a un programa no estorban: lo que espera forma parte del contexto del enlace
++    // (mxj_codec_key_), y a la página que los tiene no se entra. Sólo el lector de WIM decide en C++.
+     a.field(true, T4, o_gate, 1);
+-    a.tbz(T4, 0, false, out);
++    a.tbz(T4, 3, false, out);
+     a.eor(true, T6, treg, treg, 1, 13);                  // la casilla de este RIP en la tabla
+     a.ubfx(true, T6, T6, 0, 13);
+     a.field(true, T5, o_far, 8);
 @@ -2249,6 +2265,10 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
      // entrar por cualquiera. Aquí queda anotado dónde empieza ésta.
      if (at) (*at)[i] = a.code.size() - base0 < 0xffffU ? std::uint16_t(a.code.size() - base0) : std::uint16_t(0xffffU);
@@ -256,7 +263,24 @@ index 1ef479a..05f492a 100644
        return {int(unsigned(host) ^ (cc & 1U)), pre};
      };
      const auto pre_flags = [&](unsigned pre) { if (pre == 1) a.w(0xD500401FU); else if (pre == 2) a.w(0xD500405FU); };   // cfinv, axflag
-@@ -3640,6 +3661,26 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+@@ -2820,8 +2841,15 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+       case MxKind::JmpInd: {
+         // A CALL the Laplace codec or the WIM reader watches is mx_run's (gate bit 0).
+         if (op.kind != MxKind::JmpInd) {
++          const auto nobody = a.label();
+           a.field(true, T4, o_gate, 1);
+-          a.tbz(T4, 0, false, here_out);
++          a.tbz(T4, 0, true, nobody);
++          a.tbz(T4, 3, false, here_out);
++          a.mov(true, R, 30);                                  // Laplace cuenta las llamadas de los programas: lo hace desde
++          a.field(true, 9, off(&mxj_quiet_), 8);               // aquí, y sólo si quiere mirar ESTA se sale a C++
++          a.w(0xD63F0120U);                                    // blr x9
++          a.cbz(false, 9, here_out);
++          a.bind(nobody);
+         }
+         a.field(true, F1, o_rip, 8);
+         a.mov_num(T4, std::uint64_t(op.begin) + op.len);
+@@ -3640,6 +3668,26 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
        }
        default: return false;
      }
@@ -283,7 +307,7 @@ index 1ef479a..05f492a 100644
      // ---- Premapa: lo que se acaba de escribir para esta instrucción pasa a ser su PIEZA, y aquí queda una sola
      // palabra, el salto a ella. La pieza no sabe en qué tramo ni en qué posición está: sirve para toda instrucción
      // igual. Acaba volviendo al tramo; si no puede seguir, sale diciendo a qué palabra volvía.
-@@ -3751,7 +3792,23 @@ inline bool Cpu::mxj_door_make() {
+@@ -3751,7 +3799,26 @@ inline bool Cpu::mxj_door_make() {
      m.w(0xD65F03C0U);                     // ret
      mxj_mat_ = mxj_door_arena_->publish(m.code.data(), m.code.size(), false).entry;
    }
@@ -292,23 +316,26 @@ index 1ef479a..05f492a 100644
 +  mxj_fill_fn_ = reinterpret_cast<void*>(+[](Cpu* cpu, std::uint64_t linear, std::uint32_t info, std::uint64_t who) noexcept -> std::uint32_t {
 +    return cpu->mxj_fill(linear, info, who) ? 1U : 0U;
 +  });
-+  {
++  mxj_quiet_fn_ = reinterpret_cast<void*>(+[](Cpu* cpu) noexcept -> std::uint32_t { return cpu->codec_call_quiet() ? 1U : 0U; });
++  const auto door_to = [&](void* const* fn) {
 +    mxj::Asm m;
 +    m.w(0xA9BE47E0U);                     // stp x0, x17, [sp, #-32]!
 +    m.w(0xA9017BE3U);                     // stp x3, x30, [sp, #16]
-+    m.field(true, 9, std::size_t(reinterpret_cast<const char*>(&mxj_fill_fn_) - reinterpret_cast<const char*>(this)), 8);
++    m.field(true, 9, std::size_t(reinterpret_cast<const char*>(fn) - reinterpret_cast<const char*>(this)), 8);
 +    m.w(0xD63F0120U);                     // blr x9
 +    m.w(0x2A0003E9U);                     // mov w9, w0
 +    m.w(0xA9412BFEU);                     // ldp x30, x10, [sp, #16]: la vuelta de la pieza, y la de aquí
 +    m.w(0xA8C247E0U);                     // ldp x0, x17, [sp], #32
 +    m.w(0xD61F0140U);                     // br x10
-+    mxj_fill_ = mxj_door_arena_->publish(m.code.data(), m.code.size(), false).entry;
-+  }
-+  return mxj_door_ != nullptr && mxj_mat_ != nullptr && mxj_fill_ != nullptr;
++    return mxj_door_arena_->publish(m.code.data(), m.code.size(), false).entry;
++  };
++  mxj_fill_ = door_to(&mxj_fill_fn_);
++  mxj_quiet_ = door_to(&mxj_quiet_fn_);
++  return mxj_door_ != nullptr && mxj_mat_ != nullptr && mxj_fill_ != nullptr && mxj_quiet_ != nullptr;
  }
  
  // Coloca un tramo (o una página) en la reserva: primero las piezas que aún no existen en esta parte, luego el
-@@ -3840,67 +3897,74 @@ inline bool Cpu::mxj_compile(const MxPlan& plan) {
+@@ -3840,67 +3907,74 @@ inline bool Cpu::mxj_compile(const MxPlan& plan) {
  // ---- Página nativa ----
  // El código de una página se conoce entero (y, si viene de la ISO, de antemano): no se traduce tramo a tramo
  // según va apareciendo, sino la página, siguiendo sus saltos desde la entrada. Dentro del código los tramos se
@@ -408,7 +435,7 @@ index 1ef479a..05f492a 100644
      bool branch = false;
      for (unsigned i = 0; i < p.count; ++i) {
        const auto& op = p.ops[i];
-@@ -3913,58 +3977,71 @@ inline const Cpu::MxjRegion* Cpu::mxj_region_of(const MxPlan& plan) {
+@@ -3913,58 +3987,71 @@ inline const Cpu::MxjRegion* Cpu::mxj_region_of(const MxPlan& plan) {
      }
      if (!branch && o + p.size < 0x1000U) work.push_back(o + p.size);
    }
@@ -508,10 +535,10 @@ index 1ef479a..05f492a 100644
  }
  #endif
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
-index 50adaba..9aeb177 100644
+index 50adaba..66f84b7 100644
 --- a/pc-android/native/x86_mundo_x_interpreter.inc
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
-@@ -1084,7 +1084,10 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+@@ -1084,12 +1084,16 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
    // El tramo pertenece a una página ya traducida entera: se entra por su puerta y el código sigue solo por los
    // tramos de la página. Vuelve con el tramo en que quedó (mxj_r_at_), lo que ya cerró (mxj_r_done_) y la misma
    // respuesta de siempre para ese último tramo.
@@ -523,7 +550,14 @@ index 50adaba..9aeb177 100644
        (plan.native || plan.origin || plan.runs >= mx_native_after_)) {
      if (const auto* rg = mxj_region_of(plan)) {
        mxj_gate_ = std::uint8_t((codec_enabled_ && (cpl() == 3 || (wim_source_ && cpl() == 0)) ? 0U : 1U) |
-@@ -1119,7 +1122,7 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+                                ((cr4 & 0x200U) && !(cr0 & 0xcU) ? 2U : 0U) |
+-                               (wide_ready_ && (cr4 & (1U << 18)) && (xcr0 & 6U) == 6U ? 4U : 0U));
++                               (wide_ready_ && (cr4 & (1U << 18)) && (xcr0 & 6U) == 6U ? 4U : 0U) |
++                               (codec_enabled_ && wim_source_ && cpl() == 0 ? 0U : 8U));
+       mxj_r_at_ = plan.region_index; mxj_r_done_ = 0;
+       mxj_more_ = 0;
+       mxj_more_left_ = budget > 2048U ? budget - 2048U : budget >= 256U ? budget / 2U : 0U;   // un REP retira un paso por elemento
+@@ -1119,7 +1123,7 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
        mxj_r_link_ = nullptr;
        if (mxj_r_rg_ != entered) rg = mxj_r_rg_;   // siguió en otra página
        const std::size_t cur_index = mxj_r_at_ < rg->plans.size() ? mxj_r_at_ : (rg == entered ? plan.region_index : 0);
@@ -532,7 +566,17 @@ index 50adaba..9aeb177 100644
        const auto answer = mxj_norm(raw_answer, rg->ats[cur_index], cur.count);
        const auto s2 = eip;                 // el código dejó RIP en el inicio del tramo en que quedó
        const unsigned n = answer & 0xffU, before = mxj_r_done_ + mxj_more_;
-@@ -2614,6 +2617,11 @@ native_next:
+@@ -1185,7 +1189,8 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+     if (plan.native) {
+       mxj_gate_ = std::uint8_t((codec_enabled_ && (cpl() == 3 || (wim_source_ && cpl() == 0)) ? 0U : 1U) |
+                                ((cr4 & 0x200U) && !(cr0 & 0xcU) ? 2U : 0U) |
+-                               (wide_ready_ && (cr4 & (1U << 18)) && (xcr0 & 6U) == 6U ? 4U : 0U));
++                               (wide_ready_ && (cr4 & (1U << 18)) && (xcr0 & 6U) == 6U ? 4U : 0U) |
++                               (codec_enabled_ && wim_source_ && cpl() == 0 ? 0U : 8U));
+ #if defined(MUNDO_X_MEDIR_CON_RECETA)
+       { const std::uint64_t d[8] = {2, std::uint64_t(reinterpret_cast<std::uintptr_t>(plan.native)), plan.native_generation, plan.count, plan.physical, plan.version, 0, 0}; std::memcpy(mxj_dbg_, d, sizeof d); }
+ #endif
+@@ -2614,6 +2619,11 @@ native_next:
          else ++mx_stats_.chain_stop[4];
          break;
        }
