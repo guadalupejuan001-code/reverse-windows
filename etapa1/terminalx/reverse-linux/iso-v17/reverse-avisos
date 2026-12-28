@@ -1,0 +1,28 @@
+#!/bin/bash
+# Avisos para X: pedidos de franky y cuando franky entra o sale. Corre dentro de la sesión de X.
+# No mira cada tanto: duerme hasta que cambia la carpeta de pedidos o la de sesiones (systemd anota ahí quién entra y sale).
+visto=$(mktemp); trap 'rm -f "$visto"' EXIT
+antes=0
+mira() {
+  for p in /var/lib/reverse/pedidos/*.json; do
+    [ -e "$p" ] || continue
+    grep -qxF "$p" "$visto" && continue
+    echo "$p" >> "$visto"
+    if grep -q '"estado": "pendiente"' "$p"; then
+      paq=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(" ".join(d["paquetes"]))' "$p" 2>/dev/null)
+      notify-send -i reverse-franky -A 'abrir=Ver' 'Oye X, franky pide un programa' "Quiere instalar: $paq" \
+        | grep -q abrir && reverse-panel programas &
+    fi
+  done
+  ahora=$(pgrep -u franky -c sshd 2>/dev/null); ahora=${ahora:-0}
+  if [ "$ahora" -gt 0 ] && [ "$antes" -eq 0 ]; then notify-send -u low -i reverse-franky 'franky entró a trabajar' 'Lo ves en Panel de control → franky'; fi
+  if [ "$ahora" -eq 0 ] && [ "$antes" -gt 0 ]; then notify-send -u low -i reverse-franky 'franky terminó' 'Se cerró su conexión'; fi
+  antes=$ahora
+}
+while :; do
+  { echo; reverse-espera /var/lib/reverse/pedidos /run/systemd/sessions 2>/dev/null; } | while read -r _; do
+    while read -r -t 2 _; do :; done           # de una tanda de cambios, una sola mirada, cuando ya terminó
+    mira
+  done
+  sleep 60                                     # sólo si no pudo vigilar
+done
