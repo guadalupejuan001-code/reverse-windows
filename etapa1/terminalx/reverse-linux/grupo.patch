@@ -1,0 +1,301 @@
+diff --git a/src/puente/mundox_gl/grupo.hpp b/src/puente/mundox_gl/grupo.hpp
+new file mode 100644
+index 0000000..592cb41
+--- /dev/null
++++ b/src/puente/mundox_gl/grupo.hpp
+@@ -0,0 +1,35 @@
++// El grupo de un lienzo: todo lo que Linux mandó pintar en él, completo y todavía sin escribir para la gráfica.
++//   prepara (lee a Linux y junta aquí) -> transforma (tiene el grupo entero en la mano) -> lista (se escribe y se entrega) -> pinta
++// Cada orden lleva todo lo suyo: nada depende de la orden anterior, así que se pueden quitar, juntar o cambiar por otras.
++// Las direcciones que lee la CPU (constantes, puntos, índices) siguen vivas y sin cambiar hasta que la gráfica termina.
++#pragma once
++#include <array>
++#include <vector>
++
++namespace mundox_gl::motor {
++struct Enlace { u32 ranura = 0, salto = 0; VkBuffer b = VK_NULL_HANDLE; VkDeviceSize en = 0, tam = 0; const std::uint8_t* p = nullptr; };   // p: el búfer entero visto por la CPU; el dibujo empieza en p + en
++struct Orden {
++  enum Clase : std::uint8_t { Dibuja, Limpia } clase = Dibuja;
++  bool indexado = false; std::uint8_t ancho_indice = 2; std::int32_t planos = -1, rejilla = -1;   // bloques de 128 bytes del grupo (-1 = no lleva)
++  VkPipeline receta = VK_NULL_HANDLE; int vs = -1, fs = -1; u32 modo = 0;                          // qué sombreadores (own[vs], own[fs]) y qué figura
++  VkDescriptorSet ds[2] = {}; const std::uint8_t* constantes[2] = {}; u32 nconstantes[2] = {};     // de puntos y de color
++  std::uint64_t texturas = 0;                                                                      // huella de sus texturas y muestreadores: igual huella, mismas texturas
++  VkViewport visor{}; VkRect2D recorte{}; float mezcla[4] = {}; u32 plantilla = 0;
++  u32 enlace0 = 0, nenlaces = 0; VkBuffer ib = VK_NULL_HANDLE; VkDeviceSize ib_en = 0; const std::uint8_t* ib_p = nullptr;
++  u32 cuenta = 0, copias = 1, inicio = 0, copia0 = 0; int sesgo = 0;
++  u32 limpia0 = 0, nlimpia = 0;                                                                    // clase Limpia
++};
++struct Grupo {
++  std::vector<Orden> ordenes; std::vector<Enlace> enlaces; std::vector<std::array<u32, 32>> bloques; std::vector<VkClearAttachment> limpiezas; u32 w = 0, h = 0;
++  void vacia() { ordenes.clear(); enlaces.clear(); bloques.clear(); limpiezas.clear(); }
++  std::int32_t bloque(const void* p) { if (bloques.empty() || std::memcmp(bloques.back().data(), p, 128)) { bloques.emplace_back(); std::memcpy(bloques.back().data(), p, 128); } return std::int32_t(bloques.size() - 1); }
++};
++}  // namespace mundox_gl::motor
++#ifdef MXGL_TRANSFORMA_DE_PRUEBA
++#include MXGL_TRANSFORMA_DE_PRUEBA
++#else
++namespace mundox_gl::motor {
++// TRANSFORMA. Aquí llega el grupo completo de un lienzo, justo antes de escribirse. Hoy sale tal como entró.
++inline void transforma(Grupo&) {}
++}  // namespace mundox_gl::motor
++#endif
+diff --git a/src/puente/mundox_gl/motor_gl.hpp b/src/puente/mundox_gl/motor_gl.hpp
+index 1f2e630..a66606f 100644
+--- a/src/puente/mundox_gl/motor_gl.hpp
++++ b/src/puente/mundox_gl/motor_gl.hpp
+@@ -68,6 +68,7 @@ inline Buf make_buf(VkDeviceSize size, VkBufferUsageFlags usage) {
+ }
+ }  // namespace mundox_gl::motor
+ #include "recetas.hpp"
++#include "grupo.hpp"
+ namespace mundox_gl::motor {
+ struct Res {
+   bool pending = false;  // un dibujo todavía sin pintar usa este búfer...
+@@ -276,7 +277,7 @@ inline std::deque<Garbage> garbage;
+ // nuevo se suma al lienzo que ya está abierto, siempre que nada de lo que va después toque lo mismo:
+ //   · lo que esto ESCRIBE no lo lee ni lo escribe ningún tramo posterior, y lo que LEE no lo escribe ninguno posterior.
+ // Si hace falta un tramo nuevo, va lo más atrás que esa misma regla permita: así quien lo lea después puede seguir en el suyo.
+-struct Tramo { VkCommandBuffer c = VK_NULL_HANDLE; VkFramebuffer fb = VK_NULL_HANDLE; bool abierto = false; std::vector<VkImage> lee, escribe; std::uint64_t hl = 0, he = 0; };
++struct Tramo { VkCommandBuffer c = VK_NULL_HANDLE; VkFramebuffer fb = VK_NULL_HANDLE; bool abierto = false; std::vector<VkImage> lee, escribe; std::uint64_t hl = 0, he = 0; Grupo g; };
+ inline std::vector<Tramo> tramos; inline std::size_t suelo = 0;   // por debajo del suelo ya no se añade nada
+ inline const std::size_t kMirar = 96;                              // cuántos tramos hacia atrás se miran
+ inline std::uint64_t pasadas = 0, juntados = 0, adelantados = 0;
+@@ -324,7 +325,15 @@ inline bool escribe(const Tramo& t, VkImage i) { return i && (t.he & huella_img(
+ inline bool toca(const Tramo& t, VkImage i) { return i && (escribe(t, i) || ((t.hl & huella_img(i)) && esta(t.lee, i))); }
+ template <class L, class E> inline bool choca(const Tramo& t, const L& lee, const E& esc) { for (VkImage i : esc) if (toca(t, i)) return true; for (VkImage i : lee) if (escribe(t, i)) return true; return false; }
+ inline bool en_tramos(VkImage i) { for (std::size_t k = suelo; k < tramos.size(); ++k) if (toca(tramos[k], i)) return true; return false; }
+-inline void cierra_tramo(Tramo& t) { if (!t.abierto) return; if (&t == &tramos.back()) q_before_end(t.c); vkCmdEndRenderPass(t.c); t.abierto = false; }
++inline std::vector<Grupo> grupos_libres; inline std::uint64_t grupos_escritos = 0, ordenes_juntadas = 0, ordenes_escritas = 0;
++inline void escribe_grupo(VkCommandBuffer c, const Grupo& g);
++inline void cierra_tramo(Tramo& t) {
++  if (!t.abierto) return;
++  if (!t.g.ordenes.empty()) { ++grupos_escritos; ordenes_juntadas += t.g.ordenes.size(); transforma(t.g); ordenes_escritas += t.g.ordenes.size(); escribe_grupo(t.c, t.g); }
++  t.g.vacia(); if (grupos_libres.size() < 64) grupos_libres.push_back(std::move(t.g)); t.g = {};
++  if (&t == &tramos.back()) q_before_end(t.c);
++  vkCmdEndRenderPass(t.c); t.abierto = false;
++}
+ // Lo que venga después no se mezcla con lo de antes (las consultas cuentan justo lo suyo).
+ inline void sella() { if (q_open && !tramos.empty()) cierra_tramo(tramos.back()); suelo = tramos.size(); }
+ // Dónde va esto: devuelve el tramo que lo admite (true), o el sitio del tramo nuevo (false).
+@@ -346,11 +355,12 @@ template <class L, class E> inline void anota(Tramo& t, const L& lee, const E& e
+ // Copias, subidas y limpiezas enteras: fuera de todo lienzo.
+ inline VkCommandBuffer fuera(Imagenes lee, Imagenes esc) { std::size_t en; Tramo& t = busca(VK_NULL_HANDLE, lee, esc, en) ? tramos[en] : tramo_nuevo(en, VK_NULL_HANDLE); anota(t, lee, esc); return t.c; }
+ // Un dibujo en su lienzo: sigue en el que ya está abierto, o abre uno.
+-inline VkCommandBuffer lienzo(VkFramebuffer fb, VkRenderPass rp, u32 w, u32 h, const std::vector<VkImage>& lee, Imagenes esc) {
+-  std::size_t en; if (busca(fb, lee, esc, en)) { Tramo& t = tramos[en]; if (en + 1 < tramos.size()) ++juntados; anota(t, lee, esc); return t.c; }
++inline Tramo& lienzo(VkFramebuffer fb, VkRenderPass rp, u32 w, u32 h, const std::vector<VkImage>& lee, Imagenes esc) {
++  std::size_t en; if (busca(fb, lee, esc, en)) { Tramo& t = tramos[en]; if (en + 1 < tramos.size()) ++juntados; anota(t, lee, esc); return t; }
+   Tramo& t = tramo_nuevo(en, fb); anota(t, lee, esc); ++pasadas;
+   VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; bi.renderPass = rp; bi.framebuffer = fb; bi.renderArea = {{0, 0}, {w, h}};
+-  q_before_pass(t.c); ordena(t.c); vkCmdBeginRenderPass(t.c, &bi, VK_SUBPASS_CONTENTS_INLINE); t.abierto = true; q_after_begin(t.c); return t.c;
++  q_before_pass(t.c); ordena(t.c); vkCmdBeginRenderPass(t.c, &bi, VK_SUBPASS_CONTENTS_INLINE); t.abierto = true; q_after_begin(t.c);
++  if (!grupos_libres.empty()) { t.g = std::move(grupos_libres.back()); grupos_libres.pop_back(); } t.g.w = w; t.g.h = h; return t;
+ }
+ inline void flow_close(std::uint64_t& why); inline void flow_close_espera(std::uint64_t& why); inline void recoge(); inline void espera_entrega(std::uint64_t num);
+ // Versiones de un búfer: si Linux escribe donde un dibujo pendiente todavía lee, no se espera: la
+@@ -366,7 +376,7 @@ struct Retirado { Buf b; std::uint64_t num; }; inline std::deque<Retirado> retir
+ // y un solo tramo de memoria para todas las subidas (sin pedir memoria por cada una).
+ struct Shape { u32 format, w, h, levels; bool operator<(const Shape& o) const { return std::tie(format, w, h, levels) < std::tie(o.format, o.w, o.h, o.levels); } };
+ inline std::multimap<Shape, Res> shapes; inline VkDeviceSize shapes_bytes = 0, shapes_limit = 192u << 20;
+-inline std::map<std::string, std::array<VkDescriptorSet, 2>> contents;
++struct Contenido { VkDescriptorSet ds[2]; const std::uint8_t* c[2]; u32 n[2]; std::uint64_t tex; }; inline std::map<std::string, Contenido> contents;
+ inline Buf stage;
+ inline std::uint64_t shape_hits = 0, shape_new = 0, content_hits = 0, content_new = 0, stage_uses = 0, stage_big = 0;
+ inline std::uint64_t versions = 0, versions_reused = 0, unmade = 0, clears = 0, blits = 0, copies = 0, inline_writes = 0;
+@@ -720,6 +730,21 @@ inline Frame frame_now(Ctx& c) {
+   f.w = f.color && f.depth ? std::min(f.color->w, f.depth->w) : f.color ? f.color->w : f.depth->w; f.h = f.color && f.depth ? std::min(f.color->h, f.depth->h) : f.color ? f.color->h : f.depth->h;
+   f.cf = f.color ? vkfmt(f.color->format) : VK_FORMAT_UNDEFINED; f.df = f.depth ? vkfmt(f.depth->format) : VK_FORMAT_UNDEFINED; f.ok = true; return f;
+ }
++// La lista: el grupo, ya transformado, se escribe para la gráfica. Cada orden pone todo su estado.
++inline void escribe_grupo(VkCommandBuffer c, const Grupo& g) {
++  for (const Orden& o : g.ordenes) {
++    if (o.clase == Orden::Limpia) { VkClearRect rc{{{0, 0}, {g.w, g.h}}, 0, 1}; vkCmdClearAttachments(c, o.nlimpia, g.limpiezas.data() + o.limpia0, 1, &rc); continue; }
++    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, o.receta);
++    if (o.planos >= 0) vkCmdPushConstants(c, playout, VK_SHADER_STAGE_VERTEX_BIT, 0, 128, g.bloques[size_t(o.planos)].data());
++    if (o.rejilla >= 0) vkCmdPushConstants(c, playout, VK_SHADER_STAGE_FRAGMENT_BIT, stipple_at, 128, g.bloques[size_t(o.rejilla)].data());
++    vkCmdSetViewport(c, 0, 1, &o.visor); vkCmdSetScissor(c, 0, 1, &o.recorte); vkCmdSetBlendConstants(c, o.mezcla);
++    vkCmdSetStencilReference(c, VK_STENCIL_FACE_FRONT_BIT, o.plantilla & 0xff); vkCmdSetStencilReference(c, VK_STENCIL_FACE_BACK_BIT, (o.plantilla >> 8) & 0xff);
++    vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 2, o.ds, 0, nullptr);
++    for (u32 i = 0; i < o.nenlaces; ++i) { const Enlace& e = g.enlaces[o.enlace0 + i]; vkCmdBindVertexBuffers(c, e.ranura, 1, &e.b, &e.en); }
++    if (o.indexado) { vkCmdBindIndexBuffer(c, o.ib, o.ib_en, o.ancho_indice == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16); vkCmdDrawIndexed(c, o.cuenta, o.copias, o.inicio, o.sesgo, o.copia0); }
++    else vkCmdDraw(c, o.cuenta, o.copias, o.inicio, o.copia0);
++  }
++}
+ inline u32 ctx_id = 0;  // contexto de la orden en curso
+ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
+   VkCommandBuffer cmd = VK_NULL_HANDLE; std::vector<VkImage> lee;
+@@ -791,14 +816,14 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
+         if (len < 8) break;
+         const Frame f = frame_now(c); if (!f.ok) { ++skipped, ++skip_at[__LINE__]; break; }
+         Res* zs = f.depth; const VkFramebuffer frame = f.fb; const u32 fw = f.w, fh = f.h;
+-        lee.clear(); cmd = lienzo(frame, pass_for(f.cf, f.df), fw, fh, lee, {f.color ? f.color->img : VK_NULL_HANDLE, zs ? zs->img : VK_NULL_HANDLE});
++        lee.clear(); Tramo& tr = lienzo(frame, pass_for(f.cf, f.df), fw, fh, lee, {f.color ? f.color->img : VK_NULL_HANDLE, zs ? zs->img : VK_NULL_HANDLE});
+         VkClearAttachment at[2]; u32 n = 0; const u32 what = p[1];
+         if (f.color && (what & 0x3fc)) { at[n].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; at[n].colorAttachment = 0; std::memcpy(at[n].clearValue.color.float32, p + 2, 16); ++n; }
+         if (zs && (what & 3)) {
+           double depth = 1; std::memcpy(&depth, p + 6, 8); VkImageAspectFlags am = 0; if (what & 1) am |= VK_IMAGE_ASPECT_DEPTH_BIT; if ((what & 2) && (aspect_of(*zs) & VK_IMAGE_ASPECT_STENCIL_BIT)) am |= VK_IMAGE_ASPECT_STENCIL_BIT;
+           if (am) { at[n].aspectMask = am; at[n].clearValue.depthStencil = {float(std::clamp(depth, 0.0, 1.0)), len >= 8 ? p[8] : 0}; ++n; }
+         }
+-        if (n) { VkClearRect rc{{{0, 0}, {fw, fh}}, 0, 1}; vkCmdClearAttachments(cmd, n, at, 1, &rc); ++clears; if (f.color) f.color->touch_all(); }
++        if (n) { Orden o; o.clase = Orden::Limpia; o.limpia0 = u32(tr.g.limpiezas.size()); o.nlimpia = n; tr.g.limpiezas.insert(tr.g.limpiezas.end(), at, at + n); tr.g.ordenes.push_back(o); ++clears; if (f.color) f.color->touch_all(); }
+         break;
+       }
+       case VIRGL_CCMD_RESOURCE_INLINE_WRITE: {
+@@ -907,16 +932,15 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
+         if (flow_sets + 2 > 4000) flow_close(waits_full);
+         while (!cabe(uniforms, u_cab, u_col, ub_total, u_ini)) { if (vuelan.empty()) flow_close(waits_full); espera_entrega(vuelan.front().num); }
+         ++flow_dibujos;
+-        cmd = lienzo(frame, pass_for(f.cf, f.df), fw, fh, lee, {pinta[0], pinta[1]});
+-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+-        { const auto& rs_ = c.obj[VIRGL_OBJECT_RASTERIZER][c.bound[VIRGL_OBJECT_RASTERIZER]]; if (can_clip && rs_.size() > 4 && (rs_[4] >> 24) & 0xff) vkCmdPushConstants(cmd, playout, VK_SHADER_STAGE_VERTEX_BIT, 0, 128, c.clip);
+-          if (rs_.size() > 1 && (rs_[1] & (1u << 22))) vkCmdPushConstants(cmd, playout, VK_SHADER_STAGE_FRAGMENT_BIT, stipple_at, 128, c.stipple);
++        Grupo& g = lienzo(frame, pass_for(f.cf, f.df), fw, fh, lee, {pinta[0], pinta[1]}).g;
++        Orden o; o.receta = pipe; o.vs = vs; o.fs = fs; o.modo = mode; o.enlace0 = u32(g.enlaces.size());
++        { const auto& rs_ = c.obj[VIRGL_OBJECT_RASTERIZER][c.bound[VIRGL_OBJECT_RASTERIZER]]; if (can_clip && rs_.size() > 4 && (rs_[4] >> 24) & 0xff) o.planos = g.bloque(c.clip);
++          if (rs_.size() > 1 && (rs_[1] & (1u << 22))) o.rejilla = g.bloque(c.stipple);
+           if (std::getenv("MOTOR_DEPURA")) std::fprintf(stderr, "[dibujo] modo %u r0 %08x punteado %08x %08x\n", mode, rs_.size() > 1 ? rs_[1] : 0, c.stipple[0], c.stipple[1]); }
+         ++draws_on[frame];
+         float vp[6] = {float(fw) / 2, float(fh) / 2, 0.5f, float(fw) / 2, float(fh) / 2, 0.5f};
+         if (c.viewport.size() >= 7) std::memcpy(vp, &c.viewport[1], 24);
+         VkViewport v{vp[3] - vp[0], vp[4] - vp[1], 2 * vp[0], 2 * vp[1], std::clamp(vp[5] - vp[2], 0.0f, 1.0f), std::clamp(vp[5] + vp[2], 0.0f, 1.0f)};
+-        vkCmdSetViewport(cmd, 0, 1, &v);
+         VkRect2D sc{{0, 0}, {fw, fh}};
+         const auto& rs = c.obj[VIRGL_OBJECT_RASTERIZER][c.bound[VIRGL_OBJECT_RASTERIZER]];
+         if (rs.size() > 1 && (rs[1] & (1u << 14)) && c.scissor.size() >= 3) {
+@@ -924,8 +948,7 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
+           sc.offset = {int(std::min(minx, fw)), int(std::min(miny, fh))};
+           sc.extent = {std::min(maxx, fw) > minx ? std::min(maxx, fw) - minx : 0, std::min(maxy, fh) > miny ? std::min(maxy, fh) - miny : 0};
+         }
+-        vkCmdSetScissor(cmd, 0, 1, &sc); vkCmdSetBlendConstants(cmd, c.blend_color);
+-        vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, c.stencil_ref & 0xff); vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, (c.stencil_ref >> 8) & 0xff);
++        o.visor = v; o.recorte = sc; std::memcpy(o.mezcla, c.blend_color, 16); o.plantilla = c.stencil_ref;
+         if (target) {  // lo que este dibujo puede tocar: la tijera recortada por el visor (nada se pinta fuera de los dos)
+           const float vx0 = std::min(v.x, v.x + v.width), vx1 = std::max(v.x, v.x + v.width), vy0 = std::min(v.y, v.y + v.height), vy1 = std::max(v.y, v.y + v.height);
+           const float tx0 = std::max(float(sc.offset.x), std::floor(vx0)), ty0 = std::max(float(sc.offset.y), std::floor(vy0));
+@@ -967,26 +990,27 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
+         for (u32 stage_i = 0; stage_i < 2; ++stage_i) { const u32 n = u32(std::min<size_t>(ub_size[stage_i], c.consts[stage_i].size() * 4)); key.append(reinterpret_cast<const char*>(&n), 4); if (n) key.append(reinterpret_cast<const char*>(c.consts[stage_i].data()), n); }
+         for (u32 s_ = 0; s_ < 12; ++s_) { key.append(reinterpret_cast<const char*>(&im[s_].imageView), sizeof(VkImageView)); key.append(reinterpret_cast<const char*>(&im[s_].sampler), sizeof(VkSampler)); }
+         auto known = contents.find(key);
+-        if (known != contents.end()) { ds[0] = known->second[0]; ds[1] = known->second[1]; ++content_hits; }
++        if (known != contents.end()) ++content_hits;
+         else {
+           ++content_new; flow_sets += 2;
+           VkDescriptorSetLayout ls[2] = {layout0, layout1};
+           VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = dpool; ai.descriptorSetCount = 2; ai.pSetLayouts = ls;
+           VK(vkAllocateDescriptorSets(dev, &ai, ds));
++          Contenido co{}; co.tex = 0xcbf29ce484222325ull; for (auto& i_ : im) for (std::uint64_t x_ : {std::uint64_t(i_.imageView), std::uint64_t(i_.sampler)}) co.tex = (co.tex ^ x_) * 0x9E3779B97F4A7C15ull, co.tex ^= co.tex >> 29;
+           VkDescriptorBufferInfo ub[2]; VkWriteDescriptorSet wr[14]{}; u32 nw = 0;
+           for (u32 stage_i = 0; stage_i < 2; ++stage_i) {
+             const VkDeviceSize at_u = u_ini % uniforms.size + (stage_i ? ub_size[0] : 0); if (stage_i) u_cab = u_ini + ub_total;
+             std::memset(uniforms.p + at_u, 0, ub_size[stage_i]);
+             if (!c.consts[stage_i].empty()) std::memcpy(uniforms.p + at_u, c.consts[stage_i].data(), std::min<size_t>(ub_size[stage_i], c.consts[stage_i].size() * 4));
+             if (stage_i == 1 && alto_en >= 0) std::memcpy(uniforms.p + at_u + VkDeviceSize(alto_en) * 16, &alto, 4);
+-            ub[stage_i] = {uniforms.b, at_u, ub_size[stage_i]};
++            co.c[stage_i] = uniforms.p + at_u; co.n[stage_i] = u32(ub_size[stage_i]); ub[stage_i] = {uniforms.b, at_u, ub_size[stage_i]};
+             wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr[nw].dstSet = ds[0]; wr[nw].dstBinding = stage_i; wr[nw].descriptorCount = 1; wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; wr[nw].pBufferInfo = &ub[stage_i]; ++nw;
+           }
+           for (u32 s_ = 0; s_ < 12; ++s_) { wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr[nw].dstSet = ds[1]; wr[nw].dstBinding = s_ < 4 ? s_ : 12 + s_; wr[nw].descriptorCount = 1; wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wr[nw].pImageInfo = &im[s_]; ++nw; }
+           vkUpdateDescriptorSets(dev, nw, wr, 0, nullptr);
+-          contents.emplace(std::move(key), std::array<VkDescriptorSet, 2>{ds[0], ds[1]});
++          co.ds[0] = ds[0]; co.ds[1] = ds[1]; known = contents.emplace(std::move(key), co).first;
+         }
+-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 2, ds, 0, nullptr);
++        { const Contenido& co = known->second; for (int k = 0; k < 2; ++k) { o.ds[k] = co.ds[k]; o.constantes[k] = co.c[k]; o.nconstantes[k] = co.n[k]; } o.texturas = co.tex; }
+         bool ok = true;
+         // con índices: el primero y el último punto que de verdad se usan (se leen del búfer de índices)
+         u32 min_index = 0xffffffffu, max_index = 0; bool first_index_ok = false;
+@@ -1008,7 +1032,7 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
+         }
+         for (size_t i = 0; ok && i + 2 < c.vb.size(); i += 3) {
+           auto r = res.find(rid(c.vb[i + 2])); if (r == res.end() || !r->second.buf.b) continue;  // ranura vacía: las que SÍ usa el dibujo ya se comprobaron arriba
+-          VkDeviceSize off = c.vb[i + 1]; vkCmdBindVertexBuffers(cmd, u32(i / 3), 1, &r->second.buf.b, &off);
++          VkDeviceSize off = c.vb[i + 1]; g.enlaces.push_back({u32(i / 3), c.vb[i], r->second.buf.b, off, r->second.buf.size, r->second.buf.p});
+           // tramo exacto que usa este dibujo: por punto (del primero al último) o por copia (instancias)
+           bool per_instance = false; { const auto& ve = c.obj[VIRGL_OBJECT_VERTEX_ELEMENTS][c.bound[VIRGL_OBJECT_VERTEX_ELEMENTS]]; for (size_t e = 1; e + 3 < ve.size(); e += 4) if (ve[e + 2] == i / 3 && ve[e + 1]) per_instance = true; }
+           const VkDeviceSize stride = c.vb[i];
+@@ -1031,8 +1055,9 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
+         if (ok && indexed) {
+           auto r = c.ib.size() >= 3 ? res.find(rid(c.ib[0])) : res.end();
+           if (r == res.end() || !r->second.buf.b || !first_index_ok) ok = false;  // índices fuera del búfer: no se dibuja
+-          else { use_range(r->second, c.ib[2], std::min<VkDeviceSize>(r->second.buf.size, VkDeviceSize(c.ib[2]) + VkDeviceSize(count) * (c.ib[1] == 4 ? 4 : 2))); vkCmdBindIndexBuffer(cmd, r->second.buf.b, c.ib[2], c.ib[1] == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16); vkCmdDrawIndexed(cmd, count, instances, 0, int(bias), first_instance); }  // con índices, el inicio ya va en el desplazamiento del búfer (así lo hace la referencia)
+-        } else if (ok) vkCmdDraw(cmd, count, instances, start, first_instance);
++          else { use_range(r->second, c.ib[2], std::min<VkDeviceSize>(r->second.buf.size, VkDeviceSize(c.ib[2]) + VkDeviceSize(count) * (c.ib[1] == 4 ? 4 : 2))); o.indexado = true; o.ib = r->second.buf.b; o.ib_en = c.ib[2]; o.ib_p = r->second.buf.p; o.ancho_indice = c.ib[1] == 4 ? 4 : 2; o.sesgo = int(bias); }  // con índices, el inicio ya va en el desplazamiento del búfer (así lo hace la referencia)
++        } else o.inicio = start;
++        if (ok) { o.nenlaces = u32(g.enlaces.size()) - o.enlace0; o.cuenta = count; o.copias = instances; o.copia0 = first_instance; g.ordenes.push_back(o); } else g.enlaces.resize(o.enlace0);
+         if (!ok && std::getenv("MOTOR_DEPURA")) { std::fprintf(stderr, "[salto] indexado=%d inicio=%u cuenta=%u min=%u max=%u bias=%d ib=%zu:", int(indexed), start, count, min_index, max_index, int(bias), c.ib.size()); for (u32 v : c.ib) std::fprintf(stderr, " %u", v); std::fprintf(stderr, " | vb:"); for (size_t i = 0; i + 2 < c.vb.size(); i += 3) { auto r = res.find(rid(c.vb[i + 2])); std::fprintf(stderr, " [salto %u desp %u tam %llu]", c.vb[i], c.vb[i + 1], r == res.end() ? 0ull : (unsigned long long)r->second.buf.size); } const auto& ve = c.obj[VIRGL_OBJECT_VERTEX_ELEMENTS][c.bound[VIRGL_OBJECT_VERTEX_ELEMENTS]]; for (size_t e = 1; e + 3 < ve.size(); e += 4) std::fprintf(stderr, " el(desp %u div %u buf %u fmt %u)", ve[e], ve[e + 1], ve[e + 2], ve[e + 3]); std::fprintf(stderr, "\n"); }
+         if (!ok) ++skipped, ++skip_at[__LINE__];
+         break;
+@@ -1331,9 +1356,9 @@ inline std::string salida_json();
+ inline std::string stats_json() {
+   std::string why; for (char ch : broken_why) why.push_back(ch == '"' || ch == '\\' || ch < 32 ? ' ' : ch);
+   std::string sk; for (auto& [l, n] : skip_at) sk += std::to_string(l) + ":" + std::to_string(n) + " ";
+-  char b[2600]; std::snprintf(b, sizeof b, "{\"on\":%d,\"broken\":%d,\"why\":\"%s\",\"draws\":%llu,\"skipped\":%llu,\"recipes\":%zu,\"shaders_translated\":%llu,\"shaders_known\":%llu,\"unmade\":%llu,\"waits_read\":%llu,\"waits_full\":%llu,\"giro\":{\"entregas\":%llu,\"solapes\":%llu,\"prontas\":%llu,\"topes\":%llu,\"ms_espera\":%llu},\"lienzos\":{\"pasadas\":%llu,\"juntados\":%llu,\"adelantados\":%llu},\"recetas\":{\"hechas\":%llu,\"ms\":%.1f,\"leido\":%llu,\"escrito\":%llu,\"tiradas\":%llu},\"versions\":%llu,\"shape_hits\":%llu,\"shape_new\":%llu,\"content_hits\":%llu,\"content_new\":%llu,\"ms_submit\":%llu,\"ms_upload\":%llu,\"ms_read\":%llu,\"ms_create\":%llu,\"reads\":%llu,\"read_mb\":%llu,\"clears\":%llu,\"blits\":%llu,\"copies\":%llu,\"inline_writes\":%llu,\"reads_saved\":%llu,\"skips\":\"%s\",\"salida\":%s}",
++  char b[2600]; std::snprintf(b, sizeof b, "{\"on\":%d,\"broken\":%d,\"why\":\"%s\",\"draws\":%llu,\"skipped\":%llu,\"recipes\":%zu,\"shaders_translated\":%llu,\"shaders_known\":%llu,\"unmade\":%llu,\"waits_read\":%llu,\"waits_full\":%llu,\"giro\":{\"entregas\":%llu,\"solapes\":%llu,\"prontas\":%llu,\"topes\":%llu,\"ms_espera\":%llu},\"lienzos\":{\"pasadas\":%llu,\"juntados\":%llu,\"adelantados\":%llu},\"grupos\":{\"hechos\":%llu,\"ordenes\":%llu,\"escritas\":%llu},\"recetas\":{\"hechas\":%llu,\"ms\":%.1f,\"leido\":%llu,\"escrito\":%llu,\"tiradas\":%llu},\"versions\":%llu,\"shape_hits\":%llu,\"shape_new\":%llu,\"content_hits\":%llu,\"content_new\":%llu,\"ms_submit\":%llu,\"ms_upload\":%llu,\"ms_read\":%llu,\"ms_create\":%llu,\"reads\":%llu,\"read_mb\":%llu,\"clears\":%llu,\"blits\":%llu,\"copies\":%llu,\"inline_writes\":%llu,\"reads_saved\":%llu,\"skips\":\"%s\",\"salida\":%s}",
+     int(started), int(broken), why.c_str(), (unsigned long long)draws, (unsigned long long)skipped, pipelines.size(), (unsigned long long)own_translated, (unsigned long long)own_recalled, (unsigned long long)unmade,
+-    (unsigned long long)waits_read, (unsigned long long)waits_full, (unsigned long long)entregadas, (unsigned long long)giro_solapes, (unsigned long long)giro_prontas, (unsigned long long)giro_topes, (unsigned long long)(ns_espera / 1000000), (unsigned long long)pasadas, (unsigned long long)juntados, (unsigned long long)adelantados, (unsigned long long)recetas_hechas.load(), double(recetas_ns.load()) / 1e6, (unsigned long long)recetas_leido.load(), (unsigned long long)recetas_escrito.load(), (unsigned long long)recetas_tiradas.load(), (unsigned long long)versions, (unsigned long long)shape_hits, (unsigned long long)shape_new, (unsigned long long)content_hits, (unsigned long long)content_new, (unsigned long long)(ns_submit / 1000000), (unsigned long long)(ns_upload / 1000000), (unsigned long long)(ns_read / 1000000), (unsigned long long)(ns_create / 1000000), (unsigned long long)n_read, (unsigned long long)(read_bytes >> 20), (unsigned long long)clears, (unsigned long long)blits, (unsigned long long)copies, (unsigned long long)inline_writes, (unsigned long long)reads_saved, sk.c_str(), salida_json().c_str());
++    (unsigned long long)waits_read, (unsigned long long)waits_full, (unsigned long long)entregadas, (unsigned long long)giro_solapes, (unsigned long long)giro_prontas, (unsigned long long)giro_topes, (unsigned long long)(ns_espera / 1000000), (unsigned long long)pasadas, (unsigned long long)juntados, (unsigned long long)adelantados, (unsigned long long)grupos_escritos, (unsigned long long)ordenes_juntadas, (unsigned long long)ordenes_escritas, (unsigned long long)recetas_hechas.load(), double(recetas_ns.load()) / 1e6, (unsigned long long)recetas_leido.load(), (unsigned long long)recetas_escrito.load(), (unsigned long long)recetas_tiradas.load(), (unsigned long long)versions, (unsigned long long)shape_hits, (unsigned long long)shape_new, (unsigned long long)content_hits, (unsigned long long)content_new, (unsigned long long)(ns_submit / 1000000), (unsigned long long)(ns_upload / 1000000), (unsigned long long)(ns_read / 1000000), (unsigned long long)(ns_create / 1000000), (unsigned long long)n_read, (unsigned long long)(read_bytes >> 20), (unsigned long long)clears, (unsigned long long)blits, (unsigned long long)copies, (unsigned long long)inline_writes, (unsigned long long)reads_saved, sk.c_str(), salida_json().c_str());
+   return b;
+ }
+ }  // namespace mundox_gl::motor
+diff --git a/tests/puente_giro_test.cpp b/tests/puente_giro_test.cpp
+index 272cfa0..843766f 100644
+--- a/tests/puente_giro_test.cpp
++++ b/tests/puente_giro_test.cpp
+@@ -1,12 +1,13 @@
+ // El giro: la CPU prepara mientras la gráfica pinta. Una misma secuencia al azar (dibujos con puntos que se reescriben,
+ // imágenes que suben, superficies que nacen y mueren, lecturas a media carrera) se hace esperando siempre y sin esperar.
+-// Tiene que quedar lo mismo, punto por punto.   giro [rondas] [semilla] [0 = esperando siempre, 1 = con el giro, 2 = además por la lista, en su hilo] archivo
++// Tiene que quedar lo mismo, punto por punto.   giro [rondas] [semilla] [0 = esperando siempre, 1 = con el giro, 2 = además por la lista, en su hilo] archivo [transforma: 0 nada, 1 rehacer el grupo, 2 tirar órdenes a propósito]
+ #ifndef MXGL_CONSTANTES
+ #define MXGL_CONSTANTES (64u << 10)   // memoria chica a propósito: que dé muchas vueltas
+ #define MXGL_SUBIDAS (256u << 10)
+ #define MXGL_LISTA_BYTES (256u << 10)   // y lista corta: que se llene
+ #define MXGL_LISTA_PEDIDOS 64u
+ #endif
++#define MXGL_TRANSFORMA_DE_PRUEBA "transforma_de_prueba.hpp"
+ #include "puente/mundox_gl/lista.hpp"
+ #include <random>
+ namespace m = mundox_gl::motor; namespace L = mundox_gl::lista; using u32 = std::uint32_t;
+@@ -29,8 +30,8 @@ static void sombreador(u32 id, u32 tipo, const std::string& t, size_t trozo) {
+ }
+ 
+ int main(int n, char** v) {
+-  const int rondas = n > 1 ? std::atoi(v[1]) : 400; const unsigned semilla = n > 2 ? unsigned(std::atoi(v[2])) : 1; const bool gira = n > 3 ? std::atoi(v[3]) != 0 : true; const char* sale = n > 4 ? v[4] : nullptr;
+-  m::spv_dir = "-"; m::lineal = !gira; hilo = n > 3 && std::atoi(v[3]) == 2; if (!(hilo ? L::start() : m::start())) { std::puts("sin Vulkan: no se prueba"); return 77; }
++  const int rondas = n > 1 ? std::atoi(v[1]) : 400; const unsigned semilla = n > 2 ? unsigned(std::atoi(v[2])) : 1; const bool gira = n > 3 ? std::atoi(v[3]) != 0 : true; const char* sale = n > 4 && *v[4] ? v[4] : nullptr;
++  m::prueba_modo = n > 5 ? std::atoi(v[5]) : 1; m::spv_dir = "-"; m::lineal = !gira; hilo = n > 3 && std::atoi(v[3]) == 2; if (!(hilo ? L::start() : m::start())) { std::puts("sin Vulkan: no se prueba"); return 77; }
+   std::mt19937 az(semilla); std::uint64_t huella = 1469598103934665603ull, leidos = 0; std::FILE* o = sale ? std::fopen(sale, "wb") : nullptr;
+   auto anota = [&](const std::vector<std::uint8_t>& p) { for (auto b : p) huella = (huella ^ b) * 1099511628211ull; leidos += p.size(); if (o) std::fwrite(p.data(), 1, p.size(), o); };
+   const std::string vs = "VERT\nDCL IN[0]\nDCL IN[1]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\n  0: MOV OUT[0], IN[0]\n  1: MOV OUT[1], IN[1]\n  2: END\n";
+@@ -76,5 +77,6 @@ int main(int n, char** v) {
+   if (o) std::fclose(o);
+   if (hilo) { L::espera(); std::printf("lista %s\n", L::la().json().c_str()); }
+   std::printf("giro %d: huella %016llx, %llu bytes, entregas %llu, solapes %llu, prontas %llu, topes %llu, espera %.1f ms, por soltar %zu + %zu, saltados %llu, roto %d, lienzos %llu, juntados %llu, adelantados %llu, vistos %llu\n", hilo ? 2 : int(gira), (unsigned long long)huella, (unsigned long long)leidos, (unsigned long long)m::entregadas, (unsigned long long)m::giro_solapes, (unsigned long long)m::giro_prontas, (unsigned long long)m::giro_topes, m::ns_espera / 1e6, m::garbage.size(), m::retired.size(), (unsigned long long)m::skipped, int(m::broken), (unsigned long long)m::pasadas, (unsigned long long)m::juntados, (unsigned long long)m::adelantados, (unsigned long long)vistos);
+-  return m::broken ? 1 : 0;
++  if (m::prueba_cojas) std::printf("grupos: %llu órdenes incompletas\n", (unsigned long long)m::prueba_cojas);
++  return m::broken || m::prueba_cojas ? 1 : 0;
+ }
+diff --git a/tests/transforma_de_prueba.hpp b/tests/transforma_de_prueba.hpp
+new file mode 100644
+index 0000000..144d058
+--- /dev/null
++++ b/tests/transforma_de_prueba.hpp
+@@ -0,0 +1,18 @@
++// Transformación de prueba: comprueba que cada orden del grupo trae todo lo suyo y lo rehace entero en otro sitio, con los
++// enlaces al revés. Si a una orden le faltara algo (o el motor escribiera por otro lado), la imagen cambiaría.
++#pragma once
++namespace mundox_gl::motor {
++inline int prueba_modo = 1; inline std::uint64_t prueba_ordenes = 0, prueba_cojas = 0;   // 0 = tal cual, 1 = rehacer, 2 = tirar una (tiene que notarse)
++inline void transforma(Grupo& g) {
++  if (!prueba_modo) return;
++  Grupo n; n.w = g.w; n.h = g.h; for (std::size_t i = g.ordenes.size(); i--;) { const Orden& o = g.ordenes[i]; ++prueba_ordenes;
++    if (o.clase == Orden::Limpia) { if (!o.nlimpia || o.limpia0 + o.nlimpia > g.limpiezas.size()) ++prueba_cojas; continue; }
++    if (!o.receta || !o.ds[0] || !o.ds[1] || !o.constantes[0] || !o.constantes[1] || !o.cuenta || o.vs < 0 || o.fs < 0 || !o.texturas || o.enlace0 + o.nenlaces > g.enlaces.size() || (o.indexado && !o.ib_p)) ++prueba_cojas;
++    for (std::uint32_t k = 0; k < o.nenlaces; ++k) { const Enlace& e = g.enlaces[o.enlace0 + k]; if (!e.b || !e.p || e.en > e.tam) ++prueba_cojas; } }
++  for (const Orden& v : g.ordenes) { if (prueba_modo == 2 && v.clase == Orden::Dibuja && prueba_ordenes % 7 == 0) { prueba_ordenes++; continue; }
++    Orden o = v; o.enlace0 = std::uint32_t(n.enlaces.size()); for (std::uint32_t k = v.nenlaces; k--;) n.enlaces.push_back(g.enlaces[v.enlace0 + k]);
++    if (v.planos >= 0) o.planos = n.bloque(g.bloques[std::size_t(v.planos)].data()); if (v.rejilla >= 0) o.rejilla = n.bloque(g.bloques[std::size_t(v.rejilla)].data());
++    o.limpia0 = std::uint32_t(n.limpiezas.size()); for (std::uint32_t k = 0; k < v.nlimpia; ++k) n.limpiezas.push_back(g.limpiezas[v.limpia0 + k]); n.ordenes.push_back(o); }
++  g = std::move(n);
++}
++}  // namespace mundox_gl::motor

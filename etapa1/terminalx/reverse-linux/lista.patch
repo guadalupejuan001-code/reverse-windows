@@ -1,0 +1,459 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d7c89b7..9eb0b29 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -860,7 +860,7 @@ endif()
+ if(BUILD_TESTING)
+   # Salida directa (gráfica -> pantalla): necesita un Vulkan del anfitrión; sin él se salta.
+   add_executable(reverse_windows_puente_salida_test tests/puente_salida_test.cpp)
+-  target_link_libraries(reverse_windows_puente_salida_test PRIVATE reverse_windows_component_headers)
++  target_link_libraries(reverse_windows_puente_salida_test PRIVATE reverse_windows_component_headers Threads::Threads)
+   add_test(NAME reverse_windows_puente_salida COMMAND reverse_windows_puente_salida_test)
+   set_tests_properties(reverse_windows_puente_salida PROPERTIES SKIP_RETURN_CODE 77)
+   add_executable(reverse_windows_puente_sombreadores_test tests/puente_sombreadores_test.cpp)
+@@ -868,7 +868,7 @@ if(BUILD_TESTING)
+   add_test(NAME reverse_windows_puente_sombreadores COMMAND reverse_windows_puente_sombreadores_test)
+   set_tests_properties(reverse_windows_puente_sombreadores PROPERTIES SKIP_RETURN_CODE 77)
+   add_executable(reverse_windows_puente_giro_test tests/puente_giro_test.cpp)
+-  target_link_libraries(reverse_windows_puente_giro_test PRIVATE reverse_windows_component_headers)
++  target_link_libraries(reverse_windows_puente_giro_test PRIVATE reverse_windows_component_headers Threads::Threads)
+   add_test(NAME reverse_windows_puente_giro COMMAND reverse_windows_puente_giro_test)
+   set_tests_properties(reverse_windows_puente_giro PROPERTIES SKIP_RETURN_CODE 77)
+   foreach(puente_test IN ITEMS puente_gpu_qram puente_unificada puente_reverse_gpu puente_placa puente_ventana_qram puente_mundox)
+diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
+index fe81eef..9d846cc 100644
+--- a/android/app/src/main/cpp/terminal_native.cpp
++++ b/android/app/src/main/cpp/terminal_native.cpp
+@@ -424,28 +424,22 @@ JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_gameSurfac
+ 
+ // Salida directa del escritorio (Adreno -> pantalla): la app entrega la superficie de su visor, o null cuando se va.
+ // Con la máquina abierta la anterior se suelta aquí mismo, antes de que Android la destruya.
+-JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_desktopSurface(JNIEnv* env, jclass, jlong handle, jobject surface) {
++JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_desktopSurface(JNIEnv* env, jclass, jlong, jobject surface) {
+   namespace motor = mundox_gl::motor;
+   motor::salida().suelta = [](void* w) { ANativeWindow_release(static_cast<ANativeWindow*>(w)); };
+-  motor::salida_ventana(surface ? ANativeWindow_fromSurface(env, surface) : nullptr);
+-  std::shared_ptr<Terminal> terminal;
+-  { std::lock_guard<std::mutex> lock(registry_mutex); const auto it = registry.find(handle); if (it != registry.end()) terminal = it->second; }
+-  if (terminal) {
+-    desktop_visits.fetch_add(1);   // la máquina cede el paso: la interfaz no se queda esperando
+-    { std::lock_guard<std::mutex> lock(terminal->mutex); motor::salida_gira(); }
+-    desktop_visits.fetch_sub(1);
+-  }
++  // La lista del motor la recoge en su hilo y vuelve cuando la anterior ya está suelta: la máquina no se detiene.
++  mundox_gl::lista::salida_ventana(surface ? ANativeWindow_fromSurface(env, surface) : nullptr);
+ }
+ 
+ // Dónde se ve la pantalla de Linux dentro del visor (ampliar y mover con los dedos).
+ JNIEXPORT void JNICALL Java_com_reversewindows_android_TerminalNative_desktopView(JNIEnv*, jclass, jfloat x, jfloat y, jfloat scale, jfloat width, jboolean smooth) {
+-  mundox_gl::motor::salida_vista(x, y, scale, width, smooth == JNI_TRUE);
++  mundox_gl::lista::salida_vista(x, y, scale, width, smooth == JNI_TRUE);
+ }
+ 
+ // Un giro de la salida. 0: la pantalla va por el camino de siempre (video); si no, ancho << 16 | alto de la que va directa.
+ JNIEXPORT jint JNICALL Java_com_reversewindows_android_TerminalNative_desktop(JNIEnv* env, jclass, jlong handle) {
+   for (int i = 0; i < 400 && desktop_visits.load() > 0; ++i) std::this_thread::sleep_for(std::chrono::microseconds(50));
+-  return guarded<jint>(env, 0, [&] { return with_terminal(handle, [](Session&) { mundox_gl::motor::salida_gira(); return jint(mundox_gl::motor::salida_tam()); }); });
++  return guarded<jint>(env, 0, [&] { return with_terminal(handle, [](Session&) { mundox_gl::lista::salida_gira(); return jint(mundox_gl::lista::salida_tam()); }); });
+ }
+ 
+ JNIEXPORT jlong JNICALL Java_com_reversewindows_android_TerminalNative_gamePresents(JNIEnv*, jclass) {
+diff --git a/src/android_boot_session.hpp b/src/android_boot_session.hpp
+index 9d5a1b0..27f227a 100644
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -892,7 +892,7 @@ class AndroidBootSession final {
+         << ",\"plans\":" << mundo_x_stats().steps
+         // Núcleo Mundo X nativo: the part of those steps that ran as the plan's own ARM64 code.
+         << ",\"native\":" << mundo_x_stats().native_steps
+-        << ",\"native_plans\":" << mundo_x_stats().native_plans << ",\"native_reused\":" << mundo_x_stats().native_reused << ",\"native_forgotten\":" << mundo_x_stats().native_forgotten << ",\"gl_motor\":" << mundox_gl::motor::stats_json()
++        << ",\"native_plans\":" << mundo_x_stats().native_plans << ",\"native_reused\":" << mundo_x_stats().native_reused << ",\"native_forgotten\":" << mundo_x_stats().native_forgotten << ",\"gl_motor\":" << mundox_gl::lista::stats_json()
+         << ",\"native_words\":" << mundo_x_stats().native_words << ",\"native_ops\":" << mundo_x_stats().native_ops << ",\"native_plan_words\":" << mundo_x_stats().native_plan_words << ",\"native_returns\":" << mundo_x_stats().native_returns
+         << ",\"interpreted\":";
+     if (known <= phase_steps) out << phase_steps - known;
+diff --git a/src/puente/motor_mundox.hpp b/src/puente/motor_mundox.hpp
+index b433b11..566eb15 100644
+--- a/src/puente/motor_mundox.hpp
++++ b/src/puente/motor_mundox.hpp
+@@ -8,6 +8,7 @@
+ // (cabeza del anillo, respuestas, fences) se publica en ese mismo pulso, nunca a medias.
+ #include "virgl_graba.hpp"
+ #include "mundox_gl/motor_gl.hpp"
++#include "mundox_gl/lista.hpp"
+ #define REVERSE_GL_MOTOR 1
+ #include <dlfcn.h>
+ 
+@@ -48,27 +49,27 @@ class MotorMundoX final : public Motor3D {
+ #ifdef REVERSE_GL_MOTOR
+   bool gl_vivo() override {
+     if (!VirglGraba::vivo()) return false;
+-    if (!gl_on_) { mundox_gl::motor::spv_dir = "-"; gl_on_ = mundox_gl::motor::start(); if (!gl_on_) VirglGraba::vivo() = false; }
++    if (!gl_on_) { mundox_gl::motor::spv_dir = "-"; gl_on_ = mundox_gl::lista::start(); if (!gl_on_) VirglGraba::vivo() = false; }
+     return gl_on_;
+   }
+-  void gl_crea(std::uint32_t id, std::uint32_t target, std::uint32_t format, std::uint32_t bind, std::uint32_t w, std::uint32_t h) override { mundox_gl::motor::resource_create(id, target, format, bind, w, h); gl_res_.insert(id); }
+-  void gl_sube(std::uint32_t id, const std::uint32_t* caja, std::uint32_t paso, const std::uint8_t* d, std::size_t n) override { mundox_gl::motor::upload(id, caja, paso, d, n); }
+-  bool gl_lee(std::uint32_t id, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h, std::vector<std::uint8_t>& out) override { return mundox_gl::motor::read_box(id, x, y, w, h, out); }
+-  bool gl_lee_en(std::uint32_t id, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h, std::uint8_t* dst, std::size_t paso) override { return mundox_gl::motor::read_into(id, x, y, w, h, dst, paso); }
+-  bool gl_lee_cambios(std::uint32_t id, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h, std::uint8_t* base, std::size_t paso, std::uint32_t* caja) override { return mundox_gl::motor::read_changed(id, x, y, w, h, base, paso, caja) != 0; }
+-  bool salida_sirve() override { return gl_on_ && mundox_gl::motor::salida_sirve(); }
+-  void salida_enciende(std::uint32_t id) override { mundox_gl::motor::salida_enciende(id); }
+-  void salida_apaga() override { mundox_gl::motor::salida_apaga(); }
+-  void salida_muestra(std::uint32_t id, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h) override { mundox_gl::motor::salida_muestra(id, x, y, w, h); }
+-  void salida_puntero_imagen(const std::uint8_t* px, std::uint32_t w, std::uint32_t h) override { mundox_gl::motor::salida_puntero_imagen(px, w, h); }
+-  void salida_puntero_en(std::int64_t x, std::int64_t y) override { mundox_gl::motor::salida_puntero_en(x, y); }
+-  void salida_gira() override { mundox_gl::motor::salida_gira(); }
+-  void gl_toca_todo(std::uint32_t id) override { if (gl_on_) mundox_gl::motor::touch_all(id); }
+-  void gl_niveles(std::uint32_t n) override { mundox_gl::motor::next_levels = n; }
+-  void gl_paso_capa(std::uint32_t n) override { mundox_gl::motor::next_layer_stride = n; }
+-  void gl_fondo(std::uint32_t d, std::uint32_t capas) override { mundox_gl::motor::next_depth = d; mundox_gl::motor::next_layers = capas; }
+-  void gl_nivel(std::uint32_t n) override { mundox_gl::motor::next_level = n; }
+-  bool gl_on_ = false; std::set<std::uint32_t> gl_res_;
++  void gl_crea(std::uint32_t id, std::uint32_t target, std::uint32_t format, std::uint32_t bind, std::uint32_t w, std::uint32_t h) override { mundox_gl::lista::resource_create(id, target, format, bind, w, h, gl_creacion_); gl_creacion_ = {}; gl_res_.insert(id); }
++  void gl_sube(std::uint32_t id, const std::uint32_t* caja, std::uint32_t paso, std::vector<std::uint8_t> d) override { mundox_gl::lista::upload(id, caja, paso, gl_nivel_, gl_capa_, std::move(d)); gl_nivel_ = gl_capa_ = 0; }
++  bool gl_lee(std::uint32_t id, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h, std::vector<std::uint8_t>& out) override { return mundox_gl::lista::read_box(id, x, y, w, h, out); }
++  bool gl_lee_en(std::uint32_t id, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h, std::uint8_t* dst, std::size_t paso) override { return mundox_gl::lista::read_into(id, x, y, w, h, dst, paso); }
++  bool gl_lee_cambios(std::uint32_t id, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h, std::uint8_t* base, std::size_t paso, std::uint32_t* caja) override { return mundox_gl::lista::read_changed(id, x, y, w, h, base, paso, caja) != 0; }
++  bool salida_sirve() override { return gl_on_ && mundox_gl::lista::salida_sirve(); }
++  void salida_enciende(std::uint32_t id) override { mundox_gl::lista::salida_enciende(id); }
++  void salida_apaga() override { mundox_gl::lista::salida_apaga(); }
++  void salida_muestra(std::uint32_t id, std::uint32_t x, std::uint32_t y, std::uint32_t w, std::uint32_t h) override { mundox_gl::lista::salida_muestra(id, x, y, w, h); }
++  void salida_puntero_imagen(const std::uint8_t* px, std::uint32_t w, std::uint32_t h) override { mundox_gl::lista::salida_puntero_imagen(px, w, h); }
++  void salida_puntero_en(std::int64_t x, std::int64_t y) override { mundox_gl::lista::salida_puntero_en(x, y); }
++  void salida_gira() override { mundox_gl::lista::salida_gira(); }
++  void gl_toca_todo(std::uint32_t id) override { if (gl_on_) mundox_gl::lista::touch_all(id); }
++  void gl_niveles(std::uint32_t n) override { gl_creacion_.niveles = n; }
++  void gl_paso_capa(std::uint32_t n) override { gl_capa_ = n; }
++  void gl_fondo(std::uint32_t d, std::uint32_t capas) override { gl_creacion_.fondo = d; gl_creacion_.capas = capas; }
++  void gl_nivel(std::uint32_t n) override { gl_nivel_ = n; }
++  bool gl_on_ = false; std::set<std::uint32_t> gl_res_; mundox_gl::lista::Creacion gl_creacion_; std::uint32_t gl_nivel_ = 0, gl_capa_ = 0;
+ #endif
+   std::set<std::uint32_t> virgl_;
+ #endif
+@@ -106,7 +107,7 @@ class MotorMundoX final : public Motor3D {
+     return true;
+   }
+   void destroy_context(std::uint32_t ctx) override {
+-    if (virgl_.erase(ctx)) { mundox_gl::motor::context_destroy(ctx); return; }
++    if (virgl_.erase(ctx)) { mundox_gl::lista::context_destroy(ctx); return; }
+     waits_.erase(ctx);
+     contexts_.erase(ctx);
+     auto it = dx_.find(ctx);
+@@ -120,7 +121,7 @@ class MotorMundoX final : public Motor3D {
+     if (virgl_.count(ctx)) {
+       graba_.envio(commands, bytes); graba_.registro('S', reinterpret_cast<const std::uint8_t*>(&ctx), 4, commands, bytes);
+ #ifdef REVERSE_GL_MOTOR
+-      if (gl_vivo()) mundox_gl::motor::submit(ctx, commands, bytes);
++      if (gl_vivo()) mundox_gl::lista::submit(ctx, commands, bytes);
+ #endif
+       return true;
+     }
+@@ -153,7 +154,7 @@ class MotorMundoX final : public Motor3D {
+     if (VirglGraba::activa()) graba_.registro('U', reinterpret_cast<const std::uint8_t*>(&resource_id), 4, nullptr, 0);
+ #endif
+ #ifdef REVERSE_GL_MOTOR
+-    if (gl_res_.erase(resource_id)) mundox_gl::motor::resource_destroy(resource_id);
++    if (gl_res_.erase(resource_id)) mundox_gl::lista::resource_destroy(resource_id);
+ #endif
+     resources_.erase(resource_id);
+     shmem_.erase(resource_id);
+diff --git a/src/puente/mundox_gl/lista.hpp b/src/puente/mundox_gl/lista.hpp
+new file mode 100644
+index 0000000..a0a94b6
+--- /dev/null
++++ b/src/puente/mundox_gl/lista.hpp
+@@ -0,0 +1,121 @@
++// La lista entre Linux y la tarjeta: Linux deja el pedido y sigue; el motor OpenGL lo hace en su propio hilo.
++//
++// Avisar a la tarjeta ocurre con el bus de la máquina tomado: antes, todo el trabajo del motor cabía ahí dentro y los
++// demás procesadores que pedían el bus se quedaban parados. Ahora dentro del bus sólo se anota.
++//   · Un solo orden: subidas, dibujos, pantalla, puntero y bajas pasan por aquí, uno detrás de otro.
++//   · Sólo se espera cuando Linux quiere leer lo pintado, o cuando la lista está llena.
++//   · Los pedidos llevan su propia copia de los datos: Linux puede reusar su memoria en cuanto sigue.
++#pragma once
++#include <array>
++#include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <functional>
++#include <mutex>
++#include <thread>
++#include "motor_gl.hpp"
++
++namespace mundox_gl::lista {
++using motor::u32;
++#ifndef MXGL_LISTA_BYTES
++#define MXGL_LISTA_BYTES (64u << 20)
++#endif
++#ifndef MXGL_LISTA_PEDIDOS
++#define MXGL_LISTA_PEDIDOS 4096u
++#endif
++inline constexpr unsigned kCuadros = 2;   // cuadros anotados sin hacer: más sería atraso, no velocidad
++
++class Lista {
++ public:
++  Lista() { (void)motor::salida(); hilo_ = std::thread([this] { trabaja(); }); }
++  ~Lista() { { std::lock_guard<std::mutex> l(m_); fin_ = true; } hay_.notify_all(); hilo_.join(); }
++
++  std::uint64_t pon(std::function<void()> f, std::size_t bytes = 0, bool cuadro = false) {
++    const auto t0 = ahora(); std::unique_lock<std::mutex> l(m_);
++    auto llena = [&] { return dentro_ && (bytes_ + bytes > MXGL_LISTA_BYTES || dentro_ >= MXGL_LISTA_PEDIDOS || (cuadro && cuadros_ >= kCuadros)); };
++    if (llena()) { ++topes; ++esperan_; cupo_.wait(l, [&] { return !llena(); }); --esperan_; ns_topes += ahora() - t0; }
++    q_.push_back({std::move(f), bytes, cuadro}); ++dentro_; bytes_ += bytes; cuadros_ += cuadro; const auto n = ++puestos_; hondo = std::max<std::uint64_t>(hondo, dentro_);
++    const bool despierta = duerme_; l.unlock(); if (despierta) hay_.notify_one();
++    ns_anota += ahora() - t0; return n;
++  }
++  // Pone el pedido y espera a que esté hecho (con todo lo anterior).
++  void haz(std::function<void()> f) {
++    const auto n = pon(std::move(f)); const auto t0 = ahora(); std::unique_lock<std::mutex> l(m_);
++    ++esperan_; cupo_.wait(l, [&] { return hechos_ >= n; }); --esperan_; ++lecturas; ns_lecturas += ahora() - t0;
++  }
++  std::string json() {
++    std::lock_guard<std::mutex> l(m_); char b[360];
++    std::snprintf(b, sizeof b, "{\"pedidos\":%llu,\"hondo\":%llu,\"topes\":%llu,\"ms_topes\":%llu,\"esperas\":%llu,\"ms_esperas\":%llu,\"ms_anota\":%llu,\"ms_motor\":%llu}", (unsigned long long)puestos_, (unsigned long long)hondo, (unsigned long long)topes,
++      (unsigned long long)(ns_topes / 1000000), (unsigned long long)lecturas, (unsigned long long)(ns_lecturas / 1000000), (unsigned long long)(ns_anota / 1000000), (unsigned long long)(ns_motor.load() / 1000000)); return b;
++  }
++  // Lo que los demás hilos pueden mirar sin esperar: el motor lo publica al acabar cada pedido.
++  std::atomic<bool> sirve{false}, pendiente{false}, gira_puesta{false}; std::atomic<u32> tam{0};
++  std::uint64_t hondo = 0, topes = 0, ns_topes = 0, lecturas = 0, ns_lecturas = 0; std::atomic<std::uint64_t> ns_anota{0}, ns_motor{0};
++
++ private:
++  using u64 = std::uint64_t;
++  static u64 ahora() { return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
++  struct Pedido { std::function<void()> f; std::size_t bytes = 0; bool cuadro = false; };
++  void publica() {
++    auto& s = motor::salida(); sirve = motor::salida_sirve(); tam = motor::salida_tam();
++    std::lock_guard<std::mutex> l(s.puerta); pendiente = s.hay_nueva || s.hay_vista || (s.encendida && s.sucia && (s.ventana || !motor::wsi_android));
++  }
++  void trabaja() {
++    std::unique_lock<std::mutex> l(m_);
++    for (;;) {
++      duerme_ = true; hay_.wait(l, [&] { return fin_ || !q_.empty(); }); duerme_ = false;
++      if (q_.empty()) return;
++      Pedido p = std::move(q_.front()); q_.pop_front(); l.unlock();
++      const auto t0 = ahora(); try { p.f(); } catch (const std::exception& e) { motor::fail(e); }
++      publica(); p.f = nullptr; ns_motor += ahora() - t0;
++      l.lock(); ++hechos_; --dentro_; bytes_ -= p.bytes; cuadros_ -= p.cuadro; if (esperan_) cupo_.notify_all();
++    }
++  }
++  std::mutex m_; std::condition_variable hay_, cupo_; std::deque<Pedido> q_; std::size_t dentro_ = 0, bytes_ = 0; unsigned cuadros_ = 0, esperan_ = 0; u64 puestos_ = 0, hechos_ = 0; bool fin_ = false, duerme_ = false;
++  std::thread hilo_;
++};
++inline std::atomic<bool> encendida{false};
++inline Lista& la() { static Lista l; encendida = true; return l; }
++
++// Las mismas puertas del motor, por la lista.
++inline bool start() { bool ok = false; la().haz([&] { ok = motor::start(); }); return ok; }
++struct Creacion { u32 niveles = 1, fondo = 1, capas = 1; };
++inline void resource_create(u32 id, u32 target, u32 format, u32 bind, u32 w, u32 h, Creacion c) {
++  la().pon([=] { motor::next_levels = c.niveles; motor::next_depth = c.fondo; motor::next_layers = c.capas; motor::resource_create(id, target, format, bind, w, h); });
++}
++inline void resource_destroy(u32 id) { la().pon([=] { motor::resource_destroy(id); }); }
++inline void context_destroy(u32 ctx) { la().pon([=] { motor::context_destroy(ctx); }); }
++inline void upload(u32 id, const u32* caja, u32 paso, u32 nivel, u32 paso_capa, std::vector<std::uint8_t> d) {
++  const std::array<u32, 6> c{caja[0], caja[1], caja[2], caja[3], caja[4], caja[5]}; const auto n = d.size();
++  la().pon([=, d = std::move(d)] { motor::next_level = nivel; motor::next_layer_stride = paso_capa; motor::upload(id, c.data(), paso, d.data(), d.size()); }, n);
++}
++inline void submit(u32 ctx, const std::uint8_t* p, std::size_t n) { la().pon([ctx, d = std::vector<std::uint8_t>(p, p + n)] { motor::submit(ctx, d.data(), d.size()); }, n); }
++inline bool read_box(u32 id, u32 x, u32 y, u32 w, u32 h, std::vector<std::uint8_t>& out) { bool ok = false; la().haz([&] { ok = motor::read_box(id, x, y, w, h, out); }); return ok; }
++inline bool read_into(u32 id, u32 x, u32 y, u32 w, u32 h, std::uint8_t* d, std::size_t paso) { bool ok = false; la().haz([&] { ok = motor::read_into(id, x, y, w, h, d, paso); }); return ok; }
++inline std::uint64_t read_changed(u32 id, u32 x, u32 y, u32 w, u32 h, std::uint8_t* d, std::size_t paso, u32* caja) { std::uint64_t n = 0; la().haz([&] { n = motor::read_changed(id, x, y, w, h, d, paso, caja); }); return n; }
++inline void touch_all(u32 id) { la().pon([=] { motor::touch_all(id); }); }
++inline void espera() { if (encendida) la().haz([] {}); }
++
++// La pantalla.
++inline bool salida_sirve() { return encendida && la().sirve; }
++inline u32 salida_tam() { return encendida ? la().tam.load() : 0; }
++inline void salida_gira() {   // sólo si hay algo que entregar, y una sola a la vez
++  if (!encendida) return; auto& l = la(); if (!l.pendiente || l.gira_puesta.exchange(true)) return;
++  l.pon([&l] { l.gira_puesta = false; motor::salida_gira(); });
++}
++inline void salida_enciende(u32 id) { la().pon([=] { motor::salida_enciende(id); }); }
++inline void salida_apaga() { if (encendida) la().pon([] { motor::salida_apaga(); }); else motor::salida_apaga(); }
++inline void salida_muestra(u32 id, u32 x, u32 y, u32 w, u32 h) { la().pon([=] { motor::salida_muestra(id, x, y, w, h); }, 0, true); }
++inline void salida_puntero_imagen(const std::uint8_t* px, u32 w, u32 h) {
++  std::vector<std::uint8_t> d; if (px && w && h && w <= motor::kPuntero && h <= motor::kPuntero) d.assign(px, px + std::size_t(w) * h * 4); const auto n = d.size();
++  la().pon([w, h, d = std::move(d)] { motor::salida_puntero_imagen(d.empty() ? nullptr : d.data(), w, h); }, n); la().pendiente = true;
++}
++inline void salida_puntero_en(std::int64_t x, std::int64_t y) { la().pon([=] { motor::salida_puntero_en(x, y); }); la().pendiente = true; }
++inline void salida_vista(float x, float y, float escala, float ancho, bool suave) { motor::salida_vista(x, y, escala, ancho, suave); if (encendida) la().pendiente = true; }
++// La ventana anterior queda suelta al volver de aquí: Android la destruye justo después.
++inline void salida_ventana(void* w) { motor::salida_ventana(w); if (encendida) la().haz([] { motor::salida_gira(); }); }
++inline std::string stats_json() {
++  if (!encendida) return motor::stats_json();
++  std::string s; la().haz([&] { s = motor::stats_json(); }); if (!s.empty() && s.back() == '}') { s.pop_back(); s += ",\"lista\":" + la().json() + "}"; } return s;
++}
++}  // namespace mundox_gl::lista
+diff --git a/src/puente/reverse_gpu.hpp b/src/puente/reverse_gpu.hpp
+index f82e154..c283df2 100644
+--- a/src/puente/reverse_gpu.hpp
++++ b/src/puente/reverse_gpu.hpp
+@@ -78,7 +78,7 @@ class Motor3D {
+   virtual void gl_paso_capa(std::uint32_t) {}  // bytes entre una rebanada y la siguiente en la próxima subida  // profundidad y capas de la siguiente creación (volumen, cubo)
+   virtual void gl_nivel(std::uint32_t) {}
+   virtual void gl_crea(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {}
+-  virtual void gl_sube(std::uint32_t, const std::uint32_t*, std::uint32_t, const std::uint8_t*, std::size_t) {}
++  virtual void gl_sube(std::uint32_t, const std::uint32_t*, std::uint32_t, std::vector<std::uint8_t>) {}
+   virtual bool gl_lee(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::vector<std::uint8_t>&) { return false; }
+   virtual bool gl_lee_en(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint8_t*, std::size_t) { return false; }
+   virtual bool gl_lee_cambios(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint8_t*, std::size_t, std::uint32_t*) { return false; }
+@@ -583,7 +583,7 @@ class ReverseGpu {
+                   const std::uint32_t paso = get<std::uint32_t>(r, B + 40) ? get<std::uint32_t>(r, B + 40) : std::max<std::uint32_t>(1, res->width >> std::min<std::uint32_t>(get<std::uint32_t>(r, B + 36), 31)) * punto;
+                   motor_->gl_nivel(get<std::uint32_t>(r, B + 36));
+                   motor_->gl_paso_capa(get<std::uint32_t>(r, B + 44) ? get<std::uint32_t>(r, B + 44) : paso * std::max<std::uint32_t>(1, res->height >> std::min<std::uint32_t>(get<std::uint32_t>(r, B + 36), 31)));
+-                  motor_->gl_sube(rid, caja, paso, datos.data(), datos.size());
++                  motor_->gl_sube(rid, caja, paso, std::move(datos));
+                 }
+               } else if (res) {
+                 // Bajada: lo que pintó la gráfica vuelve al respaldo de Linux, con el paso de fila del recurso.
+diff --git a/tests/linux_boot_probe.cpp b/tests/linux_boot_probe.cpp
+index 9619317..b484751 100644
+--- a/tests/linux_boot_probe.cpp
++++ b/tests/linux_boot_probe.cpp
+@@ -84,7 +84,7 @@ static void print_lane_causes(){
+   std::fprintf(stderr, "[vuelta] operaciones en vueltas largas %llu, de ellas en vueltas regulares %llu\n", (unsigned long long)cosmic_pc::mx_lap_ops.load(), (unsigned long long)cosmic_pc::mx_lap_regular_ops.load());
+   if (const char* out = std::getenv("PROBE_SIN_ORIGEN")) { if (auto* f = std::fopen(out, "w")) { const std::lock_guard<std::mutex> lock(cosmic_pc::Cpu::mx_repeat_mutex()); for (auto& [h, v] : cosmic_pc::Cpu::mx_missing_pages()) std::fprintf(f, "%016llx %llu %u\n", (unsigned long long)h, (unsigned long long)v.first, v.second); std::fclose(f); } }
+   { static const char* const w[] = {"sin medio","escrituras fijadas","traslado que no es de paginas enteras (llamadas)","sin pagina","derramada","ya citada","otra forma","bytes distintos","citada"}; for (unsigned i = 0; i < 9; ++i) std::fprintf(stderr, "[cita] %s: %llu\n", w[i], (unsigned long long)cosmic_pc::media_cite_why[i].load()); }
+-  std::fprintf(stderr, "[gl] %s\n", mundox_gl::motor::stats_json().c_str());
++  std::fprintf(stderr, "[gl] %s\n", mundox_gl::lista::stats_json().c_str());
+   for (auto& [why, n] : cosmic_pc::Cpu::mx_refusals()) std::fprintf(stderr, "[rechazo] %llu x %s\n", (unsigned long long)n, why.c_str());
+   std::fprintf(stderr, "[vigia] paginas de codigo vigiladas %llu, expulsadas por otra %llu, revision de codigo %llu\n", (unsigned long long)cosmic_pc::code_watch_new.load(), (unsigned long long)cosmic_pc::code_watch_evictions.load(), (unsigned long long)cosmic_pc::code_revision.load());
+   std::fprintf(stderr, "[pantalla] escrituras a la zona vigilada sin bus: %llu\n", (unsigned long long)cosmic_pc::lane_watched_writes.load());
+diff --git a/tests/puente_giro_test.cpp b/tests/puente_giro_test.cpp
+index 6ed8d16..e9e3e73 100644
+--- a/tests/puente_giro_test.cpp
++++ b/tests/puente_giro_test.cpp
+@@ -1,17 +1,24 @@
+ // El giro: la CPU prepara mientras la gráfica pinta. Una misma secuencia al azar (dibujos con puntos que se reescriben,
+ // imágenes que suben, superficies que nacen y mueren, lecturas a media carrera) se hace esperando siempre y sin esperar.
+-// Tiene que quedar lo mismo, punto por punto.   giro [rondas] [semilla] [0 = esperando siempre, 1 = con el giro] archivo
++// Tiene que quedar lo mismo, punto por punto.   giro [rondas] [semilla] [0 = esperando siempre, 1 = con el giro, 2 = además por la lista, en su hilo] archivo
+ #ifndef MXGL_CONSTANTES
+ #define MXGL_CONSTANTES (64u << 10)   // memoria chica a propósito: que dé muchas vueltas
+ #define MXGL_SUBIDAS (256u << 10)
++#define MXGL_LISTA_BYTES (256u << 10)   // y lista corta: que se llene
++#define MXGL_LISTA_PEDIDOS 64u
+ #endif
+-#include "puente/mundox_gl/motor_gl.hpp"
++#include "puente/mundox_gl/lista.hpp"
+ #include <random>
+-namespace m = mundox_gl::motor; using u32 = std::uint32_t;
++namespace m = mundox_gl::motor; namespace L = mundox_gl::lista; using u32 = std::uint32_t;
++static bool hilo = false;   // por la lista
++static void crea(u32 id, u32 t, u32 f, u32 b, u32 w, u32 h) { if (hilo) L::resource_create(id, t, f, b, w, h, {}); else m::resource_create(id, t, f, b, w, h); }
++static void quita(u32 id) { if (hilo) L::resource_destroy(id); else m::resource_destroy(id); }
++static void sube(u32 id, const u32* c, u32 paso, const std::uint8_t* d, std::size_t n) { if (hilo) L::upload(id, c, paso, 0, 0, std::vector<std::uint8_t>(d, d + n)); else m::upload(id, c, paso, d, n); }
++static bool lee_(u32 id, u32 x, u32 y, u32 w, u32 h, std::vector<std::uint8_t>& o) { return hilo ? L::read_box(id, x, y, w, h, o) : m::read_box(id, x, y, w, h, o); }
+ static std::vector<u32> w;
+ static void pon(u32 op, u32 obj, std::initializer_list<u32> a) { w.push_back(u32(a.size()) << 16 | obj << 8 | op); w.insert(w.end(), a); }
+ static u32 f(float x) { u32 v; std::memcpy(&v, &x, 4); return v; }
+-static void envia() { m::submit(1, reinterpret_cast<const std::uint8_t*>(w.data()), w.size() * 4); w.clear(); }
++static void envia() { const auto* p = reinterpret_cast<const std::uint8_t*>(w.data()); if (hilo) L::submit(1, p, w.size() * 4); else m::submit(1, p, w.size() * 4); w.clear(); }
+ // como lo manda Linux: el primero lleva el largo total con su cero final; los demas, el bit alto y donde van
+ static void sombreador(u32 id, u32 tipo, const std::string& t, size_t trozo) {
+   const size_t total = t.size() + 1;
+@@ -23,7 +30,7 @@ static void sombreador(u32 id, u32 tipo, const std::string& t, size_t trozo) {
+ 
+ int main(int n, char** v) {
+   const int rondas = n > 1 ? std::atoi(v[1]) : 400; const unsigned semilla = n > 2 ? unsigned(std::atoi(v[2])) : 1; const bool gira = n > 3 ? std::atoi(v[3]) != 0 : true; const char* sale = n > 4 ? v[4] : nullptr;
+-  m::spv_dir = "-"; m::lineal = !gira; if (!m::start()) { std::puts("sin Vulkan: no se prueba"); return 77; }
++  m::spv_dir = "-"; m::lineal = !gira; hilo = n > 3 && std::atoi(v[3]) == 2; if (!(hilo ? L::start() : m::start())) { std::puts("sin Vulkan: no se prueba"); return 77; }
+   std::mt19937 az(semilla); std::uint64_t huella = 1469598103934665603ull, leidos = 0; std::FILE* o = sale ? std::fopen(sale, "wb") : nullptr;
+   auto anota = [&](const std::vector<std::uint8_t>& p) { for (auto b : p) huella = (huella ^ b) * 1099511628211ull; leidos += p.size(); if (o) std::fwrite(p.data(), 1, p.size(), o); };
+   const std::string vs = "VERT\nDCL IN[0]\nDCL IN[1]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\n  0: MOV OUT[0], IN[0]\n  1: MOV OUT[1], IN[1]\n  2: END\n";
+@@ -33,29 +40,30 @@ int main(int n, char** v) {
+   pon(1, VIRGL_OBJECT_VERTEX_ELEMENTS, {4, 0, 0, 0, VIRGL_FORMAT_R32G32B32A32_FLOAT, 16, 0, 0, VIRGL_FORMAT_R32G32B32A32_FLOAT}); pon(1, VIRGL_OBJECT_SAMPLER_STATE, {8, 0, 0, 0, 0, 0, 0, 0, 0});
+   sombreador(5, 0, vs, 4096); sombreador(6, 1, fc, 4096); sombreador(7, 1, ft, 4096); pon(2, VIRGL_OBJECT_BLEND, {1}); pon(2, VIRGL_OBJECT_RASTERIZER, {2}); pon(2, VIRGL_OBJECT_DSA, {3}); pon(2, VIRGL_OBJECT_VERTEX_ELEMENTS, {4}); pon(31, 0, {5, 0}); envia();
+   struct T { u32 id, w, h, sup, vis; }; std::vector<T> ts; std::vector<u32> bs; u32 rec = 1, obj = 100;
+-  auto nace = [&] { T t{rec++, 8 + az() % 200, 8 + az() % 200, obj++, obj++}; m::resource_create(t.id, 2, VIRGL_FORMAT_B8G8R8A8_UNORM, 2, t.w, t.h); pon(1, VIRGL_OBJECT_SURFACE, {t.sup, t.id, VIRGL_FORMAT_B8G8R8A8_UNORM, 0, 0}); pon(1, VIRGL_OBJECT_SAMPLER_VIEW, {t.vis, t.id, VIRGL_FORMAT_B8G8R8A8_UNORM, 0, 0, 0x688}); envia(); return t; };
+-  auto bufer = [&] { const u32 b = rec++; m::resource_create(b, 0, VIRGL_FORMAT_R8_UNORM, 16, 4096, 1); return b; };
+-  auto lee = [&](const T& t) { std::vector<std::uint8_t> px; if (m::read_box(t.id, 0, 0, t.w, t.h, px)) anota(px); else huella ^= 77; };
++  auto nace = [&] { T t{rec++, 8 + az() % 200, 8 + az() % 200, obj++, obj++}; crea(t.id, 2, VIRGL_FORMAT_B8G8R8A8_UNORM, 2, t.w, t.h); pon(1, VIRGL_OBJECT_SURFACE, {t.sup, t.id, VIRGL_FORMAT_B8G8R8A8_UNORM, 0, 0}); pon(1, VIRGL_OBJECT_SAMPLER_VIEW, {t.vis, t.id, VIRGL_FORMAT_B8G8R8A8_UNORM, 0, 0, 0x688}); envia(); return t; };
++  auto bufer = [&] { const u32 b = rec++; crea(b, 0, VIRGL_FORMAT_R8_UNORM, 16, 4096, 1); return b; };
++  auto lee = [&](const T& t) { std::vector<std::uint8_t> px; if (lee_(t.id, 0, 0, t.w, t.h, px)) anota(px); else huella ^= 77; };
+   for (int i = 0; i < 6; ++i) ts.push_back(nace()); for (int i = 0; i < 3; ++i) bs.push_back(bufer());
+   std::vector<std::uint8_t> basura(200 * 200 * 4);
+   for (int r = 0; r < rondas; ++r) {
+     for (int d = 1 + int(az() % 40); d--;) switch (az() % 16) {
+-      case 0: { const u32 k = az() % ts.size(); pon(3, VIRGL_OBJECT_SURFACE, {ts[k].sup}); pon(3, VIRGL_OBJECT_SAMPLER_VIEW, {ts[k].vis}); envia(); m::resource_destroy(ts[k].id); ts[k] = nace(); break; }
+-      case 1: { const u32 k = az() % bs.size(); m::resource_destroy(bs[k]); bs[k] = bufer(); break; }
+-      case 2: case 3: { const T& t = ts[az() % ts.size()]; const u32 w_ = 1 + az() % t.w, h_ = 1 + az() % t.h, caja[6] = {az() % (t.w - w_ + 1), az() % (t.h - h_ + 1), 0, w_, h_, 1}; const u32 c0 = az(); for (std::size_t q = 0; q < std::size_t(w_) * h_; ++q) { const u32 x = c0 + u32(q) * 2654435761u; std::memcpy(&basura[q * 4], &x, 4); } m::upload(t.id, caja, w_ * 4, basura.data(), std::size_t(w_) * h_ * 4); break; }
++      case 0: { const u32 k = az() % ts.size(); pon(3, VIRGL_OBJECT_SURFACE, {ts[k].sup}); pon(3, VIRGL_OBJECT_SAMPLER_VIEW, {ts[k].vis}); envia(); quita(ts[k].id); ts[k] = nace(); break; }
++      case 1: { const u32 k = az() % bs.size(); quita(bs[k]); bs[k] = bufer(); break; }
++      case 2: case 3: { const T& t = ts[az() % ts.size()]; const u32 w_ = 1 + az() % t.w, h_ = 1 + az() % t.h, caja[6] = {az() % (t.w - w_ + 1), az() % (t.h - h_ + 1), 0, w_, h_, 1}; const u32 c0 = az(); for (std::size_t q = 0; q < std::size_t(w_) * h_; ++q) { const u32 x = c0 + u32(q) * 2654435761u; std::memcpy(&basura[q * 4], &x, 4); } sube(t.id, caja, w_ * 4, basura.data(), std::size_t(w_) * h_ * 4); break; }
+       case 4: { const T& t = ts[az() % ts.size()]; pon(5, 0, {1, 0, t.sup}); pon(7, 0, {4, f((az() % 9) / 8.f), f((az() % 9) / 8.f), f(.5f), f(1), 0, 0, 0}); envia(); break; }
+       default: {
+         const T& t = ts[az() % ts.size()]; const T& s = ts[az() % ts.size()]; const bool tex = az() % 2; const u32 b = bs[az() % bs.size()], hueco = az() % 42; float p[24]; const float x0 = (az() % 200) / 100.f - 1, y0 = (az() % 200) / 100.f - 1, g = (1 + az() % 150) / 100.f;
+         for (int q = 0; q < 3; ++q) { p[q * 8] = x0 + (q == 1 ? g : 0); p[q * 8 + 1] = y0 + (q == 2 ? g : 0); p[q * 8 + 2] = 0; p[q * 8 + 3] = 1; for (int e = 4; e < 8; ++e) p[q * 8 + e] = (az() % 256) / 255.f; }
+-        const u32 caja[6] = {hueco * 96, 0, 0, 96, 1, 1}; m::upload(b, caja, 0, reinterpret_cast<const std::uint8_t*>(p), 96);
++        const u32 caja[6] = {hueco * 96, 0, 0, 96, 1, 1}; sube(b, caja, 0, reinterpret_cast<const std::uint8_t*>(p), 96);
+         pon(5, 0, {1, 0, t.sup}); pon(4, 0, {0, f(t.w / 2.f), f(t.h / 2.f), f(.5f), f(t.w / 2.f), f(t.h / 2.f), f(.5f)}); pon(31, 0, {tex ? 7u : 6u, 1}); pon(10, 0, {1, 0, s.vis}); pon(18, 0, {1, 0, 8}); pon(6, 0, {32, 0, b});
+         pon(12, 0, {1, 0, f((az() % 256) / 255.f), f((az() % 256) / 255.f), f((az() % 256) / 255.f), f(1)}); pon(8, 0, {hueco * 3, 3, 4, 0, 1, 0, 0, 0, 0, hueco * 3, hueco * 3 + 2, 0}); envia();
+-        if (az() % 24 == 0) { static std::uint64_t q_ = 0; m::flow_close(q_); }   // lo que hace la salida a la pantalla: entregar y seguir
++        if (az() % 24 == 0) { static std::uint64_t q_ = 0; if (hilo) L::la().pon([] { m::flow_close(q_); }, 0, true); else m::flow_close(q_); }   // lo que hace la salida a la pantalla: entregar y seguir
+       }
+     }
+     if (az() % 6 == 0) lee(ts[az() % ts.size()]);
+   }
+   for (auto& t : ts) lee(t); if (o) std::fclose(o);
+-  std::printf("giro %d: huella %016llx, %llu bytes, entregas %llu, solapes %llu, prontas %llu, topes %llu, espera %.1f ms, por soltar %zu + %zu, saltados %llu, roto %d\n", int(gira), (unsigned long long)huella, (unsigned long long)leidos, (unsigned long long)m::entregadas, (unsigned long long)m::giro_solapes, (unsigned long long)m::giro_prontas, (unsigned long long)m::giro_topes, m::ns_espera / 1e6, m::garbage.size(), m::retired.size(), (unsigned long long)m::skipped, int(m::broken));
++  if (hilo) { L::espera(); std::printf("lista %s\n", L::la().json().c_str()); }
++  std::printf("giro %d: huella %016llx, %llu bytes, entregas %llu, solapes %llu, prontas %llu, topes %llu, espera %.1f ms, por soltar %zu + %zu, saltados %llu, roto %d\n", hilo ? 2 : int(gira), (unsigned long long)huella, (unsigned long long)leidos, (unsigned long long)m::entregadas, (unsigned long long)m::giro_solapes, (unsigned long long)m::giro_prontas, (unsigned long long)m::giro_topes, m::ns_espera / 1e6, m::garbage.size(), m::retired.size(), (unsigned long long)m::skipped, int(m::broken));
+   return m::broken ? 1 : 0;
+ }
+diff --git a/tests/puente_salida_test.cpp b/tests/puente_salida_test.cpp
+index ed0ace7..756b54b 100644
+--- a/tests/puente_salida_test.cpp
++++ b/tests/puente_salida_test.cpp
+@@ -7,9 +7,10 @@
+ 
+ #include <cstdio>
+ #include <random>
++#include <thread>
+ using namespace reverse_windows::puente;
+ using Ram = cosmic_pc::SparseRam;
+-namespace motor = mundox_gl::motor;
++namespace motor = mundox_gl::motor; namespace L = mundox_gl::lista;
+ using Bytes = std::vector<std::uint8_t>;
+ static int fallos = 0;
+ #define CHECK(c, ...) do { if (!(c)) { if (++fallos < 12) { std::printf("FALLA: "); std::printf(__VA_ARGS__); std::printf("\n"); } } } while (0)
+@@ -66,7 +67,7 @@ int main(int argc, char** argv) {
+     for (int r = 0; r < ch; ++r) for (int k = 0; k < cw; ++k) { const int x = mx - hx + k, y = my - hy + r; if (x < 0 || y < 0 || x >= int(W) || y >= int(H)) continue; const auto* p = &cur[(std::size_t(r) * cw + k) * 4]; auto* d = &o[(std::size_t(y) * W + x) * 4]; for (int j = 0; j < 3; ++j) d[j] = std::uint8_t(std::min(255, p[j] + (d[j] * (255 - p[3]) + 127) / 255)); } return o; };
+   auto& s = motor::salida(); std::uint64_t vistos = 0, mal = 0, zooms = 0, idas = 0, ventanas = 0, cambios = 0, copias_directo = 0;
+   auto mira = [&](const char* que, int ronda, int z = 0, int zx = 0, int zy = 0) {
+-    for (int i = 0; i < 2000 && s.sucia; ++i) { gpu.pulse(); if (s.sucia) usleep(100); }
++    L::espera(); for (int i = 0; i < 2000 && s.sucia; ++i) { gpu.pulse(); L::espera(); if (s.sucia) usleep(100); }
+     CHECK(!s.sucia, "ronda %d %s: el cuadro no salió (%s)", ronda, que, motor::salida_json().c_str()); motor::salida_espera_turnos();
+     const Bytes e = espera(); const auto* g = s.captura.p; const bool rgba = s.formato == VK_FORMAT_R8G8B8A8_UNORM; std::uint64_t dif = 0;
+     for (std::uint32_t y = 0; y < H; ++y) for (std::uint32_t x = 0; x < W; ++x) { std::uint8_t t[4] = {0, 0, 0, 255}; int ix = x, iy = y; if (z) { ix = int(std::floor((double(x) + .5 - zx) / z)); iy = int(std::floor((double(y) + .5 - zy) / z)); }
+@@ -82,21 +83,25 @@ int main(int argc, char** argv) {
+     else if (que == 10) { n = "imagen del puntero"; puntero(true); mira(n, r); }
+     else if (que == 11) { n = "otra pantalla"; auto it = sup.begin(); std::advance(it, al(0, int(sup.size()) - 1)); pantalla(it->first); avisa(); mira(n, r); ++cambios; }
+     else if (que == 12) { n = "superficie nueva y vieja fuera"; auto it = sup.begin(); std::advance(it, al(0, int(sup.size()) - 1)); const auto viejo = it->first; const auto id = crea(W, H); sube(sup[id]); pantalla(id); avisa(); if (viejo != id) { auto q = C::cmd(vg::RESOURCE_UNREF); C::add(q, viejo); C::add(q, std::uint32_t(0)); manda(q); sup.erase(viejo); } while (sup.size() < 3) crea(W, H); mira(n, r); ++cambios; }
+-    else if (que == 13) { n = "ventana nueva"; motor::salida_ventana(nullptr); gpu.pulse(); mira(n, r); ++ventanas; }
+-    else if (que == 14) { n = "ampliada"; const int z = al(2, 5), zx = -al(0, W), zy = -al(0, H); motor::salida_vista(zx, zy, z, W, false); gpu.pulse(); mira(n, r, z, zx, zy); motor::salida_vista(0, 0, 1, W, true); gpu.pulse(); mira("ajustada", r); ++zooms; }
++    else if (que == 13) { n = "ventana nueva"; L::salida_ventana(nullptr); gpu.pulse(); mira(n, r); ++ventanas; }
++    else if (que == 14) { n = "ampliada"; const int z = al(2, 5), zx = -al(0, W), zy = -al(0, H); L::salida_vista(zx, zy, z, W, false); gpu.pulse(); mira(n, r, z, zx, zy); L::salida_vista(0, 0, 1, W, true); gpu.pulse(); mira("ajustada", r); ++zooms; }
+     else if (al(0, 1)) { n = "consola de texto";   // superficie 2D: la escribe la CPU de Linux, no la gráfica; avisa solo de un pedazo
+       const auto antes = pan, id = sig++; auto q = C::cmd(vg::RESOURCE_CREATE_2D); for (std::uint32_t v : {id, 1u, W, H}) C::add(q, v); manda(q); Sup t{id, W, H, Bytes(std::size_t(W) * H * 4, 0), 0x3D000000}; respaldo(id, t.mem, W * H * 4);
+       for (auto& b : t.px) b = std::uint8_t(az()); ram.write_block(t.mem, t.px.data(), t.px.size()); q = C::cmd(vg::TRANSFER_TO_HOST_2D); for (std::uint32_t v : {0u, 0u, W, H}) C::add(q, v); C::add(q, std::uint64_t(0)); C::add(q, id); C::add(q, 0u); manda(q);
+       sup[id] = t; pantalla(id); q = C::cmd(vg::RESOURCE_FLUSH); for (std::uint32_t v : {1u, 1u, 8u, 16u, id, 0u}) C::add(q, v); manda(q); if (al(0, 1)) puntero(al(0, 1));
+       const Bytes e = espera(); std::uint64_t dif = 0; for (std::size_t i = 0; i < e.size(); ++i) if (i % 4 != 3) dif += vieja[i] != e[i]; CHECK(!dif && !gpu.direct_output(), "ronda %d: la consola difiere en %llu", r, (unsigned long long)dif); mal += dif; vistos += W * H; ++idas;
+       pantalla(antes); sup.erase(id); q = C::cmd(vg::RESOURCE_UNREF); C::add(q, id); C::add(q, 0u); manda(q); avisa(); mira("de la consola al escritorio", r); CHECK(gpu.direct_output(), "no volvió a directa"); continue; }
+-    else { n = "sin salida directa"; s.prueba = false; sube(sup[pan]); avisa(); if (al(0, 1)) { puntero(al(0, 1)); } const Bytes e = espera(); std::uint64_t dif = 0; for (std::size_t i = 0; i < e.size(); ++i) if (i % 4 != 3) dif += vieja[i] != e[i]; CHECK(!dif, "ronda %d: el camino de siempre difiere en %llu", r, (unsigned long long)dif); mal += dif; vistos += W * H; ++idas;
+-      s.prueba = true; sube(sup[pan]); avisa(); mira("de vuelta a directa", r); continue; }
++    else { n = "sin salida directa"; L::espera(); s.prueba = false; L::espera(); sube(sup[pan]); avisa(); if (al(0, 1)) { puntero(al(0, 1)); } const Bytes e = espera(); std::uint64_t dif = 0; for (std::size_t i = 0; i < e.size(); ++i) if (i % 4 != 3) dif += vieja[i] != e[i]; CHECK(!dif, "ronda %d: el camino de siempre difiere en %llu", r, (unsigned long long)dif); mal += dif; vistos += W * H; ++idas;
++      L::espera(); s.prueba = true; L::espera(); sube(sup[pan]); avisa(); mira("de vuelta a directa", r); continue; }
+     copias_directo += (copias - c0) + (motor::n_read - l0); if (motor::broken || fallos > 20) break;
+   }
++  // La app toca la pantalla desde su hilo (ventana, acercamiento, giros, informe) mientras Linux manda sin parar.
++  { std::atomic<bool> basta{false}; std::uint64_t vueltas = 0; std::thread app([&] { for (unsigned i = 0; !basta; ++i, ++vueltas) { if (i % 7 == 0) L::salida_vista(float(i % 50), 0, 1.f + i % 3, float(W), i % 2); if (i % 97 == 0) L::salida_ventana(nullptr); if (i % 31 == 0) (void)L::stats_json(); L::salida_gira(); (void)L::salida_tam(); usleep(50); } });
++    for (int r = 0; r < rondas && fallos < 20; ++r) { const int que = al(0, 9); if (que < 4) sube(sup[pan]); else if (que < 6) pinta(sup[pan]); else if (que == 6) puntero(al(0, 1)); else if (que == 7) { auto it = sup.begin(); std::advance(it, al(0, int(sup.size()) - 1)); pantalla(it->first); } else gpu.pulse(); avisa(); }
++    basta = true; app.join(); L::salida_vista(0, 0, 1, float(W), true); CHECK(L::la().pendiente, "la vista nueva no quedó anotada"); gpu.pulse(); mira("tras el cruce de hilos", rondas); std::printf("cruce: %llu vueltas de la app, lista %s\n", (unsigned long long)vueltas, L::la().json().c_str()); }
+   CHECK(!motor::broken, "motor detenido: %s", motor::broken_why.c_str()); CHECK(!copias_directo, "la CPU tocó la imagen %llu veces", (unsigned long long)copias_directo);
+   // La ventana que no se deja usar: se rinde sola y la imagen vuelve entera por el camino de siempre.
+-  s.prueba = false; vieja.clear(); gpu.pulse(); { const Bytes e = espera(); std::uint64_t dif = vieja.size() != e.size(); for (std::size_t i = 0; !vieja.empty() && i < e.size(); ++i) if (i % 4 != 3) dif += vieja[i] != e[i]; CHECK(!dif && !gpu.direct_output(), "al rendirse la imagen no volvió entera"); }
++  L::espera(); s.prueba = false; L::espera(); vieja.clear(); gpu.pulse(); { const Bytes e = espera(); std::uint64_t dif = vieja.size() != e.size(); for (std::size_t i = 0; !vieja.empty() && i < e.size(); ++i) if (i % 4 != 3) dif += vieja[i] != e[i]; CHECK(!dif && !gpu.direct_output(), "al rendirse la imagen no volvió entera"); }
+   std::printf("salida: %d rondas, %llu cuadros entregados, %llu puntos comparados, %llu distintos, copias de la CPU en directo %llu, pantallas %llu, ventanas %llu, zoom %llu, idas y vueltas %llu, fallos %d\n%s\n", rondas, (unsigned long long)s.cuadros, (unsigned long long)vistos, (unsigned long long)mal, (unsigned long long)copias_directo, (unsigned long long)cambios, (unsigned long long)ventanas, (unsigned long long)zooms, (unsigned long long)idas, fallos, motor::salida_json().c_str());
+   return fallos != 0;
+ }

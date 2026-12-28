@@ -16,6 +16,7 @@
 #include <chrono>
 #include <fstream>
 #include <atomic>
+#include <deque>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -27,7 +28,7 @@
 namespace mundox_gl::motor {
 using u32 = std::uint32_t;
 // Vulkan se abre en marcha (igual que el motor Venus de la tarjeta): sin enlazar nada al compilar.
-#define MXGL_VK(X) X(vkGetPhysicalDeviceProperties) X(vkDeviceWaitIdle) X(vkWaitForFences) X(vkResetFences) X(vkCreateFence) X(vkCmdPushConstants) X(vkGetQueryPoolResults) X(vkCmdEndQuery) X(vkCmdBeginQuery) X(vkCmdResetQueryPool) X(vkCreateQueryPool) X(vkAllocateCommandBuffers) X(vkAllocateDescriptorSets) X(vkAllocateMemory) X(vkBeginCommandBuffer) X(vkBindBufferMemory) X(vkBindImageMemory) X(vkCmdBeginRenderPass) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers) X(vkCmdBlitImage) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdEndRenderPass) X(vkCmdPipelineBarrier) X(vkCmdSetBlendConstants) X(vkCmdSetScissor) X(vkCmdSetStencilReference) X(vkCmdSetViewport) X(vkCreateBuffer) X(vkCreateCommandPool) X(vkCreateDescriptorPool) X(vkCreateDescriptorSetLayout) X(vkCreateDevice) X(vkCreateFramebuffer) X(vkCreateGraphicsPipelines) X(vkCreateImage) X(vkCreateImageView) X(vkCreateInstance) X(vkCreatePipelineLayout) X(vkCreateRenderPass) X(vkCreateSampler) X(vkCreateShaderModule) X(vkDestroyBuffer) X(vkDestroyFramebuffer) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroyPipeline) X(vkDestroyShaderModule) X(vkEndCommandBuffer) X(vkEnumerateDeviceExtensionProperties) X(vkEnumeratePhysicalDevices) X(vkFreeCommandBuffers) X(vkFreeMemory) X(vkGetBufferMemoryRequirements) X(vkGetDeviceQueue) X(vkGetImageMemoryRequirements) X(vkGetPhysicalDeviceFeatures) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkMapMemory) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkResetDescriptorPool) X(vkUpdateDescriptorSets)
+#define MXGL_VK(X) X(vkGetPhysicalDeviceProperties) X(vkDeviceWaitIdle) X(vkWaitForFences) X(vkGetFenceStatus) X(vkResetFences) X(vkCreateFence) X(vkCmdPushConstants) X(vkGetQueryPoolResults) X(vkCmdEndQuery) X(vkCmdBeginQuery) X(vkCmdResetQueryPool) X(vkCreateQueryPool) X(vkCreatePipelineCache) X(vkGetPipelineCacheData) X(vkAllocateCommandBuffers) X(vkAllocateDescriptorSets) X(vkAllocateMemory) X(vkBeginCommandBuffer) X(vkBindBufferMemory) X(vkBindImageMemory) X(vkCmdBeginRenderPass) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers) X(vkCmdBlitImage) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdCopyBufferToImage) X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdEndRenderPass) X(vkCmdPipelineBarrier) X(vkCmdSetBlendConstants) X(vkCmdSetScissor) X(vkCmdSetStencilReference) X(vkCmdSetViewport) X(vkCreateBuffer) X(vkCreateCommandPool) X(vkCreateDescriptorPool) X(vkCreateDescriptorSetLayout) X(vkCreateDevice) X(vkCreateFramebuffer) X(vkCreateGraphicsPipelines) X(vkCreateImage) X(vkCreateImageView) X(vkCreateInstance) X(vkCreatePipelineLayout) X(vkCreateRenderPass) X(vkCreateSampler) X(vkCreateShaderModule) X(vkDestroyBuffer) X(vkDestroyFramebuffer) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroyPipeline) X(vkDestroyShaderModule) X(vkEndCommandBuffer) X(vkEnumerateDeviceExtensionProperties) X(vkEnumeratePhysicalDevices) X(vkFreeCommandBuffers) X(vkFreeMemory) X(vkGetBufferMemoryRequirements) X(vkGetDeviceQueue) X(vkGetImageMemoryRequirements) X(vkGetPhysicalDeviceFeatures) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkMapMemory) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkResetDescriptorPool) X(vkUpdateDescriptorSets)
 #define X(n) inline PFN_##n n = nullptr;
 MXGL_VK(X)
 #undef X
@@ -65,8 +66,13 @@ inline Buf make_buf(VkDeviceSize size, VkBufferUsageFlags usage) {
   void* p; VK(vkMapMemory(dev, o.m, 0, VK_WHOLE_SIZE, 0, &p)); o.p = static_cast<std::uint8_t*>(p);
   return o;
 }
+}  // namespace mundox_gl::motor
+#include "recetas.hpp"
+#include "grupo.hpp"
+namespace mundox_gl::motor {
 struct Res {
-  bool pending = false;  // un dibujo de la corriente abierta usa este búfer...
+  bool pending = false;  // un dibujo todavía sin pintar usa este búfer...
+  std::uint64_t used_num = 0;  // la última entrega que lo usa (sigue en uso hasta que la gráfica la termina)
   VkDeviceSize used_lo = 0, used_hi = 0;  // ...en este tramo de bytes (lo demás se puede escribir sin esperar)
   u32 target = 0, format = 0, bind = 0, w = 0, h = 0;
   Buf buf;                                  // destino 0: búfer
@@ -259,20 +265,40 @@ inline VkCommandBuffer begin_cmd() {
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   VK(vkBeginCommandBuffer(c, &bi)); return c;
 }
-inline void end_cmd(VkCommandBuffer c) {
-  VK(vkEndCommandBuffer(c));
-  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &c;
-  VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE)); VK(vkQueueWaitIdle(queue));
-  vkFreeCommandBuffers(dev, pool, 1, &c);
-}
 // ---- Corriente sin esperas (la regla del bus Mundo X): nadie pide permiso antes. Dibujos, subidas y
 // superficies nuevas se van apuntando en una sola corriente y la gráfica los procesa juntos. Sólo se
 // espera cuando alguien toca la misma cosa: leer una superficie, o escribir en un búfer que un dibujo
 // pendiente todavía usa. Lo que se suelta mientras hay trabajo pendiente se destruye al cerrar la corriente.
-struct Garbage { VkFramebuffer fb = VK_NULL_HANDLE; std::vector<VkFramebuffer> fbs; std::vector<VkImageView> views; VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory bmem = VK_NULL_HANDLE; };
-inline VkCommandBuffer flow = VK_NULL_HANDLE; inline VkFramebuffer flow_pass = VK_NULL_HANDLE; inline std::vector<Garbage> garbage; inline std::vector<u32> flow_buffers;
+struct Garbage { std::uint64_t num = 0, sal = 0; VkFramebuffer fb = VK_NULL_HANDLE; std::vector<VkFramebuffer> fbs; std::vector<VkImageView> views; VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory bmem = VK_NULL_HANDLE; };
+inline std::deque<Garbage> garbage;
+// ---- Los lienzos abiertos. La corriente es una lista de tramos en orden: cada uno es un lienzo (una pasada de dibujo) o un
+// grupo de copias. Antes sólo había uno abierto: pintar la ventana, luego un trozo suelto y volver a la ventana la cerraba y
+// la abría otra vez, y en una gráfica por mosaicos cada apertura trae el lienzo entero y cada cierre lo guarda. Ahora lo
+// nuevo se suma al lienzo que ya está abierto, siempre que nada de lo que va después toque lo mismo:
+//   · lo que esto ESCRIBE no lo lee ni lo escribe ningún tramo posterior, y lo que LEE no lo escribe ninguno posterior.
+// Si hace falta un tramo nuevo, va lo más atrás que esa misma regla permita: así quien lo lea después puede seguir en el suyo.
+struct Tramo { VkCommandBuffer c = VK_NULL_HANDLE; VkFramebuffer fb = VK_NULL_HANDLE; bool abierto = false; std::vector<VkImage> lee, escribe; std::uint64_t hl = 0, he = 0; Grupo g; };
+inline std::vector<Tramo> tramos; inline std::size_t suelo = 0;   // por debajo del suelo ya no se añade nada
+inline const std::size_t kMirar = 96;                              // cuántos tramos hacia atrás se miran
+inline std::uint64_t pasadas = 0, juntados = 0, adelantados = 0;
 inline VkDeviceSize flow_staging = 0; inline u32 flow_sets = 0; inline bool lineal = false;
 inline std::uint64_t waits_read = 0, waits_buffer = 0, waits_full = 0, waits_lineal = 0, flow_work = 0;
+// ---- El giro: mientras la gráfica pinta una entrega, la CPU prepara la siguiente.
+//   prepara (corriente abierta) -> lista (entregada, en cola) -> pinta (la gráfica) -> se libera
+// No hay mesas fijas: la memoria de trabajo es circular, cada entrega ocupa sólo lo que necesita y lo devuelve en cuanto
+// la gráfica termina con ella. Las entregas terminan en orden, así que basta su número para saber qué sigue en uso.
+struct Entrega { std::uint64_t num = 0, u_fin = 0, s_fin = 0; std::vector<VkCommandBuffer> c; VkFence f = VK_NULL_HANDLE; VkDescriptorPool dp = VK_NULL_HANDLE; };
+inline std::deque<Entrega> vuelan; inline std::vector<VkFence> vallas_libres; inline std::vector<VkDescriptorPool> fondos_libres;
+inline std::uint64_t entregadas = 0, terminadas = 0;                     // números de entrega: la última mandada, la última pintada
+inline std::uint64_t u_cab = 0, u_col = 0, s_cab = 0, s_col = 0;          // memoria circular: constantes y subidas (cabeza y cola)
+inline std::uint64_t salida_mandadas = 0, salida_vistas = 0;              // lo mismo para los cuadros de la pantalla
+#ifndef MXGL_CONSTANTES
+#define MXGL_CONSTANTES (8u << 20)   // memoria circular de constantes
+#define MXGL_SUBIDAS (32u << 20)     // memoria circular de imagenes que suben
+#endif
+inline const std::size_t kVuelan = 4;                                     // entregas por delante, como mucho
+inline u32 flow_dibujos = 0; inline std::uint64_t ns_espera = 0, giro_solapes = 0, giro_prontas = 0, giro_topes = 0;
+inline std::uint64_t en_curso() { return !tramos.empty() ? entregadas + 1 : entregadas; }   // quien se suelta ahora puede estar en uso hasta esta entrega
 // Consultas de visibilidad ("¿cuántos puntos de este dibujo se llegaron a ver?"). Una consulta de OpenGL puede cruzar
 // varios pases de dibujo; en la gráfica cada tramo es una casilla del fondo de consultas y al final se suman.
 inline VkQueryPool q_pool = VK_NULL_HANDLE; inline const u32 q_size = 4096; inline u32 q_next = 0; inline bool q_precise = false, q_open = false; inline u32 q_slot = 0;
@@ -290,22 +316,57 @@ inline void ordena(VkCommandBuffer c) {
   vkCmdPipelineBarrier(c, pinta, pinta | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
 }
 inline bool salida_en_vuelo = false, salida_leyo = false;  // la salida está leyendo una superficie / la leyó desde la última corriente
-inline void salida_espera_turnos();
-inline VkCommandBuffer stream(bool outside_pass) {
-  if (!flow) {
-    flow = begin_cmd();
-    if (salida_leyo) {  // lo nuevo se pinta después de que la salida terminó de leer el cuadro anterior
-      VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; vkCmdPipelineBarrier(flow, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, nullptr, 0, nullptr); salida_leyo = false;
-    }
-  }
-  if (outside_pass && flow_pass) { q_before_end(flow); vkCmdEndRenderPass(flow); flow_pass = VK_NULL_HANDLE; }
-  ++flow_work; return flow;
+inline void salida_espera_turnos(); inline void salida_revisa();
+using Imagenes = std::initializer_list<VkImage>;
+inline std::uint64_t huella_img(VkImage i) { std::uint64_t h = 0; std::memcpy(&h, &i, std::min(sizeof h, sizeof i)); return 1ull << ((h * 0x9E3779B97F4A7C15ull) >> 58); }
+inline bool esta(const std::vector<VkImage>& v, VkImage i) { return std::find(v.begin(), v.end(), i) != v.end(); }
+inline void apunta(std::vector<VkImage>& v, std::uint64_t& h, VkImage i) { if (!i) return; const auto b = huella_img(i); if (!(h & b) || !esta(v, i)) { v.push_back(i); h |= b; } }
+inline bool escribe(const Tramo& t, VkImage i) { return i && (t.he & huella_img(i)) && esta(t.escribe, i); }
+inline bool toca(const Tramo& t, VkImage i) { return i && (escribe(t, i) || ((t.hl & huella_img(i)) && esta(t.lee, i))); }
+template <class L, class E> inline bool choca(const Tramo& t, const L& lee, const E& esc) { for (VkImage i : esc) if (toca(t, i)) return true; for (VkImage i : lee) if (escribe(t, i)) return true; return false; }
+inline bool en_tramos(VkImage i) { for (std::size_t k = suelo; k < tramos.size(); ++k) if (toca(tramos[k], i)) return true; return false; }
+inline std::vector<Grupo> grupos_libres; inline std::uint64_t grupos_escritos = 0, ordenes_juntadas = 0, ordenes_escritas = 0;
+inline void escribe_grupo(VkCommandBuffer c, const Grupo& g);
+inline void cierra_tramo(Tramo& t) {
+  if (!t.abierto) return;
+  if (!t.g.ordenes.empty()) { ++grupos_escritos; ordenes_juntadas += t.g.ordenes.size(); transforma(t.g); ordenes_escritas += t.g.ordenes.size(); escribe_grupo(t.c, t.g); }
+  t.g.vacia(); if (grupos_libres.size() < 64) grupos_libres.push_back(std::move(t.g)); t.g = {};
+  if (&t == &tramos.back()) q_before_end(t.c);
+  vkCmdEndRenderPass(t.c); t.abierto = false;
 }
-inline void flow_close(std::uint64_t& why);
+// Lo que venga después no se mezcla con lo de antes (las consultas cuentan justo lo suyo).
+inline void sella() { if (q_open && !tramos.empty()) cierra_tramo(tramos.back()); suelo = tramos.size(); }
+// Dónde va esto: devuelve el tramo que lo admite (true), o el sitio del tramo nuevo (false).
+template <class L, class E> inline bool busca(VkFramebuffer fb, const L& lee, const E& esc, std::size_t& en) {
+  en = tramos.size(); if (q_active) { if (en > suelo && tramos[en - 1].fb == fb && (!fb || tramos[en - 1].abierto)) { --en; return true; } return false; }
+  const std::size_t hasta = std::max(suelo, en > kMirar ? en - kMirar : 0);
+  while (en > hasta) { Tramo& t = tramos[en - 1]; if (t.fb == fb && (!fb || t.abierto)) { --en; return true; } if (choca(t, lee, esc)) return false; --en; }
+  return false;
+}
+inline Tramo& tramo_nuevo(std::size_t en, VkFramebuffer fb) {
+  if (q_open) cierra_tramo(tramos.back());
+  Tramo t; t.c = begin_cmd(); t.fb = fb; if (en < tramos.size()) ++adelantados;
+  if (salida_leyo && !en) {  // lo nuevo se pinta después de que la salida terminó de leer el cuadro anterior
+    VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; vkCmdPipelineBarrier(t.c, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+  }
+  return *tramos.insert(tramos.begin() + std::ptrdiff_t(en), std::move(t));
+}
+template <class L, class E> inline void anota(Tramo& t, const L& lee, const E& esc) { for (VkImage i : lee) apunta(t.lee, t.hl, i); for (VkImage i : esc) apunta(t.escribe, t.he, i); ++flow_work; }
+// Copias, subidas y limpiezas enteras: fuera de todo lienzo.
+inline VkCommandBuffer fuera(Imagenes lee, Imagenes esc) { std::size_t en; Tramo& t = busca(VK_NULL_HANDLE, lee, esc, en) ? tramos[en] : tramo_nuevo(en, VK_NULL_HANDLE); anota(t, lee, esc); return t.c; }
+// Un dibujo en su lienzo: sigue en el que ya está abierto, o abre uno.
+inline Tramo& lienzo(VkFramebuffer fb, VkRenderPass rp, u32 w, u32 h, const std::vector<VkImage>& lee, Imagenes esc) {
+  std::size_t en; if (busca(fb, lee, esc, en)) { Tramo& t = tramos[en]; if (en + 1 < tramos.size()) ++juntados; anota(t, lee, esc); return t; }
+  Tramo& t = tramo_nuevo(en, fb); anota(t, lee, esc); ++pasadas;
+  VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; bi.renderPass = rp; bi.framebuffer = fb; bi.renderArea = {{0, 0}, {w, h}};
+  q_before_pass(t.c); ordena(t.c); vkCmdBeginRenderPass(t.c, &bi, VK_SUBPASS_CONTENTS_INLINE); t.abierto = true; q_after_begin(t.c);
+  if (!grupos_libres.empty()) { t.g = std::move(grupos_libres.back()); grupos_libres.pop_back(); } t.g.w = w; t.g.h = h; return t;
+}
+inline void flow_close(std::uint64_t& why); inline void flow_close_espera(std::uint64_t& why); inline void recoge(); inline void espera_entrega(std::uint64_t num);
 // Versiones de un búfer: si Linux escribe donde un dibujo pendiente todavía lee, no se espera: la
 // escritura va a una versión nueva y el dibujo pendiente se queda con la suya. Las versiones viejas
 // se reutilizan cuando la gráfica termina.
-inline std::vector<Buf> retired; inline std::multimap<VkDeviceSize, Buf> spare; // Caché Mundo X del motor, en varias dimensiones a la vez. Cada cosa se reconoce por lo que ES, no por
+struct Retirado { Buf b; std::uint64_t num; }; inline std::deque<Retirado> retired; inline std::multimap<VkDeviceSize, Buf> spare; // Caché Mundo X del motor, en varias dimensiones a la vez. Cada cosa se reconoce por lo que ES, no por
 // el nombre que Linux le puso esta vez:
 //   forma     (formato, ancho, alto) -> superficie ya hecha en la gráfica (Linux las crea y suelta sin parar)
 //   contenido (constantes + texturas + muestreadores de un dibujo) -> sus datos ya preparados
@@ -315,8 +376,8 @@ inline std::vector<Buf> retired; inline std::multimap<VkDeviceSize, Buf> spare; 
 // y un solo tramo de memoria para todas las subidas (sin pedir memoria por cada una).
 struct Shape { u32 format, w, h, levels; bool operator<(const Shape& o) const { return std::tie(format, w, h, levels) < std::tie(o.format, o.w, o.h, o.levels); } };
 inline std::multimap<Shape, Res> shapes; inline VkDeviceSize shapes_bytes = 0, shapes_limit = 192u << 20;
-inline std::map<std::string, std::array<VkDescriptorSet, 2>> contents;
-inline Buf stage; inline VkDeviceSize stage_at = 0;
+struct Contenido { VkDescriptorSet ds[2]; const std::uint8_t* c[2]; u32 n[2]; std::uint64_t tex; }; inline std::map<std::string, Contenido> contents;
+inline Buf stage;
 inline std::uint64_t shape_hits = 0, shape_new = 0, content_hits = 0, content_new = 0, stage_uses = 0, stage_big = 0;
 inline std::uint64_t versions = 0, versions_reused = 0, unmade = 0, clears = 0, blits = 0, copies = 0, inline_writes = 0;
 inline std::map<int, std::uint64_t> skip_at;  // línea del motor -> cuántos dibujos dejó sin mandar (para saber qué falta)
@@ -327,22 +388,52 @@ inline u32 next_layer_stride = 0;  // bytes entre rebanadas de la próxima subid
 inline u32 next_depth = 1, next_layers = 1;  // profundidad y capas de la siguiente creación (texturas 3D, cúbicas, arreglos)
 inline u32 next_levels = 1, next_level = 0;  // datos extra de la siguiente creación / subida (niveles de detalle)
 
-inline void use_range(u32 id, Res& r, VkDeviceSize lo, VkDeviceSize hi) {
-  if (!r.pending) { r.pending = true; r.used_lo = lo; r.used_hi = hi; flow_buffers.push_back(id); }
+inline bool ocupado(Res& r) { if (r.pending && r.used_num <= terminadas) r.pending = false; return r.pending; }
+inline VkDescriptorPool fondo_nuevo() {
+  VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 24576}};
+  VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 4096; dpi.poolSizeCount = 2; dpi.pPoolSizes = ps; VkDescriptorPool p; VK(vkCreateDescriptorPool(dev, &dpi, nullptr, &p)); return p;
+}
+inline void use_range(Res& r, VkDeviceSize lo, VkDeviceSize hi) {
+  if (!ocupado(r)) { r.pending = true; r.used_lo = lo; r.used_hi = hi; }
   else { r.used_lo = std::min(r.used_lo, lo); r.used_hi = std::max(r.used_hi, hi); }
+  r.used_num = entregadas + 1;
 }
-inline void drop_garbage() {
-  if (salida_en_vuelo && !garbage.empty()) salida_espera_turnos();
-  for (auto& g : garbage) {
-    if (g.fb) vkDestroyFramebuffer(dev, g.fb, nullptr);
-    for (auto f : g.fbs) vkDestroyFramebuffer(dev, f, nullptr);
-    for (auto v : g.views) vkDestroyImageView(dev, v, nullptr);
-    if (g.img) vkDestroyImage(dev, g.img, nullptr);
-    if (g.mem) vkFreeMemory(dev, g.mem, nullptr);
-    if (g.buf) { vkDestroyBuffer(dev, g.buf, nullptr); vkFreeMemory(dev, g.bmem, nullptr); }
+inline void tira(Garbage& g) {
+  if (g.fb) vkDestroyFramebuffer(dev, g.fb, nullptr);
+  for (auto f : g.fbs) vkDestroyFramebuffer(dev, f, nullptr);
+  for (auto v : g.views) vkDestroyImageView(dev, v, nullptr);
+  if (g.img) vkDestroyImage(dev, g.img, nullptr);
+  if (g.mem) vkFreeMemory(dev, g.mem, nullptr);
+  if (g.buf) { vkDestroyBuffer(dev, g.buf, nullptr); vkFreeMemory(dev, g.bmem, nullptr); }
+}
+// Suelta lo que ya nadie usa: ni una entrega por pintar ni un cuadro que la pantalla todavía lee.
+inline void suelta() {
+  while (!garbage.empty() && garbage.front().num <= terminadas) {
+    if (garbage.front().sal > salida_vistas) { salida_revisa(); if (garbage.front().sal > salida_vistas) break; }
+    tira(garbage.front()); garbage.pop_front();
   }
-  garbage.clear();
+  while (!retired.empty() && retired.front().num <= terminadas) {
+    Buf b = retired.front().b; retired.pop_front(); retired_bytes -= b.size;
+    if (spare.size() < 64) spare.emplace(b.size, b); else { vkDestroyBuffer(dev, b.b, nullptr); vkFreeMemory(dev, b.m, nullptr); }
+  }
 }
+inline void basura(Garbage g) { g.num = en_curso(); g.sal = salida_mandadas; garbage.push_back(std::move(g)); }
+inline void retira(const Buf& b) { retired.push_back({b, en_curso()}); retired_bytes += b.size; }
+inline void termina(Entrega& e) {
+  terminadas = e.num; u_col = e.u_fin; s_col = e.s_fin; vkFreeCommandBuffers(dev, pool, u32(e.c.size()), e.c.data()); VK(vkResetFences(dev, 1, &e.f)); vallas_libres.push_back(e.f);
+  VK(vkResetDescriptorPool(dev, e.dp, 0)); fondos_libres.push_back(e.dp);
+}
+// Recoge las entregas que la gráfica ya pintó. No espera.
+inline void recoge() { bool algo = false; while (!vuelan.empty() && vkGetFenceStatus(dev, vuelan.front().f) == VK_SUCCESS) { termina(vuelan.front()); vuelan.pop_front(); algo = true; } if (algo || vuelan.empty()) suelta(); }
+// Espera a que la gráfica termine esa entrega (y las anteriores).
+inline void espera_entrega(std::uint64_t num) {
+  recoge(); if (vuelan.empty() || vuelan.front().num > num) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  while (!vuelan.empty() && vuelan.front().num <= num) { VK(vkWaitForFences(dev, 1, &vuelan.front().f, VK_TRUE, ~0ull)); termina(vuelan.front()); vuelan.pop_front(); }
+  ns_espera += std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()); suelta();
+}
+// Memoria circular: un trozo seguido de n bytes. false = todavía no hay sitio.
+inline bool cabe(const Buf& b, std::uint64_t& cab, std::uint64_t& col, VkDeviceSize n, std::uint64_t& ini) { if (cab == col && vuelan.empty()) cab = col = 0;  /* nadie la usa: se empieza desde el principio */ const VkDeviceSize p = cab % b.size; ini = p + n > b.size ? cab + (b.size - p) : cab; return ini + n - col <= b.size; }
 // Recetas de destino: una por pareja (formato de color, formato de profundidad).
 inline std::map<std::pair<VkFormat, VkFormat>, VkRenderPass> passes;
 inline VkRenderPass pass_for(VkFormat color, VkFormat depth) {
@@ -377,13 +468,13 @@ inline void make_texture(Res& r) {
   vi.subresourceRange = {aspect_of(r), 0, 1, 0, 1};
   VK(vkCreateImageView(dev, &vi, nullptr, &r.view));
   vi.subresourceRange.levelCount = r.levels; vi.subresourceRange.layerCount = r.layers;  // de aquí en adelante: todos los niveles
-  auto c = stream(true);  // todo vive en GENERAL: vale para pintar, muestrear y copiar
+  auto c = fuera({}, {r.img});  // todo vive en GENERAL: vale para pintar, muestrear y copiar
   VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}; b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
   b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = r.img; b.subresourceRange = vi.subresourceRange; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
   vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
   if (r.depth) { VkClearDepthStencilValue zero{1.0f, 0}; ordena(c), vkCmdClearDepthStencilImage(c, r.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &vi.subresourceRange); }
   else { VkClearColorValue zero{}; ordena(c), vkCmdClearColorImage(c, r.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &vi.subresourceRange); }
-  if (lineal) flow_close(waits_lineal);
+  if (lineal) flow_close_espera(waits_lineal);
 }
 // El marco de un dibujo: este color con (o sin) esa profundidad. Se hace una vez y se recuerda.
 inline VkFramebuffer frame_for(Res* color, Res* depth) {
@@ -428,7 +519,7 @@ inline std::map<int, VkShaderModule> modules; inline std::string spv_dir;
 inline std::vector<mundox_gl::Shader> own; inline std::map<std::string, int> own_index; inline std::uint64_t own_translated = 0, own_recalled = 0;
 inline std::map<std::vector<u32>, VkPipeline> pipelines;  // lo aprendido: una receta por forma de pintar
 inline std::map<std::vector<u32>, VkSampler> vk_samplers;   // por contenido: el mismo estado da el mismo muestreador, lo pida quien lo pida
-inline Buf uniforms; inline VkDeviceSize uniform_at = 0;
+inline Buf uniforms;
 inline Res white, white_cube, white_3d;  // relleno blanco para muestreadores sin textura (plano, cubo, volumen)
 inline std::uint64_t draws = 0, skipped = 0;
 inline std::map<VkFramebuffer, std::uint64_t> draws_on;
@@ -583,8 +674,7 @@ inline VkPipeline recipe(Ctx& c, u32 mode, VkFormat color_fmt, VkFormat depth_fm
   VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; ds.dynamicStateCount = 4; ds.pDynamicStates = dyn;
   VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO}; pi.stageCount = 2; pi.pStages = st; pi.pVertexInputState = &vin; pi.pInputAssemblyState = &ia;
   pi.pViewportState = &vp; pi.pRasterizationState = &ra; pi.pMultisampleState = &ms; pi.pColorBlendState = &cb; pi.pDynamicState = &ds; pi.layout = playout; pi.renderPass = pass_for(color_fmt, depth_fmt); if (depth_fmt != VK_FORMAT_UNDEFINED) pi.pDepthStencilState = &dss;
-  VkPipeline p; VK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pi, nullptr, &p));
-  return pipelines[key] = p;
+  return pipelines[key] = prepara_receta(pi);
 }
 inline bool can_border = false, can_mirror_clamp = false;
 inline VkSampler sampler_for(Ctx& c, u32 handle) {
@@ -616,9 +706,15 @@ inline VkSampler sampler_for(Ctx& c, u32 handle) {
 inline void upload_raw(u32 id, const u32 box[6], u32 paso, const std::uint8_t* dat, std::size_t bytes);
 inline void free_resource(Res& x);
 // Superficie de paso (misma forma): para copiar una superficie sobre sí misma (desplazar contenido, que es lo que hace un escritorio al mover).
+// Una superficie guardada de esa forma. Si la que hay todavía aparece en los lienzos abiertos, usarla obligaría a cerrar uno:
+// se prefiere otra igual que esté libre, y si no hay, se hace nueva (con tope).
+inline std::multimap<Shape, Res>::iterator forma_libre(const Shape& f) {
+  auto [a, b] = shapes.equal_range(f); std::size_t n = 0; for (auto i = a; i != b; ++i, ++n) if (!en_tramos(i->second.img)) return i;
+  return n && (n >= 8 || shapes_bytes > shapes_limit / 2) ? a : shapes.end();
+}
 inline Res scratch_like(const Res& x, u32 w, u32 h) {
   Res t; t.target = x.target; t.format = x.format; t.bind = x.bind; t.w = w; t.h = h; t.levels = 1;
-  auto known = shapes.find(Shape{t.format, t.w, t.h, 1});
+  auto known = forma_libre(Shape{t.format, t.w, t.h, 1});
   if (known != shapes.end()) { t = known->second; shapes.erase(known); shapes_bytes -= VkDeviceSize(t.w) * t.h * bpp(t.format); ++shape_hits; }
   else { make_texture(t); ++shape_new; }
   return t;
@@ -634,10 +730,24 @@ inline Frame frame_now(Ctx& c) {
   f.w = f.color && f.depth ? std::min(f.color->w, f.depth->w) : f.color ? f.color->w : f.depth->w; f.h = f.color && f.depth ? std::min(f.color->h, f.depth->h) : f.color ? f.color->h : f.depth->h;
   f.cf = f.color ? vkfmt(f.color->format) : VK_FORMAT_UNDEFINED; f.df = f.depth ? vkfmt(f.depth->format) : VK_FORMAT_UNDEFINED; f.ok = true; return f;
 }
+// La lista: el grupo, ya transformado, se escribe para la gráfica. Cada orden pone todo su estado.
+inline void escribe_grupo(VkCommandBuffer c, const Grupo& g) {
+  for (const Orden& o : g.ordenes) {
+    if (o.clase == Orden::Limpia) { VkClearRect rc{{{0, 0}, {g.w, g.h}}, 0, 1}; vkCmdClearAttachments(c, o.nlimpia, g.limpiezas.data() + o.limpia0, 1, &rc); continue; }
+    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, o.receta);
+    if (o.planos >= 0) vkCmdPushConstants(c, playout, VK_SHADER_STAGE_VERTEX_BIT, 0, 128, g.bloques[size_t(o.planos)].data());
+    if (o.rejilla >= 0) vkCmdPushConstants(c, playout, VK_SHADER_STAGE_FRAGMENT_BIT, stipple_at, 128, g.bloques[size_t(o.rejilla)].data());
+    vkCmdSetViewport(c, 0, 1, &o.visor); vkCmdSetScissor(c, 0, 1, &o.recorte); vkCmdSetBlendConstants(c, o.mezcla);
+    vkCmdSetStencilReference(c, VK_STENCIL_FACE_FRONT_BIT, o.plantilla & 0xff); vkCmdSetStencilReference(c, VK_STENCIL_FACE_BACK_BIT, (o.plantilla >> 8) & 0xff);
+    vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 2, o.ds, 0, nullptr);
+    for (u32 i = 0; i < o.nenlaces; ++i) { const Enlace& e = g.enlaces[o.enlace0 + i]; vkCmdBindVertexBuffers(c, e.ranura, 1, &e.b, &e.en); }
+    if (o.indexado) { vkCmdBindIndexBuffer(c, o.ib, o.ib_en, o.ancho_indice == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16); vkCmdDrawIndexed(c, o.cuenta, o.copias, o.inicio, o.sesgo, o.copia0); }
+    else vkCmdDraw(c, o.cuenta, o.copias, o.inicio, o.copia0);
+  }
+}
 inline u32 ctx_id = 0;  // contexto de la orden en curso
 inline void run_submit(Ctx& c, const std::vector<u32>& w) {
-  VkCommandBuffer cmd = stream(false); VkFramebuffer& in_pass = flow_pass;
-  auto leave = [&] { if (in_pass) { q_before_end(cmd); vkCmdEndRenderPass(cmd); in_pass = VK_NULL_HANDLE; } };
+  VkCommandBuffer cmd = VK_NULL_HANDLE; std::vector<VkImage> lee;
   std::vector<VkDescriptorSet> sets_used;
   for (size_t at = 0; at < w.size();) {
     const u32 head = w[at], op = head & 0xff, kind = (head >> 8) & 0xff, len = head >> 16; const u32* p = &w[at];
@@ -681,13 +791,13 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
       case VIRGL_CCMD_SET_SCISSOR_STATE: c.scissor.assign(p + 1, p + 1 + len); break;
       case VIRGL_CCMD_SET_VERTEX_BUFFERS: c.vb.assign(p + 1, p + 1 + len); break;
       case VIRGL_CCMD_SET_INDEX_BUFFER: c.ib.assign(p + 1, p + 1 + len); break;
-      case VIRGL_CCMD_BEGIN_QUERY: if (len >= 1) { leave(); q_active = (std::uint64_t(ctx_id) << 32) | p[1]; q_slots[q_active].clear(); } break;
-      case VIRGL_CCMD_END_QUERY: if (len >= 1) { leave(); q_active = 0; } break;
+      case VIRGL_CCMD_BEGIN_QUERY: if (len >= 1) { sella(); q_active = (std::uint64_t(ctx_id) << 32) | p[1]; q_slots[q_active].clear(); } break;
+      case VIRGL_CCMD_END_QUERY: if (len >= 1) { sella(); q_active = 0; } break;
       case VIRGL_CCMD_GET_QUERY_RESULT: if (len >= 1) {
         // la respuesta se deja en el búfer que Linux dio al crear la consulta: {estado 1 = lista, tamaño, resultado de 64 bits}
         auto qo = c.obj[VIRGL_OBJECT_QUERY].find(p[1]); if (qo == c.obj[VIRGL_OBJECT_QUERY].end() || qo->second.size() < 4) break;
-        const std::uint64_t qk = (std::uint64_t(ctx_id) << 32) | p[1]; if (q_active == qk) { leave(); q_active = 0; }
-        leave(); flow_close(waits_read); cmd = stream(false);
+        const std::uint64_t qk = (std::uint64_t(ctx_id) << 32) | p[1]; if (q_active == qk) { sella(); q_active = 0; }
+        flow_close_espera(waits_read);
         std::uint64_t total = 0; if (q_pool) for (u32 sl : q_slots[qk]) { std::uint64_t v = 0; if (vkGetQueryPoolResults(dev, q_pool, sl, 1, 8, &v, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) total += v; }
         const u32 qtype = qo->second[1] & 0xffff; if (qtype == 1 || qtype == 2) total = total ? 1 : 0;  // "¿se vio algo?"
         auto br = res.find(rid(qo->second[3])); const u32 qoff = qo->second[2];
@@ -706,28 +816,23 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
         if (len < 8) break;
         const Frame f = frame_now(c); if (!f.ok) { ++skipped, ++skip_at[__LINE__]; break; }
         Res* zs = f.depth; const VkFramebuffer frame = f.fb; const u32 fw = f.w, fh = f.h;
-        if (in_pass != frame) {
-          leave();
-          VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; bi.renderPass = pass_for(f.cf, f.df); bi.framebuffer = frame; bi.renderArea = {{0, 0}, {fw, fh}};
-          q_before_pass(cmd); ordena(cmd), vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE); in_pass = frame; q_after_begin(cmd);
-        }
+        lee.clear(); Tramo& tr = lienzo(frame, pass_for(f.cf, f.df), fw, fh, lee, {f.color ? f.color->img : VK_NULL_HANDLE, zs ? zs->img : VK_NULL_HANDLE});
         VkClearAttachment at[2]; u32 n = 0; const u32 what = p[1];
         if (f.color && (what & 0x3fc)) { at[n].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; at[n].colorAttachment = 0; std::memcpy(at[n].clearValue.color.float32, p + 2, 16); ++n; }
         if (zs && (what & 3)) {
           double depth = 1; std::memcpy(&depth, p + 6, 8); VkImageAspectFlags am = 0; if (what & 1) am |= VK_IMAGE_ASPECT_DEPTH_BIT; if ((what & 2) && (aspect_of(*zs) & VK_IMAGE_ASPECT_STENCIL_BIT)) am |= VK_IMAGE_ASPECT_STENCIL_BIT;
           if (am) { at[n].aspectMask = am; at[n].clearValue.depthStencil = {float(std::clamp(depth, 0.0, 1.0)), len >= 8 ? p[8] : 0}; ++n; }
         }
-        if (n) { VkClearRect rc{{{0, 0}, {fw, fh}}, 0, 1}; vkCmdClearAttachments(cmd, n, at, 1, &rc); ++clears; if (f.color) f.color->touch_all(); }
+        if (n) { Orden o; o.clase = Orden::Limpia; o.limpia0 = u32(tr.g.limpiezas.size()); o.nlimpia = n; tr.g.limpiezas.insert(tr.g.limpiezas.end(), at, at + n); tr.g.ordenes.push_back(o); ++clears; if (f.color) f.color->touch_all(); }
         break;
       }
       case VIRGL_CCMD_RESOURCE_INLINE_WRITE: {
         // datos pequeños que Linux manda dentro de la propia orden (puntos, constantes, texturas chicas)
         if (len < 12) break;
         const u32 box[6] = {p[6], p[7], p[8], p[9], p[10], p[11]};
-        const bool was_in = in_pass != VK_NULL_HANDLE; (void)was_in;
         next_level = p[2];
         upload_raw(rid(p[1]), box, p[4], reinterpret_cast<const std::uint8_t*>(p + 12), size_t(len - 11) * 4);
-        cmd = stream(false); ++inline_writes;
+        ++inline_writes;
         break;
       }
       case VIRGL_CCMD_BLIT: {
@@ -750,11 +855,10 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
         if (S.kind == 1) { if (p[18] >= 6) break; bl.srcSubresource.baseArrayLayer = p[18]; } else if (S.kind == 2) { if (p[18] >= std::max<u32>(1, S.dz >> sl)) break; bl.srcOffsets[0].z = int(p[18]); bl.srcOffsets[1].z = int(p[18]) + 1; }
         if (D.kind == 1) { if (p[9] >= 6) break; bl.dstSubresource.baseArrayLayer = p[9]; } else if (D.kind == 2) { if (p[9] >= std::max<u32>(1, D.dz >> dl)) break; bl.dstOffsets[0].z = int(p[9]); bl.dstOffsets[1].z = int(p[9]) + 1; }
         if ((S.kind || D.kind) && &D == &S && sl == dl) { ++skipped, ++skip_at[__LINE__]; break; }
-        leave();
         if (&D == &S && sl == dl) {   // el mismo nivel sobre sí mismo: por una superficie de paso
           const u32 x0 = u32(std::min(bl.srcOffsets[0].x, bl.srcOffsets[1].x)), y0 = u32(std::min(bl.srcOffsets[0].y, bl.srcOffsets[1].y));
           const u32 tw = u32(std::abs(bl.srcOffsets[1].x - bl.srcOffsets[0].x)), th = u32(std::abs(bl.srcOffsets[1].y - bl.srcOffsets[0].y));
-          Res t = scratch_like(S, tw, th); cmd = stream(true);
+          Res t = scratch_like(S, tw, th); cmd = fuera({S.img}, {t.img, D.img});
           VkImageCopy c1{}; c1.srcSubresource = bl.srcSubresource; c1.dstSubresource = {bl.srcSubresource.aspectMask, 0, 0, 1}; c1.srcOffset = {int(x0), int(y0), 0}; c1.extent = {tw, th, 1};
           if (S.depth) c1.srcSubresource.aspectMask = c1.dstSubresource.aspectMask = aspect_of(S);
           ordena(cmd), vkCmdCopyImage(cmd, S.img, VK_IMAGE_LAYOUT_GENERAL, t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c1);
@@ -764,7 +868,7 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
           if (dl == 0) D.touch(u32(std::min(bl.dstOffsets[0].x, bl.dstOffsets[1].x)), u32(std::min(bl.dstOffsets[0].y, bl.dstOffsets[1].y)), u32(std::max(bl.dstOffsets[0].x, bl.dstOffsets[1].x)), u32(std::max(bl.dstOffsets[0].y, bl.dstOffsets[1].y)));
           break;
         }
-        ordena(cmd), vkCmdBlitImage(cmd, S.img, VK_IMAGE_LAYOUT_GENERAL, D.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, (!S.depth && ((p[1] >> 8) & 3) == 1) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST); ++blits;
+        cmd = fuera({S.img}, {D.img}); ordena(cmd), vkCmdBlitImage(cmd, S.img, VK_IMAGE_LAYOUT_GENERAL, D.img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, (!S.depth && ((p[1] >> 8) & 3) == 1) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST); ++blits;
         if (dl == 0) D.touch(u32(std::min(bl.dstOffsets[0].x, bl.dstOffsets[1].x)), u32(std::min(bl.dstOffsets[0].y, bl.dstOffsets[1].y)), u32(std::max(bl.dstOffsets[0].x, bl.dstOffsets[1].x)), u32(std::max(bl.dstOffsets[0].y, bl.dstOffsets[1].y)));
         break;
       }
@@ -776,22 +880,22 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
         Res& D = d->second; Res& S = sr->second;
         if (D.target == 0 && S.target == 0) {
           const VkDeviceSize so = p[8], n = p[11], dof = p[3];
-          if (so + n <= S.buf.size && dof + n <= D.buf.size && S.buf.p && D.buf.p) { if (D.pending) flow_close(waits_buffer), cmd = stream(false); std::memmove(D.buf.p + dof, S.buf.p + so, n); }
+          if (so + n <= S.buf.size && dof + n <= D.buf.size && S.buf.p && D.buf.p) { if (ocupado(D)) flow_close_espera(waits_buffer); std::memmove(D.buf.p + dof, S.buf.p + so, n); }
           break;
         }
         if (!D.img || !S.img || D.depth != S.depth || D.kind || S.kind) { ++skipped, ++skip_at[__LINE__]; break; }
         const u32 w = std::min({p[11], S.w > p[8] ? S.w - p[8] : 0, D.w > p[3] ? D.w - p[3] : 0}), h = std::min({p[12], S.h > p[9] ? S.h - p[9] : 0, D.h > p[4] ? D.h - p[4] : 0});
         if (!w || !h) break;
-        leave();
         if (&D == &S) {   // sobre sí misma: origen -> superficie de paso -> destino (en orden, dentro de la corriente)
           if (p[8] == p[3] && p[9] == p[4]) break;
-          Res t = scratch_like(S, w, h); cmd = stream(true);
+          Res t = scratch_like(S, w, h); cmd = fuera({S.img}, {t.img, D.img});
           VkImageCopy c1{}; c1.srcSubresource = {aspect_of(S), 0, 0, 1}; c1.dstSubresource = {aspect_of(t), 0, 0, 1}; c1.srcOffset = {int(p[8]), int(p[9]), 0}; c1.extent = {w, h, 1};
           ordena(cmd), vkCmdCopyImage(cmd, S.img, VK_IMAGE_LAYOUT_GENERAL, t.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c1);
           VkImageCopy c2{}; c2.srcSubresource = c1.dstSubresource; c2.dstSubresource = c1.srcSubresource; c2.dstOffset = {int(p[3]), int(p[4]), 0}; c2.extent = {w, h, 1};
           ordena(cmd), vkCmdCopyImage(cmd, t.img, VK_IMAGE_LAYOUT_GENERAL, D.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c2);
           free_resource(t); D.touch(p[3], p[4], p[3] + w, p[4] + h); ++copies; break;
         }
+        cmd = fuera({S.img}, {D.img});
         if (vkfmt(D.format) == vkfmt(S.format)) {
           VkImageCopy cp{}; cp.srcSubresource = {aspect_of(S), 0, 0, 1}; cp.dstSubresource = {aspect_of(D), 0, 0, 1}; cp.srcOffset = {int(p[8]), int(p[9]), 0}; cp.dstOffset = {int(p[3]), int(p[4]), 0}; cp.extent = {w, h, 1};
           ordena(cmd), vkCmdCopyImage(cmd, S.img, VK_IMAGE_LAYOUT_GENERAL, D.img, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
@@ -816,21 +920,27 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
         VkDeviceSize ub_size[2] = {1024, 1024};
         if (spv_dir == "-") { const int sh[2] = {vs, fs}; for (int k = 0; k < 2; ++k) if (sh[k] >= 0 && sh[k] < int(own.size())) ub_size[k] = std::max<VkDeviceSize>(1024, (VkDeviceSize(own[sh[k]].consts) * 16 + 255) & ~VkDeviceSize(255)); }
         if (ub_size[0] + ub_size[1] > uniforms.size) { ++skipped, ++skip_at[__LINE__]; break; }
-        if (flow_sets + 2 > 4000 || uniform_at + ub_size[0] + ub_size[1] > uniforms.size) { flow_close(waits_full); cmd = stream(false); }
-        if (in_pass != frame) {
-          leave();
-          VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO}; bi.renderPass = pass_for(f.cf, f.df); bi.framebuffer = frame; bi.renderArea = {{0, 0}, {fw, fh}};
-          q_before_pass(cmd); ordena(cmd), vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE); in_pass = frame; q_after_begin(cmd);
-        }
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-        { const auto& rs_ = c.obj[VIRGL_OBJECT_RASTERIZER][c.bound[VIRGL_OBJECT_RASTERIZER]]; if (can_clip && rs_.size() > 4 && (rs_[4] >> 24) & 0xff) vkCmdPushConstants(cmd, playout, VK_SHADER_STAGE_VERTEX_BIT, 0, 128, c.clip);
-          if (rs_.size() > 1 && (rs_[1] & (1u << 22))) vkCmdPushConstants(cmd, playout, VK_SHADER_STAGE_FRAGMENT_BIT, stipple_at, 128, c.stipple);
+        // la gráfica está parada y se cambia de lienzo: lo que ya hay se le entrega, y pinta mientras aquí se sigue
+        struct Puesta { Res* r = nullptr; const std::vector<u32>* v = nullptr; } puesta[12];
+        lee.clear();   // las texturas que este dibujo lee de verdad (Linux deja puestas otras que el sombreador no usa)
+        for (u32 st_ = 0; st_ < 2; ++st_) { const int sh_i = st_ == 0 ? vs : fs; const bool sabe = spv_dir == "-" && sh_i >= 0 && sh_i < int(own.size());
+          for (u32 k_ = 0; k_ < (st_ ? 8u : 4u) && k_ < c.views[st_].size(); ++k_) { const u32 vh = c.views[st_][k_]; if (!vh) continue; const bool usa = !(sabe && !own[sh_i].dims.count(k_) && !own[sh_i].samplers.count(k_));
+            auto vo = c.obj[VIRGL_OBJECT_SAMPLER_VIEW].find(vh); if (vo == c.obj[VIRGL_OBJECT_SAMPLER_VIEW].end()) continue; auto q = res.find(rid(vo->second[1])); if (q != res.end() && q->second.img && &q->second != target && &q->second != zs) { puesta[st_ * 4 + k_] = {&q->second, &vo->second}; if (usa) lee.push_back(q->second.img); } } }
+        const VkImage pinta[2] = {target ? target->img : VK_NULL_HANDLE, zs ? zs->img : VK_NULL_HANDLE};
+        if (flow_dibujos >= 64) { std::size_t en; if (!busca(frame, lee, pinta, en)) { recoge(); if (vuelan.empty()) flow_close(giro_prontas); } }
+        std::uint64_t u_ini = 0; const VkDeviceSize ub_total = ub_size[0] + ub_size[1];
+        if (flow_sets + 2 > 4000) flow_close(waits_full);
+        while (!cabe(uniforms, u_cab, u_col, ub_total, u_ini)) { if (vuelan.empty()) flow_close(waits_full); espera_entrega(vuelan.front().num); }
+        ++flow_dibujos;
+        Grupo& g = lienzo(frame, pass_for(f.cf, f.df), fw, fh, lee, {pinta[0], pinta[1]}).g;
+        Orden o; o.receta = pipe; o.vs = vs; o.fs = fs; o.modo = mode; o.enlace0 = u32(g.enlaces.size());
+        { const auto& rs_ = c.obj[VIRGL_OBJECT_RASTERIZER][c.bound[VIRGL_OBJECT_RASTERIZER]]; if (can_clip && rs_.size() > 4 && (rs_[4] >> 24) & 0xff) o.planos = g.bloque(c.clip);
+          if (rs_.size() > 1 && (rs_[1] & (1u << 22))) o.rejilla = g.bloque(c.stipple);
           if (std::getenv("MOTOR_DEPURA")) std::fprintf(stderr, "[dibujo] modo %u r0 %08x punteado %08x %08x\n", mode, rs_.size() > 1 ? rs_[1] : 0, c.stipple[0], c.stipple[1]); }
         ++draws_on[frame];
         float vp[6] = {float(fw) / 2, float(fh) / 2, 0.5f, float(fw) / 2, float(fh) / 2, 0.5f};
         if (c.viewport.size() >= 7) std::memcpy(vp, &c.viewport[1], 24);
         VkViewport v{vp[3] - vp[0], vp[4] - vp[1], 2 * vp[0], 2 * vp[1], std::clamp(vp[5] - vp[2], 0.0f, 1.0f), std::clamp(vp[5] + vp[2], 0.0f, 1.0f)};
-        vkCmdSetViewport(cmd, 0, 1, &v);
         VkRect2D sc{{0, 0}, {fw, fh}};
         const auto& rs = c.obj[VIRGL_OBJECT_RASTERIZER][c.bound[VIRGL_OBJECT_RASTERIZER]];
         if (rs.size() > 1 && (rs[1] & (1u << 14)) && c.scissor.size() >= 3) {
@@ -838,8 +948,7 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
           sc.offset = {int(std::min(minx, fw)), int(std::min(miny, fh))};
           sc.extent = {std::min(maxx, fw) > minx ? std::min(maxx, fw) - minx : 0, std::min(maxy, fh) > miny ? std::min(maxy, fh) - miny : 0};
         }
-        vkCmdSetScissor(cmd, 0, 1, &sc); vkCmdSetBlendConstants(cmd, c.blend_color);
-        vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, c.stencil_ref & 0xff); vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, (c.stencil_ref >> 8) & 0xff);
+        o.visor = v; o.recorte = sc; std::memcpy(o.mezcla, c.blend_color, 16); o.plantilla = c.stencil_ref;
         if (target) {  // lo que este dibujo puede tocar: la tijera recortada por el visor (nada se pinta fuera de los dos)
           const float vx0 = std::min(v.x, v.x + v.width), vx1 = std::max(v.x, v.x + v.width), vy0 = std::min(v.y, v.y + v.height), vy1 = std::max(v.y, v.y + v.height);
           const float tx0 = std::max(float(sc.offset.x), std::floor(vx0)), ty0 = std::max(float(sc.offset.y), std::floor(vy0));
@@ -872,9 +981,8 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
           const u32 st_ = s_ < 4 ? 0 : 1, k_ = s_ < 4 ? s_ : s_ - 4;
           const int sh_i = st_ == 0 ? vs : fs; u32 want = 0; if (spv_dir == "-" && sh_i >= 0 && sh_i < int(own.size())) { auto dm = own[sh_i].dims.find(k_); if (dm != own[sh_i].dims.end()) want = dm->second; }
           im[s_] = {VK_NULL_HANDLE, want == 1 ? swizzled_view(white_cube, 0x688) : want == 2 ? swizzled_view(white_3d, 0x688) : white.view, VK_IMAGE_LAYOUT_GENERAL};
-          const u32 vh = k_ < c.views[st_].size() ? c.views[st_][k_] : 0, sh = k_ < c.samplers[st_].size() ? c.samplers[st_][k_] : 0;
-          auto vo = c.obj[VIRGL_OBJECT_SAMPLER_VIEW].find(vh);
-          if (vh && vo != c.obj[VIRGL_OBJECT_SAMPLER_VIEW].end()) { auto r = res.find(rid(vo->second[1])); if (r != res.end() && r->second.img && r->second.kind == want && &r->second != target && &r->second != zs) im[s_].imageView = swizzled_view(r->second, vo->second.size() > 5 ? vo->second[5] : 0x688, vo->second.size() > 4 ? (vo->second[4] & 0xff) : 0, vo->second.size() > 4 ? ((vo->second[4] >> 8) & 0xff) : 255); }  // leer la misma superficie en la que se pinta no está definido: se da blanco
+          const u32 sh = k_ < c.samplers[st_].size() ? c.samplers[st_][k_] : 0; const auto& pu = puesta[s_];   // la misma superficie en la que se pinta no se lee (no está definido): se da blanco
+          if (pu.r && pu.r->kind == want) { const auto& v_ = *pu.v; im[s_].imageView = swizzled_view(*pu.r, v_.size() > 5 ? v_[5] : 0x688, v_.size() > 4 ? (v_[4] & 0xff) : 0, v_.size() > 4 ? ((v_[4] >> 8) & 0xff) : 255); }
           im[s_].sampler = sampler_for(c, sh);
         }
         const int alto_en = spv_dir == "-" && fs < int(own.size()) ? own[fs].alto_en : -1; const float alto = float(fh);
@@ -882,26 +990,27 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
         for (u32 stage_i = 0; stage_i < 2; ++stage_i) { const u32 n = u32(std::min<size_t>(ub_size[stage_i], c.consts[stage_i].size() * 4)); key.append(reinterpret_cast<const char*>(&n), 4); if (n) key.append(reinterpret_cast<const char*>(c.consts[stage_i].data()), n); }
         for (u32 s_ = 0; s_ < 12; ++s_) { key.append(reinterpret_cast<const char*>(&im[s_].imageView), sizeof(VkImageView)); key.append(reinterpret_cast<const char*>(&im[s_].sampler), sizeof(VkSampler)); }
         auto known = contents.find(key);
-        if (known != contents.end()) { ds[0] = known->second[0]; ds[1] = known->second[1]; ++content_hits; }
+        if (known != contents.end()) ++content_hits;
         else {
           ++content_new; flow_sets += 2;
           VkDescriptorSetLayout ls[2] = {layout0, layout1};
           VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; ai.descriptorPool = dpool; ai.descriptorSetCount = 2; ai.pSetLayouts = ls;
           VK(vkAllocateDescriptorSets(dev, &ai, ds));
+          Contenido co{}; co.tex = 0xcbf29ce484222325ull; for (auto& i_ : im) for (std::uint64_t x_ : {std::uint64_t(i_.imageView), std::uint64_t(i_.sampler)}) co.tex = (co.tex ^ x_) * 0x9E3779B97F4A7C15ull, co.tex ^= co.tex >> 29;
           VkDescriptorBufferInfo ub[2]; VkWriteDescriptorSet wr[14]{}; u32 nw = 0;
           for (u32 stage_i = 0; stage_i < 2; ++stage_i) {
-            const VkDeviceSize at_u = uniform_at; uniform_at += ub_size[stage_i];
+            const VkDeviceSize at_u = u_ini % uniforms.size + (stage_i ? ub_size[0] : 0); if (stage_i) u_cab = u_ini + ub_total;
             std::memset(uniforms.p + at_u, 0, ub_size[stage_i]);
             if (!c.consts[stage_i].empty()) std::memcpy(uniforms.p + at_u, c.consts[stage_i].data(), std::min<size_t>(ub_size[stage_i], c.consts[stage_i].size() * 4));
             if (stage_i == 1 && alto_en >= 0) std::memcpy(uniforms.p + at_u + VkDeviceSize(alto_en) * 16, &alto, 4);
-            ub[stage_i] = {uniforms.b, at_u, ub_size[stage_i]};
+            co.c[stage_i] = uniforms.p + at_u; co.n[stage_i] = u32(ub_size[stage_i]); ub[stage_i] = {uniforms.b, at_u, ub_size[stage_i]};
             wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr[nw].dstSet = ds[0]; wr[nw].dstBinding = stage_i; wr[nw].descriptorCount = 1; wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; wr[nw].pBufferInfo = &ub[stage_i]; ++nw;
           }
           for (u32 s_ = 0; s_ < 12; ++s_) { wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; wr[nw].dstSet = ds[1]; wr[nw].dstBinding = s_ < 4 ? s_ : 12 + s_; wr[nw].descriptorCount = 1; wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wr[nw].pImageInfo = &im[s_]; ++nw; }
           vkUpdateDescriptorSets(dev, nw, wr, 0, nullptr);
-          contents.emplace(std::move(key), std::array<VkDescriptorSet, 2>{ds[0], ds[1]});
+          co.ds[0] = ds[0]; co.ds[1] = ds[1]; known = contents.emplace(std::move(key), co).first;
         }
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 2, ds, 0, nullptr);
+        { const Contenido& co = known->second; for (int k = 0; k < 2; ++k) { o.ds[k] = co.ds[k]; o.constantes[k] = co.c[k]; o.nconstantes[k] = co.n[k]; } o.texturas = co.tex; }
         bool ok = true;
         // con índices: el primero y el último punto que de verdad se usan (se leen del búfer de índices)
         u32 min_index = 0xffffffffu, max_index = 0; bool first_index_ok = false;
@@ -923,7 +1032,7 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
         }
         for (size_t i = 0; ok && i + 2 < c.vb.size(); i += 3) {
           auto r = res.find(rid(c.vb[i + 2])); if (r == res.end() || !r->second.buf.b) continue;  // ranura vacía: las que SÍ usa el dibujo ya se comprobaron arriba
-          VkDeviceSize off = c.vb[i + 1]; vkCmdBindVertexBuffers(cmd, u32(i / 3), 1, &r->second.buf.b, &off);
+          VkDeviceSize off = c.vb[i + 1]; g.enlaces.push_back({u32(i / 3), c.vb[i], r->second.buf.b, off, r->second.buf.size, r->second.buf.p});
           // tramo exacto que usa este dibujo: por punto (del primero al último) o por copia (instancias)
           bool per_instance = false; { const auto& ve = c.obj[VIRGL_OBJECT_VERTEX_ELEMENTS][c.bound[VIRGL_OBJECT_VERTEX_ELEMENTS]]; for (size_t e = 1; e + 3 < ve.size(); e += 4) if (ve[e + 2] == i / 3 && ve[e + 1]) per_instance = true; }
           const VkDeviceSize stride = c.vb[i];
@@ -941,13 +1050,14 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
             for (size_t e = 1; ok && e + 3 < ve.size(); e += 4) if (ve[e + 2] == i / 3 && !ve[e + 1] && last >= 0 && off + VkDeviceSize(last) * stride + ve[e] + vertex_bytes(ve[e + 3]) > r->second.buf.size) ok = false;
             if (!ok) break;
           }
-          use_range(r->first, r->second, lo, std::min(hi, r->second.buf.size));
+          use_range(r->second, lo, std::min(hi, r->second.buf.size));
         }
         if (ok && indexed) {
           auto r = c.ib.size() >= 3 ? res.find(rid(c.ib[0])) : res.end();
           if (r == res.end() || !r->second.buf.b || !first_index_ok) ok = false;  // índices fuera del búfer: no se dibuja
-          else { use_range(r->first, r->second, c.ib[2], std::min<VkDeviceSize>(r->second.buf.size, VkDeviceSize(c.ib[2]) + VkDeviceSize(count) * (c.ib[1] == 4 ? 4 : 2))); vkCmdBindIndexBuffer(cmd, r->second.buf.b, c.ib[2], c.ib[1] == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16); vkCmdDrawIndexed(cmd, count, instances, 0, int(bias), first_instance); }  // con índices, el inicio ya va en el desplazamiento del búfer (así lo hace la referencia)
-        } else if (ok) vkCmdDraw(cmd, count, instances, start, first_instance);
+          else { use_range(r->second, c.ib[2], std::min<VkDeviceSize>(r->second.buf.size, VkDeviceSize(c.ib[2]) + VkDeviceSize(count) * (c.ib[1] == 4 ? 4 : 2))); o.indexado = true; o.ib = r->second.buf.b; o.ib_en = c.ib[2]; o.ib_p = r->second.buf.p; o.ancho_indice = c.ib[1] == 4 ? 4 : 2; o.sesgo = int(bias); }  // con índices, el inicio ya va en el desplazamiento del búfer (así lo hace la referencia)
+        } else o.inicio = start;
+        if (ok) { o.nenlaces = u32(g.enlaces.size()) - o.enlace0; o.cuenta = count; o.copias = instances; o.copia0 = first_instance; g.ordenes.push_back(o); } else g.enlaces.resize(o.enlace0);
         if (!ok && std::getenv("MOTOR_DEPURA")) { std::fprintf(stderr, "[salto] indexado=%d inicio=%u cuenta=%u min=%u max=%u bias=%d ib=%zu:", int(indexed), start, count, min_index, max_index, int(bias), c.ib.size()); for (u32 v : c.ib) std::fprintf(stderr, " %u", v); std::fprintf(stderr, " | vb:"); for (size_t i = 0; i + 2 < c.vb.size(); i += 3) { auto r = res.find(rid(c.vb[i + 2])); std::fprintf(stderr, " [salto %u desp %u tam %llu]", c.vb[i], c.vb[i + 1], r == res.end() ? 0ull : (unsigned long long)r->second.buf.size); } const auto& ve = c.obj[VIRGL_OBJECT_VERTEX_ELEMENTS][c.bound[VIRGL_OBJECT_VERTEX_ELEMENTS]]; for (size_t e = 1; e + 3 < ve.size(); e += 4) std::fprintf(stderr, " el(desp %u div %u buf %u fmt %u)", ve[e], ve[e + 1], ve[e + 2], ve[e + 3]); std::fprintf(stderr, "\n"); }
         if (!ok) ++skipped, ++skip_at[__LINE__];
         break;
@@ -956,20 +1066,22 @@ inline void run_submit(Ctx& c, const std::vector<u32>& w) {
     }
     at += 1 + len;
   }
-  if (lineal) flow_close(waits_lineal);
+  if (lineal) flow_close_espera(waits_lineal);
 }
+// Entrega la corriente a la gráfica y sigue: no espera a que la pinte.
 inline void flow_close(std::uint64_t& why) {
-  if (!flow) return;
-  if (flow_pass) { q_before_end(flow); vkCmdEndRenderPass(flow); flow_pass = VK_NULL_HANDLE; }
-  end_cmd(flow); flow = VK_NULL_HANDLE; ++why;
-  VK(vkResetDescriptorPool(dev, dpool, 0)); uniform_at = 0; flow_sets = 0; flow_staging = 0; contents.clear(); stage_at = 0;
-  for (u32 id : flow_buffers) { auto it = res.find(rid(id)); if (it != res.end()) it->second.pending = false; }
-  flow_buffers.clear();
-  drop_garbage();
-  for (auto& b : retired) { if (spare.size() < 64) spare.emplace(b.size, b); else { vkDestroyBuffer(dev, b.b, nullptr); vkFreeMemory(dev, b.m, nullptr); } }
-  retired.clear(); retired_bytes = 0;
+  if (tramos.empty()) return;
+  Entrega e; for (auto& t : tramos) { cierra_tramo(t); VK(vkEndCommandBuffer(t.c)); e.c.push_back(t.c); }
+  recoge(); if (!vuelan.empty()) ++giro_solapes;
+  e.num = entregadas + 1; e.u_fin = u_cab; e.s_fin = s_cab; e.dp = dpool;
+  if (vallas_libres.empty()) { VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; VK(vkCreateFence(dev, &fi, nullptr, &e.f)); } else { e.f = vallas_libres.back(); vallas_libres.pop_back(); }
+  VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = u32(e.c.size()); si.pCommandBuffers = e.c.data(); VK(vkQueueSubmit(queue, 1, &si, e.f));
+  tramos.clear(); suelo = 0; salida_leyo = false; entregadas = e.num; vuelan.push_back(std::move(e)); ++why; flow_sets = 0; flow_staging = 0; flow_dibujos = 0; contents.clear();
+  if (vuelan.size() > kVuelan) { ++giro_topes; espera_entrega(vuelan.front().num); }
+  if (fondos_libres.empty()) dpool = fondo_nuevo(); else { dpool = fondos_libres.back(); fondos_libres.pop_back(); }
 }
-
+// Entrega y espera a que quede pintado: sólo para quien necesita ver el resultado.
+inline void flow_close_espera(std::uint64_t& why) { flow_close(why); espera_entrega(entregadas); }
 
 // ---- lo que llama quien tiene el motor
 inline bool started = false;
@@ -1030,7 +1142,7 @@ inline bool start_raw() {
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qi; dci.pEnabledFeatures = &feat; dci.enabledExtensionCount = u32(exts.size()); dci.ppEnabledExtensionNames = exts.data(); { void** tail = const_cast<void**>(&dci.pNext); if (can_last_vertex) { *tail = &pvf; tail = &pvf.pNext; } if (can_border) { *tail = &cbf; tail = &cbf.pNext; } if (can_line_stipple) { *tail = &lrf; tail = &lrf.pNext; } }
   if (vkCreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) { broken_why = "la grafica no abre"; return false; }
   { VkQueryPoolCreateInfo qi2{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi2.queryType = VK_QUERY_TYPE_OCCLUSION; qi2.queryCount = q_size; if (vkCreateQueryPool(dev, &qi2, nullptr, &q_pool) != VK_SUCCESS) q_pool = VK_NULL_HANDLE; }
-  vkGetDeviceQueue(dev, qfam, 0, &queue);
+  vkGetDeviceQueue(dev, qfam, 0, &queue); recetas_abre();
   VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pci.queueFamilyIndex = qfam; pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; VK(vkCreateCommandPool(dev, &pci, nullptr, &pool));
   VkAttachmentDescription ad{}; ad.format = VK_FORMAT_B8G8R8A8_UNORM; ad.samples = VK_SAMPLE_COUNT_1_BIT; ad.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; ad.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
   ad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; ad.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; ad.initialLayout = ad.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1043,9 +1155,8 @@ inline bool start_raw() {
   VkDescriptorSetLayout ls[2] = {layout0, layout1}; VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pli.setLayoutCount = 2; pli.pSetLayouts = ls; VkPushConstantRange pcr[2] = {{VK_SHADER_STAGE_VERTEX_BIT, 0, 128}, {VK_SHADER_STAGE_FRAGMENT_BIT, 128, 128}}; pli.pushConstantRangeCount = 2; pli.pPushConstantRanges = pcr;
   if (stipple_at == 0) { pcr[0] = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128}; pli.pushConstantRangeCount = 1; }  // 8 planos de recorte
   VK(vkCreatePipelineLayout(dev, &pli, nullptr, &playout));
-  VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 24576}};
-  VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dpi.maxSets = 4096; dpi.poolSizeCount = 2; dpi.pPoolSizes = ps; VK(vkCreateDescriptorPool(dev, &dpi, nullptr, &dpool));
-  uniforms = make_buf(4u << 20, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+  dpool = fondo_nuevo();
+  uniforms = make_buf(MXGL_CONSTANTES, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
   white.format = VIRGL_FORMAT_R8G8B8A8_UNORM; white.w = white.h = 1; make_texture(white);
   white_cube.format = white_3d.format = VIRGL_FORMAT_R8G8B8A8_UNORM; white_cube.w = white_cube.h = white_3d.w = white_3d.h = 1; white_cube.kind = 1; white_cube.layers = 6; white_3d.kind = 2; make_texture(white_cube); make_texture(white_3d);
   return started = true;
@@ -1054,11 +1165,10 @@ inline void free_resource(Res& x) {
   if (x.img && !x.kind && shapes_bytes < shapes_limit) {  // la superficie se guarda por su forma: la próxima igual ya está hecha
     shapes_bytes += VkDeviceSize(x.w) * x.h * bpp(x.format); shapes.emplace(Shape{x.format, x.w, x.h, x.levels}, x); x = Res{}; return;
   }
-  if (x.buf.b && !x.img) { retired.push_back(x.buf); retired_bytes += x.buf.size; x = Res{}; if (!flow) { std::uint64_t none = 0; (void)none; for (auto& b : retired) { if (spare.size() < 64) spare.emplace(b.size, b); else { vkDestroyBuffer(dev, b.b, nullptr); vkFreeMemory(dev, b.m, nullptr); } } retired.clear(); retired_bytes = 0; } return; }
+  if (x.buf.b && !x.img) { retira(x.buf); x = Res{}; recoge(); return; }
   Garbage g; g.fb = x.fb; for (auto& [k, v] : x.fbs) g.fbs.push_back(v); for (auto& [k, v] : x.swizzled) g.views.push_back(v); if (x.view) g.views.push_back(x.view);
   g.img = x.img; g.mem = x.mem; g.buf = x.buf.b; g.bmem = x.buf.m;
-  garbage.push_back(std::move(g)); x = Res{};
-  if (!flow) drop_garbage();  // nada pendiente: se suelta ya
+  basura(std::move(g)); x = Res{}; recoge();   // si nada la usa, se suelta ya
 }
 // RESOURCE_CREATE_3D: id, destino, formato, bind, ancho, alto
 inline void resource_create_raw(u32 id, u32 target, u32 format, u32 bind, u32 w, u32 h) {
@@ -1072,15 +1182,15 @@ inline void resource_create_raw(u32 id, u32 target, u32 format, u32 bind, u32 w,
     else x.buf = make_buf(size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
   } else {
     { u32 lv = std::max<u32>(1, std::min<u32>(x.levels, 15)); while (lv > 1 && (std::max(x.w, x.h) >> (lv - 1)) == 0) --lv; x.levels = lv; }
-    auto known = x.kind ? shapes.end() : shapes.find(Shape{x.format, x.w, x.h, x.levels});
+    auto known = x.kind ? shapes.end() : forma_libre(Shape{x.format, x.w, x.h, x.levels});
     if (known != shapes.end()) {
       // misma forma: la superficie ya existe; sólo se limpia (en orden, dentro de la corriente)
       const u32 target_ = x.target, bind_ = x.bind; x = known->second; x.target = target_; x.bind = bind_; shapes.erase(known);
       shapes_bytes -= VkDeviceSize(x.w) * x.h * bpp(x.format); ++shape_hits;
-      auto cb = stream(true); VkImageSubresourceRange all{aspect_of(x), 0, x.levels, 0, 1};
+      auto cb = fuera({}, {x.img}); VkImageSubresourceRange all{aspect_of(x), 0, x.levels, 0, 1};
       if (x.depth) { VkClearDepthStencilValue one{1.0f, 0}; ordena(cb), vkCmdClearDepthStencilImage(cb, x.img, VK_IMAGE_LAYOUT_GENERAL, &one, 1, &all); }
       else { VkClearColorValue zero{}; ordena(cb), vkCmdClearColorImage(cb, x.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all); }
-      if (lineal) flow_close(waits_lineal);
+      if (lineal) flow_close_espera(waits_lineal);
     } else { make_texture(x); ++shape_new; }
     x.touch_all();
   }
@@ -1101,20 +1211,22 @@ inline void upload_depth(Res& x, u32 level, const u32 box[6], size_t salto, cons
                if (has_s) sb.p[size_t(row) * w + col] = std::uint8_t(v >> 24); }
     else std::memcpy(zb.p + (size_t(row) * w + col) * zpunto, q, zpunto);
   }
-  auto c = stream(true); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, level, 0, 1}; rg.imageOffset = {int(box[0]), int(box[1]), 0}; rg.imageExtent = {w, h, 1};
+  auto c = fuera({}, {x.img}); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, level, 0, 1}; rg.imageOffset = {int(box[0]), int(box[1]), 0}; rg.imageExtent = {w, h, 1};
   ordena(c), vkCmdCopyBufferToImage(c, zb.b, x.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
   if (has_s) { rg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT; ordena(c), vkCmdCopyBufferToImage(c, sb.b, x.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg); }
-  Garbage g; g.buf = zb.b; g.bmem = zb.m; garbage.push_back(std::move(g)); if (has_s) { Garbage g2; g2.buf = sb.b; g2.bmem = sb.m; garbage.push_back(std::move(g2)); }
-  flow_staging += size_t(w) * h * 5; if (lineal) flow_close(waits_lineal); else if (flow_staging > (96u << 20)) flow_close(waits_full);
+  Garbage g; g.buf = zb.b; g.bmem = zb.m; basura(std::move(g)); if (has_s) { Garbage g2; g2.buf = sb.b; g2.bmem = sb.m; basura(std::move(g2)); }
+  flow_staging += size_t(w) * h * 5; if (lineal) flow_close_espera(waits_lineal); else if (flow_staging > (96u << 20)) flow_close_espera(waits_full);
 }
+// Lo copiado queda a la vista de la CPU.
+inline void para_cpu(VkCommandBuffer c) { VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_HOST_READ_BIT; vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b, 0, nullptr, 0, nullptr); }
 inline bool read_depth(Res& x, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::uint8_t>& out) {
   const VkFormat vf = vkfmt(x.format); const size_t punto = bpp(x.format), zpunto = vf == VK_FORMAT_D16_UNORM ? 2 : 4;
   const bool z24 = x.format == VIRGL_FORMAT_Z24_UNORM_S8_UINT || x.format == VIRGL_FORMAT_Z24X8_UNORM; const bool has_s = (aspect_of(x) & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
   Buf zb = make_buf(size_t(bw) * bh * zpunto + 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT); Buf sb{}; if (has_s) sb = make_buf(size_t(bw) * bh + 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-  auto c = stream(true); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}; rg.imageOffset = {int(bx), int(by), 0}; rg.imageExtent = {bw, bh, 1};
+  auto c = fuera({x.img}, {}); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}; rg.imageOffset = {int(bx), int(by), 0}; rg.imageExtent = {bw, bh, 1};
   ordena(c), vkCmdCopyImageToBuffer(c, x.img, VK_IMAGE_LAYOUT_GENERAL, zb.b, 1, &rg);
   if (has_s) { rg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT; ordena(c), vkCmdCopyImageToBuffer(c, x.img, VK_IMAGE_LAYOUT_GENERAL, sb.b, 1, &rg); }
-  flow_close(waits_read);
+  para_cpu(c); flow_close_espera(waits_read);
   out.assign(size_t(bw) * bh * punto, 0);
   for (size_t i = 0; i < size_t(bw) * bh; ++i) {
     if (z24) { u32 d; if (vf == VK_FORMAT_D24_UNORM_S8_UINT) { std::memcpy(&d, zb.p + i * 4, 4); d &= 0xffffffu; } else { float f; std::memcpy(&f, zb.p + i * 4, 4); d = u32(std::clamp(double(f), 0.0, 1.0) * 16777215.0 + 0.5); }
@@ -1128,12 +1240,12 @@ inline void upload_raw(u32 id, const u32 box[6], u32 paso, const std::uint8_t* d
   const u32 level_in = next_level; next_level = 0; const u32 layer_stride_in = next_layer_stride; next_layer_stride = 0;
   auto it = res.find(id); if (it == res.end()) return; Res& x = it->second;
   if (x.target == 0) {
-    if (x.pending && box[0] < x.used_hi && VkDeviceSize(box[0]) + box[3] > x.used_lo) {
+    if (ocupado(x) && box[0] < x.used_hi && VkDeviceSize(box[0]) + box[3] > x.used_lo) {
       Buf nb; auto sp = spare.find(x.buf.size);
       if (sp != spare.end()) { nb = sp->second; spare.erase(sp); ++versions_reused; }
       else nb = make_buf(x.buf.size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-      std::memcpy(nb.p, x.buf.p, x.buf.size); retired.push_back(x.buf); retired_bytes += x.buf.size; x.buf = nb; x.pending = false; ++versions;
-      if (retired_bytes > (64u << 20)) flow_close(waits_full);  // tope de memoria en versiones
+      std::memcpy(nb.p, x.buf.p, x.buf.size); retira(x.buf); x.buf = nb; x.pending = false; ++versions;
+      if (retired_bytes > (64u << 20)) { recoge(); if (retired_bytes > (64u << 20)) flow_close_espera(waits_full); }  // tope de memoria en versiones
     }
     if (box[0] < x.buf.size) std::memcpy(x.buf.p + box[0], dat, std::min(std::min(size_t(box[3]), bytes), size_t(x.buf.size - box[0]))); return; }
   const u32 level = level_in < x.levels ? level_in : 0; const u32 lw = std::max<u32>(1, x.w >> level), lh = std::max<u32>(1, x.h >> level);
@@ -1148,38 +1260,39 @@ inline void upload_raw(u32 id, const u32 box[6], u32 paso, const std::uint8_t* d
   if (x.depth) { upload_depth(x, level, box, paso ? paso : size_t(lw) * bpp(x.format), dat, bytes); return; }
   const size_t punto = bpp(x.format), fila = size_t(box[3]) * punto, salto = paso ? paso : size_t(lw) * punto;
   const size_t need = fila * box[4]; if (bytes < (size_t(box[4]) - 1) * salto + fila) return;
-  Buf st; VkDeviceSize st_at = 0; const bool big = need > (8u << 20);
+  Buf st; VkDeviceSize st_at = 0; const bool big = need > MXGL_SUBIDAS / 4;
   if (big) { st = make_buf(need, VK_BUFFER_USAGE_TRANSFER_SRC_BIT); ++stage_big; }
   else {
-    if (!stage.b) stage = make_buf(32u << 20, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-    if (stage_at + need > stage.size) flow_close(waits_full);
-    st = stage; st_at = stage_at; stage_at += (need + 15) & ~VkDeviceSize(15); ++stage_uses;
+    if (!stage.b) stage = make_buf(MXGL_SUBIDAS, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    const VkDeviceSize ocupa = (need + 15) & ~VkDeviceSize(15); std::uint64_t ini = 0;
+    while (!cabe(stage, s_cab, s_col, ocupa, ini)) { if (vuelan.empty()) flow_close(waits_full); espera_entrega(vuelan.front().num); }
+    st = stage; st_at = ini % stage.size; s_cab = ini + ocupa; ++stage_uses;
   }
   for (u32 row = 0; row < box[4]; ++row) std::memcpy(st.p + st_at + row * fila, dat + row * salto, fila);
-  auto c = stream(true); VkBufferImageCopy rg{}; rg.bufferOffset = st_at; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, x.kind == 1 ? box[2] : 0, 1}; rg.imageOffset = {int(box[0]), int(box[1]), x.kind == 2 ? int(box[2]) : 0}; rg.imageExtent = {box[3], box[4], 1};
+  auto c = fuera({}, {x.img}); VkBufferImageCopy rg{}; rg.bufferOffset = st_at; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, x.kind == 1 ? box[2] : 0, 1}; rg.imageOffset = {int(box[0]), int(box[1]), x.kind == 2 ? int(box[2]) : 0}; rg.imageExtent = {box[3], box[4], 1};
   ordena(c), vkCmdCopyBufferToImage(c, st.b, x.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
   if (level == 0) x.touch(box[0], box[1], box[0] + box[3], box[1] + box[4]);
-  if (big) { Garbage g; g.buf = st.b; g.bmem = st.m; garbage.push_back(std::move(g)); flow_staging += need; }
-  if (lineal) flow_close(waits_lineal); else if (flow_staging > (96u << 20)) flow_close(waits_full);
+  if (big) { Garbage g; g.buf = st.b; g.bmem = st.m; basura(std::move(g)); flow_staging += need; }
+  if (lineal) flow_close_espera(waits_lineal); else if (flow_staging > (96u << 20)) flow_close_espera(waits_full);
 }
 // Lee una caja de una textura (para la pantalla y para TRANSFER_FROM_HOST_3D): filas seguidas, bytes del formato.
 inline Buf read_stage;  // un solo tramo para todas las lecturas (sin pedir memoria cada vez)
 inline std::uint8_t* read_dst = nullptr; inline size_t read_dst_stride = 0;  // si están puestos, la lectura cae directa en esa memoria (la pantalla)
 inline bool read_box_raw(u32 id, u32 bx, u32 by, u32 bw, u32 bh, std::vector<std::uint8_t>& out) {
   auto it = res.find(id); if (it == res.end()) return false; Res& x = it->second;
-  if (x.target == 0) { flow_close(waits_read); if (bx >= x.buf.size) return false; out.assign(x.buf.p + bx, x.buf.p + std::min<VkDeviceSize>(x.buf.size, VkDeviceSize(bx) + bw)); return true; }
+  if (x.target == 0) { if (bx >= x.buf.size) return false; out.assign(x.buf.p + bx, x.buf.p + std::min<VkDeviceSize>(x.buf.size, VkDeviceSize(bx) + bw)); return true; }
   if (!x.img || !bw || !bh || bx + bw > x.w || by + bh > x.h) return false;
   if (x.depth) { if (read_dst) return false; return read_depth(x, bx, by, bw, bh, out); }
   const size_t bytes = size_t(bw) * bh * bpp(x.format);
   if (read_stage.size < bytes) {
-    flow_close(waits_read);
+    flow_close_espera(waits_read);
     if (read_stage.b) { vkDestroyBuffer(dev, read_stage.b, nullptr); vkFreeMemory(dev, read_stage.m, nullptr); }
     read_stage = make_buf(std::max<size_t>(bytes, 4u << 20), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
   }
   // la copia de vuelta va al final de la misma corriente: una sola espera para lo pintado y para la lectura
-  auto c = stream(true); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rg.imageOffset = {int(bx), int(by), 0}; rg.imageExtent = {bw, bh, 1};
+  auto c = fuera({x.img}, {}); VkBufferImageCopy rg{}; rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rg.imageOffset = {int(bx), int(by), 0}; rg.imageExtent = {bw, bh, 1};
   ordena(c), vkCmdCopyImageToBuffer(c, x.img, VK_IMAGE_LAYOUT_GENERAL, read_stage.b, 1, &rg);
-  flow_close(waits_read);  // quien lee necesita lo pintado: aquí, y sólo aquí, se espera
+  para_cpu(c); flow_close_espera(waits_read);  // quien lee necesita lo pintado: aquí, y sólo aquí, se espera
   if (read_dst) { const size_t fila = size_t(bw) * bpp(x.format); for (u32 row = 0; row < bh; ++row) std::memcpy(read_dst + size_t(row) * read_dst_stride, read_stage.p + size_t(row) * fila, fila); }
   else out.assign(read_stage.p, read_stage.p + bytes);
   return true;
@@ -1227,7 +1340,7 @@ inline void context_destroy(u32 ctx) {
   ctxs.erase(ctx);
   if (!started || broken || pipelines.size() < recipe_limit) return;
   try {
-    std::uint64_t none = 0; flow_close(none);
+    std::uint64_t none = 0; flow_close_espera(none);
     for (auto& [k, p] : pipelines) if (p) vkDestroyPipeline(dev, p, nullptr);
     recipes_dropped += pipelines.size(); pipelines.clear();
     for (auto& [k, m] : modules) vkDestroyShaderModule(dev, m, nullptr); modules.clear();
@@ -1243,9 +1356,9 @@ inline std::string salida_json();
 inline std::string stats_json() {
   std::string why; for (char ch : broken_why) why.push_back(ch == '"' || ch == '\\' || ch < 32 ? ' ' : ch);
   std::string sk; for (auto& [l, n] : skip_at) sk += std::to_string(l) + ":" + std::to_string(n) + " ";
-  char b[2600]; std::snprintf(b, sizeof b, "{\"on\":%d,\"broken\":%d,\"why\":\"%s\",\"draws\":%llu,\"skipped\":%llu,\"recipes\":%zu,\"shaders_translated\":%llu,\"shaders_known\":%llu,\"unmade\":%llu,\"waits_read\":%llu,\"waits_full\":%llu,\"versions\":%llu,\"shape_hits\":%llu,\"shape_new\":%llu,\"content_hits\":%llu,\"content_new\":%llu,\"ms_submit\":%llu,\"ms_upload\":%llu,\"ms_read\":%llu,\"ms_create\":%llu,\"reads\":%llu,\"read_mb\":%llu,\"clears\":%llu,\"blits\":%llu,\"copies\":%llu,\"inline_writes\":%llu,\"reads_saved\":%llu,\"skips\":\"%s\",\"salida\":%s}",
+  char b[2600]; std::snprintf(b, sizeof b, "{\"on\":%d,\"broken\":%d,\"why\":\"%s\",\"draws\":%llu,\"skipped\":%llu,\"recipes\":%zu,\"shaders_translated\":%llu,\"shaders_known\":%llu,\"unmade\":%llu,\"waits_read\":%llu,\"waits_full\":%llu,\"giro\":{\"entregas\":%llu,\"solapes\":%llu,\"prontas\":%llu,\"topes\":%llu,\"ms_espera\":%llu},\"lienzos\":{\"pasadas\":%llu,\"juntados\":%llu,\"adelantados\":%llu},\"grupos\":{\"hechos\":%llu,\"ordenes\":%llu,\"escritas\":%llu},\"recetas\":{\"hechas\":%llu,\"ms\":%.1f,\"leido\":%llu,\"escrito\":%llu,\"tiradas\":%llu},\"versions\":%llu,\"shape_hits\":%llu,\"shape_new\":%llu,\"content_hits\":%llu,\"content_new\":%llu,\"ms_submit\":%llu,\"ms_upload\":%llu,\"ms_read\":%llu,\"ms_create\":%llu,\"reads\":%llu,\"read_mb\":%llu,\"clears\":%llu,\"blits\":%llu,\"copies\":%llu,\"inline_writes\":%llu,\"reads_saved\":%llu,\"skips\":\"%s\",\"salida\":%s}",
     int(started), int(broken), why.c_str(), (unsigned long long)draws, (unsigned long long)skipped, pipelines.size(), (unsigned long long)own_translated, (unsigned long long)own_recalled, (unsigned long long)unmade,
-    (unsigned long long)waits_read, (unsigned long long)waits_full, (unsigned long long)versions, (unsigned long long)shape_hits, (unsigned long long)shape_new, (unsigned long long)content_hits, (unsigned long long)content_new, (unsigned long long)(ns_submit / 1000000), (unsigned long long)(ns_upload / 1000000), (unsigned long long)(ns_read / 1000000), (unsigned long long)(ns_create / 1000000), (unsigned long long)n_read, (unsigned long long)(read_bytes >> 20), (unsigned long long)clears, (unsigned long long)blits, (unsigned long long)copies, (unsigned long long)inline_writes, (unsigned long long)reads_saved, sk.c_str(), salida_json().c_str());
+    (unsigned long long)waits_read, (unsigned long long)waits_full, (unsigned long long)entregadas, (unsigned long long)giro_solapes, (unsigned long long)giro_prontas, (unsigned long long)giro_topes, (unsigned long long)(ns_espera / 1000000), (unsigned long long)pasadas, (unsigned long long)juntados, (unsigned long long)adelantados, (unsigned long long)grupos_escritos, (unsigned long long)ordenes_juntadas, (unsigned long long)ordenes_escritas, (unsigned long long)recetas_hechas.load(), double(recetas_ns.load()) / 1e6, (unsigned long long)recetas_leido.load(), (unsigned long long)recetas_escrito.load(), (unsigned long long)recetas_tiradas.load(), (unsigned long long)versions, (unsigned long long)shape_hits, (unsigned long long)shape_new, (unsigned long long)content_hits, (unsigned long long)content_new, (unsigned long long)(ns_submit / 1000000), (unsigned long long)(ns_upload / 1000000), (unsigned long long)(ns_read / 1000000), (unsigned long long)(ns_create / 1000000), (unsigned long long)n_read, (unsigned long long)(read_bytes >> 20), (unsigned long long)clears, (unsigned long long)blits, (unsigned long long)copies, (unsigned long long)inline_writes, (unsigned long long)reads_saved, sk.c_str(), salida_json().c_str());
   return b;
 }
 }  // namespace mundox_gl::motor
