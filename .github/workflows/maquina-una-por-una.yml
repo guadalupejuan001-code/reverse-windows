@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   medir:
-    name: Puntos 22, 23 y 24, claves AES, textos y las ultimas de AVX
+    name: Puntos 25 y 26, rep y syscall, con Linux arrancado en 16 procesadores
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -20,7 +20,7 @@ jobs:
       shell: bash
       run: |
         sudo apt-get update -qq
-        sudo apt-get install -y cmake ninja-build zlib1g-dev autoconf automake libtool perl pkg-config unzip zip
+        sudo apt-get install -y cmake ninja-build zlib1g-dev autoconf automake libtool perl pkg-config unzip zip libegl-dev libgles-dev libegl1 libgles2 mesa-vulkan-drivers
         bash "$RL/restaurar-q3.sh"
     - name: Compilar con y sin la pieza
       shell: bash
@@ -28,9 +28,9 @@ jobs:
         set -euo pipefail
         PRIME="${PRIME:-$RUNNER_TEMP/q3/laplace/salto-1/Q3-Salto-1/Prime}"
         for k in con sin ; do
-          export CXXFLAGS=""; [ $k = sin ] && export CXXFLAGS="-DMUNDO_X_MEDIR_SIN_TEXTOS=1"; true
-          cmake -S "$PRIME" -B "$RUNNER_TEMP/$k" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON > /dev/null
-          cmake --build "$RUNNER_TEMP/$k" --parallel 4 --target reverse_windows_x86_ether_fuzz_test 2>&1 | tail -3
+          export CXXFLAGS=""; [ $k = sin ] && export CXXFLAGS="-DMUNDO_X_MEDIR_SIN_REP=1 -DMUNDO_X_MEDIR_SIN_LLAMADAS=1"; true
+          cmake -S "$PRIME" -B "$RUNNER_TEMP/$k" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
+          cmake --build "$RUNNER_TEMP/$k" --parallel 4 --target reverse_windows_x86_ether_fuzz_test reverse_windows_linux_boot_probe_ubuntu 2>&1 | tail -3
         done
     - name: Velocidad y exactitud
       shell: bash
@@ -39,7 +39,7 @@ jobs:
         lscpu | grep -i "model name" || true
         for v in 1 2 3; do for k in sin con; do
           b=$(find "$RUNNER_TEMP/$k" -name reverse_windows_x86_ether_fuzz_test -type f | head -1)
-          for q in busca claves ultimas; do echo "=== $k $v $(BANCO_TEXTOS=$q "$b" --bench 200000)"; done
+          for q in 8 64 256 1000 2048; do echo "=== $k $v $(BANCO_REP=$q "$b" --bench 100000)"; done; echo "=== $k $v $(BANCO_LLAMADAS=1 "$b" --bench 100000)"
         done; done
         b=$(find "$RUNNER_TEMP/con" -name reverse_windows_x86_ether_fuzz_test -type f | head -1)
         echo "=== la 1 sigue igual: $(BANCO_PUNTO=1 "$b" --bench 200000)"
@@ -59,6 +59,8 @@ jobs:
         for q in pregunta signos; do echo "=== la 16 y la 17 siguen igual: $(BANCO_PREGUNTA=$q "$b" --bench 200000)"; done
         for q in mascara gather; do echo "=== la 18 y la 19 siguen igual: $(BANCO_SALTEA=$q "$b" --bench 200000)"; done
         for q in punto bloques; do echo "=== la 20 y la 21 siguen igual: $(BANCO_BLOQUES=$q "$b" --bench 200000)"; done
+        for q in busca claves ultimas; do echo "=== la 22, 23 y 24 siguen igual: $(BANCO_TEXTOS=$q "$b" --bench 200000)"; done
+        for n in 1 2 3; do echo "=== $(PRUEBA_REP=1 "$b" --seed $n | tail -1)"; echo "=== $(PRUEBA_LLAMADAS=1 "$b" --seed $n | tail -1)"; done
         for n in 1 2; do echo "=== $(PRUEBA_TEXTOS=1 "$b" --seed $n | tail -1)"; echo "=== $(PRUEBA_SALTEA=1 "$b" --seed $n | tail -1)"; echo "=== $(PRUEBA_BLOQUES=1 "$b" --seed $n | tail -1)"; done
         echo "=== $(PRUEBA_PREGUNTA=1 "$b" | tail -5)"
         echo "=== $(PRUEBA_MUEVE=1 "$b" | tail -5)"
@@ -73,5 +75,15 @@ jobs:
           echo "=== puerta $k $s $v $("$x" --programs 40 --seed $s | grep -o 'ns_nucleo=[0-9]*')"; done; done; done
         uno() { n=$2; f=f$n.txt; env FUZZ_$1=1 timeout 900 "$b" --programs 300 --seed $n --show 3 > $f 2>&1 || true
           echo "=== FUZZ $1 $n saltados=$(grep -c saltado $f) $(grep -o 'programs=[0-9]* comparisons=[0-9]* mismatches=[0-9]*' $f)"; grep -m2 -A2 "MISMATCH\|did not" $f | cut -c1-900 || true; }
-        export -f uno; export b; n=2450
+        export -f uno; export b; n=2550
         for k in TEXTOS TEXTOS TEXTOS TEXTOS TEXTOS TEXTOS TEXTOS BLOQUES BLOQUES SALTEA SALTEA PREGUNTA PREGUNTA DUPLICA DUPLICA AMPLIA AMPLIA CRUZADAS CRUZADAS MODO MODO REDONDEA REDONDEA MEDIAS MEDIAS CONVIERTE CONVIERTE COMPARA COMPARA MINMAX MINMAX FMA FMA MEZCLA DIFUNDE PARTES PERMUTA VARIOS PUNTO VECTORES; do n=$((n+1)); echo "$k $n"; done | xargs -P 4 -L 1 bash -c 'uno $0 $1'
+    - name: Linux arrancado, 16 procesadores
+      if: always()
+      shell: bash
+      run: |
+        set -uo pipefail
+        for v in 1 2; do for k in con sin; do
+          p=$(find "$RUNNER_TEMP/$k" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
+          echo "=== LINUX $k $v"
+          bash "$RL/prueba-copias.sh" "$p" "$RUNNER_TEMP/l$k$v" "$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso" 30 | sed 's/^/=== /'
+        done; done
