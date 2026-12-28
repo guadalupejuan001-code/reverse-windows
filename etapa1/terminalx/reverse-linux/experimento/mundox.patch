@@ -164,7 +164,7 @@ index 3dffe81..1eb5029 100644
          ++pt_stats.by_write;
          if (page_table_inexact_ || (offset + count - 1) / kPageSize - offset / kPageSize >= 64) ++pt_stats.false_hits;
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index cd4ae2f..57f4bad 100644
+index cd4ae2f..0aafeb6 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -443,7 +443,10 @@ class Cpu {
@@ -179,7 +179,33 @@ index cd4ae2f..57f4bad 100644
      std::uint64_t paso_pagina[3] = {};   // de un tramo al siguiente: 0 misma página, 1 página vecina (hasta 16), 2 lejos
      std::uint64_t corte_cadena[4] = {};  // por qué se corta la cadena de tramos: 0 nada corrió, 1 parada, 2 presupuesto, 3 alto/códec
      std::uint64_t native_pages = 0, native_page_plans = 0, native_page_runs = 0, native_page_steps = 0, native_page_hops = 0;
-@@ -3107,6 +3110,11 @@ class Cpu {
+@@ -1417,6 +1420,25 @@ class Cpu {
+       if (codec_gates_[i].target == rip) return true;
+     return false;
+   }
++  // Laplace sólo espera direcciones de UN programa en anillo 3 (véase laplace_codec_step): el núcleo y los demás
++  // programas no las pueden pisar. Devuelve 0 si aquí no espera ninguna; si espera, la huella de lo que espera, y en
++  // `on_page` si alguna cae en la página de `rip` (esa página se corre tramo a tramo, con la comprobación de siempre).
++  std::uint64_t codec_watch_here(std::uint64_t rip, bool& on_page) const noexcept {
++    on_page = false;
++    if (!codec_armed_ || cpl() != 3) return 0;
++    std::uint64_t key = 0;
++    const auto waits = [&](std::uint64_t at) {
++      key = (key ^ at ^ (at >> 29)) * 0x9e3779b97f4a7c15ULL + 1U;
++      if (((at ^ rip) >> 12) == 0) on_page = true;
++    };
++    if (codec_watch_.cr3 == cr3) {
++      if (codec_lane_pending_) waits(codec_watch_.target);
++      if (codec_watch_.active) waits(codec_watch_.ret);
++    }
++    for (unsigned i = 0; i < codec_gate_count_; ++i)
++      if (codec_gates_[i].cr3 == cr3) waits(codec_gates_[i].target);
++    return key;
++  }
+   // A small compressed buffer and a disjoint, power-of-two chunk in the
+   // four Win64 argument slots deserve observation even between samples.
+   // This checks registers only. No guest IP or decoder is assumed.
+@@ -3107,6 +3129,11 @@ class Cpu {
  #else
    static constexpr bool kMxShortXchg51 = true, kMxAccess65 = true;
  #endif
@@ -191,7 +217,7 @@ index cd4ae2f..57f4bad 100644
  #if defined(MUNDO_X_MEDIR_SIN_LLAMADAS)
    static constexpr bool kMxSystem26 = false;
  #else
-@@ -3176,6 +3184,7 @@ class Cpu {
+@@ -3176,6 +3203,7 @@ class Cpu {
      mutable const MxjRegion* region = nullptr;
      mutable std::uint16_t region_index = 0;
      mutable bool region_refused = false;
@@ -199,7 +225,28 @@ index cd4ae2f..57f4bad 100644
      mutable std::uint8_t region_tries = 0;   // veces que pidió entrar a la página nativa y aún no estaba dentro
      // Its bytes come from a known place of the ISO (MemoryFabric::page_origin): code that is known
      // beforehand does not wait to be seen many times before it runs as native code.
-@@ -3398,7 +3407,7 @@ class Cpu {
+@@ -3341,8 +3369,9 @@ class Cpu {
+   // El contexto en que vale un enlace: las tablas de páginas y versiones de código (mx_stamp_), el programa (CR3),
+   // el privilegio y las páginas nativas que hay (mxj_epoch_). Cada combinación distinta recibe un número que no se repite.
+   std::uint64_t mxj_ctx_ = 0, mxj_ctx_next_ = 0, mxj_epoch_ = 1;
+-  std::array<std::uint64_t, 4> mxj_ctx_key_{};
+-  std::map<std::array<std::uint64_t, 4>, std::uint64_t> mxj_ctx_ids_;
++  std::uint64_t mxj_codec_key_ = 0;         // y lo que Laplace espera en este programa (0: nada)
++  std::array<std::uint64_t, 5> mxj_ctx_key_{};
++  std::map<std::array<std::uint64_t, 5>, std::uint64_t> mxj_ctx_ids_;
+   // Adónde va cada RIP al que se llega por una llamada, un retorno o un salto por registro: una tabla por RIP que
+   // llena C++ cada vez que entra a una página nativa, y que el código consulta para seguir sin volver.
+   static constexpr unsigned kMxjFar = 8192;
+@@ -3355,7 +3384,7 @@ class Cpu {
+   MxjLink* mxj_r_link_ = nullptr;           // el enlace que falló al salir: se llena cuando se sepa adónde iba
+   std::uint64_t mxj_link_target_ = 0, mxj_link_epoch_ = 0;
+   void mxj_ctx_now() {
+-    const std::array<std::uint64_t, 4> key{mx_stamp_, cr3, std::uint64_t(mx_xpolicy_), mxj_epoch_};
++    const std::array<std::uint64_t, 5> key{mx_stamp_, cr3, std::uint64_t(mx_xpolicy_), mxj_epoch_, mxj_codec_key_};
+     if (key == mxj_ctx_key_ && mxj_ctx_) return;
+     if (mxj_ctx_ids_.size() > 4096) mxj_ctx_ids_.clear();
+     auto [it, fresh] = mxj_ctx_ids_.try_emplace(key, 0);
+@@ -3398,7 +3427,7 @@ class Cpu {
    MxPlan* mx_plan_ = nullptr;  // the plan the last mx_plan_run used
    // Micro-TLB of the plans' data accesses: linear page -> physical page, valid under the same
    // page-table epoch, CR3 and paging policy as translate()'s own sets. Device checks still run.
@@ -208,7 +255,7 @@ index cd4ae2f..57f4bad 100644
    static constexpr unsigned kMxTlb = 1024;  // 64 missed one access in four on the RDL desktop
    std::array<MxTlb, kMxTlb> mx_tlb_{};
    // ---- Núcleo Mundo X: direct memory and linked plans ----
-@@ -3431,6 +3440,14 @@ class Cpu {
+@@ -3431,6 +3460,14 @@ class Cpu {
    // Validez por página: de cada página a mano se guarda qué página de la memoria es y de qué contexto salió.
    // Cuando la memoria cambia de forma, la traducción sigue valiendo: sólo se le vuelve a pedir ESA página a la memoria.
    std::array<std::array<std::uint64_t, kMxDirect>, 2> mx_dbus_{}, mx_dctx_{};
@@ -223,7 +270,7 @@ index cd4ae2f..57f4bad 100644
    unsigned mx_xpolicy_ = 0;        // paging_policy(Execute) of this call
    const MxPlan* mx_from_ = nullptr;  // the plan that just ended by going somewhere (its next[] is asked first)
    unsigned mx_next_turn_ = 0;
-@@ -3733,6 +3750,7 @@ class Cpu {
+@@ -3733,6 +3770,7 @@ class Cpu {
      unsigned policy = 0;
      bool reusable = false;
      bool tracked = false;
@@ -231,7 +278,7 @@ index cd4ae2f..57f4bad 100644
    };
    InstructionPage instruction_page_;
    struct InstructionBytes {
-@@ -3755,12 +3773,19 @@ class Cpu {
+@@ -3755,12 +3793,19 @@ class Cpu {
      std::uint64_t cr3 = 0, memory_epoch = 0;
      unsigned policy = 0;
      unsigned page_offset_mask = 0; // Size of the original paging leaf, minus one.
@@ -251,7 +298,7 @@ index cd4ae2f..57f4bad 100644
    bool page_translation_cache_enabled_ = false;
    mutable EtherArm64Stats ether_arm64_stats_{};
    mutable ether_arm64::LazyFlags ether_lazy_flags_;
-@@ -4451,6 +4476,10 @@ class Cpu {
+@@ -4451,6 +4496,10 @@ class Cpu {
      return epoch && entry.memory_epoch == epoch &&
          entry.linear_page == page && entry.cr3 == cr3 && entry.policy == policy;
    }
@@ -262,7 +309,7 @@ index cd4ae2f..57f4bad 100644
    bool can_cache_translations() const noexcept {
      return page_translation_cache_enabled_ && a20_enabled && !step_trace_hook &&
          !irq_trace_hook && (!mmio_claim_hook || mmio_range_claim_hook);
-@@ -4836,12 +4865,13 @@ class Cpu {
+@@ -4836,12 +4885,13 @@ class Cpu {
    template <bool ParallelRead = false, bool ResidentOnly = false>
    [[gnu::always_inline]] inline std::uint64_t translate_instruction(std::uint64_t linear, bool& ordinary, bool speculative = false) {
      const auto page = linear & ~std::uint64_t{0xfff};
@@ -279,7 +326,7 @@ index cd4ae2f..57f4bad 100644
          bulk_ram_range(cached.physical, 4096)) {
        // The mapping and permissions match. Fetch the current bytes from RAM
        // and recheck that no device owns the page on this instruction boundary.
-@@ -4856,7 +4886,8 @@ class Cpu {
+@@ -4856,7 +4906,8 @@ class Cpu {
      const auto physical = translate(linear, Access::Execute, &ordinary, speculative);
      // Only walks with dependency tracking can outlive the current instruction.
      instruction_page_ = {page, physical & ~std::uint64_t{0xfff},
@@ -289,7 +336,7 @@ index cd4ae2f..57f4bad 100644
      return physical;
    }
    template <bool ParallelRead>
-@@ -7389,7 +7420,8 @@ inline void Cpu::write_cr3(std::uint64_t value) {
+@@ -7389,7 +7440,8 @@ inline void Cpu::write_cr3(std::uint64_t value) {
    if (legacy_pae_enabled(cr0, cr4)) load_legacy_pae_pdpte(value);
    cr3 = value;
    ++declared_use_.address_space_loads;
@@ -299,7 +346,7 @@ index cd4ae2f..57f4bad 100644
  }
  
  inline void Cpu::write_cr4(std::uint64_t value) {
-@@ -7618,9 +7650,11 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -7618,9 +7670,11 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
      const auto epoch = memory.page_table_epoch();
      for (unsigned probe = 0; probe < set->ways.size(); ++probe) {
        const auto way = set->recent ^ probe;
@@ -313,7 +360,7 @@ index cd4ae2f..57f4bad 100644
        const auto physical = entry.physical_page;
        if (ordinary_page) *ordinary_page = bulk_ram_range(physical, 4096);
        if (mapping_bytes_left)
-@@ -7630,12 +7664,14 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -7630,12 +7684,14 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
      }
    }
    if constexpr (!Inspect) ++page_walks;
@@ -329,7 +376,7 @@ index cd4ae2f..57f4bad 100644
    for (unsigned level = 4; level != 0; --level) {
      const unsigned shift = 12 + 9 * (level - 1);
      const auto entry_address = table + (((address >> shift) & 0x1ffU) * 8);
-@@ -7696,6 +7732,8 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -7696,6 +7752,8 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
          if (marked != entry) {
            // A/D updates are atomic on a real walker: the control bus does them.
            if (ram_lane_) throw lane_escalation(19);
@@ -338,7 +385,7 @@ index cd4ae2f..57f4bad 100644
            write64(entry_address, marked);
          }
      }
-@@ -7711,13 +7749,18 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -7711,13 +7769,18 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
          // A lane may cache the result only if every level is already watched.
          bool watched = true;
          for (unsigned i = level - 1; i < table_entries.size(); ++i) {
@@ -360,7 +407,7 @@ index cd4ae2f..57f4bad 100644
          }
        }
        if (mapping_bytes_left) *mapping_bytes_left = offset_mask + 1 - unsigned(address & offset_mask);
-@@ -9952,7 +9995,7 @@ inline void Cpu::extended() {
+@@ -9952,7 +10015,7 @@ inline void Cpu::extended() {
          // Drop cached translations conservatively. INVLPG never reads the
          // operand's memory, and a noncanonical 64-bit operand is a no-op.
          const auto base = m.rm.segment == FS ? fs_base : m.rm.segment == GS ? gs_base : 0;
@@ -508,7 +555,7 @@ index 1ef479a..a70857b 100644
    mx_stats_.native_words += a.code.size();
    // La página rearmada ocupa el MISMO objeto que la anterior: los tramos guardan un puntero a su página nativa, y
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
-index 50adaba..ac44eb1 100644
+index 50adaba..84856e0 100644
 --- a/pc-android/native/x86_mundo_x_interpreter.inc
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
 @@ -35,7 +35,7 @@ inline void Cpu::mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned ava
@@ -638,15 +685,19 @@ index 50adaba..ac44eb1 100644
        link.rip = eip;
        link.stamp = mx_stamp_;
        link.cr3 = cr3;
-@@ -1084,6 +1117,7 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+@@ -1084,7 +1117,10 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
    // El tramo pertenece a una página ya traducida entera: se entra por su puerta y el código sigue solo por los
    // tramos de la página. Vuelve con el tramo en que quedó (mxj_r_at_), lo que ya cerró (mxj_r_done_) y la misma
    // respuesta de siempre para ese último tramo.
-+  if (!(plain && !mxj_dead_ && budget >= 2U * kMxOps + 4U && !wim_stop_ && !codec_armed_)) ++mx_stats_.region_why[11];
-   if (plain && !mxj_dead_ && budget >= 2U * kMxOps + 4U && !wim_stop_ && !codec_armed_ &&
+-  if (plain && !mxj_dead_ && budget >= 2U * kMxOps + 4U && !wim_stop_ && !codec_armed_ &&
++  bool codec_on_page = codec_armed_;
++  mxj_codec_key_ = codec_armed_ && kMxDoors ? codec_watch_here(eip, codec_on_page) : 0;
++  if (codec_on_page) ++mx_stats_.region_why[11];
++  if (plain && !mxj_dead_ && budget >= 2U * kMxOps + 4U && !wim_stop_ && !codec_on_page &&
        (plan.native || plan.origin || plan.runs >= mx_native_after_)) {
      if (const auto* rg = mxj_region_of(plan)) {
-@@ -2614,6 +2648,11 @@ native_next:
+       mxj_gate_ = std::uint8_t((codec_enabled_ && (cpl() == 3 || (wim_source_ && cpl() == 0)) ? 0U : 1U) |
+@@ -2614,6 +2650,11 @@ native_next:
          else ++mx_stats_.chain_stop[4];
          break;
        }
