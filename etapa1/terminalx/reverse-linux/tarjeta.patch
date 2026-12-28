@@ -355,6 +355,34 @@ index 3c8a7db..23e066a 100644
    MXGL_SALIDA(X)
  #undef X
    VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+diff --git a/src/puente/mundox_gpu/LEEME.md b/src/puente/mundox_gpu/LEEME.md
+new file mode 100644
+index 0000000..417f549
+--- /dev/null
++++ b/src/puente/mundox_gpu/LEEME.md
+@@ -0,0 +1,22 @@
++# Controlador gráfico Mundo X (Adreno 7xx)
++
++Base: Turnip de Mesa 25.2.8 (MIT). Encima va `mesa-mundox.patch`; se construye con `construir-android.sh` y se abre con `abre.cpp`.
++La puerta que lo elige, con regreso al controlador del teléfono, está en `../vulkan_unico.hpp`.
++
++**Memoria de 8 bits** (`nir_mundox_8bit.h`). El Adreno 730 no la trae y DXVK la exige. Se construye con lecturas de 32 bits y atómicas.
++200 sombreadores al azar dan lo mismo, byte por byte, que la memoria de 8 bits normal (comparado en lavapipe).
++
++**Estado mínimo compacto** (`mx_guarda`, `mx_pon_cambios`). Cada pieza lleva la firma de lo que dice. Se guarda sólo si dice algo nuevo y se
++manda sólo si difiere de lo que el Adreno ya tiene puesto. Además, poner una receta ya no copia su programa: lo apunta.
++
++| 100 % = Turnip | paquetes de estado | palabras de estado ejecutadas |
++|---|---|---|
++| GTK4 (widget-factory) | 35 % | 72 % |
++| Geany | 38 % | 66 % |
++
++**Sólo Adreno 7xx.** Con otra gráfica el controlador no se ofrece y la puerta usa el del teléfono.
++
++## Cómo se comprueba sin un Adreno
++`banco/mete.py ARBOL…` añade el lector (`mx_banco.h`) a dos copias de Mesa, una con el parche y otra sin él. El lector sigue las órdenes como el
++procesador del Adreno y anota qué registros y constantes habría en cada dibujo. `banco/fz.cpp` pide dibujos al azar; las dos copias
++corren con drm-shim (`FD_GPU_ID=730`) y se comparan las anotaciones. No se mide velocidad: eso sólo lo dice el teléfono.
 diff --git a/src/puente/mundox_gpu/LICENCIAS.txt b/src/puente/mundox_gpu/LICENCIAS.txt
 new file mode 100644
 index 0000000..473f281
@@ -438,6 +466,298 @@ index 0000000..0d13c34
 +extern "C" __attribute__((visibility("default"))) void* mundox_vulkan_abre(const char* dir) {
 +  return adrenotools_open_libvulkan(RTLD_NOW | RTLD_LOCAL, ADRENOTOOLS_DRIVER_CUSTOM, dir, dir, dir, "libvulkan_mundox.so", nullptr, nullptr);
 +}
+diff --git a/src/puente/mundox_gpu/banco/f1.frag b/src/puente/mundox_gpu/banco/f1.frag
+new file mode 100644
+index 0000000..50ccf0b
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/f1.frag
+@@ -0,0 +1,2 @@
++#version 450
++layout(location=0) in vec4 c; layout(set=0,binding=1) uniform sampler2D t; layout(push_constant) uniform P { vec4 p[4]; }; layout(location=0) out vec4 o; void main(){ o = texture(t, c.xy) * c + p[2]; }
+diff --git a/src/puente/mundox_gpu/banco/f2.frag b/src/puente/mundox_gpu/banco/f2.frag
+new file mode 100644
+index 0000000..e833200
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/f2.frag
+@@ -0,0 +1,2 @@
++#version 450
++layout(location=0) in vec4 c; layout(set=1,binding=0) uniform V { vec4 v[2]; }; layout(location=0) out vec4 o; void main(){ o = c * v[1] + gl_SampleMaskIn[0]; }
+diff --git a/src/puente/mundox_gpu/banco/fz.cpp b/src/puente/mundox_gpu/banco/fz.cpp
+new file mode 100644
+index 0000000..8eaebda
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/fz.cpp
+@@ -0,0 +1,60 @@
++// Pide dibujos al azar (la misma semilla = lo mismo): recetas que comparten piezas, estado dinamico, constantes, conjuntos, puntos,
++// dibujos con indice, indirectos y varios, limpiezas a medio pase, dibujos dentro de listas secundarias, consultas.
++#include <vulkan/vulkan.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++#define V(x) do { VkResult r_ = (x); if (r_) { std::printf("FALLA Vulkan %d en %s\n", r_, #x); std::exit(2); } } while (0)
++VkDevice d; std::vector<uint32_t> lee(const char* f) { std::FILE* q = std::fopen(f, "rb"); std::vector<uint32_t> v(65536); v.resize(fread(v.data(), 4, 65536, q)); fclose(q); return v; }
++int main(int n, char** a) {
++  std::mt19937 z(std::atoi(a[1])); const int dib = n > 2 ? std::atoi(a[2]) : 300; const int rep = n > 3 ? std::atoi(a[3]) : 40; auto R = [&](int k) { return int(z() % uint32_t(k)); };
++  VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO}; ai.apiVersion = VK_API_VERSION_1_3; VkInstanceCreateInfo ii{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ii.pApplicationInfo = &ai; VkInstance in; V(vkCreateInstance(&ii, 0, &in)); uint32_t c = 1; VkPhysicalDevice ph; vkEnumeratePhysicalDevices(in, &c, &ph);
++  VkPhysicalDeviceVulkan11Features f1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES}; f1.shaderDrawParameters = 1; VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f1}; f2.features.geometryShader = f2.features.tessellationShader = f2.features.sampleRateShading = f2.features.multiDrawIndirect = f2.features.drawIndirectFirstInstance = f2.features.depthClamp = f2.features.depthBiasClamp = 1;
++  float p1 = 1; VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qi.queueCount = 1; qi.pQueuePriorities = &p1; VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2}; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi; V(vkCreateDevice(ph, &di, 0, &d)); VkQueue q; vkGetDeviceQueue(d, 0, 0, &q);
++  auto mod = [&](const char* f) { auto v = lee(f); VkShaderModuleCreateInfo s{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; s.codeSize = v.size() * 4; s.pCode = v.data(); VkShaderModule m; V(vkCreateShaderModule(d, &s, 0, &m)); return m; };
++  VkShaderModule vs[2] = {mod("v1.spv"), mod("v2.spv")}, fs[2] = {mod("f1.spv"), mod("f2.spv")}, gs = mod("g1.spv"), tc = mod("tc.spv"), te = mod("te.spv");
++  // memoria: un bloque para bufers y otro para imagenes
++  VkBuffer bu; VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = 1 << 20; bi.usage = 0x1ff & ~3u; V(vkCreateBuffer(d, &bi, 0, &bu)); VkMemoryRequirements mr; vkGetBufferMemoryRequirements(d, bu, &mr); VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ma.allocationSize = mr.size; VkDeviceMemory me; V(vkAllocateMemory(d, &ma, 0, &me)); vkBindBufferMemory(d, bu, me, 0); uint32_t* h; V(vkMapMemory(d, me, 0, VK_WHOLE_SIZE, 0, (void**)&h)); for (int i = 0; i < 1 << 18; ++i) h[i] = z(); for (int i = 0; i < 64; ++i) { uint32_t* w = h + 0x30000 + i * 5; w[0] = 3 + R(9); w[1] = 1 + R(3); w[2] = R(4); w[3] = R(8); w[4] = R(3); }
++  auto img = [&](VkFormat f, VkImageUsageFlags u, VkImageAspectFlags as, int t, VkImageView& vi) { VkImageCreateInfo i{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO}; i.imageType = VK_IMAGE_TYPE_2D; i.format = f; i.extent = {uint32_t(t), uint32_t(t), 1}; i.mipLevels = i.arrayLayers = 1; i.samples = VK_SAMPLE_COUNT_1_BIT; i.usage = u; VkImage im; V(vkCreateImage(d, &i, 0, &im)); VkMemoryRequirements m; vkGetImageMemoryRequirements(d, im, &m); VkMemoryAllocateInfo l{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; l.allocationSize = m.size; VkDeviceMemory mm; V(vkAllocateMemory(d, &l, 0, &mm)); vkBindImageMemory(d, im, mm, 0); VkImageViewCreateInfo w{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO}; w.image = im; w.viewType = VK_IMAGE_VIEW_TYPE_2D; w.format = f; w.subresourceRange = {as, 0, 1, 0, 1}; V(vkCreateImageView(d, &w, 0, &vi)); };
++  VkImageView co, zz, tx[4]; const int T = 1024; img(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, T, co); img(VK_FORMAT_D24_UNORM_S8_UINT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 6, T, zz); for (int i = 0; i < 4; ++i) img(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT, 1, 16 << i, tx[i]);
++  VkSampler sa[2]; for (int i = 0; i < 2; ++i) { VkSamplerCreateInfo s{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO}; s.magFilter = VkFilter(i); V(vkCreateSampler(d, &s, 0, &sa[i])); }
++  VkDescriptorSetLayoutBinding b0[2] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL_GRAPHICS, 0}, {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_ALL_GRAPHICS, 0}}, b1[1] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL_GRAPHICS, 0}}; VkDescriptorSetLayout ly[2]; VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; li.bindingCount = 2; li.pBindings = b0; V(vkCreateDescriptorSetLayout(d, &li, 0, &ly[0])); li.bindingCount = 1; li.pBindings = b1; V(vkCreateDescriptorSetLayout(d, &li, 0, &ly[1]));
++  VkPushConstantRange pr{VK_SHADER_STAGE_ALL_GRAPHICS, 0, 64}; VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pi.setLayoutCount = 2; pi.pSetLayouts = ly; pi.pushConstantRangeCount = 1; pi.pPushConstantRanges = &pr; VkPipelineLayout pl; V(vkCreatePipelineLayout(d, &pi, 0, &pl));
++  VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 8}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8}}; VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dp.maxSets = 16; dp.poolSizeCount = 3; dp.pPoolSizes = ps; VkDescriptorPool po; V(vkCreateDescriptorPool(d, &dp, 0, &po)); VkDescriptorSet s0[6], s1[3];
++  for (int i = 0; i < 9; ++i) { VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; da.descriptorPool = po; da.descriptorSetCount = 1; da.pSetLayouts = &ly[i >= 6]; VkDescriptorSet& s = i < 6 ? s0[i] : s1[i - 6]; V(vkAllocateDescriptorSets(d, &da, &s)); VkDescriptorBufferInfo db{bu, VkDeviceSize(i) * 4096, 256}; VkDescriptorImageInfo di2{sa[i & 1], tx[i & 3], VK_IMAGE_LAYOUT_GENERAL}; VkWriteDescriptorSet w[2]{}; w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; w[0].dstSet = s; w[0].descriptorCount = 1; w[0].descriptorType = i < 6 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; w[0].pBufferInfo = &db; w[1] = w[0]; w[1].dstBinding = 1; w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w[1].pImageInfo = &di2; vkUpdateDescriptorSets(d, i < 6 ? 2 : 1, w, 0, 0); }
++  // recetas: pocas parejas de sombreadores y muchas mezclas encima
++  std::vector<VkPipeline> pp; std::vector<int> dy; VkPipelineCacheCreateInfo pcc{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO}; VkPipelineCache pc; V(vkCreatePipelineCache(d, &pcc, 0, &pc)); const VkFormat cf = VK_FORMAT_B8G8R8A8_UNORM;
++  for (int i = 0; i < 24; ++i) {
++    const int gt = R(6); std::vector<VkPipelineShaderStageCreateInfo> st; auto pon = [&](VkShaderStageFlagBits b, VkShaderModule m) { VkPipelineShaderStageCreateInfo s{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}; s.stage = b; s.module = m; s.pName = "main"; st.push_back(s); }; pon(VK_SHADER_STAGE_VERTEX_BIT, vs[R(2)]); pon(VK_SHADER_STAGE_FRAGMENT_BIT, fs[R(2)]); if (gt == 0) pon(VK_SHADER_STAGE_GEOMETRY_BIT, gs); if (gt == 1) { pon(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tc); pon(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, te); }
++    VkVertexInputBindingDescription vb[2] = {{0, 16, VK_VERTEX_INPUT_RATE_VERTEX}, {1, uint32_t(16 + 16 * R(2)), VkVertexInputRate(R(2))}}; VkVertexInputAttributeDescription va[2] = {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0}, {1, 1, R(2) ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R32G32_SFLOAT, 4}}; VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO}; vi.vertexBindingDescriptionCount = 2; vi.pVertexBindingDescriptions = vb; vi.vertexAttributeDescriptionCount = 2; vi.pVertexAttributeDescriptions = va;
++    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO}; ia.topology = gt == 1 ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : R(3) ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; ia.primitiveRestartEnable = ia.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && R(2); VkPipelineTessellationStateCreateInfo ts{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO}; ts.patchControlPoints = 3;
++    VkViewport vp{0, 0, float(T), float(T), 0, 1}; VkRect2D sc{{0, 0}, {uint32_t(T), uint32_t(T)}}; VkPipelineViewportStateCreateInfo vw{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO}; vw.viewportCount = vw.scissorCount = 1; vw.pViewports = &vp; vw.pScissors = &sc;
++    VkPipelineRasterizationStateCreateInfo ra{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; ra.cullMode = R(3); ra.frontFace = VkFrontFace(R(2)); ra.lineWidth = 1; ra.depthClampEnable = R(4) == 0; ra.depthBiasEnable = R(3) == 0; ra.depthBiasConstantFactor = float(R(2)); VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT; ms.alphaToCoverageEnable = R(6) == 0;
++    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO}; ds.depthTestEnable = R(2); ds.depthWriteEnable = R(2); ds.depthCompareOp = VkCompareOp(R(8)); ds.stencilTestEnable = R(3) == 0; ds.front = {VkStencilOp(R(8)), VkStencilOp(R(8)), VkStencilOp(R(8)), VkCompareOp(R(8)), 255, 255, uint32_t(R(3))}; ds.back = ds.front;
++    VkPipelineColorBlendAttachmentState at{}; at.blendEnable = R(2); at.srcColorBlendFactor = VkBlendFactor(R(12)); at.dstColorBlendFactor = VkBlendFactor(R(12)); at.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE; at.colorWriteMask = R(5) ? 15 : R(16); VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO}; cb.attachmentCount = 1; cb.pAttachments = &at;
++    std::vector<VkDynamicState> dl = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR}; const int di3 = R(16); if (di3 & 1) dl.push_back(VK_DYNAMIC_STATE_BLEND_CONSTANTS); if (di3 & 2) dl.push_back(VK_DYNAMIC_STATE_STENCIL_REFERENCE); if (di3 & 4) dl.push_back(VK_DYNAMIC_STATE_DEPTH_BIAS); if (di3 & 8) { dl.push_back(VK_DYNAMIC_STATE_CULL_MODE); dl.push_back(VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE); dl.push_back(VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE); dl.push_back(VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE); }
++    VkPipelineDynamicStateCreateInfo dn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; dn.dynamicStateCount = uint32_t(dl.size()); dn.pDynamicStates = dl.data(); VkPipelineRenderingCreateInfo rc{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO}; rc.colorAttachmentCount = 1; rc.pColorAttachmentFormats = &cf; rc.depthAttachmentFormat = rc.stencilAttachmentFormat = VK_FORMAT_D24_UNORM_S8_UINT;
++    VkGraphicsPipelineCreateInfo g{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rc}; g.stageCount = uint32_t(st.size()); g.pStages = st.data(); g.pVertexInputState = &vi; g.pInputAssemblyState = &ia; g.pTessellationState = &ts; g.pViewportState = &vw; g.pRasterizationState = &ra; g.pMultisampleState = &ms; g.pDepthStencilState = &ds; g.pColorBlendState = &cb; g.pDynamicState = &dn; g.layout = pl; VkPipeline x; V(vkCreateGraphicsPipelines(d, R(5) ? pc : VK_NULL_HANDLE, 1, &g, 0, &x)); pp.push_back(x); dy.push_back(di3);
++  }
++  VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; VkCommandPool cp; V(vkCreateCommandPool(d, &ci, 0, &cp)); VkQueryPoolCreateInfo qp{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qp.queryType = VK_QUERY_TYPE_OCCLUSION; qp.queryCount = 4096; VkQueryPool qo; V(vkCreateQueryPool(d, &qp, 0, &qo));
++  int rec = 0; auto dibuja = [&](VkCommandBuffer cb, int cu, bool sec) {
++    auto pone = [&] { rec = R(6) ? (rec + (R(3) == 0)) % 6 : R(24); vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp[rec]); };
++    auto conj = [&] { uint32_t of = 256 * R(3); VkDescriptorSet ss[2] = {s0[R(6)], s1[R(3)]}; const int k = R(3); if (k == 0) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 2, ss, 1, &of); else if (k == 1) vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, ss, 1, &of); else vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 1, 1, ss + 1, 0, 0); };
++    auto punt = [&] { VkBuffer bb[2] = {bu, bu}; VkDeviceSize oo[2] = {VkDeviceSize(R(3)) * 512, VkDeviceSize(R(3)) * 1024}; vkCmdBindVertexBuffers(cb, 0, 2, bb, oo); }; auto indi = [&] { vkCmdBindIndexBuffer(cb, bu, 1024 * R(3), VkIndexType(R(2))); };
++    auto dina = [&](bool todo) { VkViewport w{0, 0, float(256 << R(3)), 512, 0, 1}; VkRect2D s{{R(3) * 8, 0}, {uint32_t(64 << R(3)), 700}}; if (todo || R(2)) vkCmdSetViewport(cb, 0, 1, &w); if (todo || R(2)) vkCmdSetScissor(cb, 0, 1, &s); float bc[4] = {float(R(2)), 0, 1, 0}; if (todo || R(3) == 0) vkCmdSetBlendConstants(cb, bc); if (todo || R(3) == 0) vkCmdSetStencilReference(cb, 3, R(3)); if (todo || R(3) == 0) vkCmdSetDepthBias(cb, float(R(2)), 0, 0); if (todo || R(3) == 0) { vkCmdSetCullMode(cb, R(3)); vkCmdSetDepthTestEnable(cb, R(2)); vkCmdSetDepthWriteEnable(cb, R(2)); } if (dy[rec] & 8) { VkBuffer bb[2] = {bu, bu}; VkDeviceSize oo[2] = {0, 0}, tt[2] = {16, VkDeviceSize(16 * (1 + R(2)))}; vkCmdBindVertexBuffers2(cb, 0, 2, bb, oo, 0, tt); } };
++    auto empu = [&] { float f[16]; const int de = R(2) * 4, k = 4 + 4 * R(3); for (float& x : f) x = float(R(3)); vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_ALL_GRAPHICS, de * 4, k * 4, f); };
++    { uint32_t of = 0; VkDescriptorSet ss[2] = {s0[0], s1[0]}; vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 2, ss, 1, &of); float f[16] = {}; vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_ALL_GRAPHICS, 0, 64, f); } pone(); punt(); indi(); dina(true); bool con = false; static int qn = 0; const int rit = R(3);
++    for (int i = 0; i < cu; ++i) {
++      if (R(1 + rit) == 0) pone(); if (R(2 + rit) == 0) conj(); if (R(2) == 0) punt(); if (R(4) == 0) indi(); if (R(2)) dina(false); if (dy[rec] & 8) dina(false); if (R(2)) empu();
++      if (!sec && R(20) == 0) { if (con) vkCmdEndQuery(cb, qo, qn++); else vkCmdBeginQuery(cb, qo, qn, 0); con = !con; } if (R(25) == 0) { VkClearAttachment ca{VkImageAspectFlags(R(2) ? 1 : 6), 0, {}}; VkClearRect cr{{{0, 0}, {uint32_t(R(2) ? T : 100), 100}}, 0, 1}; vkCmdClearAttachments(cb, 1, &ca, 1, &cr); }
++      switch (R(8)) { case 0: vkCmdDrawIndirect(cb, bu, 0xc0000 + 20 * R(30), 1 + R(3), 20); break; case 1: vkCmdDrawIndexedIndirect(cb, bu, 0xc0000 + 20 * R(30), 1, 20); break; case 2: case 3: case 4: vkCmdDraw(cb, 3 * (1 + R(3)), 1 + R(2), R(2) * 3, R(2)); break; default: vkCmdDrawIndexed(cb, 3 * (1 + R(3)), 1, R(3), R(2) * 5, R(2)); } }
++    if (con) vkCmdEndQuery(cb, qo, qn++); if (qn > 4000) qn = 0; };
++  for (int v = 0; v < rep; ++v) {
++    VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; ca.commandPool = cp; ca.commandBufferCount = 1; VkCommandBuffer cb, se = VK_NULL_HANDLE; vkAllocateCommandBuffers(d, &ca, &cb); const bool sec = R(4) == 0; VkCommandBufferBeginInfo be{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++    if (sec) { ca.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY; vkAllocateCommandBuffers(d, &ca, &se); VkCommandBufferInheritanceRenderingInfo ir{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO}; ir.colorAttachmentCount = 1; ir.pColorAttachmentFormats = &cf; ir.depthAttachmentFormat = ir.stencilAttachmentFormat = VK_FORMAT_D24_UNORM_S8_UINT; ir.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT; VkCommandBufferInheritanceInfo ih{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, &ir}; VkCommandBufferBeginInfo b2 = be; b2.pInheritanceInfo = &ih; b2.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT; vkBeginCommandBuffer(se, &b2); dibuja(se, 1 + R(dib), true); V(vkEndCommandBuffer(se)); }
++    vkBeginCommandBuffer(cb, &be); vkCmdResetQueryPool(cb, qo, 0, 4096); const int pas = 1 + R(3);
++    for (int p = 0; p < pas; ++p) { VkRenderingAttachmentInfo ac{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}; ac.imageView = co; ac.imageLayout = VK_IMAGE_LAYOUT_GENERAL; ac.loadOp = VkAttachmentLoadOp(R(2)); ac.storeOp = VK_ATTACHMENT_STORE_OP_STORE; VkRenderingAttachmentInfo az = ac; az.imageView = zz; VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO}; ri.renderArea = {{0, 0}, {uint32_t(T), uint32_t(T)}}; ri.layerCount = 1; ri.colorAttachmentCount = 1; ri.pColorAttachments = &ac; ri.pDepthAttachment = ri.pStencilAttachment = &az; if (sec) ri.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT; vkCmdBeginRendering(cb, &ri); if (sec) vkCmdExecuteCommands(cb, 1, &se); else dibuja(cb, 1 + R(dib), false); vkCmdEndRendering(cb); }
++    V(vkEndCommandBuffer(cb)); VkSubmitInfo su{VK_STRUCTURE_TYPE_SUBMIT_INFO}; su.commandBufferCount = 1; su.pCommandBuffers = &cb; V(vkQueueSubmit(q, 1, &su, 0)); vkQueueWaitIdle(q); vkFreeCommandBuffers(d, cp, 1, &cb); if (se) vkFreeCommandBuffers(d, cp, 1, &se); }
++  std::puts("hecho"); return 0; }
+diff --git a/src/puente/mundox_gpu/banco/g1.geom b/src/puente/mundox_gpu/banco/g1.geom
+new file mode 100644
+index 0000000..905b947
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/g1.geom
+@@ -0,0 +1,2 @@
++#version 450
++layout(triangles) in; layout(triangle_strip, max_vertices=3) out; layout(location=0) in vec4 c[]; layout(location=0) out vec4 d; void main(){ for(int i=0;i<3;++i){ gl_Position = gl_in[i].gl_Position.yxzw; d = c[i]; EmitVertex(); } EndPrimitive(); }
+diff --git a/src/puente/mundox_gpu/banco/mete.py b/src/puente/mundox_gpu/banco/mete.py
+new file mode 100644
+index 0000000..8a7b6cf
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/mete.py
+@@ -0,0 +1,18 @@
++import sys
++for t in sys.argv[1:]:
++    f=t+'/src/freedreno/vulkan/tu_queue.cc'; s=open(f).read()
++    if 'mx_banco' in s: continue
++    s=s.replace('#include "tu_queue.h"\n','#include "tu_queue.h"\n#include "' + __import__("os").path.dirname(__import__("os").path.abspath(__file__)) + '/mx_banco.h"\n',1)
++    a='   if (FD_RD_DUMP(ENABLE)) {\n      util_dynarray_append_array(dump_cmds'; assert s.count(a)==1; s=s.replace(a,'   if (FD_RD_DUMP(ENABLE) || getenv("MX_BANCO")) {\n      util_dynarray_append_array(dump_cmds')
++    a='   if (cmdbuf_count && FD_RD_DUMP(ENABLE) &&'; assert s.count(a)==1
++    s=s.replace(a,'''   if (getenv("MX_BANCO")) {
++      MxBanco &b = mx_banco(); b.bos.clear();
++      mtx_lock(&device->bo_mutex);
++      util_dynarray_foreach (&device->dump_bo_list, struct tu_bo *, bp) { tu_bo_map(device, *bp, NULL); b.bos[(*bp)->iova] = {(*bp)->iova, (*bp)->size, (const uint8_t *) (*bp)->map}; }
++      mtx_unlock(&device->bo_mutex);
++      util_dynarray_foreach (&dump_cmds, struct tu_cs_entry, cmd) b.corre(cmd->bo->iova + cmd->offset, cmd->size >> 2);
++   }
++
++'''+a); open(f,'w').write(s)
++    f=t+'/src/freedreno/vulkan/tu_query_pool.cc'; s=open(f).read(); a='   struct query_slot *slot = slot_address(pool, query);\n   uint64_t abs_timeout'; assert s.count(a)==1
++    s=s.replace(a,'   if (getenv("MX_SIM")) return VK_SUCCESS;\n'+a); open(f,'w').write(s)
+diff --git a/src/puente/mundox_gpu/banco/mx_banco.h b/src/puente/mundox_gpu/banco/mx_banco.h
+new file mode 100644
+index 0000000..8adfdec
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/mx_banco.h
+@@ -0,0 +1,63 @@
++// Banco: lee las ordenes que el controlador manda y dice que tendria puesto el Adreno en cada dibujo.
++// Sigue al procesador de ordenes: grupos (con su regla de no repetir la misma direccion), saltos por modo, constantes que se
++// olvidan al cambiar de programa. Escribe una linea por dibujo; dos controladores son iguales si dan las mismas lineas.
++#pragma once
++#include <map>
++#include <unordered_map>
++#include <vector>
++#include <cstdio>
++#include <cstdlib>
++struct MxBanco {
++  struct Bo { uint64_t i, n; const uint8_t* p; }; std::map<uint64_t, Bo> bos;
++  std::map<uint32_t, uint32_t> r; std::map<uint64_t, uint64_t> k; uint32_t modo = 1;   // 1 directo, 2 reparto, 4 mosaico
++  struct G { uint64_t i = 0; uint32_t n = 0, f = 0; bool pend = false; } g[32];
++  uint64_t dibujos = 0, pal_grupo = 0, paq_grupo = 0, puestos = 0, pal_puestas = 0, saltados = 0, palabras = 0, vueltas = 0; FILE* s = nullptr; int hondo = 0; bool detalle = false;
++  static uint64_t mez(uint64_t h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); h *= 0xff51afd7ed558ccdull; return h ^ (h >> 32); }
++  const Bo* bo(uint64_t a) { auto it = bos.upper_bound(a); if (it == bos.begin()) return nullptr; --it; return a < it->second.i + it->second.n ? &it->second : nullptr; }
++  const uint32_t* mem(uint64_t a) { auto* b = bo(a); return b && b->p ? (const uint32_t*)(b->p + (a - b->i)) : nullptr; }
++  uint64_t cont(uint64_t a, uint32_t n) { auto* b = bo(a); if (!b || !b->p) return 1; n = (uint32_t)std::min<uint64_t>(n, b->i + b->n - a); uint64_t h = n; const uint8_t* p = b->p + (a - b->i); for (uint32_t i = 0; i + 4 <= n; i += 4) { uint32_t v; memcpy(&v, p + i, 4); h = mez(h, v); } return h; }
++  // un sitio de memoria, dicho sin su direccion: cuanto mide su bloque y que hay ahi
++  uint64_t sitio(uint64_t a) { auto* b = bo(a & 0xffffffffffc0ull); return b ? mez(7, cont(a & 0xffffffffffc0ull, 64)) ^ (a & 63) : 0; }
++  void pon(uint32_t reg, uint32_t v) {
++    r[reg] = v;
++    if (reg == 0xab1f || reg == 0xbb08) { if (detalle) std::fprintf(s, "# olvida %x hondo %d\n", v, hondo); for (int e = 0; e < 6; ++e) if (v & (1u << e)) borra(e, e + 8); if (v & 0x80) borra(14, 14); r[reg] = 0; }
++  }
++  void borra(int a, int b) { for (auto it = k.begin(); it != k.end();) { int q = int(it->first >> 40); if (q == a || q == b) it = k.erase(it); else ++it; } }
++  void carga(const uint32_t* p, uint32_t n) {
++    if (detalle) std::fprintf(s, "# carga %x\n", p[0]); uint32_t d = p[0], off = d & 0x3fff, ty = (d >> 14) & 3, src = (d >> 16) & 3, bl = (d >> 18) & 15, nu = d >> 22; const uint32_t up = ty == 1 ? (bl == 14 ? 1 : 4) : ty == 2 ? 2 : 16;
++    for (uint32_t u = 0; u < nu; ++u) { uint64_t h = mez(src, u * 0 + 3);
++      if (src == 0) { h = 11; for (uint32_t i = 0; i < up; ++i) { uint32_t w = 3 + u * up + i; if (w < n) { if (ty == 2 && i == 0 && w + 1 < n) { uint64_t a = p[w] | (uint64_t(p[w + 1] & 0xffff) << 32); h = mez(mez(h, sitio(a)), p[w + 1] >> 16); break; } h = mez(h, p[w]); } } }
++      else if (src == 2) { uint64_t a = p[1] | (uint64_t(p[2]) << 32); h = ty == 1 ? 11 : mez(12, u); if (ty == 1) { auto* q = mem(a + u * up * 4); for (uint32_t i = 0; q && i < up; ++i) h = mez(h, q[i]); } else h = mez(h, cont(a, 256)); }
++      else { h = mez(mez(13, p[1]), u); }
++      k[(uint64_t(bl) << 40) | (uint64_t(ty) << 32) | (off + u)] = h; }
++  }
++  void dibuja(const uint32_t* p, uint32_t op, uint32_t n) {
++    const uint32_t m = modo == 1 ? 0x400000 : modo == 2 ? 0x100000 : 0x200000;
++    for (int i = 0; i < 32; ++i) if (g[i].pend) { g[i].pend = false; if (g[i].n && (g[i].f & m)) { ++puestos; pal_puestas += g[i].n; corre(g[i].i, g[i].n); } else if (g[i].n) g[i].n = ~0u; /* este modo no la ejecuta: sigue por hacer */ }
++    if (op == 42) if (uint32_t o = (p[1] >> 8) & 0x3fff) k[(8ull << 40) | (1ull << 32) | o] = 77;   // en un dibujo indirecto esa constante la escribe el propio procesador de ordenes
++    uint64_t h = modo; for (auto it = r.begin(); it != r.end(); ++it) { if ((it->first & ~1u) == 0xa9e4) continue; /* textura suelta de las copias internas: los programas no la leen y aqui queda una direccion vieja */ uint64_t v = it->second; auto j = std::next(it); if (j != r.end() && j->first == it->first + 1) { uint64_t a = v | (uint64_t(j->second & 0xffff) << 32); if (j->second && a >= 0x100000 && bo(a)) { uint64_t s1 = mez(sitio(a), j->second >> 16); h = mez(mez(h, it->first), s1); if (detalle) std::fprintf(s, "  r%05x @%llx\n", it->first, (unsigned long long)s1); it = j; continue; } } h = mez(mez(h, it->first), v); if (detalle) std::fprintf(s, "  r%05x %08x\n", it->first, uint32_t(v)); }
++    for (auto& e : k) { if ((e.first >> 40) == 4) continue; /* adjuntos de entrada: los pone el pase una vez; durar de mas no cambia nada */ h = mez(mez(h, e.first), e.second); if (detalle) std::fprintf(s, "  k%llx %llx\n", (unsigned long long)e.first, (unsigned long long)e.second); }
++    h = mez(h, op); for (uint32_t i = 0; i < n; ++i) { if (op == 56 && n == 7 && i == 4) { h = mez(h, sitio(p[4] | (uint64_t(p[5]) << 32))); ++i; } else h = mez(h, p[i]); }
++    ++dibujos; if (s) std::fprintf(s, "%016llx m%u\n", (unsigned long long)h, modo);
++  }
++  void corre(uint64_t a, uint32_t n) {
++    const uint32_t* p = mem(a); if (!p || hondo > 6) return; ++hondo; palabras += n;
++    for (uint32_t i = 0; i < n;) { const uint32_t c = p[i], t = c >> 28; if (t == 4) { uint32_t q = c & 0x7f, reg = (c >> 8) & 0x3ffff; for (uint32_t j = 0; j < q && i + 1 + j < n; ++j) pon(reg + j, p[i + 1 + j]); i += 1 + q; continue; }
++      if (t != 7) { ++i; continue; } const uint32_t q = c & 0x3fff, op = (c >> 16) & 0x7f; const uint32_t* d = p + i + 1; uint32_t salta = 0;
++      switch (op) {
++        case 63: case 87: corre(d[0] | (uint64_t(d[1]) << 32), d[2] & 0xfffff); break;
++        case 67: if (detalle) { std::fprintf(s, "# grupos"); for (uint32_t j = 0; j + 3 <= q; j += 3) std::fprintf(s, " %u%s%s", (d[j] >> 24) & 31, d[j] & 0x60000 ? "x" : "", d[j] & 0x10000 ? "!" : ""); std::fprintf(s, "\n"); } ++paq_grupo; pal_grupo += q + 1; for (uint32_t j = 0; j + 3 <= q; j += 3) { uint32_t f = d[j]; if (f & 0x40000) { for (auto& x : g) x = G{}; continue; } G& x = g[(f >> 24) & 31]; uint64_t ia = d[j + 1] | (uint64_t(d[j + 2]) << 32); if (f & 0x20000) { x = G{}; continue; } if (x.i == ia && x.n == (f & 0xffff) && !(f & 0x10000)) { ++saltados; continue; } x.i = ia; x.n = f & 0xffff; x.f = f; x.pend = true; } break;
++        case 54: case 50: case 52: carga(d, q); break;
++        case 92: for (uint32_t j = 0; j + 2 <= q; j += 2) pon(d[j] & 0x3ffff, d[j + 1]); break;
++        case 101: if (detalle) std::fprintf(s, "# marca %x\n", d[0]); if (!(d[0] & 0x100)) { uint32_t m = d[0] & 15; if (m == 1) modo = 1; else if (m == 2) modo = 2; else if (m == 4) { modo = 4; ++vueltas; } } break;
++        case 71: if ((d[0] >> 28) == 3) { const bool va = (modo == 2 && (d[0] & 0x2000000)) || (modo == 4 && (d[0] & 0x4000000)) || (modo == 1 && (d[0] & 0x8000000)); if (!va) salta = d[1]; } break;
++        case 56: case 40: case 41: case 42: case 36: dibuja(d, op, q); break;
++        default: break; }
++      i += 1 + q + salta; }
++    --hondo;
++  }
++  uint64_t envios = 0; void envio() { if (++envios % 100 == 0 && getenv("MX_CADA")) fin(); }
++  void fin() { if (s) std::fprintf(s, "#\n"); std::fprintf(stderr, "MXB dibujos %llu mosaicos %llu | paquetes_de_grupos %llu palabras %llu | piezas_ejecutadas %llu palabras %llu | saltadas_por_firmware %llu | palabras_leidas %llu\n", (unsigned long long)dibujos, (unsigned long long)vueltas, (unsigned long long)paq_grupo, (unsigned long long)pal_grupo, (unsigned long long)puestos, (unsigned long long)pal_puestas, (unsigned long long)saltados, (unsigned long long)palabras); }
++  ~MxBanco() { if (dibujos) fin(); if (s) std::fclose(s); }
++};
++static inline MxBanco& mx_banco() { static MxBanco b; static bool una = [] { if (const char* f = getenv("MX_BANCO")) b.s = fopen(f, "w"); b.detalle = getenv("MX_DETALLE") != nullptr; return true; }(); (void)una; return b; }
+diff --git a/src/puente/mundox_gpu/banco/ocho_bits.cpp b/src/puente/mundox_gpu/banco/ocho_bits.cpp
+new file mode 100644
+index 0000000..1473bdd
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/ocho_bits.cpp
+@@ -0,0 +1,20 @@
++#include <vulkan/vulkan.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++#include <random>
++#define V(x) do { VkResult r_ = (x); if (r_) { std::printf("Vulkan %d en %s\n", r_, #x); return 2; } } while (0)
++int main(int n, char** v) {
++  VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO}; ai.apiVersion = VK_API_VERSION_1_3; VkInstanceCreateInfo ii{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ii.pApplicationInfo = &ai; VkInstance in; V(vkCreateInstance(&ii, 0, &in)); uint32_t c = 1; VkPhysicalDevice ph; vkEnumeratePhysicalDevices(in, &c, &ph);
++  VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES}; f12.storageBuffer8BitAccess = f12.shaderInt8 = f12.scalarBlockLayout = 1; VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12}; f11.storageBuffer16BitAccess = 1; VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11}; f2.features.shaderInt16 = 1;
++  float p = 1; VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qi.queueCount = 1; qi.pQueuePriorities = &p; VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2}; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi; VkDevice d; V(vkCreateDevice(ph, &di, 0, &d)); VkQueue q; vkGetDeviceQueue(d, 0, 0, &q);
++  VkDescriptorSetLayoutBinding b[4]; for (uint32_t i = 0; i < 4; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, 0}; VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; li.bindingCount = 4; li.pBindings = b; VkDescriptorSetLayout l; V(vkCreateDescriptorSetLayout(d, &li, 0, &l)); VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pi.setLayoutCount = 1; pi.pSetLayouts = &l; VkPipelineLayout pl; V(vkCreatePipelineLayout(d, &pi, 0, &pl));
++  const VkDeviceSize T = 65536; VkBuffer bu; VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bi.size = T * 4; bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT; V(vkCreateBuffer(d, &bi, 0, &bu)); VkMemoryRequirements mr; vkGetBufferMemoryRequirements(d, bu, &mr); VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ma.allocationSize = mr.size; ma.memoryTypeIndex = 0; VkDeviceMemory m; V(vkAllocateMemory(d, &ma, 0, &m)); vkBindBufferMemory(d, bu, m, 0); uint8_t* h; V(vkMapMemory(d, m, 0, VK_WHOLE_SIZE, 0, (void**)&h));
++  VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4}; VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; dp.maxSets = 1; dp.poolSizeCount = 1; dp.pPoolSizes = &ps; VkDescriptorPool po; V(vkCreateDescriptorPool(d, &dp, 0, &po)); VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; da.descriptorPool = po; da.descriptorSetCount = 1; da.pSetLayouts = &l; VkDescriptorSet s; V(vkAllocateDescriptorSets(d, &da, &s));
++  VkDescriptorBufferInfo db[4]; VkWriteDescriptorSet w[4]{}; for (uint32_t i = 0; i < 4; ++i) { db[i] = {bu, i * T, T}; w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; w[i].dstSet = s; w[i].dstBinding = i; w[i].descriptorCount = 1; w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[i].pBufferInfo = &db[i]; } vkUpdateDescriptorSets(d, 4, w, 0, 0);
++  VkCommandPoolCreateInfo ci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; VkCommandPool cp; V(vkCreateCommandPool(d, &ci, 0, &cp));
++  for (int k = 1; k < n; ++k) { std::FILE* f = std::fopen(v[k], "rb"); std::vector<uint32_t> co(1 << 18); const size_t z = fread(co.data(), 1, co.size() * 4, f); fclose(f); VkShaderModuleCreateInfo si{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; si.codeSize = z; si.pCode = co.data(); VkShaderModule sm; V(vkCreateShaderModule(d, &si, 0, &sm));
++    VkComputePipelineCreateInfo pc{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO}; pc.layout = pl; pc.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", 0}; VkPipeline pp; V(vkCreateComputePipelines(d, 0, 1, &pc, 0, &pp));
++    std::mt19937 az(k); for (size_t i = 0; i < T; ++i) reinterpret_cast<uint32_t*>(h)[i] = az(); VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; ca.commandPool = cp; ca.commandBufferCount = 1; VkCommandBuffer cb; vkAllocateCommandBuffers(d, &ca, &cb); VkCommandBufferBeginInfo be{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; vkBeginCommandBuffer(cb, &be); vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pp); vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &s, 0, 0); vkCmdDispatch(cb, 16, 1, 1); vkEndCommandBuffer(cb);
++    VkSubmitInfo su{VK_STRUCTURE_TYPE_SUBMIT_INFO}; su.commandBufferCount = 1; su.pCommandBuffers = &cb; V(vkQueueSubmit(q, 1, &su, 0)); vkQueueWaitIdle(q); uint64_t hu = 1469598103934665603ull; for (size_t i = 0; i < T * 4; ++i) hu = (hu ^ h[i]) * 1099511628211ull; std::printf("%s %016llx\n", strrchr(v[k], '/') ? strrchr(v[k], '/') + 1 : v[k], (unsigned long long)hu); } }
+diff --git a/src/puente/mundox_gpu/banco/ocho_bits.py b/src/puente/mundox_gpu/banco/ocho_bits.py
+new file mode 100644
+index 0000000..da35d8e
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/ocho_bits.py
+@@ -0,0 +1,24 @@
++# un sombreador al azar con lecturas y escrituras de 8, 16 y 32 bits en bufer: vectores, estructuras, vecinos y mascaras
++import random,sys
++r=random.Random(int(sys.argv[1])); L=[]; 
++T=['uint8_t','u8vec2','u8vec3','u8vec4','int8_t']; n=lambda t:{'uint8_t':1,'int8_t':1,'u8vec2':2,'u8vec3':3,'u8vec4':4}[t]
++print('''#version 460
++#extension GL_EXT_shader_8bit_storage : require
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types : require
++layout(local_size_x = 64) in;
++struct S { uint8_t a; u8vec3 b; uint16_t c; u8vec2 d; uint8_t e[5]; };
++layout(set = 0, binding = 0, scalar) buffer A { uint8_t a[]; };
++layout(set = 0, binding = 1, scalar) buffer B { u8vec3 b[]; };
++layout(set = 0, binding = 2, scalar) buffer C { S c[]; };
++layout(set = 0, binding = 3, std430) buffer D { u8vec4 d[]; };
++void main() { uint i = gl_GlobalInvocationID.x; uint x = i * %uu + %uu;'''.replace('#extension GL_EXT_shader_explicit','#extension GL_EXT_scalar_block_layout : require\n#extension GL_EXT_shader_explicit')%(r.randrange(1,1<<31)|1,r.randrange(1<<31)))
++for k in range(r.randrange(4,14)):
++    q=r.randrange(12); m=r.randrange(1,255)
++    print('  '+['a[i * 4 + %d] = uint8_t(x >> %d);'%(r.randrange(4),r.randrange(24)),
++     'x += uint(a[(i * %d) %% 1024 + 4096]) * %du;'%(r.randrange(1,9),m),
++     'b[i] = u8vec3(x, x >> 7, x >> 15);','b[i].%s = uint8_t(x >> 3);'%r.choice('xyz'),'b[i].xz = u8vec2(x >> 1, x >> 9);',
++     'c[i].b = u8vec3(x >> 2, x >> 4, x >> 6);','c[i].e[x %% 5] = uint8_t(x >> 11);'.replace('%%','%'),'c[i].c = uint16_t(x >> 5);','c[i].d.y = uint8_t(x >> 13);',
++     'd[i] = u8vec4(x, x >> 8, x >> 16, x >> 24);','d[i].%s = uint8_t(x >> 21);'%r.choice('xyzw'),
++     'x ^= uint(b[1024 + i %% 512].y) << 9; x += uint(d[1024 + i].%s) + uint(c[1024 + i].a) + uint(c[1024 + i].e[i %% 5]) + uint(c[1024 + i].c);'.replace('%%','%').replace('%s',r.choice(['x','z','w']))][q])
++print('}')
+diff --git a/src/puente/mundox_gpu/banco/porque.py b/src/puente/mundox_gpu/banco/porque.py
+new file mode 100644
+index 0000000..ebee8fd
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/porque.py
+@@ -0,0 +1,14 @@
++import sys,collections
++def lee(f):
++    r=[];a=[]
++    for l in open(f):
++        if l[0]==' ': a.append(l.strip())
++        elif l[0] not in '#': r.append((l.strip(),a)); a=[]
++    return r
++A,B=lee(sys.argv[1]),lee(sys.argv[2]); c=collections.Counter(); ej={}
++for i,((h,a),(k,b)) in enumerate(zip(A,B)):
++    if h!=k:
++        x=dict(q.split(' ',1) for q in a); y=dict(q.split(' ',1) for q in b); d=[q for q in {**x,**y} if x.get(q)!=y.get(q)]
++        if not d: c['solo la orden']+=1
++        for q in d: c[q]+=1; ej.setdefault(q,(i,x.get(q),y.get(q)))
++for q,n in c.most_common(25): print(q,n,ej.get(q))
+diff --git a/src/puente/mundox_gpu/banco/tc.tesc b/src/puente/mundox_gpu/banco/tc.tesc
+new file mode 100644
+index 0000000..54291bb
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/tc.tesc
+@@ -0,0 +1,2 @@
++#version 450
++layout(vertices=3) out; layout(location=0) in vec4 c[]; layout(location=0) out vec4 d[]; void main(){ gl_TessLevelOuter[0]=gl_TessLevelOuter[1]=gl_TessLevelOuter[2]=3; gl_TessLevelInner[0]=2; gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position; d[gl_InvocationID]=c[gl_InvocationID]; }
+diff --git a/src/puente/mundox_gpu/banco/te.tese b/src/puente/mundox_gpu/banco/te.tese
+new file mode 100644
+index 0000000..1943660
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/te.tese
+@@ -0,0 +1,2 @@
++#version 450
++layout(triangles) in; layout(location=0) in vec4 c[]; layout(location=0) out vec4 d; layout(push_constant) uniform P { vec4 p[4]; }; void main(){ gl_Position = gl_in[0].gl_Position*gl_TessCoord.x + gl_in[1].gl_Position*gl_TessCoord.y + gl_in[2].gl_Position*gl_TessCoord.z + p[3]; d = c[0]; }
+diff --git a/src/puente/mundox_gpu/banco/v1.vert b/src/puente/mundox_gpu/banco/v1.vert
+new file mode 100644
+index 0000000..f35c805
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/v1.vert
+@@ -0,0 +1,3 @@
++#version 450
++layout(location=0) in vec4 a; layout(location=1) in vec4 b; layout(push_constant) uniform P { vec4 p[4]; }; layout(set=0,binding=0) uniform U { vec4 u[4]; };
++layout(location=0) out vec4 c; void main(){ gl_Position = a * p[0] + u[1] + vec4(gl_VertexIndex, gl_InstanceIndex, 0, 0); c = b + p[1]; }
+diff --git a/src/puente/mundox_gpu/banco/v2.vert b/src/puente/mundox_gpu/banco/v2.vert
+new file mode 100644
+index 0000000..a649f29
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/v2.vert
+@@ -0,0 +1,2 @@
++#version 460
++layout(location=0) in vec4 a; layout(location=1) in vec4 b; layout(location=0) out vec4 c; void main(){ gl_Position = a + float(gl_DrawID * 0 + gl_BaseInstance) * b; c = b; }
 diff --git a/src/puente/mundox_gpu/construir-android.sh b/src/puente/mundox_gpu/construir-android.sh
 new file mode 100755
 index 0000000..2c8e2ab
@@ -515,10 +835,10 @@ index 0000000..2c8e2ab
 +ls -la "$out"/lib{vulkan_mundox,mundox_vulkan,hook_impl,main_hook}.so
 diff --git a/src/puente/mundox_gpu/mesa-mundox.patch b/src/puente/mundox_gpu/mesa-mundox.patch
 new file mode 100644
-index 0000000..24beda1
+index 0000000..e2b84bf
 --- /dev/null
 +++ b/src/puente/mundox_gpu/mesa-mundox.patch
-@@ -0,0 +1,926 @@
+@@ -0,0 +1,988 @@
 +diff --git a/src/compiler/nir/nir_mundox_8bit.h b/src/compiler/nir/nir_mundox_8bit.h
 +new file mode 100644
 +index 0000000..8fead52
@@ -562,11 +882,52 @@ index 0000000..24beda1
 ++   return nir_lower_mem_access_bit_sizes(nir, &o);
 ++}
 ++#endif
++diff --git a/src/freedreno/common/freedreno_common.h b/src/freedreno/common/freedreno_common.h
++index 5668768..c056147 100644
++--- a/src/freedreno/common/freedreno_common.h
+++++ b/src/freedreno/common/freedreno_common.h
++@@ -19,23 +19,10 @@
++       return std::tuple_cat(std::make_tuple(FUNC_NAME<CHIPs>)...);           \
++    }                                                                         \
++    static constexpr auto FUNC_NAME##tmpl __attribute__((used)) =             \
++-      FUNC_NAME##instantiate<__FD_GPU_GENS>();
++-
++-#define FD_CALLX(info, thing)                                                \
++-   ({                                                                        \
++-      decltype(&thing<A6XX>) genX_thing;                                     \
++-      switch (info->chip) {                                                  \
++-      case 6:                                                                \
++-         genX_thing = &thing<A6XX>;                                          \
++-         break;                                                              \
++-      case 7:                                                                \
++-         genX_thing = &thing<A7XX>;                                          \
++-         break;                                                              \
++-      default:                                                               \
++-         unreachable("Unknown hardware generation");                         \
++-      }                                                                      \
++-      genX_thing;                                                            \
++-   })
+++      FUNC_NAME##instantiate<A7XX>();
+++
+++/* Mundo X: este controlador es solo para la familia Adreno 7xx; no se elige familia en cada llamada. */
+++#define FD_CALLX(info, thing) (&thing<A7XX>)
++ 
++ 
++ template<typename E>
 +diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-+index a3788c4..a57a3a7 100644
++index a3788c4..4bf8d00 100644
 +--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 ++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-+@@ -891,8 +891,8 @@ tu6_apply_depth_bounds_workaround(struct tu_device *device,
++@@ -150,6 +150,8 @@ tu_emit_event_write(struct tu_cmd_buffer *cmd,
++                                  event_info.needs_seqno);
++ }
++ TU_GENX(tu_emit_event_write);
+++/* la limpieza de LRZ usa a proposito la forma antigua de esta orden, tambien en los 7xx */
+++template void tu_emit_event_write<A6XX>(struct tu_cmd_buffer *, struct tu_cs *, enum fd_gpu_event);
++ 
++ /* Emits the tessfactor address to the top-level CS if it hasn't been already.
++  * Updating this register requires a WFI if outstanding drawing is using it, but
++@@ -891,8 +893,8 @@ tu6_apply_depth_bounds_workaround(struct tu_device *device,
 +                      A6XX_RB_DEPTH_CNTL_ZFUNC(FUNC_ALWAYS);
 + }
 + 
@@ -577,7 +938,7 @@ index 0000000..24beda1
 + {
 +    uint32_t enable_mask;
 +    switch (id) {
-+@@ -920,7 +920,7 @@ tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
++@@ -920,7 +922,7 @@ tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
 +        * longer depends on dynamic state, so we reuse the gmem state for
 +        * everything:
 +        */
@@ -586,7 +947,7 @@ index 0000000..24beda1
 +          enable_mask = CP_SET_DRAW_STATE__0_GMEM |
 +                        CP_SET_DRAW_STATE__0_SYSMEM |
 +                        CP_SET_DRAW_STATE__0_BINNING;
-+@@ -932,7 +932,7 @@ tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
++@@ -932,7 +934,7 @@ tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
 +       enable_mask = CP_SET_DRAW_STATE__0_SYSMEM;
 +       break;
 +    case TU_DRAW_STATE_DYNAMIC + TU_DYNAMIC_STATE_PRIM_MODE_SYSMEM:
@@ -595,7 +956,7 @@ index 0000000..24beda1
 +          /* By also applying the state during binning we ensure that there
 +          * is no rotation applied, by previous A6XX_GRAS_SC_CNTL::rotation.
 +          */
-+@@ -954,6 +954,14 @@ tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
++@@ -954,6 +956,14 @@ tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
 +       break;
 +    }
 + 
@@ -610,7 +971,7 @@ index 0000000..24beda1
 +    STATIC_ASSERT(TU_DRAW_STATE_COUNT <= 32);
 + 
 +    /* We need to reload the descriptors every time the descriptor sets
-+@@ -984,7 +992,7 @@ tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
++@@ -984,7 +994,7 @@ tu_cs_emit_draw_state(struct tu_cs *cs, uint32_t id, struct tu_draw_state state)
 +        id == TU_DRAW_STATE_GS ||
 +        id == TU_DRAW_STATE_GS_BINNING ||
 +        id == TU_DRAW_STATE_FS ||
@@ -619,7 +980,7 @@ index 0000000..24beda1
 +       enable_mask |= CP_SET_DRAW_STATE__0_DIRTY;
 + 
 +    tu_cs_emit(cs, CP_SET_DRAW_STATE__0_COUNT(state.size) |
-+@@ -3516,7 +3524,6 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
++@@ -3516,7 +3526,6 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
 +                          const VkDeviceSize *pStrides)
 + {
 +    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
@@ -627,7 +988,7 @@ index 0000000..24beda1
 + 
 +    cmd->state.max_vbs_bound = MAX2(
 +       cmd->state.max_vbs_bound, firstBinding + bindingCount);
-+@@ -3526,9 +3533,6 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
++@@ -3526,9 +3535,6 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
 +                                         pStrides);
 +    }
 + 
@@ -637,7 +998,7 @@ index 0000000..24beda1
 +    for (uint32_t i = 0; i < bindingCount; i++) {
 +       if (pBuffers[i] == VK_NULL_HANDLE) {
 +          cmd->state.vb[firstBinding + i].base = 0;
-+@@ -3541,12 +3545,6 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
++@@ -3541,12 +3547,6 @@ tu_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
 +       }
 +    }
 + 
@@ -650,7 +1011,7 @@ index 0000000..24beda1
 +    cmd->state.dirty |= TU_CMD_DIRTY_VERTEX_BUFFERS;
 + }
 + 
-+@@ -3606,22 +3604,19 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
++@@ -3606,22 +3606,19 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
 +       tu_get_descriptors_state(cmd, bind_point);
 +    uint32_t sp_bindless_base_reg, hlsq_bindless_base_reg;
 +    struct tu_cs *cs, state_cs;
@@ -681,7 +1042,7 @@ index 0000000..24beda1
 +       cs = &state_cs;
 +    } else {
 +       assert(bind_point == VK_PIPELINE_BIND_POINT_COMPUTE);
-+@@ -3659,13 +3654,7 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
++@@ -3659,13 +3656,7 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
 + 
 +    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
 +       assert(cs->cur == cs->end); /* validate draw state size */
@@ -696,7 +1057,7 @@ index 0000000..24beda1
 +    }
 + }
 + 
-+@@ -4432,7 +4421,7 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
++@@ -4432,7 +4423,7 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
 + 
 +    vk_cmd_set_dynamic_graphics_state(&cmd->vk,
 +                                      &gfx_pipeline->dynamic_state);
@@ -705,7 +1066,7 @@ index 0000000..24beda1
 + 
 +    cmd->state.load_state = pipeline->load_state;
 +    cmd->state.prim_order_gmem = pipeline->prim_order.state_gmem;
-+@@ -4462,30 +4451,7 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
++@@ -4462,30 +4453,7 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
 +       cmd->state.bandwidth = pipeline->bandwidth;
 +    cmd->state.pipeline_bandwidth = pipeline->bandwidth.valid;
 + 
@@ -737,7 +1098,7 @@ index 0000000..24beda1
 +    cmd->state.pipeline_draw_states = pipeline->set_state_mask;
 +    u_foreach_bit(i, pipeline->set_state_mask)
 +       cmd->state.dynamic_state[i] = pipeline->dynamic_state[i];
-+@@ -6160,7 +6126,7 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
++@@ -6160,7 +6128,7 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
 +    uint32_t dwords = 0;
 +    const struct tu_push_constant_range *shared_consts =
 +       compute ? &cmd->state.shaders[MESA_SHADER_COMPUTE]->const_state.push_consts :
@@ -746,7 +1107,7 @@ index 0000000..24beda1
 + 
 +    dwords = tu6_const_size(cmd, shared_consts, compute);
 + 
-+@@ -6168,7 +6134,16 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
++@@ -6168,7 +6136,16 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
 +       return (struct tu_draw_state) {};
 + 
 +    struct tu_cs cs;
@@ -764,7 +1125,7 @@ index 0000000..24beda1
 + 
 +    if (shared_consts->type == IR3_PUSH_CONSTS_SHARED) {
 +       tu6_emit_shared_consts(&cs, shared_consts, cmd->push_constants, compute);
-+@@ -6192,7 +6167,7 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
++@@ -6192,7 +6169,7 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
 +          tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
 +       for (uint32_t type = MESA_SHADER_VERTEX; type <= MESA_SHADER_FRAGMENT; type++) {
 +          const struct tu_program_descriptor_linkage *link =
@@ -773,7 +1134,7 @@ index 0000000..24beda1
 +          tu6_emit_per_stage_push_consts(&cs, &link->tu_const_state,
 +                                         &link->const_state,
 +                                         (gl_shader_stage) type,
-+@@ -6203,6 +6178,8 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
++@@ -6203,6 +6180,8 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
 +       }
 +    }
 + 
@@ -782,7 +1143,7 @@ index 0000000..24beda1
 +    return tu_cs_end_draw_state(&cmd->sub_cs, &cs);
 + }
 + 
-+@@ -6404,7 +6381,7 @@ static uint32_t
++@@ -6404,7 +6383,7 @@ static uint32_t
 + fs_params_offset(struct tu_cmd_buffer *cmd)
 + {
 +    const struct tu_program_descriptor_linkage *link =
@@ -791,7 +1152,7 @@ index 0000000..24beda1
 +    const struct ir3_const_state *const_state = &link->const_state;
 + 
 +    if (const_state->num_driver_params <= IR3_DP_FS_DYNAMIC)
-+@@ -6423,7 +6400,7 @@ static uint32_t
++@@ -6423,7 +6402,7 @@ static uint32_t
 + fs_params_size(struct tu_cmd_buffer *cmd)
 + {
 +    const struct tu_program_descriptor_linkage *link =
@@ -800,7 +1161,7 @@ index 0000000..24beda1
 +    const struct ir3_const_state *const_state = &link->const_state;
 + 
 +    return DIV_ROUND_UP(const_state->num_driver_params - IR3_DP_FS_DYNAMIC, 4);
-+@@ -6620,6 +6597,86 @@ tu_flush_dynamic_input_attachments(struct tu_cmd_buffer *cmd)
++@@ -6620,6 +6599,86 @@ tu_flush_dynamic_input_attachments(struct tu_cmd_buffer *cmd)
 +    }
 + }
 + 
@@ -887,7 +1248,7 @@ index 0000000..24beda1
 + template <chip CHIP>
 + static VkResult
 + tu6_draw_common(struct tu_cmd_buffer *cmd,
-+@@ -6628,16 +6685,16 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
++@@ -6628,16 +6687,16 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
 +                 /* note: draw_count is 0 for indirect */
 +                 uint32_t draw_count)
 + {
@@ -910,7 +1271,7 @@ index 0000000..24beda1
 + 
 +    /* Emit state first, because it's needed for bandwidth calculations */
 +    uint32_t dynamic_draw_state_dirty = 0;
-+@@ -6717,7 +6774,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
++@@ -6717,7 +6776,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
 +    }
 + 
 +    if (cmd->device->physical_device->info->a7xx.has_rt_workaround &&
@@ -919,7 +1280,7 @@ index 0000000..24beda1
 +       tu_cs_emit_pkt7(cs, CP_SET_MARKER, 1);
 +       tu_cs_emit(cs, A6XX_CP_SET_MARKER_0_SHADER_USES_RT);
 +    }
-+@@ -6754,11 +6811,14 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
++@@ -6754,11 +6813,14 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
 +                       (cmd->device->physical_device->info->a6xx.lrz_track_quirk ? 2 : 0) +
 +                       (CHIP >= A7XX ? 2 : 0); // A7XX has extra packets from LRZ_CNTL2.
 + 
@@ -936,7 +1297,7 @@ index 0000000..24beda1
 +    }
 + 
 +    if (BITSET_TEST(cmd->vk.dynamic_graphics_state.dirty,
-+@@ -6781,6 +6841,26 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
++@@ -6781,6 +6843,26 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
 +       dirty |= TU_CMD_DIRTY_VERTEX_BUFFERS;
 +    }
 + 
@@ -963,7 +1324,7 @@ index 0000000..24beda1
 +    if (dirty & TU_CMD_DIRTY_SHADER_CONSTS)
 +       cmd->state.shader_const = tu_emit_consts(cmd, false);
 + 
-+@@ -6822,67 +6902,26 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
++@@ -6822,67 +6904,26 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
 +     * buffer doesn't have a state ib to restore it, and not re-emitting them
 +     * is OK since CmdClearAttachments won't disable/overwrite them
 +     */
@@ -1049,7 +1410,7 @@ index 0000000..24beda1
 + 
 +    tu_cs_sanity_check(cs);
 + 
-+@@ -6939,7 +6978,7 @@ static uint32_t
++@@ -6939,7 +6980,7 @@ static uint32_t
 + vs_params_offset(struct tu_cmd_buffer *cmd)
 + {
 +    const struct tu_program_descriptor_linkage *link =
@@ -1058,7 +1419,7 @@ index 0000000..24beda1
 +    const struct ir3_const_state *const_state = &link->const_state;
 + 
 +    uint32_t param_offset =
-+@@ -6977,6 +7016,7 @@ tu6_emit_empty_vs_params(struct tu_cmd_buffer *cmd)
++@@ -6977,6 +7018,7 @@ tu6_emit_empty_vs_params(struct tu_cmd_buffer *cmd)
 +        */
 +       tu_cs_emit_regs(&cs, SP_UPDATE_CNTL(CHIP,
 +          .vs_state = true));
@@ -1066,7 +1427,7 @@ index 0000000..24beda1
 +       assert(cs.cur == cs.end);
 +    } else {
 +       cmd->state.vs_params = (struct tu_draw_state) {};
-+@@ -7007,6 +7047,16 @@ tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
++@@ -7007,6 +7049,16 @@ tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
 +       return;
 +    }
 + 
@@ -1083,7 +1444,7 @@ index 0000000..24beda1
 +    uint64_t consts_iova = 0;
 +    if (offset) {
 +       struct tu_cs_memory consts;
-+@@ -7055,7 +7105,7 @@ tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
++@@ -7055,7 +7107,7 @@ tu6_emit_vs_params(struct tu_cmd_buffer *cmd,
 +    cmd->state.last_vs_params.empty = false;
 + 
 +    struct tu_cs_entry entry = tu_cs_end_sub_stream(&cmd->sub_cs, &cs);
@@ -1092,7 +1453,7 @@ index 0000000..24beda1
 + 
 +    cmd->state.dirty |= TU_CMD_DIRTY_VS_PARAMS;
 + }
-+@@ -7119,6 +7169,7 @@ tu_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
++@@ -7119,6 +7171,7 @@ tu_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
 +       if (cmd->state.dirty & TU_CMD_DIRTY_VS_PARAMS) {
 +          tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
 +          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, cmd->state.vs_params);
@@ -1100,7 +1461,7 @@ index 0000000..24beda1
 +          cmd->state.dirty &= ~TU_CMD_DIRTY_VS_PARAMS;
 +       }
 + 
-+@@ -7198,6 +7249,7 @@ tu_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
++@@ -7198,6 +7251,7 @@ tu_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
 +       if (cmd->state.dirty & TU_CMD_DIRTY_VS_PARAMS) {
 +          tu_cs_emit_pkt7(cs, CP_SET_DRAW_STATE, 3);
 +          tu_cs_emit_draw_state(cs, TU_DRAW_STATE_VS_PARAMS, cmd->state.vs_params);
@@ -1108,7 +1469,7 @@ index 0000000..24beda1
 +          cmd->state.dirty &= ~TU_CMD_DIRTY_VS_PARAMS;
 +       }
 + 
-+@@ -8507,3 +8559,11 @@ tu_flush_buffer_write_cp(VkCommandBuffer commandBuffer)
++@@ -8507,3 +8561,11 @@ tu_flush_buffer_write_cp(VkCommandBuffer commandBuffer)
 +    struct tu_cache_state *cache = &cmd->state.cache;
 +    tu_flush_for_access(cache, TU_ACCESS_CP_WRITE, (enum tu_cmd_access_mask)0);
 + }
@@ -1255,7 +1616,7 @@ index 0000000..24beda1
 + tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size);
 + 
 +diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
-+index 5150165..ff70a38 100644
++index 5150165..aa7b48e 100644
 +--- a/src/freedreno/vulkan/tu_device.cc
 ++++ b/src/freedreno/vulkan/tu_device.cc
 +@@ -166,7 +166,7 @@ get_device_extensions(const struct tu_physical_device *device,
@@ -1276,7 +1637,28 @@ index 0000000..24beda1
 +    features->uniformAndStorageBuffer8BitAccess   = false;
 +    features->storagePushConstant8                = false;
 +    features->shaderBufferInt64Atomics =
-+@@ -2611,6 +2611,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
++@@ -1498,8 +1498,7 @@ tu_physical_device_init(struct tu_physical_device *device,
++    }
++ 
++    switch (fd_dev_gen(&device->dev_id)) {
++-   case 6:
++-   case 7: {
+++   case 7: {   /* Mundo X: solo Adreno 7xx */
++       device->dev_info = info;
++       device->info = &device->dev_info;
++       uint32_t depth_cache_size =
++@@ -2582,10 +2581,6 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
++       &dispatch_table, &tu_device_entrypoints, override_initial_entrypoints);
++ 
++    switch (fd_dev_gen(&physical_device->dev_id)) {
++-   case 6:
++-      vk_device_dispatch_table_from_entrypoints(
++-         &dispatch_table, &tu_device_entrypoints_a6xx, false);
++-      break;
++    case 7:
++       vk_device_dispatch_table_from_entrypoints(
++          &dispatch_table, &tu_device_entrypoints_a7xx, false);
++@@ -2611,6 +2606,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
 + 
 +    device->instance = physical_device->instance;
 +    device->physical_device = physical_device;
