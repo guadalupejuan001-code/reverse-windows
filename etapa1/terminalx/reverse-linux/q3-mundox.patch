@@ -2200,7 +2200,7 @@ index 0000000..27ba1b3
 +  return bad_forms ? 1 : 0;
 +}
 diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
-index dfab035..789be7b 100644
+index dfab035..9fafd1e 100644
 --- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
 +++ b/pc-android/native/tests/x86_ether_fuzz_test.cpp
 @@ -13,6 +13,8 @@
@@ -2241,7 +2241,7 @@ index dfab035..789be7b 100644
      if (!modrm) { out.insert(out.end(), imm.begin(), imm.end()); return out; }
      if (!memory) {
        out.push_back(std::uint8_t(0xc0 | ((reg & 7) << 3) | (rm & 7)));
-@@ -203,9 +218,562 @@ struct Generator {
+@@ -203,9 +218,588 @@ struct Generator {
    // would write RSP/RBP/RSI/RDI's neighbours' high bytes. Force REX then.
    void byte_safe(Insn& in, unsigned bytes) { if (bytes == 1) in.rex_force = true; }
  
@@ -2597,6 +2597,30 @@ index dfab035..789be7b 100644
 +    return in;
 +  }
 +
++  // Cargar y guardar con máscara, y gathers con los índices recortados para que caigan en la ventana de datos.
++  Insn saltea() {
++    if (r.chance(30)) return r.chance(40) ? compara() : r.chance(35) ? fma() : r.chance(50) ? mezcla() : pregunta();
++    Insn in;
++    if (r.chance(50)) {
++      static constexpr std::uint8_t what[] = {0x2c, 0x2d, 0x2e, 0x2f, 0x8c, 0x8e};
++      in.modrm = true; in.vex = true; in.vl = r.chance(60) ? 1U : 0U;
++      in.reg = r.below(7); in.vv = r.chance(20) ? in.reg : r.below(7);
++      const auto x = what[r.below(6)];
++      in.w = x >= 0x8c && r.chance(50);
++      in.prefixes = {0x66}; in.opcode = {0x0f, 0x38, x};
++      in.memory = true; in.mem = memory(in.vl ? 32 : 16);
++      return in;
++    }
++    // vpsrld/q índice, otro, lo justo (o vpsrad, para tenerlos negativos); vpgather* destino, [rbx + índice*escala + disp8], máscara
++    const unsigned dst = r.below(7), idx = (dst + 1U + r.below(3)) % 7U, gate = (dst + 4U + r.below(2)) % 7U, from = r.below(7);
++    const unsigned x = 0x90 + r.below(4), w = r.below(2), l = r.below(2), scale = r.below(4);
++    const bool eight = x & 1U, negative = !eight && r.chance(50);
++    const auto raw = [&](std::initializer_list<unsigned> bytes) { for (auto b : bytes) in.opcode.push_back(std::uint8_t(b)); };
++    raw({0xc4, 0xe1, ((~idx & 15U) << 3) | 4U | 1U, eight ? 0x73U : 0x72U, (negative ? 0xe0U : 0xd0U) | from, (eight ? 57U : 25U) + scale - (scale ? 1U : 0U)});
++    raw({0xc4, 0xe2, (w << 7) | ((~gate & 15U) << 3) | (l << 2) | 1U, x, 0x44U | (dst << 3), (scale << 6) | (idx << 3) | 3U, r.below(256)});
++    return in;
++  }
++
 +  // Preguntar a un registro ancho y sacar sus signos, con lo que suele ir antes; y alguien que lea las banderas después.
 +  Insn pregunta() {
 +    if (r.chance(35)) return r.chance(40) ? compara() : r.chance(35) ? fma() : r.chance(50) ? mezcla() : duplica();
@@ -2705,6 +2729,8 @@ index dfab035..789be7b 100644
    Insn plain() {
 +    static const bool mucho_modo = std::getenv("FUZZ_MODO") != nullptr;   // FUZZ_MODO=1: casi todo, filas mezcladas con cambios de modo
 +    if (r.chance(mucho_modo ? 88 : 2)) return modo();
++    static const bool mucho_saltea = std::getenv("FUZZ_SALTEA") != nullptr;   // FUZZ_SALTEA=1: casi todo cargas con máscara y gathers
++    if (r.chance(mucho_saltea ? 80 : 3)) return saltea();
 +    static const bool mucho_pregunta = std::getenv("FUZZ_PREGUNTA") != nullptr;   // FUZZ_PREGUNTA=1: casi todo preguntas y signos
 +    if (r.chance(mucho_pregunta ? 80 : 3)) return pregunta();
 +    static const bool mucho_duplica = std::getenv("FUZZ_DUPLICA") != nullptr;   // FUZZ_DUPLICA=1: casi todo duplicados y movimientos
@@ -2805,7 +2831,7 @@ index dfab035..789be7b 100644
      if (pick < 22) {  // MOV
        const unsigned form = r.below(5);
        const unsigned bytes = pick_width(form < 3);
-@@ -364,10 +932,140 @@ struct Generator {
+@@ -364,10 +958,140 @@ struct Generator {
        in.prefixes.push_back(0x66);
        in.modrm = true;
        in.reg = r.below(16);
@@ -2949,7 +2975,7 @@ index dfab035..789be7b 100644
        else if (form == 3) {  // MOVDQU load/store
          in.prefixes.back() = 0xf3;
          in.opcode = {0x0f, std::uint8_t(r.chance(50) ? 0x6f : 0x7f)};
-@@ -386,16 +1084,28 @@ struct Generator {
+@@ -386,16 +1110,28 @@ struct Generator {
      }
      // Instructions the translator does not take: they end its blocks and
      // must read and write the exact flag image the translated code left.
@@ -2980,7 +3006,7 @@ index dfab035..789be7b 100644
        case 7: in.w = r.chance(50); in.opcode = {0xf7}; in.reg = 2 + r.below(2); in.rm = free_reg(); break;
        case 8: {  // XCHG between free registers
          in.w = r.chance(50); in.opcode = {0x87}; in.reg = free_reg(); in.rm = free_reg(); break;
-@@ -619,6 +1329,7 @@ struct Initial {
+@@ -619,6 +1355,7 @@ struct Initial {
    std::uint32_t eflags = 2;
    std::uint32_t mxcsr = 0x1f80;
    std::array<std::array<std::uint8_t, 16>, 16> xmm{};
@@ -2988,7 +3014,7 @@ index dfab035..789be7b 100644
    std::vector<std::uint8_t> data;
  };
  
-@@ -632,16 +1343,58 @@ Initial random_initial(Rng& r) {
+@@ -632,16 +1369,58 @@ Initial random_initial(Rng& r) {
    s.regs[RSP] = kStack;
    s.eflags = 2 | std::uint32_t(r.next() & kArith);
    for (auto& x : s.xmm) for (auto& b : x) b = std::uint8_t(r.chance(20) ? 0 : r.next());
@@ -3011,7 +3037,7 @@ index dfab035..789be7b 100644
 +    for (auto& x : s.ymm) if (r.chance(50)) fill(x.data(), 16);
 +    for (std::size_t i = 0; i + 32 <= s.data.size(); i += 32) if (r.chance(50)) fill(s.data.data() + i, 32);
 +  }
-+  static const bool decimales = std::getenv("FUZZ_FMA") != nullptr || std::getenv("FUZZ_PERMUTA") != nullptr || std::getenv("FUZZ_PARTES") != nullptr || std::getenv("FUZZ_DIFUNDE") != nullptr || std::getenv("FUZZ_MEZCLA") != nullptr || std::getenv("FUZZ_MINMAX") != nullptr || std::getenv("FUZZ_COMPARA") != nullptr || std::getenv("FUZZ_CONVIERTE") != nullptr || std::getenv("FUZZ_MEDIAS") != nullptr || std::getenv("FUZZ_REDONDEA") != nullptr || std::getenv("FUZZ_MODO") != nullptr || std::getenv("FUZZ_CRUZADAS") != nullptr || std::getenv("FUZZ_DUPLICA") != nullptr || std::getenv("FUZZ_AMPLIA") != nullptr || std::getenv("FUZZ_PREGUNTA") != nullptr;
++  static const bool decimales = std::getenv("FUZZ_FMA") != nullptr || std::getenv("FUZZ_PERMUTA") != nullptr || std::getenv("FUZZ_PARTES") != nullptr || std::getenv("FUZZ_DIFUNDE") != nullptr || std::getenv("FUZZ_MEZCLA") != nullptr || std::getenv("FUZZ_MINMAX") != nullptr || std::getenv("FUZZ_COMPARA") != nullptr || std::getenv("FUZZ_CONVIERTE") != nullptr || std::getenv("FUZZ_MEDIAS") != nullptr || std::getenv("FUZZ_REDONDEA") != nullptr || std::getenv("FUZZ_MODO") != nullptr || std::getenv("FUZZ_CRUZADAS") != nullptr || std::getenv("FUZZ_DUPLICA") != nullptr || std::getenv("FUZZ_AMPLIA") != nullptr || std::getenv("FUZZ_PREGUNTA") != nullptr || std::getenv("FUZZ_SALTEA") != nullptr;
 +  if (decimales && r.chance(40)) {   // los modos que un programa cambia: diminutos a cero, y a veces otro redondeo
 +    s.mxcsr |= r.chance(70) ? 0x8040U : r.chance(50) ? 0x40U : 0x8000U;
 +    if (r.chance(15)) s.mxcsr |= (1U + r.below(3)) << 13;
@@ -3049,7 +3075,7 @@ index dfab035..789be7b 100644
  
  struct Result {
    bool faulted = false, halted = false;
-@@ -650,6 +1403,7 @@ struct Result {
+@@ -650,6 +1429,7 @@ struct Result {
    std::array<std::uint64_t, 16> regs{};
    std::uint32_t eflags = 0, mxcsr = 0;
    std::array<std::array<std::uint8_t, 16>, 16> xmm{};
@@ -3057,7 +3083,7 @@ index dfab035..789be7b 100644
    std::vector<std::uint8_t> data;
    std::uint64_t translated_steps = 0, prefix_steps = 0, chain_links = 0, elapsed_ns = 0;
  };
-@@ -665,11 +1419,12 @@ struct Fixture {
+@@ -665,11 +1445,12 @@ struct Fixture {
      if (!cpu.is_long_mode() || !cpu.halted || cpu.fault) throw std::runtime_error("fixture did not reach long mode");
      cpu.use_windows_x64_profile();
      cpu.cr0 = (cpu.cr0 & ~0xcU) | 0x2U;
@@ -3072,7 +3098,7 @@ index dfab035..789be7b 100644
  #if defined(MUNDO_X_PC_ETHER_NEXT)
      cpu.enable_ether_next();
  #endif
-@@ -690,6 +1445,7 @@ struct Fixture {
+@@ -690,6 +1471,7 @@ struct Fixture {
      cpu.eflags = s.eflags;
      cpu.mxcsr = s.mxcsr;
      cpu.xmm = s.xmm;
@@ -3080,7 +3106,7 @@ index dfab035..789be7b 100644
      cpu.memory.write_block(kData, s.data.data(), s.data.size());
      auto padded = code;
      padded.resize(code.size() + 32, 0xf4);
-@@ -730,6 +1486,7 @@ struct Fixture {
+@@ -730,6 +1512,7 @@ struct Fixture {
      out.eflags = cpu.eflags;
      out.mxcsr = cpu.mxcsr;
      out.xmm = cpu.xmm;
@@ -3088,7 +3114,7 @@ index dfab035..789be7b 100644
      out.data.resize(kDataBytes);
      cpu.memory.read_block(kData, out.data.data(), kDataBytes);
      out.translated_steps = cpu.ether_arm64_stats().steps - native_before;
-@@ -753,6 +1510,7 @@ std::string difference(const Result& a, const Result& b) {
+@@ -753,6 +1536,7 @@ std::string difference(const Result& a, const Result& b) {
    if ((a.eflags & mask) != (b.eflags & mask)) out << " eflags ref=" << (a.eflags & mask) << " got=" << (b.eflags & mask);
    if (a.mxcsr != b.mxcsr) out << " mxcsr ref=" << a.mxcsr << " got=" << b.mxcsr;
    for (unsigned i = 0; i < 16; ++i) if (a.xmm[i] != b.xmm[i]) out << " xmm" << std::dec << i << std::hex;
@@ -3096,7 +3122,7 @@ index dfab035..789be7b 100644
    for (std::size_t i = 0; i < a.data.size(); ++i) {
      if (a.data[i] == b.data[i]) continue;
      out << " memory@" << (kData + i) << " ref=" << unsigned(a.data[i]) << " got=" << unsigned(b.data[i]);
-@@ -788,21 +1546,860 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
+@@ -788,21 +1572,960 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
  int main(int argc, char** argv) {
    std::uint64_t seed = 0x45746865724655ULL, programs = 400;
    unsigned show = 4;
@@ -3309,6 +3335,106 @@ index dfab035..789be7b 100644
 +      }
 +      std::cout << "mueve: hechos=" << done << " malos=" << wrong << " nativo=" << nucleus.machine.cpu.mundo_x_stats().native_steps << '\n';
 +      return wrong ? 1 : 0;
++    }
++    if (std::getenv("PRUEBA_SALTEA")) {
++      // Todas las formas con máscara y todos los gathers: registros repartidos, máscaras al azar, escalas, y direcciones a
++      // caballo entre dos páginas y del borde donde acaba la memoria: lo que la máscara no pide no puede fallar, y un gather
++      // que falla a la mitad deja hecho lo de antes.
++      Fixture reference(Mode::Reference), nucleus(Mode::Nucleus);
++      unsigned done = 0, wrong = 0, faults = 0;
++      Rng state_rng{seed};
++      std::uint64_t edge = 0;                                            // la primera dirección sin memoria
++      for (std::uint64_t at = 0x200000; at <= (std::uint64_t{1} << 40) && !edge; at = at < 0x40000000 ? at + 0x200000 : at * 2) {
++        auto probe = random_initial(state_rng);
++        probe.regs[RAX] = at;
++        if (reference.run({0x48, 0x8b, 0x08, 0xf4}, probe, 10).faulted) edge = at;
++      }
++      std::cout << "borde de la memoria: " << std::hex << edge << std::dec << '\n';
++      const auto check = [&](const std::vector<std::uint8_t>& body, const Initial& initial, const std::string& name, bool at_edge) {
++        std::vector<std::uint8_t> code{0xb9, 3, 0, 0, 0};
++        for (const std::uint8_t c : {0xc5, 0xfc, 0x10, 0x0b, 0xc5, 0xfc, 0x10, 0x53, 0x20, 0xc5, 0xfc, 0x10, 0x5b, 0x40}) code.push_back(c);   // vmovups ymm1..3
++        code.insert(code.end(), body.begin(), body.end());
++        code.push_back(0xff); code.push_back(0xc9);
++        code.push_back(0x75); code.push_back(std::uint8_t(5 - int(code.size()) - 1));
++        code.push_back(0xf4);
++        std::array<std::uint8_t, 64> near{}, a{}, b{};
++        if (at_edge) {
++          for (auto& v : near) v = std::uint8_t(state_rng.below(256));
++          reference.machine.cpu.memory.write_block(edge - 64, near.data(), 64);
++          nucleus.machine.cpu.memory.write_block(edge - 64, near.data(), 64);
++        }
++        const auto expected = reference.run(code, initial, 10000), got = nucleus.run(code, initial, 10000);
++        auto d = difference(expected, got);
++        if (at_edge) {
++          reference.machine.cpu.memory.read_block(edge - 64, a.data(), 64);
++          nucleus.machine.cpu.memory.read_block(edge - 64, b.data(), 64);
++          if (a != b) d += " memoria del borde";
++        }
++        ++done; faults += expected.faulted;
++        if (!d.empty() && ++wrong < 12) std::cout << "saltea " << name << d << '\n';
++      };
++      for (unsigned round = 0; round < 40; ++round) for (const std::uint8_t op : {0x2c, 0x2d, 0x2e, 0x2f, 0x8c, 0x8e, 0x90, 0x91, 0x92, 0x93}) for (unsigned w = 0; w < 2; ++w) for (unsigned wide = 0; wide < 2; ++wide) for (unsigned place = 0; place < 4; ++place) {
++        const bool gather = op >= 0x90;
++        if (op <= 0x2f && w) continue;
++        auto initial = random_initial(state_rng);
++        initial.mxcsr = 0x1f80;
++        const std::size_t from = std::size_t(initial.regs[RBX] - kData);
++        const bool at_edge = place >= 2;
++        // place: 0 dentro de una página, 1 a caballo entre dos, 2 pegada al borde, 3 pasándolo
++        const unsigned scale = state_rng.below(4), reg = 1U + state_rng.below(3);
++        initial.regs[RSI] = place == 0 ? kBaseA + 0x100 + state_rng.below(64) : place == 1 ? kBaseB - 1U - state_rng.below(31) : place == 2 ? edge - (gather ? 32U : wide ? 32U : 16U) : edge - 4U * (1U + state_rng.below(7));
++        std::vector<std::uint8_t> body;
++        if (gather) {
++          const unsigned in = (op & 1U) ? 8U : 4U, n = w ? 8U : 4U, other = 1U + reg % 3U, gate = 1U + other % 3U;   // reg, índice, máscara: 1, 2 y 3 en algún orden
++          for (unsigned i = 0; i < 32 / in; ++i) {
++            std::int64_t v = std::int64_t(state_rng.below(32U >> scale ? 32U >> scale : 1U)) - (place == 2 ? 0 : std::int64_t(state_rng.below(8)));
++            if (place == 2 && (std::uint64_t(v) << scale) + n > 32) v = 0;
++            std::memcpy(initial.data.data() + from + 32 * (other - 1U) + in * i, &v, in);
++          }
++          body = {0xc4, 0xe2, std::uint8_t((w << 7) | ((~gate & 15U) << 3) | (wide << 2) | 1U), op, std::uint8_t(0x04U | (reg << 3)), std::uint8_t((scale << 6) | (other << 3) | 6U)};
++        } else {
++          const unsigned gate = 1U + state_rng.below(3);
++          body = {0xc4, 0xe2, std::uint8_t((w << 7) | ((~gate & 15U) << 3) | (wide << 2) | 1U), op, std::uint8_t(0x06U | (reg << 3))};
++          if (round % 4 == 0) for (unsigned i = 0; i < 32; ++i) initial.data[from + 32 * (gate - 1U) + i] = std::uint8_t(round % 8 ? 0xff : 0);   // todo pedido, o nada
++        }
++        check(body, initial, std::to_string(op) + " w" + std::to_string(w) + " ancho " + std::to_string(wide) + " sitio " + std::to_string(place) + " escala " + std::to_string(scale) + " reg " + std::to_string(reg), at_edge);
++      }
++      std::cout << "saltea: hechos=" << done << " malos=" << wrong << " fallos_de_pagina=" << faults << " nativo=" << nucleus.machine.cpu.mundo_x_stats().native_steps << '\n';
++      return wrong || !edge ? 1 : 0;
++    }
++    if (std::getenv("BANCO_SALTEA") && bench) {
++      // BANCO_SALTEA=mascara: una carga y un guardado con máscara. BANCO_SALTEA=gather: uno de 8 y otro de 4 elementos.
++      Fixture reference(Mode::Reference), nucleus(Mode::Nucleus);
++      const bool gather = std::string(std::getenv("BANCO_SALTEA")) == "gather";
++      std::vector<std::uint8_t> code{0xb9, 0, 0, 0, 0,
++          0xc5, 0xfc, 0x10, 0x0b};                         // vmovups ymm1, [rbx]
++      if (gather) for (const std::uint8_t c : {0xc4, 0xe1, 0x6d, 0x72, 0xd1, 0x19,   // vpsrld ymm2, ymm1, 25
++          0xc5, 0xed, 0x76, 0xda,                          // vpcmpeqd ymm3, ymm2, ymm2
++          0xc4, 0xe2, 0x65, 0x90, 0x24, 0x93,              // vpgatherdd ymm4, [rbx+ymm2*4], ymm3
++          0xc5, 0xed, 0x76, 0xda,                          // vpcmpeqd ymm3, ymm2, ymm2
++          0xc4, 0xe2, 0xe5, 0x92, 0x2c, 0x93}) code.push_back(c);   // vgatherdpd ymm5, [rbx+xmm2*4], ymm3
++      else for (const std::uint8_t c : {0xc4, 0xe2, 0x75, 0x2c, 0x55, 0x00,          // vmaskmovps ymm2, ymm1, [rbp]
++          0xc4, 0xe2, 0xf5, 0x8e, 0x55, 0x40}) code.push_back(c);   // vpmaskmovq [rbp+64], ymm1, ymm2
++      code.push_back(0xff); code.push_back(0xc9);
++      code.push_back(0x75); code.push_back(std::uint8_t(5 - int(code.size()) - 1));
++      code.push_back(0xf4);
++      const std::uint32_t turns = std::uint32_t(bench);
++      std::memcpy(code.data() + 1, &turns, 4);
++      Rng state_rng{seed};
++      const auto initial = random_initial(state_rng);
++      const std::uint64_t limit = 9ULL * turns + 100;
++      const auto expected = reference.run(code, initial, limit);
++      std::uint64_t best = ~std::uint64_t{0};
++      std::string verdict = expected.halted && !expected.faulted ? "igual" : "LA REFERENCIA NO TERMINO";
++      for (unsigned round = 0; round < 5; ++round) {
++        const auto got = nucleus.run(code, initial, limit);
++        best = std::min(best, got.elapsed_ns);
++        if (!difference(expected, got).empty()) verdict = "DISTINTO";
++      }
++      std::cout << (gather ? "gather" : "mascara") << ": resultado=" << verdict << " vueltas=" << turns << " ns=" << best
++                << " instrucciones_por_segundo_millones=" << 2.0 * turns * 1000.0 / double(best)
++                << " nativo_pasos=" << nucleus.machine.cpu.mundo_x_stats().native_steps << '\n';
++      return verdict == "igual" ? 0 : 1;
 +    }
 +    if (std::getenv("PRUEBA_PREGUNTA")) {
 +      // Cada pregunta con registros casi vacíos, casi llenos e iguales salvo un bit, en cada posición; y con las seis banderas
@@ -3959,7 +4085,7 @@ index dfab035..789be7b 100644
      for (std::uint64_t n = 0; n < programs; ++n) {
        Rng program_rng{rng.next()};
        Generator generator(program_rng);
-@@ -811,6 +2408,10 @@ int main(int argc, char** argv) {
+@@ -811,6 +2534,10 @@ int main(int argc, char** argv) {
        const auto initial = random_initial(program_rng);
        const auto code = assemble(program);
        const auto expected = reference.run(code, initial, cap);
@@ -3970,7 +4096,7 @@ index dfab035..789be7b 100644
        if (!expected.halted || expected.faulted) {
          std::cerr << "program " << n << " did not finish in the reference: " << expected.fault << '\n';
          return 1;
-@@ -823,6 +2424,7 @@ int main(int argc, char** argv) {
+@@ -823,6 +2550,7 @@ int main(int argc, char** argv) {
          prefix += got.prefix_steps;
          chain_links += got.chain_links;
          candidate_ns += got.elapsed_ns;
@@ -3978,7 +4104,7 @@ index dfab035..789be7b 100644
          ++compared;
          const auto diff = difference(expected, got);
          if (diff.empty()) continue;
-@@ -849,7 +2451,32 @@ int main(int argc, char** argv) {
+@@ -849,7 +2577,32 @@ int main(int argc, char** argv) {
                << " reference_steps=" << steps << " translated_steps=" << translated
                << " arm64_blocks=" << (Cpu::ether_arm64_host() ? "yes" : "no")
                << " prefix_steps=" << prefix << " chain_links=" << chain_links << " reference_ns=" << reference_ns
@@ -7302,10 +7428,10 @@ index 0df3bdc..cfab46b 100644
      wim_stop_=0;
 diff --git a/pc-android/native/x86_mundo_x_arm64.inc b/pc-android/native/x86_mundo_x_arm64.inc
 new file mode 100644
-index 0000000..3aad717
+index 0000000..9ec96c1
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_arm64.inc
-@@ -0,0 +1,3524 @@
+@@ -0,0 +1,3632 @@
 +// Núcleo Mundo X nativo: a plan that keeps coming back is emitted once as ARM64 code and from
 +// then on runs on the phone's processor itself, with nothing dispatching its operations one by one.
 +//
@@ -7475,6 +7601,12 @@ index 0000000..3aad717
 +#else
 +constexpr bool kMxjModeStays = true;
 +#endif
++// Cargas y guardados con máscara (VMASKMOV, VPMASKMOV) y gathers: sólo el banco de medida los quita, para comparar.
++#if defined(MUNDO_X_MEDIR_SIN_MASCARA)
++constexpr bool kMxjMasked18 = false, kMxjGather19 = false;
++#else
++constexpr bool kMxjMasked18 = true, kMxjGather19 = true;
++#endif
 +// Preguntas a un registro ancho (VPTEST, VTESTPS/PD) y sus signos (VMOVMSKPS/PD): sólo el banco de medida los quita, para comparar.
 +#if defined(MUNDO_X_MEDIR_SIN_PREGUNTA)
 +constexpr bool kMxjAsk16 = false, kMxjSigns17 = false;
@@ -7629,6 +7761,8 @@ index 0000000..3aad717
 +      v.ok = v.spread = v.lanes = true;
 +      return v;
 +    }
++    if (kMxjMasked18 && ((t >= 0x2c && t <= 0x2f) || t == 0x8c || t == 0x8e)) { v.ok = mem && (t > 0x2f || !(op.rex & 8U)); return v; }   // con máscara: en fila
++    if (kMxjGather19 && t >= 0x90 && t <= 0x93) { v.ok = mem && op.reg != op.vsrc && op.reg != op.imm && op.vsrc != op.imm; return v; }   // tres registros distintos
 +    if (kMxjAsk16 && (t == 0x0e || t == 0x0f || t == 0x17)) { v.ok = !op.vsrc && (t == 0x17 || !(op.rex & 8U)); return v; }   // sólo banderas: en fila
 +    if (kMxjWiden15 && ((t >= 0x20 && t <= 0x25) || (t >= 0x30 && t <= 0x35))) { v.ok = !op.vsrc; return v; }   // ampliar enteros: en fila
 +    if (t <= 0x0b || t == 0x28 || t == 0x29 || t == 0x2b || (t >= 0x37 && t <= 0x40)) dst3(true);
@@ -8198,7 +8332,7 @@ index 0000000..3aad717
 +  // Las de decimales llevan además la vigilancia de x86 (números diminutos, infinitos nuevos, NaN). No se mira número
 +  // por número: mientras dura la fila el chip trabaja en modo «los diminutos me avisan» y se le pregunta UNA vez al
 +  // final. Si avisó de algo que no sea «redondeé», la fila no pasó y la hace el camino exacto.
-+  enum class Row : std::uint8_t { No, Dot, Load, Two, Sign, Abs, Fma, Fp, Spread, Low, Shift, Move, Into, Half, Value, Keep, Blend, Least, Compare, Convert, Short, Round, Across, Pairs, Dup, Merge, Widen, Ask, Signs };   // Ask: preguntar y dejar banderas; Signs: los signos a un registro general. Dup: repetir vecinos; Merge: un trozo de otro registro; Widen: enteros a un tamaño mayor. Across: decimales entre vecinos o alternando; Pairs: enteros entre vecinos.   // Move: permutar; Into: insertar; Half, Value: extraer; Keep: guardar en memoria
++  enum class Row : std::uint8_t { No, Dot, Load, Two, Sign, Abs, Fma, Fp, Spread, Low, Shift, Move, Into, Half, Value, Keep, Blend, Least, Compare, Convert, Short, Round, Across, Pairs, Dup, Merge, Widen, Ask, Signs, Masked, MaskKeep, Gather };   // Masked, MaskKeep: cargar y guardar sólo lo que dice la máscara; Gather: números sueltos. Ask: preguntar y dejar banderas; Signs: los signos a un registro general. Dup: repetir vecinos; Merge: un trozo de otro registro; Widen: enteros a un tamaño mayor. Across: decimales entre vecinos o alternando; Pairs: enteros entre vecinos.   // Move: permutar; Into: insertar; Half, Value: extraer; Keep: guardar en memoria
 +  const auto row_kind = [&](const MxOp& op) -> Row {
 +    if (op.kind != MxKind::ScalarOp || !(op.vex & 1U) || (op.vex & 4U)) return Row::No;
 +    const unsigned x = op.opcode & 0xffU, pre = op.alu;
@@ -8212,6 +8346,9 @@ index 0000000..3aad717
 +      if (op.sub == 0x18 || op.sub == 0x19) return op.vsrc ? Row::No : Row::Spread;   // VBROADCASTSS/SD
 +      if (kMxjSpread6 && (op.sub == 0x1a || op.sub == 0x5a || op.sub == 0x58 || op.sub == 0x59 || op.sub == 0x78 || op.sub == 0x79))
 +        return mxj_vex_shape(op).ok ? Row::Spread : Row::No;             // de 16, 4, 8, 1 y 2 bytes
++      if (kMxjMasked18 && (op.sub == 0x2c || op.sub == 0x2d || op.sub == 0x8c)) return mxj_vex_shape(op).ok ? Row::Masked : Row::No;
++      if (kMxjMasked18 && (op.sub == 0x2e || op.sub == 0x2f || op.sub == 0x8e)) return mxj_vex_shape(op).ok ? Row::MaskKeep : Row::No;
++      if (kMxjGather19 && op.sub >= 0x90 && op.sub <= 0x93) return mxj_vex_shape(op).ok ? Row::Gather : Row::No;
 +      if (kMxjAsk16 && (op.sub == 0x0e || op.sub == 0x0f || op.sub == 0x17)) return mxj_vex_shape(op).ok ? Row::Ask : Row::No;
 +      if (kMxjWiden15 && ((op.sub >= 0x20 && op.sub <= 0x25) || (op.sub >= 0x30 && op.sub <= 0x35))) return mxj_vex_shape(op).ok ? Row::Widen : Row::No;
 +      if (kMxjAcross13 && op.sub >= 0x01 && op.sub <= 0x07 && op.sub != 0x04) return mxj_vex_shape(op).ok ? Row::Pairs : Row::No;
@@ -8254,6 +8391,8 @@ index 0000000..3aad717
 +  // Registros que ELIGEN (una máscara, un orden): si llevan el resultado de una cuenta de decimales de esta misma fila,
 +  // un NaN podría decidir y perderse antes de que al final se mire; la fila se corta ahí.
 +  const auto row_picks = [](const MxOp& op, Row kind) -> std::uint32_t {
++    if (kind == Row::Masked || kind == Row::MaskKeep) return 1U << op.vsrc;
++    if (kind == Row::Gather) return (1U << op.vsrc) | (1U << unsigned(op.imm));
 +    if (kind == Row::Blend && op.sub >= 0x4aU) return 1U << ((unsigned(op.imm) >> 4) & 15U);
 +    if (kind == Row::Move && op.opcode == 0x0f38) return op.sub >= 0x16U ? 1U << op.vsrc : op.mem ? 0U : 1U << op.rm;
 +    return 0U;
@@ -8275,12 +8414,13 @@ index 0000000..3aad717
 +      case Row::Dup: return op.alu == 0xf2 ? 8U : 4U;
 +      case Row::Merge: return op.alu == 0xf3 && (op.opcode & 0xfeU) == 0x10U ? 4U : 8U;
 +      case Row::Widen: return 0U;
++      case Row::Gather: return (op.rex & 8U) ? 8U : 4U;                // lo que la máscara no pide se queda como estaba
 +      default: return 8U;
 +    }
 +  };
 +  // Lo que sale de la fila (a memoria o a un registro general) se hace al final, cuando ya nada puede fallar: por eso
 +  // una instrucción así cierra la fila.
-+  const auto row_closes = [&](const MxOp& op, Row kind) { return kind == Row::Keep || kind == Row::Value || kind == Row::Ask || kind == Row::Signs || ((kind == Row::Half || kind == Row::Short) && op.mem); };
++  const auto row_closes = [&](const MxOp& op, Row kind) { return kind == Row::Keep || kind == Row::Value || kind == Row::MaskKeep || kind == Row::Ask || kind == Row::Signs || ((kind == Row::Half || kind == Row::Short) && op.mem); };
 +  // r/m es un registro general, no uno vectorial.
 +  const auto row_general = [](const MxOp& op, Row kind) {
 +    return !op.mem && (kind == Row::Value || (kind == Row::Into && (op.opcode == 0x0fc4 || op.sub == 0x20 || op.sub == 0x22)));
@@ -8303,7 +8443,7 @@ index 0000000..3aad717
 +      const auto kind = row_kind(op);
 +      if (kind == Row::No) break;
 +      const unsigned is = kind == Row::Fma || kind == Row::Fp || kind == Row::Low || kind == Row::Least || kind == Row::Compare || kind == Row::Convert || kind == Row::Short || kind == Row::Round || kind == Row::Across ? 2U
-+          : kind == Row::Load || kind == Row::Spread || kind == Row::Blend || kind == Row::Move || kind == Row::Into || kind == Row::Half || kind == Row::Value || kind == Row::Keep || kind == Row::Dup || kind == Row::Merge || kind == Row::Widen || kind == Row::Ask || kind == Row::Signs || (kind == Row::Two && row_zero(op)) ? 0U : 1U;   // mover números no es cuenta: vale en las dos
++          : kind == Row::Load || kind == Row::Spread || kind == Row::Blend || kind == Row::Move || kind == Row::Into || kind == Row::Half || kind == Row::Value || kind == Row::Keep || kind == Row::Dup || kind == Row::Merge || kind == Row::Widen || kind == Row::Ask || kind == Row::Signs || kind == Row::Masked || kind == Row::MaskKeep || kind == Row::Gather || (kind == Row::Two && row_zero(op)) ? 0U : 1U;   // mover números no es cuenta: vale en las dos
 +      if (is && mode && is != mode) break;
 +      if (is) mode = is;
 +      std::uint32_t want = kind == Row::Signs ? 0U : 1U << op.reg;          // en Signs ese campo es un registro general
@@ -8313,7 +8453,7 @@ index 0000000..3aad717
 +      if (picks & made) break;
 +      if (const unsigned grain = row_grain(op, kind); grain < 8U && made) {
 +        const bool two = kind == Row::Blend || kind == Row::Into || (kind == Row::Merge && merge_two(op)) || (kind == Row::Move && row_move_two(op));
-+        const std::uint32_t moves = (two ? 1U << op.vsrc : 0U) | (op.mem || row_general(op, kind) ? 0U : 1U << (kind == Row::Merge && merge_back(op) ? op.reg : op.rm));
++        const std::uint32_t moves = kind == Row::Gather ? 1U << op.reg : (two ? 1U << op.vsrc : 0U) | (op.mem || row_general(op, kind) ? 0U : 1U << (kind == Row::Merge && merge_back(op) ? op.reg : op.rm));
 +        if (moves & (made8 | (grain < 4U ? made4 : 0U))) break;
 +      }
 +      if (kind == Row::Fma || kind == Row::Fp || kind == Row::Least || kind == Row::Compare || kind == Row::Across) {
@@ -8340,7 +8480,8 @@ index 0000000..3aad717
 +        if (kind == Row::Convert || kind == Row::Short) from = 0U;
 +        if (kind == Row::Round) from = round_reads;
 +        if (kind == Row::Merge) from = (merge_two(op) ? 1U << op.vsrc : 0U) | 1U << (merge_back(op) ? op.reg : op.rm);
-+        if (kind == Row::Widen) from = 0U;
++        if (kind == Row::Widen || kind == Row::Masked) from = 0U;
++        if (kind == Row::Gather) from = 1U << op.reg;
 +        const std::uint32_t to = 1U << row_to(op, kind);
 +        const bool counts = kind == Row::Fma || kind == Row::Fp || kind == Row::Least || kind == Row::Across;
 +        const bool eight = kind == Row::Fma ? (op.rex & 8U) != 0 : (op.alu == 0xf2 && kind != Row::Across) || op.alu == 0x66;
@@ -8348,13 +8489,14 @@ index 0000000..3aad717
 +        if ((counts && !eight) || four_in) made4 |= to; else made4 &= ~to;
 +        if ((counts && eight) || eight_in) made8 |= to; else made8 &= ~to;
 +        if (kind == Row::Convert && op.opcode == 0x0f5a) (op.alu ? made4 : made8) |= to;   // de decimal a decimal: un NaN sigue siéndolo
++        if (kind == Row::Gather) { made4 &= ~(1U << op.vsrc); made8 &= ~(1U << op.vsrc); }   // la máscara queda a cero
 +        made = made4 | made8;
 +      }
 +      seen |= want;
 +      ++count;
 +      // Con una cuenta de éstas dentro, lo que la sigue también entra: así su resultado no va a memoria y vuelve.
 +      if (last_dot || kind == Row::Dot || kind == Row::Fma || kind == Row::Shift || kind == Row::Move ||
-+          kind == Row::Into || kind == Row::Half || kind == Row::Value || (kMxjSpread6 && kind == Row::Spread) || kind == Row::Blend || kind == Row::Least || kind == Row::Compare || kind == Row::Convert || kind == Row::Short || kind == Row::Round || kind == Row::Across || kind == Row::Pairs || kind == Row::Dup || (kind == Row::Merge && merge_alone(op)) || kind == Row::Widen || kind == Row::Ask || (kind == Row::Signs && (op.vex & 2U))) last_dot = count;
++          kind == Row::Into || kind == Row::Half || kind == Row::Value || (kMxjSpread6 && kind == Row::Spread) || kind == Row::Blend || kind == Row::Least || kind == Row::Compare || kind == Row::Convert || kind == Row::Short || kind == Row::Round || kind == Row::Across || kind == Row::Pairs || kind == Row::Dup || (kind == Row::Merge && merge_alone(op)) || kind == Row::Widen || kind == Row::Ask || (kind == Row::Signs && (op.vex & 2U)) || kind == Row::Masked || kind == Row::MaskKeep || kind == Row::Gather) last_dot = count;
 +      if (row_closes(op, kind)) break;
 +    }
 +    return last_dot;                                                     // 0: no hay ninguna cuenta de éstas
@@ -8509,6 +8651,66 @@ index 0000000..3aad717
 +          a.cbnz(true, T4, out);
 +        }
 +        resolve(true, closing_bytes, out);                               // el sitio queda elegido (HA, MK, IN); se escribe al final
++        continue;
++      }
++      if (kind == Row::Gather) {
++        // Cada elemento pedido se busca por su cuenta. Casi siempre caen en la misma página, así que la página del anterior
++        // queda a mano y sólo si cambia se pregunta otra vez. Hasta tenerlos todos no se toca nada: si uno no está a mano,
++        // la fila no pasó y el camino exacto los lee en orden, con sus fallos.
++        const unsigned index = unsigned(op.imm), n = (op.rex & 8U) ? 8U : 4U, in = (op.sub & 1U) ? 8U : 4U, number = 16U * halves / std::max(n, in);
++        want(op.reg); want(op.vsrc); want(index);
++        const auto five = [](unsigned size, unsigned lane) { return size == 4 ? (lane << 3) | 4U : (lane << 4) | 8U; };
++        const auto again = a.label(), done = a.label();
++        address(op, true);
++        a.mov(true, B, A);
++        mov(2, lo(op.reg)); mov(3, lo(op.reg) + 1U);
++        a.w(0x92800000U | T4);                                           // movn x4, #0: ninguna página todavía
++        for (unsigned i = 0; i < number; ++i) {
++          const auto skip = a.label(), plain = a.label();
++          const unsigned lane = i % (16U / n), half = i / (16U / n);
++          a.w((n == 8 ? 0x4E003C00U : 0x0E003C00U) | (five(n, lane) << 16) | ((lo(op.vsrc) + half) << 5) | 9U);   // umov
++          a.tbz(9, 8U * n - 1U, false, skip);
++          const unsigned from = i % (16U / in), side = i / (16U / in);
++          a.w((in == 8 ? 0x4E003C00U : 0x4E002C00U) | (five(in, from) << 16) | ((lo(index) + side) << 5) | 9U);   // umov x / smov x
++          a.add(true, A, B, 9, op.scale);
++          const std::size_t back = a.code.size();
++          a.w(0);                                                        // adr x8, a donde se vuelve
++          a.ubfx(true, IN, A, 0, 12);
++          a.lsr(true, T5, A, 12);
++          a.cmp_imm(true, IN, 0x1000U - n);
++          a.w(0xFA400000U | (T4 << 16) | (Asm::LS << 12) | (T5 << 5));   // ccmp x5, x4, #0, ls
++          a.b_cond(Asm::NE, again);
++          a.code[back] = 0x10000000U | (std::uint32_t(a.code.size() - back) << 5) | EF;
++          a.add(true, HA, T6, IN);
++          a.ldr_at(R, HA, n);
++          a.cbz(true, MK, plain);
++          a.ldr_rr(9, MK, IN, n);
++          a.eor(true, R, R, 9);
++          a.bind(plain);
++          a.w(0x4E001C00U | (five(n, lane) << 16) | (R << 5) | (2U + half));   // ins
++          a.bind(skip);
++        }
++        a.b(done);
++        a.bind(again);
++        resolve(false, n, out);                                          // deja la página en x4 y dónde está su dato en x10
++        a.sub(true, T6, HA, IN);
++        a.w(0xD61F0000U | (EF << 5));                                    // br x8
++        a.bind(done);
++        lane_fence();
++        const unsigned used = number * n;
++        if (used == 8) a.w(0x1E604000U | (2U << 5) | 2U);                // fmov d: sólo 8 bytes
++        mov(lo(op.reg), 2);
++        if (used == 32) mov(lo(op.reg) + 1U, 3); else zero(lo(op.reg) + 1U);
++        zero(lo(op.vsrc)); zero(lo(op.vsrc) + 1U);
++        computed &= ~(1U << op.vsrc); answer4 &= ~(1U << op.vsrc); answer8 &= ~(1U << op.vsrc);
++        dirty |= (1U << op.reg) | (1U << op.vsrc);
++        continue;
++      }
++      if (kind == Row::MaskKeep) {
++        want(op.reg); want(op.vsrc);
++        closing = &op; closing_kind = kind; closing_bytes = 16U * halves;
++        address(op, true);
++        resolve(true, closing_bytes, out);                               // el sitio queda elegido; se escribe al final
 +        continue;
 +      }
 +      if (kind == Row::Signs) {
@@ -8802,6 +9004,16 @@ index 0000000..3aad717
 +          zero(lo(d) + 1U);
 +          (dbl ? answer8 : answer4) |= 1U << d;
 +        } else computed &= ~(1U << d);
++      } else if (kind == Row::Masked) {
++        want(op.vsrc);
++        put_slot(d);
++        const std::uint32_t sign = op.sub == 0x2d || (op.sub == 0x8c && (op.rex & 8U)) ? 0x4EE0A800U : 0x4EA0A800U;   // cmlt #0
++        for (unsigned h = 0; h < halves; ++h) {
++          a.w(sign | ((lo(op.vsrc) + h) << 5) | (4U + h));
++          a.vec(0x4E201C00U, 4U + h, 4U + h, src + h);
++        }
++        for (unsigned h = 0; h < halves; ++h) mov(lo(d) + h, 4U + h);    // al final, por si el destino es la máscara
++        computed &= ~(1U << d);
 +      } else if (kind == Row::Ask) {
 +        // ZF: ¿no hay nada en común? CF: ¿todo lo de la segunda está en la primera? Se junta aquí y se responde al final.
 +        want(d);
@@ -9167,7 +9379,29 @@ index 0000000..3aad717
 +    }
 +    if (closing) {                                                       // ya nada puede fallar: lo que sale, sale
 +      const unsigned from = lo(closing->reg), number = unsigned(closing->imm), n = closing_bytes;
-+      if (closing_kind == Row::Ask) {
++      if (closing_kind == Row::MaskKeep) {
++        // Sólo se escriben los elementos pedidos: los demás pueden ser de otro procesador.
++        const unsigned each = closing->sub == 0x2f || (closing->sub == 0x8e && (closing->rex & 8U)) ? 8U : 4U, gate = lo(closing->vsrc);
++        const auto plain = a.label();
++        lane_fence();
++        mov(0, from);
++        if (n == 32) mov(1, from + 1U);
++        a.cbz(true, MK, plain);
++        a.add(true, T5, MK, IN);
++        a.ldr_q(2, T5); a.vec(0x6E201C00U, 0, 0, 2);
++        if (n == 32) { a.w(0x3DC00400U | (T5 << 5) | 2U); a.vec(0x6E201C00U, 1, 1, 2); }
++        a.bind(plain);
++        for (unsigned i = 0; i < n / each; ++i) {
++          const auto skip = a.label();
++          const unsigned lane = i % (16U / each), half = i / (16U / each), five = each == 4 ? (lane << 3) | 4U : (lane << 4) | 8U;
++          const std::uint32_t umov = (each == 8 ? 0x4E003C00U : 0x0E003C00U) | (five << 16);
++          a.w(umov | ((gate + half) << 5) | 9U);
++          a.tbz(9, 8U * each - 1U, false, skip);
++          a.w(umov | (half << 5) | R);
++          a.w((each == 8 ? 0xF9000000U : 0xB9000000U) | (i << 10) | (HA << 5) | R);   // str, [x10, #i*each]
++          a.bind(skip);
++        }
++      } else if (closing_kind == Row::Ask) {
 +        a.w(0x9E660000U | (2U << 5) | R);                                // fmov x, d2
 +        a.w(0x9EAE0000U | (2U << 5) | T5);                               // fmov x, v2.d[1]
 +        a.cmp_imm(true, R, 0);
@@ -10832,10 +11066,10 @@ index 0000000..3aad717
 +#endif
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
 new file mode 100644
-index 0000000..b2570f0
+index 0000000..bbdad6d
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
-@@ -0,0 +1,2527 @@
+@@ -0,0 +1,2567 @@
 +// Intérprete Mundo X: lee cada tramo de código una vez, lo guarda como plan y lo
 +// ejecuta sin volver a leer ni descifrar sus bytes y sin el armazón por paso del
 +// intérprete escalar (copia completa de la CPU, oráculos, trazas, clasificación).
@@ -10928,7 +11162,7 @@ index 0000000..b2570f0
 +    if (pos >= avail) return;
 +    if (bytes[pos] >= 0x40 && bytes[pos] <= 0x4f) { rex = bytes[pos++]; if (pos >= avail) return; }
 +    unsigned opcode = bytes[pos++];
-+    bool vex = false;
++    bool vex = false, vsib = false;
 +    if (opcode == 0xc4 || opcode == 0xc5) {
 +      // VEX (AVX): el prefijo lleva dentro lo que en SSE son REX, 66/F2/F3 y los bytes 0F, 0F 38, 0F 3A.
 +      if (rex || word || rep || lock) { note_end(begin); break; }
@@ -10955,11 +11189,16 @@ index 0000000..b2570f0
 +        opcode = 0x0f00U | x;
 +      } else if (map == 2) {
 +        fits = x <= 0x0f || x == 0x13 || (x >= 0x16 && x <= 0x1a) || (x >= 0x1c && x <= 0x1e) || (x >= 0x20 && x <= 0x25) ||
-+            (x >= 0x28 && x <= 0x2b) || (x >= 0x30 && x <= 0x41) || (x >= 0x45 && x <= 0x47) || (x >= 0x50 && x <= 0x53) ||
++            (x >= 0x28 && x <= 0x2f) || x == 0x8c || x == 0x8e || (x >= 0x30 && x <= 0x41) || (x >= 0x45 && x <= 0x47) || (x >= 0x50 && x <= 0x53) ||
 +            (x >= 0x58 && x <= 0x5a) || x == 0x78 || x == 0x79 || (x >= 0x96 && x <= 0xbf && (x & 15U) >= 6U) || (x >= 0xdb && x <= 0xdf);
 +        // Las de registros generales (BMI1 y BMI2): ANDN, BLSR/BLSMSK/BLSI, BZHI, PDEP, PEXT, MULX, BEXTR, SHLX, SARX, SHRX.
 +        if (opcode == 0xc4 && !(tail & 4U) && (((x == 0xf2 || x == 0xf3) && pp == 0) || (x == 0xf5 && pp != 1) || (x == 0xf6 && pp == 3) || x == 0xf7)) {
 +          fits = true; op.vex |= 4U;
++        }
++        if (x >= 0x90 && x <= 0x93) {                                     // gathers: el índice del SIB es un registro vectorial
++          if (avail - pos < 2U) return;
++          fits = bytes[pos] < 0xc0U && (bytes[pos] & 7U) == 4U;
++          vsib = true;
 +        }
 +        opcode = 0x0f38; op.sub = std::uint8_t(x);
 +      } else if (map == 3) {
@@ -10969,7 +11208,6 @@ index 0000000..b2570f0
 +        if (x == 0xf0 && pp == 3 && !(tail & 4U) && op.vsrc == 0) { fits = true; op.vex |= 4U; }   // RORX
 +        opcode = 0x0f3a; op.sub = std::uint8_t(x);
 +      }
-+      // Las cargas con máscara y los gathers siguen con el paso exacto.
 +      if (!fits) { note_end(begin); break; }
 +      vex = true;
 +    } else
@@ -11088,8 +11326,14 @@ index 0000000..b2570f0
 +      op.kind = MxKind::ScalarOp;
 +      op.alu = std::uint8_t(rep ? rep : word ? 0x66U : 0U);
 +      const unsigned x = opcode & 0xffU;
++      const std::size_t sib_at = pos + 1U;
 +      if (opcode != 0x0f77) ok = modrm();                                   // VZEROUPPER y VZEROALL no llevan operando
 +      if (ok && (opcode == 0x0f3a || (x >= 0x70 && x <= 0x73) || x == 0xc2 || x == 0xc4 || x == 0xc5 || x == 0xc6) && opcode != 0x0f38) ok = imm(1, false);
++      if (vsib && ok) {                                                      // va aparte: `index` es sólo de registros generales
++        op.index = kMxNone;
++        op.scale = std::uint8_t(bytes[sib_at] >> 6);
++        op.imm = ((bytes[sib_at] >> 3) & 7U) + ((rex & 2U) ? 8U : 0U);
++      }
 +    } else if (opcode <= 0x3d && (opcode & 7U) <= 5U && opcode != 0x0f) {
 +      op.alu = std::uint8_t(opcode >> 3);
 +      op.width = std::uint8_t((opcode & 1U) ? full : 1);
@@ -13060,13 +13304,32 @@ index 0000000..b2570f0
 +          break;
 +        }
 +        case MxKind::ScalarOp: {
-+          if (op.mem) {
++          // Un gather lee hasta 8 sitios: los pide el camino exacto, uno por uno. Si uno falla se deshace
++          // entero, como toda instrucción que falla en esta máquina. Sus páginas quedan a mano para el código nativo.
++          const bool vsib = op.vex && op.opcode == 0x0f38 && op.sub >= 0x90 && op.sub <= 0x93;
++          std::array<std::uint64_t, 8> places;
++          unsigned found = 0;
++          const unsigned piece = (op.rex & 8U) ? 8U : 4U;
++          if (vsib && plain) {
++            const unsigned in = (op.sub & 1U) ? 8U : 4U, count = ((op.vex & 2U) ? 32U : 16U) / std::max(piece, in);
++            const auto at = [&](unsigned r, unsigned i, unsigned n) { return i * n < 16U ? xmm[r].data() + i * n : ymm_hi[r].data() + (i * n - 16U); };
++            const auto origin = mx_address(op, next);
++            for (unsigned i = 0; i < count; ++i) {
++              if (!(at(op.vsrc, i, piece)[piece - 1U] & 0x80U)) continue;
++              std::int64_t step = 0;
++              if (in == 8) std::memcpy(&step, at(unsigned(op.imm), i, 8), 8);
++              else { std::int32_t small; std::memcpy(&small, at(unsigned(op.imm), i, 4), 4); step = small; }
++              places[found++] = origin + (std::uint64_t(step) << op.scale);
++            }
++          }
++          if (op.mem && !vsib) {
 +            // Up to 16 bytes, ordinary RAM in one page: the scalar's access can then not fault or reach a device.
 +            const auto offset = mx_address(op, next);
 +            const unsigned x = op.opcode & 0xff;
 +            const bool store = x == 0x11 || x == 0x29 || x == 0x7f || x == 0x7e || x == 0xd6 || x == 0x13 || x == 0x17 ||
 +                x == 0x2b || x == 0xe7 || (op.opcode == 0x0f3a && op.sub >= 0x14 && op.sub <= 0x17) ||
-+                (op.vex && op.opcode == 0x0f3a && (op.sub == 0x19 || op.sub == 0x39 || op.sub == 0x1d));
++                (op.vex && op.opcode == 0x0f3a && (op.sub == 0x19 || op.sub == 0x39 || op.sub == 0x1d)) ||
++                (op.vex && op.opcode == 0x0f38 && (op.sub == 0x2e || op.sub == 0x2f || op.sub == 0x8e));
 +            const auto access = store ? Access::Write : Access::Read;
 +            const unsigned reach = (op.vex & 2U) ? 32U : 16U;
 +            std::uint64_t bus;
@@ -13080,7 +13343,14 @@ index 0000000..b2570f0
 +          }
 +          ++mx_stats_.scalar_forms[(op.alu == 0xf3 ? 512U : op.alu == 0xf2 ? 768U : op.alu == 0x66 ? 256U : 0U) +
 +                                   (op.opcode & 0xffU) ];
-+          if (!mx_scalar_op(here, next)) {
++          bool whole;
++          if (vsib) {
++            const auto old_xmm = xmm;
++            const auto old_ymm = ymm_hi;
++            try { whole = mx_scalar_op(here, next); }
++            catch (const Trap&) { xmm = old_xmm; ymm_hi = old_ymm; throw; }
++          } else whole = mx_scalar_op(here, next);
++          if (!whole) {
 +            if (cursor_ == here) goto stop;  // nothing ran
 +            // The scalar read a different length: the instruction retired, the plan ends after it.
 +            if (!ip_written_) eip = cursor_ & code_mask();
@@ -13093,6 +13363,10 @@ index 0000000..b2570f0
 +            regs = lane_regs; eflags = lane_flags; xmm = lane_xmm; mxcsr = lane_mxcsr;
 +            if (op.vex) ymm_hi = lane_ymm;
 +            goto stop;
++          }
++          for (unsigned i = 0; i < found; ++i) {
++            const std::uint8_t* unused = nullptr;
++            (void)mxn_at(mx_dread_, segment_linear(seg, places[i], piece, Access::Read), piece, Access::Read, unused);
 +          }
 +          break;
 +        }
