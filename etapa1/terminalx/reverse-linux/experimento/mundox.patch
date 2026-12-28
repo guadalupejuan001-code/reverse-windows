@@ -164,22 +164,37 @@ index 3dffe81..1eb5029 100644
          ++pt_stats.by_write;
          if (page_table_inexact_ || (offset + count - 1) / kPageSize - offset / kPageSize >= 64) ++pt_stats.false_hits;
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index cd4ae2f..0aafeb6 100644
+index cd4ae2f..6998ee1 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
-@@ -443,7 +443,10 @@ class Cpu {
+@@ -169,6 +169,7 @@ struct CpuTopology {
+   }
+ };
+ 
++#define MUNDO_X_HOJAS 1   // páginas nativas en hojas: lo preguntan las medidas
+ namespace mxj { struct Asm; }
+ class Cpu {
+   friend struct IsolatedPowerTransition;
+@@ -443,13 +444,17 @@ class Cpu {
      // times it handed an operation back to the plan's interpreter, and words of code emitted.
      std::uint64_t native_plans = 0, native_runs = 0, native_steps = 0, native_returns = 0, native_words = 0;
      std::uint64_t native_ops = 0, native_plan_words = 0;  // instrucciones x86 emitidas tramo a tramo y las palabras ARM que ocuparon
 -    std::uint64_t chain_stop[6] = {};  // por qué se soltó el enganche: 0 presupuesto, 1 alto/códec, 2 bus, 3 sin enlace, 4 enlace sin nativo, 5 cabeza de bucle
-+    // Por qué un tramo entró o no a su página nativa: 0 rechazado, 1 espera páginas nuevas, 2 página poco conocida, 3 faltan
-+    // puertas, 4 bytes, 5 página corta, 6 un tramo no se emite, 7 salto que no llega, 8 sin sitio, 9 armada, 10 entra, 11 ni preguntó
++    // Por qué un tramo entró o no a su página nativa: 0 rechazado, 1 espera páginas nuevas, 2 página poco conocida, 3 puerta poco
++    // pedida, 4 bytes, 5 página corta, 6 un tramo no se emite, 7 salto que no llega, 8 sin sitio, 9 armada, 10 entra, 11 ni preguntó
 +    std::uint64_t region_why[12] = {};
 +    std::uint64_t chain_stop[7] = {};  // por qué se soltó el enganche: 0 presupuesto, 1 alto/códec, 2 bus, 3 sin enlace, 4 enlace sin nativo, 5 cabeza de bucle, 6 sigue en su página nativa
      std::uint64_t paso_pagina[3] = {};   // de un tramo al siguiente: 0 misma página, 1 página vecina (hasta 16), 2 lejos
      std::uint64_t corte_cadena[4] = {};  // por qué se corta la cadena de tramos: 0 nada corrió, 1 parada, 2 presupuesto, 3 alto/códec
      std::uint64_t native_pages = 0, native_page_plans = 0, native_page_runs = 0, native_page_steps = 0, native_page_hops = 0;
-@@ -1417,6 +1420,25 @@ class Cpu {
+     std::uint64_t native_far_runs = 0, native_far_made = 0, native_far_miss = 0, native_far_late = 0;
+     std::array<std::uint64_t, 128> native_exit_kinds{};   // por qué volvió el código de una página a C++: tipo de la instrucción (+0 salto o llamada hechos, 48.. a medias), 47 fin de tramo   // entradas que acabaron en otra página sin volver; enlaces entre páginas hechos
+     std::uint64_t native_resumes = 0, native_resume_steps = 0;  // veces que el nativo se retomó a mitad de tramo, y pasos que hizo así
++    std::uint64_t native_filled = 0, native_unfilled = 0;   // páginas que el código nativo pidió sin salir: dadas y no
+     std::uint64_t native_chained = 0;  // corridas nativas que entraron directo desde otra corrida nativa
+     std::uint64_t native_forgotten = 0;  // parts of learned code let go to make room (one of eight each time)
+     std::uint64_t native_reused = 0;  // plans read again that found their code already emitted
+@@ -1417,6 +1422,25 @@ class Cpu {
        if (codec_gates_[i].target == rip) return true;
      return false;
    }
@@ -205,27 +220,64 @@ index cd4ae2f..0aafeb6 100644
    // A small compressed buffer and a disjoint, power-of-two chunk in the
    // four Win64 argument slots deserve observation even between samples.
    // This checks registers only. No guest IP or decoder is assumed.
-@@ -3107,6 +3129,11 @@ class Cpu {
+@@ -3107,6 +3131,11 @@ class Cpu {
  #else
    static constexpr bool kMxShortXchg51 = true, kMxAccess65 = true;
  #endif
-+#if defined(MUNDO_X_MEDIR_SIN_PUERTAS)
-+  static constexpr bool kMxDoors = false;
++#if defined(MUNDO_X_MEDIR_SIN_BUSCAR)
++  static constexpr bool kMxFillHere = false;
 +#else
-+  static constexpr bool kMxDoors = true;
++  static constexpr bool kMxFillHere = true;
 +#endif
  #if defined(MUNDO_X_MEDIR_SIN_LLAMADAS)
    static constexpr bool kMxSystem26 = false;
  #else
-@@ -3176,6 +3203,7 @@ class Cpu {
-     mutable const MxjRegion* region = nullptr;
-     mutable std::uint16_t region_index = 0;
-     mutable bool region_refused = false;
-+    mutable std::uint64_t region_wait = 0;   // dejó de pedir hasta que haya páginas nativas nuevas (mxj_epoch_ de entonces)
-     mutable std::uint8_t region_tries = 0;   // veces que pidió entrar a la página nativa y aún no estaba dentro
-     // Its bytes come from a known place of the ISO (MemoryFabric::page_origin): code that is known
-     // beforehand does not wait to be seen many times before it runs as native code.
-@@ -3341,8 +3369,9 @@ class Cpu {
+@@ -3260,6 +3289,27 @@ class Cpu {
+   std::uint32_t mxj_lz_meta_ = 0;
+   void* mxj_mat_ = nullptr;        // el código que arma las banderas, llamado desde el código nativo
+   void* mxj_settle_fn_ = nullptr;
++  void* mxj_fill_ = nullptr;       // el que busca una página que falta sin dejar el código nativo
++  void* mxj_fill_fn_ = nullptr;
++  std::uint64_t mxj_fill_who_ = 0;
++  unsigned mxj_fill_again_ = 0;
++  // Da a mano la página de `linear`. Falso: que salga a C++ (cruza de página, falta permiso, es de un aparato, o
++  // buscarla cambió el contexto en que se entró). Dos datos de la misma instrucción pueden querer el mismo sitio de
++  // la tabla y quitárselo por turnos: a las pocas vueltas seguidas en el mismo lugar, también sale.
++  bool mxj_fill(std::uint64_t linear, std::uint32_t info, std::uint64_t who) noexcept {
++    const unsigned bytes = info & 0xffU, write = info >> 8;
++    if ((linear & 0xfffU) + bytes > 0x1000U || lane_test_) return false;
++    if (who != mxj_fill_who_) { mxj_fill_who_ = who; mxj_fill_again_ = 0; }
++    else if (++mxj_fill_again_ > 12) { mxj_fill_again_ = 0; return false; }
++    const auto stamp = mx_stamp_;
++    const auto policy = mx_xpolicy_;
++    auto& entry = (write ? mx_dwrite_ : mx_dread_)[(linear >> 12) & (kMxDirect - 1)];
++    bool given = false;
++    try { given = mxn_fill(entry, linear, write ? Access::Write : Access::Read); } catch (...) { given = false; }
++    given = given && stamp == mx_stamp_ && policy == mx_xpolicy_;
++    ++(given ? mx_stats_.native_filled : mx_stats_.native_unfilled);
++    return given;
++  }
+   void mxj_flags_settle() noexcept {
+     const auto meta = mxj_lz_meta_;
+     if (!meta) return;
+@@ -3328,11 +3378,14 @@ class Cpu {
+     const MxjRegion* region = nullptr;
+     std::uint64_t index = 0;
+   };
++  struct MxjOp { std::uint64_t imm = 0; MxKind kind = MxKind::Nop; std::uint8_t begin = 0, len = 0; };
++  struct MxjTramo { std::uint32_t first = 0; std::uint32_t count = 0; };
+   struct MxjRegion {
+     std::uint64_t version = 0, generation = 0, page = ~std::uint64_t{0};
+-    std::uint8_t grown = 0;                 // veces que se rearmó para admitir otra entrada
+     std::vector<unsigned> offsets;          // desplazamiento en la página de cada tramo
+-    std::vector<MxPlan> plans;
++    // De cada tramo sólo queda lo que hace falta al volver: sus instrucciones, 16 bytes cada una (el tramo entero son 900).
++    std::vector<MxjOp> ops;
++    std::vector<MxjTramo> plans;
+     std::vector<void*> entries;
+     std::vector<std::array<std::uint16_t, kMxOps>> ats;   // de cada tramo: en qué palabra empieza cada instrucción
+     std::deque<MxjLink> links;              // sus saltos hacia otras páginas (el código guarda la dirección de cada uno)
+@@ -3341,8 +3394,9 @@ class Cpu {
    // El contexto en que vale un enlace: las tablas de páginas y versiones de código (mx_stamp_), el programa (CR3),
    // el privilegio y las páginas nativas que hay (mxj_epoch_). Cada combinación distinta recibe un número que no se repite.
    std::uint64_t mxj_ctx_ = 0, mxj_ctx_next_ = 0, mxj_epoch_ = 1;
@@ -237,7 +289,7 @@ index cd4ae2f..0aafeb6 100644
    // Adónde va cada RIP al que se llega por una llamada, un retorno o un salto por registro: una tabla por RIP que
    // llena C++ cada vez que entra a una página nativa, y que el código consulta para seguir sin volver.
    static constexpr unsigned kMxjFar = 8192;
-@@ -3355,7 +3384,7 @@ class Cpu {
+@@ -3355,17 +3409,20 @@ class Cpu {
    MxjLink* mxj_r_link_ = nullptr;           // el enlace que falló al salir: se llena cuando se sepa adónde iba
    std::uint64_t mxj_link_target_ = 0, mxj_link_epoch_ = 0;
    void mxj_ctx_now() {
@@ -246,7 +298,22 @@ index cd4ae2f..0aafeb6 100644
      if (key == mxj_ctx_key_ && mxj_ctx_) return;
      if (mxj_ctx_ids_.size() > 4096) mxj_ctx_ids_.clear();
      auto [it, fresh] = mxj_ctx_ids_.try_emplace(key, 0);
-@@ -3398,7 +3427,7 @@ class Cpu {
+     if (fresh) it->second = ++mxj_ctx_next_;
+     mxj_ctx_key_ = key; mxj_ctx_ = it->second;
+   }
+-  std::unordered_map<std::uint64_t, std::unique_ptr<MxjRegion>> mxj_regions_;
++  // Una página de código tiene varias HOJAS: cada una traduce hasta 128 tramos que las otras no tienen, y se enlazan
++  // entre sí como si fueran páginas distintas. Una hoja nueva no toca a las que ya hay ni sus enlaces.
++  static constexpr unsigned kMxjSheets = 24;
++  std::unordered_map<std::uint64_t, std::vector<std::unique_ptr<MxjRegion>>> mxj_regions_;
+   // Lo que se sabe de cada página de código antes de traducirla entera: por qué puertas se ha entrado a ella.
+   // La página se traduce con todas las puertas conocidas (no una puerta cada vez).
+-  struct MxjSeen { std::uint64_t version = 0; std::vector<std::uint16_t> doors; std::uint32_t asks = 0, built_with = 0; };
++  struct MxjSeen { std::uint64_t version = 0; std::vector<std::uint16_t> doors; std::uint32_t asks = 0; };
+   std::unordered_map<std::uint64_t, MxjSeen> mxj_seen_;
+   std::uint32_t mxj_more_ = 0, mxj_more_left_ = 0;   // un REP retira un paso por elemento: los que van de más, y cuántos se le permiten
+   std::uint32_t mxj_r_left_ = 0, mxj_r_done_ = 0, mxj_r_at_ = 0;   // turno que queda, pasos hechos en tramos ya cerrados, tramo en curso
+@@ -3398,7 +3455,7 @@ class Cpu {
    MxPlan* mx_plan_ = nullptr;  // the plan the last mx_plan_run used
    // Micro-TLB of the plans' data accesses: linear page -> physical page, valid under the same
    // page-table epoch, CR3 and paging policy as translate()'s own sets. Device checks still run.
@@ -255,7 +322,19 @@ index cd4ae2f..0aafeb6 100644
    static constexpr unsigned kMxTlb = 1024;  // 64 missed one access in four on the RDL desktop
    std::array<MxTlb, kMxTlb> mx_tlb_{};
    // ---- Núcleo Mundo X: direct memory and linked plans ----
-@@ -3431,6 +3460,14 @@ class Cpu {
+@@ -3410,7 +3467,10 @@ class Cpu {
+     std::uint8_t* data = nullptr;
+     const std::uint8_t* mask = nullptr;
+   };
+-  static constexpr unsigned kMxDirect = 256;
++#ifndef MUNDO_X_A_MANO
++#define MUNDO_X_A_MANO 256
++#endif
++  static constexpr unsigned kMxDirect = MUNDO_X_A_MANO;
+   std::array<MxDirect, kMxDirect> mx_dread_{}, mx_dwrite_{};
+   // RIP -> its plan. Valid under the same page-table epoch (stamp), CR3 and privilege, while
+   // the code page keeps the version the plan was read under.
+@@ -3431,6 +3491,14 @@ class Cpu {
    // Validez por página: de cada página a mano se guarda qué página de la memoria es y de qué contexto salió.
    // Cuando la memoria cambia de forma, la traducción sigue valiendo: sólo se le vuelve a pedir ESA página a la memoria.
    std::array<std::array<std::uint64_t, kMxDirect>, 2> mx_dbus_{}, mx_dctx_{};
@@ -270,7 +349,7 @@ index cd4ae2f..0aafeb6 100644
    unsigned mx_xpolicy_ = 0;        // paging_policy(Execute) of this call
    const MxPlan* mx_from_ = nullptr;  // the plan that just ended by going somewhere (its next[] is asked first)
    unsigned mx_next_turn_ = 0;
-@@ -3733,6 +3770,7 @@ class Cpu {
+@@ -3733,6 +3801,7 @@ class Cpu {
      unsigned policy = 0;
      bool reusable = false;
      bool tracked = false;
@@ -278,7 +357,7 @@ index cd4ae2f..0aafeb6 100644
    };
    InstructionPage instruction_page_;
    struct InstructionBytes {
-@@ -3755,12 +3793,19 @@ class Cpu {
+@@ -3755,12 +3824,19 @@ class Cpu {
      std::uint64_t cr3 = 0, memory_epoch = 0;
      unsigned policy = 0;
      unsigned page_offset_mask = 0; // Size of the original paging leaf, minus one.
@@ -298,7 +377,7 @@ index cd4ae2f..0aafeb6 100644
    bool page_translation_cache_enabled_ = false;
    mutable EtherArm64Stats ether_arm64_stats_{};
    mutable ether_arm64::LazyFlags ether_lazy_flags_;
-@@ -4451,6 +4496,10 @@ class Cpu {
+@@ -4451,6 +4527,10 @@ class Cpu {
      return epoch && entry.memory_epoch == epoch &&
          entry.linear_page == page && entry.cr3 == cr3 && entry.policy == policy;
    }
@@ -309,7 +388,7 @@ index cd4ae2f..0aafeb6 100644
    bool can_cache_translations() const noexcept {
      return page_translation_cache_enabled_ && a20_enabled && !step_trace_hook &&
          !irq_trace_hook && (!mmio_claim_hook || mmio_range_claim_hook);
-@@ -4836,12 +4885,13 @@ class Cpu {
+@@ -4836,12 +4916,13 @@ class Cpu {
    template <bool ParallelRead = false, bool ResidentOnly = false>
    [[gnu::always_inline]] inline std::uint64_t translate_instruction(std::uint64_t linear, bool& ordinary, bool speculative = false) {
      const auto page = linear & ~std::uint64_t{0xfff};
@@ -326,7 +405,7 @@ index cd4ae2f..0aafeb6 100644
          bulk_ram_range(cached.physical, 4096)) {
        // The mapping and permissions match. Fetch the current bytes from RAM
        // and recheck that no device owns the page on this instruction boundary.
-@@ -4856,7 +4906,8 @@ class Cpu {
+@@ -4856,7 +4937,8 @@ class Cpu {
      const auto physical = translate(linear, Access::Execute, &ordinary, speculative);
      // Only walks with dependency tracking can outlive the current instruction.
      instruction_page_ = {page, physical & ~std::uint64_t{0xfff},
@@ -336,7 +415,7 @@ index cd4ae2f..0aafeb6 100644
      return physical;
    }
    template <bool ParallelRead>
-@@ -7389,7 +7440,8 @@ inline void Cpu::write_cr3(std::uint64_t value) {
+@@ -7389,7 +7471,8 @@ inline void Cpu::write_cr3(std::uint64_t value) {
    if (legacy_pae_enabled(cr0, cr4)) load_legacy_pae_pdpte(value);
    cr3 = value;
    ++declared_use_.address_space_loads;
@@ -346,7 +425,7 @@ index cd4ae2f..0aafeb6 100644
  }
  
  inline void Cpu::write_cr4(std::uint64_t value) {
-@@ -7618,9 +7670,11 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -7618,9 +7701,11 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
      const auto epoch = memory.page_table_epoch();
      for (unsigned probe = 0; probe < set->ways.size(); ++probe) {
        const auto way = set->recent ^ probe;
@@ -360,7 +439,7 @@ index cd4ae2f..0aafeb6 100644
        const auto physical = entry.physical_page;
        if (ordinary_page) *ordinary_page = bulk_ram_range(physical, 4096);
        if (mapping_bytes_left)
-@@ -7630,12 +7684,14 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -7630,12 +7715,14 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
      }
    }
    if constexpr (!Inspect) ++page_walks;
@@ -376,7 +455,7 @@ index cd4ae2f..0aafeb6 100644
    for (unsigned level = 4; level != 0; --level) {
      const unsigned shift = 12 + 9 * (level - 1);
      const auto entry_address = table + (((address >> shift) & 0x1ffU) * 8);
-@@ -7696,6 +7752,8 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -7696,6 +7783,8 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
          if (marked != entry) {
            // A/D updates are atomic on a real walker: the control bus does them.
            if (ram_lane_) throw lane_escalation(19);
@@ -385,7 +464,7 @@ index cd4ae2f..0aafeb6 100644
            write64(entry_address, marked);
          }
      }
-@@ -7711,13 +7769,18 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -7711,13 +7800,18 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
          // A lane may cache the result only if every level is already watched.
          bool watched = true;
          for (unsigned i = level - 1; i < table_entries.size(); ++i) {
@@ -407,7 +486,7 @@ index cd4ae2f..0aafeb6 100644
          }
        }
        if (mapping_bytes_left) *mapping_bytes_left = offset_mask + 1 - unsigned(address & offset_mask);
-@@ -9952,7 +10015,7 @@ inline void Cpu::extended() {
+@@ -9952,7 +10046,7 @@ inline void Cpu::extended() {
          // Drop cached translations conservatively. INVLPG never reads the
          // operand's memory, and a noncanonical 64-bit operand is a no-op.
          const auto base = m.rm.segment == FS ? fs_base : m.rm.segment == GS ? gs_base : 0;
@@ -417,7 +496,7 @@ index cd4ae2f..0aafeb6 100644
          return;
        }
 diff --git a/pc-android/native/x86_mundo_x_arm64.inc b/pc-android/native/x86_mundo_x_arm64.inc
-index 1ef479a..a70857b 100644
+index 1ef479a..05f492a 100644
 --- a/pc-android/native/x86_mundo_x_arm64.inc
 +++ b/pc-android/native/x86_mundo_x_arm64.inc
 @@ -118,7 +118,15 @@ struct Asm {
@@ -436,66 +515,209 @@ index 1ef479a..a70857b 100644
      fixes.push_back({std::uint32_t(code.size()), l, 1});
      w((nonzero ? 0x37000000U : 0x36000000U) | ((bit >> 5) << 31) | ((bit & 31U) << 19) | rt);
    }
-@@ -3844,13 +3852,18 @@ inline bool Cpu::mxj_compile(const MxPlan& plan) {
- // forma no se emite, o se acaba el turno.
+@@ -614,6 +622,11 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+     if (op.index != kMxNone) { a.field(true, T4, o_regs + 8U * op.index, 8); a.add(true, A, A, T4, op.scale); }
+     if (segment && (op.seg == FS || op.seg == GS)) { a.field(true, T4, op.seg == FS ? o_fs : o_gs, 8); a.add(true, A, A, T4); }
+   };
++  // La página que falta la busca el propio código (mxj_fill_): si la instrucción aún no ha hecho nada, se pide y se
++  // empieza otra vez; sólo se sale a C++ cuando de verdad no se puede dar. `fill_out` = la salida que lo permite.
++  struct Fill { unsigned label; std::uint32_t info; };
++  std::vector<Fill> fills;
++  unsigned fill_out = ~0U;
+   // mxn_at(): the linear address in A to its stored bytes (HA), their mask (MK, or zero) and the
+   // offset in the page (IN). Leaves to `out` when the page is not already given.
+   const auto resolve = [&](bool write, unsigned bytes, unsigned out) {
+@@ -640,7 +653,10 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+       a.w(0xFA400000U | (T4 << 16) | (Asm::LS << 12) | (T5 << 5));   // ccmp x5, x4, #0, ls
+     } else a.cmp(true, T5, T4);
+     a.w(0xFA400000U | (9U << 16) | (Asm::EQ << 12) | (T7 << 5));     // ccmp x7, x9, #0, eq
+-    a.b_cond(Asm::NE, out);
++    if (out == fill_out && kMxFillHere) {
++      fills.push_back({a.label(), bytes | (write ? 0x100U : 0U)});
++      a.b_cond(Asm::NE, fills.back().label);
++    } else a.b_cond(Asm::NE, out);
+     a.ldp(HA, MK, T6, low + 16);     // data, mask
+     a.add(true, HA, HA, IN);
+   };
+@@ -2249,6 +2265,10 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+     // entrar por cualquiera. Aquí queda anotado dónde empieza ésta.
+     if (at) (*at)[i] = a.code.size() - base0 < 0xffffU ? std::uint16_t(a.code.size() - base0) : std::uint16_t(0xffffU);
+     const std::size_t op_start = a.code.size(), op_fixes = a.fixes.size();
++    const auto op_again = a.label();
++    a.bind(op_again);
++    fills.clear(); fill_out = here_out;
++    bool chip_flags = false;   // lee las banderas que dejó la anterior en el chip: no se puede empezar otra vez
+     nz_prev = nz_now; nz_now = 0;
+     // Las banderas que esperan en receta se arman antes de una instrucción que las lee o las cambia a su manera.
+     const auto settle = [&] {
+@@ -2284,6 +2304,7 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+         default: host = fp_map[c]; if (c == 2) { if (mxj_host_flagm2()) pre = 2; else host = -1; } break;
+       }
+       if (host < 0) return {-1, 0};
++      chip_flags = true;
+       return {int(unsigned(host) ^ (cc & 1U)), pre};
+     };
+     const auto pre_flags = [&](unsigned pre) { if (pre == 1) a.w(0xD500401FU); else if (pre == 2) a.w(0xD500405FU); };   // cfinv, axflag
+@@ -3640,6 +3661,26 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+       }
+       default: return false;
+     }
++    if (!fills.empty()) {
++      const auto ask = a.label();
++      a.ret();                                              // fin del camino normal de la pieza
++      for (const auto& f : fills) {
++        a.bind(f.label);
++        if (chip_flags) { a.b(here_out); continue; }
++        a.mov_imm(B, f.info);
++        a.b(ask);
++      }
++      a.bind(ask);
++      if (!chip_flags) {
++        // x1 = la dirección, x2 = qué se pide. Nada de lo que hay en los registros hace falta después: o se empieza
++        // la instrucción otra vez, o se sale por donde siempre.
++        a.mov(true, R, 30);
++        a.field(true, 9, off(&mxj_fill_), 8);
++        a.w(0xD63F0120U);                                   // blr x9
++        a.cbnz(false, 9, op_again);
++        a.b(here_out);
++      }
++    }
+     // ---- Premapa: lo que se acaba de escribir para esta instrucción pasa a ser su PIEZA, y aquí queda una sola
+     // palabra, el salto a ella. La pieza no sabe en qué tramo ni en qué posición está: sirve para toda instrucción
+     // igual. Acaba volviendo al tramo; si no puede seguir, sale diciendo a qué palabra volvía.
+@@ -3751,7 +3792,23 @@ inline bool Cpu::mxj_door_make() {
+     m.w(0xD65F03C0U);                     // ret
+     mxj_mat_ = mxj_door_arena_->publish(m.code.data(), m.code.size(), false).entry;
+   }
+-  return mxj_door_ != nullptr && mxj_mat_ != nullptr;
++  // El que busca una página que falta. Llega con x1, x2 y, en x3, la vuelta de la pieza; responde en w9.
++  mxj_fill_fn_ = reinterpret_cast<void*>(+[](Cpu* cpu, std::uint64_t linear, std::uint32_t info, std::uint64_t who) noexcept -> std::uint32_t {
++    return cpu->mxj_fill(linear, info, who) ? 1U : 0U;
++  });
++  {
++    mxj::Asm m;
++    m.w(0xA9BE47E0U);                     // stp x0, x17, [sp, #-32]!
++    m.w(0xA9017BE3U);                     // stp x3, x30, [sp, #16]
++    m.field(true, 9, std::size_t(reinterpret_cast<const char*>(&mxj_fill_fn_) - reinterpret_cast<const char*>(this)), 8);
++    m.w(0xD63F0120U);                     // blr x9
++    m.w(0x2A0003E9U);                     // mov w9, w0
++    m.w(0xA9412BFEU);                     // ldp x30, x10, [sp, #16]: la vuelta de la pieza, y la de aquí
++    m.w(0xA8C247E0U);                     // ldp x0, x17, [sp], #32
++    m.w(0xD61F0140U);                     // br x10
++    mxj_fill_ = mxj_door_arena_->publish(m.code.data(), m.code.size(), false).entry;
++  }
++  return mxj_door_ != nullptr && mxj_mat_ != nullptr && mxj_fill_ != nullptr;
+ }
+ 
+ // Coloca un tramo (o una página) en la reserva: primero las piezas que aún no existen en esta parte, luego el
+@@ -3840,67 +3897,74 @@ inline bool Cpu::mxj_compile(const MxPlan& plan) {
+ // ---- Página nativa ----
+ // El código de una página se conoce entero (y, si viene de la ISO, de antemano): no se traduce tramo a tramo
+ // según va apareciendo, sino la página, siguiendo sus saltos desde la entrada. Dentro del código los tramos se
+-// suceden solos; sólo se vuelve a mx_run cuando el camino sale de la página, vuelve atrás (cabeza de bucle), una
+-// forma no se emite, o se acaba el turno.
++// suceden solos; sólo se vuelve a mx_run cuando una forma no se emite, el destino aún no tiene código, o se acaba
++// el turno. Una página con más tramos de los que caben en una hoja tiene varias.
  inline const Cpu::MxjRegion* Cpu::mxj_region_of(const MxPlan& plan) {
    using mxj::Asm;
 -  if (plan.region_refused || !plan.count) return nullptr;
 +  auto& why = mx_stats_.region_why;
 +  if (plan.region_refused || !plan.count) { ++why[0]; return nullptr; }
-+  if (plan.region_wait) {                       // se cansó de pedir: vuelve cuando se haya armado alguna página más
-+    if (plan.region_wait == mxj_epoch_) { ++why[1]; return nullptr; }
-+    plan.region_wait = 0; plan.region_tries = 0;
-+  }
    const std::uint64_t page = plan.physical & ~std::uint64_t{0xfff};
    const unsigned entry_off = unsigned(plan.physical & 0xfffU);
-   // La página nativa de este tramo sólo vale si sigue siendo la de SU página, su versión y su entrada
+-  // La página nativa de este tramo sólo vale si sigue siendo la de SU página, su versión y su entrada
++  // La hoja de este tramo sólo vale si sigue siendo la de SU página, su versión y su entrada
    // (un tramo guardado se reutiliza para otro código: lo que recordaba de antes no cuenta).
    if (plan.region && plan.region->page == page && plan.region->version == plan.version && mxj_valid(plan.region->generation) &&
 -      plan.region_index < plan.region->offsets.size() && plan.region->offsets[plan.region_index] == entry_off) return plan.region;
 +      plan.region_index < plan.region->offsets.size() && plan.region->offsets[plan.region_index] == entry_off) { ++why[10]; return plan.region; }
    plan.region = nullptr;
-   if (!plan.version) { plan.region_refused = true; return nullptr; }
+-  if (!plan.version) { plan.region_refused = true; return nullptr; }
++  const auto refuse = [&](unsigned reason) -> const MxjRegion* { ++why[reason]; plan.region_refused = true; return nullptr; };
++  if (!plan.version) return refuse(4);
    // Las puertas conocidas de la página (se olvidan si la página cambió).
-@@ -3868,9 +3881,16 @@ inline const Cpu::MxjRegion* Cpu::mxj_region_of(const MxPlan& plan) {
-     // Puerta nueva en una página ya traducida: se retraduce cuando se han juntado bastantes puertas nuevas
-     // (hasta 3 veces); mientras, este tramo corre suelto, y si pide muchas veces deja de pedir.
-     const bool enough = seen.doors.size() >= seen.built_with + 8U * (rg.grown + 1U);
+   auto& seen = mxj_seen_[page];
+   if (seen.version != plan.version) { seen = MxjSeen{}; seen.version = plan.version; }
+   if (seen.doors.size() < 512 && std::find(seen.doors.begin(), seen.doors.end(), std::uint16_t(entry_off)) == seen.doors.end())
+     seen.doors.push_back(std::uint16_t(entry_off));
+   ++seen.asks;
+-  auto found = mxj_regions_.find(page);
+-  const bool have = found != mxj_regions_.end() && found->second->version == plan.version && mxj_valid(found->second->generation);
+-  if (have) {
+-    auto& rg = *found->second;
++  auto& sheets = mxj_regions_[page];
++  const auto alive = [&](const MxjRegion& rg) { return rg.version == plan.version && mxj_valid(rg.generation); };
++  std::size_t living = 0, spare = sheets.size();
++  for (std::size_t n = 0; n < sheets.size(); ++n) {
++    auto& rg = *sheets[n];
++    if (!alive(rg)) { spare = n; continue; }
++    ++living;
+     for (std::size_t k = 0; k < rg.offsets.size(); ++k)
+       if (rg.offsets[k] == entry_off) { plan.region = &rg; plan.region_index = std::uint16_t(k); return &rg; }
+-    // Puerta nueva en una página ya traducida: se retraduce cuando se han juntado bastantes puertas nuevas
+-    // (hasta 3 veces); mientras, este tramo corre suelto, y si pide muchas veces deja de pedir.
+-    const bool enough = seen.doors.size() >= seen.built_with + 8U * (rg.grown + 1U);
 -    if (rg.grown >= 3 || !enough) { if (rg.grown >= 3 || ++plan.region_tries >= 16) plan.region_refused = true; return nullptr; }
-+    if (!kMxDoors && (rg.grown >= 3 || !enough)) { if (rg.grown >= 3 || ++plan.region_tries >= 16) plan.region_refused = true; return nullptr; }
-+    if (kMxDoors && (rg.grown >= 6 || !enough)) {
-+      ++why[3];
-+      if (rg.grown >= 6) plan.region_refused = true;
-+      else if (++plan.region_tries >= 16) plan.region_wait = mxj_epoch_;
-+      return nullptr;
-+    }
++  }
++  if (living >= kMxjSheets) return refuse(3);
++  if (living) {
++    if (++plan.region_tries < 4) { ++why[3]; return nullptr; }   // que no sea un paso de una sola vez
    } else if (seen.asks < 24 && seen.doors.size() < 12) {
      // Página aún poco conocida: se espera a saber por dónde se entra a ella antes de traducirla entera.
 +    ++why[2];
      return nullptr;
    }
    auto rg = std::make_unique<MxjRegion>();
-@@ -3879,10 +3899,10 @@ inline const Cpu::MxjRegion* Cpu::mxj_region_of(const MxPlan& plan) {
+   rg->version = plan.version; rg->page = page;
+-  rg->grown = have ? std::uint8_t(found->second->grown + 1) : std::uint8_t(0);
    std::array<std::uint8_t, 0x1000> bytes{};
    // La página entera tiene que ser RAM corriente (no un dispositivo ni una ROM con efectos): si no, no hay página nativa.
    try {
 -    if (!bulk_memory_range(page, 0x1000U, false)) { plan.region_refused = true; return nullptr; }
-+    if (!bulk_memory_range(page, 0x1000U, false)) { ++why[4]; plan.region_refused = true; return nullptr; }
++    if (!bulk_memory_range(page, 0x1000U, false)) return refuse(4);
      memory.read_block(bus_address(page), bytes.data(), bytes.size());
 -  } catch (...) { plan.region_refused = true; return nullptr; }
 -  if (std::memcmp(bytes.data() + entry_off, plan.bytes.data(), plan.size) != 0) { plan.region_refused = true; return nullptr; }
-+  } catch (...) { ++why[4]; plan.region_refused = true; return nullptr; }
-+  if (std::memcmp(bytes.data() + entry_off, plan.bytes.data(), plan.size) != 0) { ++why[4]; plan.region_refused = true; return nullptr; }
-   // Las entradas: ésta, las que la página ya tenía, y todo lo que se alcanza por saltos hacia delante dentro de ella.
-   // Primero lo alcanzable desde las puertas viejas y las conocidas; ESTA puerta se explora la primera (queda arriba).
+-  // Las entradas: ésta, las que la página ya tenía, y todo lo que se alcanza por saltos hacia delante dentro de ella.
+-  // Primero lo alcanzable desde las puertas viejas y las conocidas; ESTA puerta se explora la primera (queda arriba).
++  } catch (...) { return refuse(4); }
++  if (std::memcmp(bytes.data() + entry_off, plan.bytes.data(), plan.size) != 0) return refuse(4);
++  // Las entradas: ésta, las conocidas que ninguna hoja tiene, y todo lo que se alcanza por saltos dentro de la
++  // página. ESTA puerta se explora la primera (queda arriba).
++  std::bitset<0x1000> taken;
++  for (const auto& other : sheets) if (alive(*other)) for (const unsigned o : other->offsets) taken.set(o);
    std::vector<unsigned> work;
-@@ -3913,37 +3933,51 @@ inline const Cpu::MxjRegion* Cpu::mxj_region_of(const MxPlan& plan) {
+-  if (found != mxj_regions_.end() && found->second->version == plan.version) for (unsigned o : found->second->offsets) work.push_back(o);
+   for (std::uint16_t o : seen.doors) work.push_back(o);
+   work.push_back(entry_off);
+-  seen.built_with = std::uint32_t(seen.doors.size());
++  std::vector<MxPlan> plans;
+   constexpr std::size_t kMost = 128;
+-  while (!work.empty() && rg->plans.size() < kMost) {
++  while (!work.empty() && plans.size() < kMost) {
+     const unsigned o = work.back(); work.pop_back();
+-    if (o >= 0x1000U || std::find(rg->offsets.begin(), rg->offsets.end(), o) != rg->offsets.end()) continue;
++    if (o >= 0x1000U || taken[o]) continue;
++    taken.set(o);
+     MxPlan p;
+     const unsigned avail = std::min<unsigned>(kMxBytes, 0x1000U - o);
+     std::memcpy(p.bytes.data(), bytes.data() + o, avail);
+     mx_decode(p, p.bytes.data(), avail);
+     if (!p.count || !p.size) continue;
+     p.physical = page + o; p.version = plan.version;
+-    rg->offsets.push_back(o); rg->plans.push_back(p);
++    rg->offsets.push_back(o); plans.push_back(p);
+     bool branch = false;
+     for (unsigned i = 0; i < p.count; ++i) {
+       const auto& op = p.ops[i];
+@@ -3913,58 +3977,71 @@ inline const Cpu::MxjRegion* Cpu::mxj_region_of(const MxPlan& plan) {
      }
      if (!branch && o + p.size < 0x1000U) work.push_back(o + p.size);
    }
 -  if (rg->plans.size() < 2) { plan.region_refused = true; return nullptr; }
-+  if (rg->plans.size() < 2) { ++why[5]; plan.region_refused = true; return nullptr; }
-   // La reserva de código admite trozos de hasta 64 KiB (una franja de protección): una página que no cabe se
+-  // La reserva de código admite trozos de hasta 64 KiB (una franja de protección): una página que no cabe se
++  if (plans.empty() || rg->offsets.front() != entry_off) return refuse(5);
++  // La reserva de código admite trozos de hasta 64 KiB (una franja de protección): una hoja que no cabe se
    // recorta por el final (los últimos tramos hallados) hasta que quepa. Un trozo mayor hacía fallar la publicación
    // y APAGABA el nativo de este procesador entero.
    constexpr std::size_t kMostWords = 15000;
@@ -504,69 +726,93 @@ index 1ef479a..a70857b 100644
 +  bool far = false;
    for (;;) {
      a = Asm{};
+-    a.code.reserve(100U * kMxOps * rg->plans.size() / 2U);
+-    labels.assign(rg->plans.size(), 0U);
 +    a.far = far;
-     a.code.reserve(100U * kMxOps * rg->plans.size() / 2U);
-     labels.assign(rg->plans.size(), 0U);
++    a.code.reserve(100U * kMxOps * plans.size() / 2U);
++    labels.assign(plans.size(), 0U);
      rg->links.clear();
      for (auto& l : labels) l = a.label();
-     rg->ats.assign(rg->plans.size(), {});
-     bool fits = true;
+-    rg->ats.assign(rg->plans.size(), {});
++    rg->ats.assign(plans.size(), {});
 +    std::size_t bad = ~std::size_t{0};
-     for (std::size_t k = 0; k < rg->plans.size(); ++k) {
+     bool fits = true;
+-    for (std::size_t k = 0; k < rg->plans.size(); ++k) {
++    for (std::size_t k = 0; k < plans.size(); ++k) {
        a.bind(labels[k]);
        const MxjGlue glue{rg->offsets[k], &rg->offsets, &labels, &rg->links};
 -      if (!mxj_emit(a, rg->plans[k], &glue, &rg->ats[k])) { plan.region_refused = true; return nullptr; }
-+      if (!mxj_emit(a, rg->plans[k], &glue, &rg->ats[k])) { bad = k; break; }
++      if (!mxj_emit(a, plans[k], &glue, &rg->ats[k])) { bad = k; break; }
        if (a.code.size() > kMostWords) { fits = false; break; }
      }
 -    if (fits) break;
-+    if (bad != ~std::size_t{0}) {   // un tramo que no se deja emitir no se lleva por delante a toda la página
++    if (bad != ~std::size_t{0}) {   // un tramo que no se deja emitir no se lleva por delante a toda la hoja
++      if (bad == 0) return refuse(6);
 +      ++why[6];
-+      if (!kMxDoors || rg->offsets[bad] == entry_off || rg->plans.size() < 3) { plan.region_refused = true; return nullptr; }
-+      rg->plans.erase(rg->plans.begin() + std::ptrdiff_t(bad)); rg->offsets.erase(rg->offsets.begin() + std::ptrdiff_t(bad));
-+      rg->ats.resize(rg->plans.size());
++      plans.erase(plans.begin() + std::ptrdiff_t(bad)); rg->offsets.erase(rg->offsets.begin() + std::ptrdiff_t(bad));
 +      continue;
 +    }
 +    if (fits) {
 +      if (a.finish()) break;
 +      ++why[7];
-+      if (!kMxDoors) { plan.region_refused = true; return nullptr; }
 +      if (!far) { far = true; continue; }   // un salto corto no llegaba: se escribe otra vez con saltos largos
 +    }
      ++mx_stats_.native_page_cut;
-     const std::size_t keep = rg->plans.size() * 2U / 3U;
-     if (keep < 2) { plan.region_refused = true; return nullptr; }
-     rg->plans.resize(keep); rg->offsets.resize(keep); rg->ats.resize(keep);
+-    const std::size_t keep = rg->plans.size() * 2U / 3U;
+-    if (keep < 2) { plan.region_refused = true; return nullptr; }
+-    rg->plans.resize(keep); rg->offsets.resize(keep); rg->ats.resize(keep);
++    const std::size_t keep = plans.size() * 2U / 3U;
++    if (!keep) return refuse(7);
++    plans.resize(keep); rg->offsets.resize(keep);
    }
 -  if (!a.finish()) { plan.region_refused = true; return nullptr; }
    try {
      const auto placed = mxj_place(a);
 -    if (!placed.entry) { plan.region_refused = true; return nullptr; }
-+    if (!placed.entry) { ++why[8]; plan.region_refused = true; return nullptr; }
++    if (!placed.entry) return refuse(8);
      rg->generation = (placed.generation << 3) | mxj_part_;
-     rg->entries.resize(rg->plans.size());
-     for (std::size_t k = 0; k < rg->plans.size(); ++k)
-@@ -3954,6 +3988,7 @@ inline const Cpu::MxjRegion* Cpu::mxj_region_of(const MxPlan& plan) {
+-    rg->entries.resize(rg->plans.size());
+-    for (std::size_t k = 0; k < rg->plans.size(); ++k)
++    rg->entries.resize(plans.size());
++    for (std::size_t k = 0; k < plans.size(); ++k)
+       rg->entries[k] = static_cast<char*>(placed.entry) + 4 * std::size_t(a.labels[labels[k]]);
+   } catch (const std::exception&) {
+     mxj_dead_ = true; ++mx_stats_.native_dead;
+     return nullptr;
    }
-   ++mxj_epoch_;   // hay una página nativa nueva o rearmada: los enlaces entre páginas se vuelven a comprobar
+-  ++mxj_epoch_;   // hay una página nativa nueva o rearmada: los enlaces entre páginas se vuelven a comprobar
++  for (const auto& p : plans) {
++    rg->plans.push_back({std::uint32_t(rg->ops.size()), p.count});
++    for (unsigned i = 0; i < p.count; ++i) rg->ops.push_back({p.ops[i].imm, p.ops[i].kind, p.ops[i].begin, p.ops[i].len});
++  }
    ++mx_stats_.native_pages;
+-  mx_stats_.native_page_plans += rg->plans.size();
 +  ++why[9];
-   mx_stats_.native_page_plans += rg->plans.size();
++  mx_stats_.native_page_plans += plans.size();
    mx_stats_.native_words += a.code.size();
-   // La página rearmada ocupa el MISMO objeto que la anterior: los tramos guardan un puntero a su página nativa, y
+-  // La página rearmada ocupa el MISMO objeto que la anterior: los tramos guardan un puntero a su página nativa, y
+-  // soltar la vieja los dejaba apuntando a memoria liberada (de ahí salía, muy de vez en cuando, un salto a una
+-  // dirección sin sentido). En el mismo objeto, lo que cada tramo recordaba se vuelve a comprobar contra lo nuevo.
+-  auto* out = rg.get();
+-  if (found != mxj_regions_.end()) { *found->second = std::move(*rg); out = found->second.get(); }
+-  else mxj_regions_[page] = std::move(rg);
+-  for (std::size_t k = 0; k < out->offsets.size(); ++k)
+-    if (out->offsets[k] == entry_off) { plan.region = out; plan.region_index = std::uint16_t(k); return out; }
+-  plan.region_refused = true;
+-  return nullptr;
++  // Una hoja muerta (su página cambió, o su código se olvidó) se reutiliza en el MISMO objeto: los tramos guardan un
++  // puntero a su hoja, y soltarla los dejaba apuntando a memoria liberada. Lo que recordaban se vuelve a comprobar.
++  MxjRegion* out;
++  if (spare < sheets.size()) { *sheets[spare] = std::move(*rg); out = sheets[spare].get(); ++mxj_epoch_; }
++  else { sheets.push_back(std::move(rg)); out = sheets.back().get(); }
++  plan.region = out; plan.region_index = 0;
++  return out;
+ }
+ #endif
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
-index 50adaba..84856e0 100644
+index 50adaba..923369c 100644
 --- a/pc-android/native/x86_mundo_x_interpreter.inc
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
-@@ -35,7 +35,7 @@ inline void Cpu::mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned ava
-   plan.ended_by = 0;
-   plan.bus_form = false;
-   plan.native = nullptr;  // other bytes: other code
--  plan.region = nullptr; plan.region_refused = false; plan.region_index = 0; plan.region_tries = 0;
-+  plan.region = nullptr; plan.region_refused = false; plan.region_index = 0; plan.region_tries = 0; plan.region_wait = 0;
-   plan.runs = 0;
-   plan.native_refused = false;
-   {
 @@ -508,8 +508,10 @@ inline bool Cpu::mx_resolve(std::uint64_t linear, unsigned bytes, Access access,
    const auto epoch = memory.page_table_epoch();
    const auto policy = paging_policy(access);
@@ -691,18 +937,27 @@ index 50adaba..84856e0 100644
    // respuesta de siempre para ese último tramo.
 -  if (plain && !mxj_dead_ && budget >= 2U * kMxOps + 4U && !wim_stop_ && !codec_armed_ &&
 +  bool codec_on_page = codec_armed_;
-+  mxj_codec_key_ = codec_armed_ && kMxDoors ? codec_watch_here(eip, codec_on_page) : 0;
++  mxj_codec_key_ = codec_armed_ ? codec_watch_here(eip, codec_on_page) : 0;
 +  if (codec_on_page) ++mx_stats_.region_why[11];
 +  if (plain && !mxj_dead_ && budget >= 2U * kMxOps + 4U && !wim_stop_ && !codec_on_page &&
        (plan.native || plan.origin || plan.runs >= mx_native_after_)) {
      if (const auto* rg = mxj_region_of(plan)) {
        mxj_gate_ = std::uint8_t((codec_enabled_ && (cpl() == 3 || (wim_source_ && cpl() == 0)) ? 0U : 1U) |
+@@ -1119,7 +1155,7 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+       mxj_r_link_ = nullptr;
+       if (mxj_r_rg_ != entered) rg = mxj_r_rg_;   // siguió en otra página
+       const std::size_t cur_index = mxj_r_at_ < rg->plans.size() ? mxj_r_at_ : (rg == entered ? plan.region_index : 0);
+-      const MxPlan& cur = rg->plans[cur_index];
++      const struct { unsigned count; const MxjOp* ops; } cur{rg->plans[cur_index].count, rg->ops.data() + rg->plans[cur_index].first};
+       const auto answer = mxj_norm(raw_answer, rg->ats[cur_index], cur.count);
+       const auto s2 = eip;                 // el código dejó RIP en el inicio del tramo en que quedó
+       const unsigned n = answer & 0xffU, before = mxj_r_done_ + mxj_more_;
 @@ -2614,6 +2650,11 @@ native_next:
          else ++mx_stats_.chain_stop[4];
          break;
        }
 +      // Ese tramo ya vive en una página nativa: se sigue por ella, que encadena sola, y no tramo a tramo.
-+      if (kMxDoors && nx && nx->region && !nx->region_refused && budget - retired >= 2U * kMxOps + 4U && nx->region->version == nx->version) {
++      if (nx && nx->region && !nx->region_refused && budget - retired >= 2U * kMxOps + 4U && nx->region->version == nx->version) {
 +        ++mx_stats_.chain_stop[6];
 +        break;
 +      }
