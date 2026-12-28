@@ -8,7 +8,7 @@ permissions:
 jobs:
   perfil:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
+    timeout-minutes: 75
     env:
       RL: ${{ github.workspace }}/etapa1/terminalx/reverse-linux
     steps:
@@ -25,28 +25,33 @@ jobs:
         E="$RL/experimento"; M="$PRIME/deps/mundo-X"; git -C "$PRIME" apply "$E/prime.patch"
         compila() { CXXFLAGS="$2" cmake -S "$PRIME" -B "$RUNNER_TEMP/$1" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
           cmake --build "$RUNNER_TEMP/$1" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu ${3:-} 2>&1 | tail -2; }
-        compila antes ""
+        compila antes "" reverse_windows_x86_ether_fuzz_test
         # El cambio se confirma y se anota en el candado de esta copia temporal, como manda el proyecto.
         old=$(git -C "$M" rev-parse HEAD); git -C "$M" apply --index "$E/mundox.patch"
         git -C "$M" -c user.name=exp -c user.email=exp@example.invalid -c commit.gpgsign=false commit -qm experimento
         sed -i "s/$old/$(git -C "$M" rev-parse HEAD)/" "$PRIME/config/dependencies.lock.json"
-        #compila todo ""
-        compila hojas "-DMUNDO_X_MEDIR_SIN_TABLAS=1"
+        compila hojas "" reverse_windows_x86_ether_fuzz_test
     - name: Perfil
       shell: bash
       run: |
         set +e
-        sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.perf_event_mlock_kb=16384 > /dev/null
-        P=$(find /usr/lib -name perf -type f | head -1); I="$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso"; E="$RL/experimento"
-        export PROBE_CORES=1 PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether
+        I="$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso"
+        for v in 1 2; do for k in antes hojas; do
+          p=$(find "$RUNNER_TEMP/$k" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
+          bash "$RL/experimento/fases.sh" "$p" $k$v "$I" | sed 's/^/=== /'
+        done; done
         for k in antes hojas; do
           p=$(find "$RUNNER_TEMP/$k" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
-          timeout 300 "$p" "$I" "$PWD/p$k" 90000000000 'root@mundo-x' 'echo EMP""IEZA; i=0; while [ $i -lt 1500 ]; do (true); i=$((i+1)); done; echo LIS""TO|' LISTO > p$k.log 2>&1 &
-          for i in $(seq 1 900); do grep -aq EMPIEZA p$k.log 2>/dev/null && break; sleep 0.2; done; sleep 2
-          id=$(pgrep -f reverse_windows_linux_boot_probe | tail -1)
-          "$P" stat -e task-clock,context-switches,cpu-migrations,cycles,instructions,cache-misses,L1-icache-load-misses,iTLB-load-misses,dTLB-load-misses -p $id -- sleep 4 2>&1 | grep -v "^$" | sed "s/^/=== STAT $k /"
-          "$P" record -F 1999 --call-graph fp -p $id -o $k.perf -- sleep 8 2>&1 | tail -1
-          "$P" script -i $k.perf -F tid,ip,sym,dso > $k.txt 2>/dev/null; python3 "$E/perfil.py" $k.txt | sed "s/^/=== $k /"
-          wait
+          echo "=== LINUX $k"
+          /usr/bin/time -f "MEMORIA %M KB" bash "$RL/prueba-copias.sh" "$p" "$RUNNER_TEMP/l$k" "$I" 25 2>&1 | sed 's/^/=== /'
         done
-        true
+        b=$(find "$RUNNER_TEMP/hojas" -name reverse_windows_x86_ether_fuzz_test -type f | head -1)
+        for v in 1 2 3; do for k in antes hojas; do x=$(find "$RUNNER_TEMP/$k" -name reverse_windows_x86_ether_fuzz_test -type f | head -1)
+          for q in duplica amplia; do echo "=== BANCO $k $q $(BANCO_MUEVE=$q "$x" --bench 200000 | cut -c1-150)"; done; echo "=== BANCO $k $(BANCO_PERMISO=1 "$x" --bench 100000)"; echo "=== BANCO $k $(BANCO_LLAMADAS=1 "$x" --bench 100000)"; echo "=== BANCO $k $(BANCO_REP=1000 "$x" --bench 100000)"
+        done; done
+        for n in 1 2 3; do for q in PERMISO REP LLAMADAS TEXTOS SALTEA BLOQUES; do echo "=== PRUEBA $(env PRUEBA_$q=1 "$b" --seed $n | tail -1)"; done; done
+        for q in PREGUNTA MUEVE CRUZADAS MODO REDONDEA MEDIAS CONVIERTE COMPARA; do echo "=== PRUEBA $(env PRUEBA_$q=1 "$b" | tail -1)"; done
+        uno() { n=$2; f=f$n.txt; env FUZZ_$1=1 timeout 900 "$b" --programs 300 --seed $n --show 3 > $f 2>&1 || true
+          echo "=== FUZZ $1 $n saltados=$(grep -c saltado $f) $(grep -o 'programs=[0-9]* comparisons=[0-9]* mismatches=[0-9]*' $f)"; grep -m2 -A2 "MISMATCH\|did not" $f | cut -c1-900 || true; }
+        export -f uno; export b; n=2650
+        for k in TEXTOS TEXTOS TEXTOS TEXTOS TEXTOS TEXTOS TEXTOS BLOQUES BLOQUES SALTEA SALTEA PREGUNTA PREGUNTA DUPLICA DUPLICA AMPLIA AMPLIA CRUZADAS CRUZADAS MODO MODO REDONDEA REDONDEA MEDIAS MEDIAS CONVIERTE CONVIERTE COMPARA COMPARA MINMAX MINMAX FMA FMA MEZCLA DIFUNDE PARTES PERMUTA VARIOS PUNTO VECTORES; do n=$((n+1)); echo "$k $n"; done | xargs -P 4 -L 1 bash -c 'uno $0 $1'
