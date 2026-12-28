@@ -357,10 +357,10 @@ index 3c8a7db..23e066a 100644
    VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
 diff --git a/src/puente/mundox_gpu/LEEME.md b/src/puente/mundox_gpu/LEEME.md
 new file mode 100644
-index 0000000..417f549
+index 0000000..74a9bcd
 --- /dev/null
 +++ b/src/puente/mundox_gpu/LEEME.md
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,28 @@
 +# Controlador gráfico Mundo X (Adreno 7xx)
 +
 +Base: Turnip de Mesa 25.2.8 (MIT). Encima va `mesa-mundox.patch`; se construye con `construir-android.sh` y se abre con `abre.cpp`.
@@ -376,6 +376,12 @@ index 0000000..417f549
 +|---|---|---|
 +| GTK4 (widget-factory) | 35 % | 72 % |
 +| Geany | 38 % | 66 % |
++
++**Traductor a instrucciones del Adreno** (`ir3_postsched.c`, `ir3_sched.c`, `ir3_shader.c`). Cada bloque se ordena de ocho maneras sobre una
++copia del estado del Adreno y se queda la que menos espera; de los bucles sale lo que no cambia; los sombreadores cortos se prueban además
++usando los registros que sobran. Con 960 sombreadores (Vulkan de Sascha Willems, SuperTuxKart, slang-shaders): 0,9 % menos pasos en total,
++254 mejoran y 17 empeoran un poco; el mejor caso baja 30 %. Traducir tarda cerca de 8 % más. `banco/emula.py` ejecuta las dos versiones con
++las mismas entradas: 13 442 ejecuciones, 0 distintas.
 +
 +**Sólo Adreno 7xx.** Con otra gráfica el controlador no se ofrece y la puerta usa el del teléfono.
 +
@@ -466,6 +472,448 @@ index 0000000..0d13c34
 +extern "C" __attribute__((visibility("default"))) void* mundox_vulkan_abre(const char* dir) {
 +  return adrenotools_open_libvulkan(RTLD_NOW | RTLD_LOCAL, ADRENOTOOLS_DRIVER_CUSTOM, dir, dir, dir, "libvulkan_mundox.so", nullptr, nullptr);
 +}
+diff --git a/src/puente/mundox_gpu/banco/cmp.py b/src/puente/mundox_gpu/banco/cmp.py
+new file mode 100644
+index 0000000..e42a26c
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/cmp.py
+@@ -0,0 +1,14 @@
++import sys,math
++from est import lee
++A,B=lee(sys.argv[1]),lee(sys.argv[2]); g=[0,0,0,0]; n=0; mejor=peor=0; P=[]; tw=[0]*8
++for k in A:
++    if k not in B or len(A[k][0])!=len(B[k][0]): continue
++    a,b=A[k],B[k]
++    def t(z): return (sum(x[0] for x in z[0]),sum(x[1] for x in z[0]),sum(int(x[0]) for x in z[1][0]),sum(int(x[0]) for x in z[1][1]),sum(int(x[1])+1 for x in z[1][2]))
++    p,q=t(a),t(b); ca,cb=p[0]+p[2],q[0]+q[2]
++    if ca==0: continue
++    g[0]+=math.log(max(q[0],1)/max(p[0],1)); g[1]+=math.log((q[1]+1)/(p[1]+1)); g[2]+=math.log(cb/ca); g[3]+=math.log((q[3]+20)/(p[3]+20)); n+=1; mejor+=cb<ca; peor+=cb>ca; P.append((cb/ca,k,p,q))
++print('n',n,'instr %.4f nops %.4f instr+ss %.4f sy %.4f'%tuple(math.exp(x/n) for x in g),'mejor',mejor,'peor',peor)
++if len(sys.argv)>3:
++    P.sort()
++    for x in P[:5]+P[-8:]: print('%.3f'%x[0],*x[1:])
+diff --git a/src/puente/mundox_gpu/banco/compila.cpp b/src/puente/mundox_gpu/banco/compila.cpp
+new file mode 100644
+index 0000000..1e0d786
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/compila.cpp
+@@ -0,0 +1,36 @@
++// compila archivo.spv...: pasa cada sombreador por el controlador (sin dibujar). Con IR3_SHADER_DEBUG se ve lo que sale.
++#include <vulkan/vulkan.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <string>
++#include <vector>
++#include <unistd.h>
++struct Ty { uint32_t op = 0, a = 0, b = 0, c = 0; };
++int main(int n, char** v) {
++  VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO}; ai.apiVersion = VK_API_VERSION_1_3; VkInstanceCreateInfo ii{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ii.pApplicationInfo = &ai; VkInstance in; if (vkCreateInstance(&ii, 0, &in)) return 2; uint32_t c = 1; VkPhysicalDevice ph; vkEnumeratePhysicalDevices(in, &c, &ph);
++  vkEnumerateDeviceExtensionProperties(ph, 0, &c, 0); std::vector<VkExtensionProperties> ep(c); vkEnumerateDeviceExtensionProperties(ph, 0, &c, ep.data()); std::vector<const char*> ex; for (auto& e : ep) if (!strcmp(e.extensionName, "VK_EXT_graphics_pipeline_library") || !strcmp(e.extensionName, "VK_KHR_pipeline_library") || !strcmp(e.extensionName, "VK_EXT_vertex_input_dynamic_state") || !strcmp(e.extensionName, "VK_KHR_fragment_shader_barycentric") || !strcmp(e.extensionName, "VK_EXT_shader_stencil_export") || !strcmp(e.extensionName, "VK_EXT_fragment_shader_interlock") || !strcmp(e.extensionName, "VK_KHR_shader_clock") || !strcmp(e.extensionName, "VK_EXT_mutable_descriptor_type")) ex.push_back(e.extensionName);
++  VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT fv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT}; VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT fg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT, &fv}; VkPhysicalDeviceVulkan13Features f3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &fg}; VkPhysicalDeviceVulkan12Features f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f3}; VkPhysicalDeviceVulkan11Features f1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f2}; VkPhysicalDeviceFeatures2 f{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f1}; vkGetPhysicalDeviceFeatures2(ph, &f);
++  if (getenv("SIN_ROBUSTO")) f.features.robustBufferAccess = 0;
++  float p1 = 1; VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qi.queueCount = 1; qi.pQueuePriorities = &p1; VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f}; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi; di.enabledExtensionCount = uint32_t(ex.size()); di.ppEnabledExtensionNames = ex.data(); VkDevice d; if (vkCreateDevice(ph, &di, 0, &d)) return 3;
++  int bien = 0, mal = 0;
++  for (int k = 1; k < n; ++k) {
++    std::FILE* q = std::fopen(v[k], "rb"); if (!q) continue; std::vector<uint32_t> w(1 << 20); w.resize(fread(w.data(), 4, w.size(), q)); fclose(q); if (w.size() < 6 || w[0] != 0x07230203) continue;
++    std::map<uint32_t, Ty> ty; std::map<uint32_t, uint32_t> cons, set, bin, bloque; std::vector<std::pair<uint32_t, uint32_t>> var; uint32_t modelo = 99; std::string ent; bool raro = false;
++    for (size_t i = 5; i < w.size();) { uint32_t op = w[i] & 0xffff, l = w[i] >> 16; if (!l) break; const uint32_t* p = &w[i];
++      if (op == 15 && modelo == 99) { modelo = p[1]; ent = (const char*)&p[3]; } if (op == 71) { if (p[2] == 34) set[p[1]] = p[3]; if (p[2] == 33) bin[p[1]] = p[3]; if (p[2] == 3) bloque[p[1]] = 1; } if (op == 43) cons[p[2]] = p[3]; if (op >= 19 && op <= 39) ty[p[1]] = {op, l > 2 ? p[2] : 0, l > 3 ? p[3] : 0, op == 25 ? p[7] : 0}; if (op == 5341) raro = true; if (op == 59) var.push_back({p[2], p[1]}); i += l; }
++    if (raro || (modelo != 0 && modelo != 4 && modelo != 5)) continue;
++    std::map<uint32_t, std::map<uint32_t, VkDescriptorSetLayoutBinding>> ly; bool no = false;
++    for (auto& [id, tp] : var) { if (!bin.count(id)) continue; Ty t = ty[ty[tp].b]; uint32_t sc = ty[tp].a, cu = 1, tid = ty[tp].b; if (t.op == 28) { cu = cons[t.b]; tid = t.a; t = ty[tid]; } else if (t.op == 29) { cu = 1024; tid = t.a; t = ty[tid]; } VkDescriptorType dt; if (t.op == 27) dt = ty[t.a].b == 5 ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; else if (t.op == 26) dt = VK_DESCRIPTOR_TYPE_SAMPLER; else if (t.op == 25) dt = t.b == 5 ? (t.c == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) : t.b == 6 ? VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT : t.c == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; else if (t.op == 30) dt = sc == 12 || bloque.count(tid) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; else { no = true; break; } auto& b = ly[set[id]][bin[id]]; if (b.descriptorCount && b.descriptorType != dt) { no = true; break; } b = {bin[id], dt, cu, VK_SHADER_STAGE_ALL, 0}; }
++    if (no || (ly.size() && ly.rbegin()->first > 6)) { ++mal; continue; }
++    std::vector<VkDescriptorSetLayout> sl(ly.empty() ? 0 : ly.rbegin()->first + 1); for (uint32_t s = 0; s < sl.size(); ++s) { std::vector<VkDescriptorSetLayoutBinding> b; for (auto& x : ly[s]) b.push_back(x.second); VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; li.bindingCount = uint32_t(b.size()); li.pBindings = b.data(); vkCreateDescriptorSetLayout(d, &li, 0, &sl[s]); }
++    VkPushConstantRange pr{VK_SHADER_STAGE_ALL, 0, 256}; VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; pi.setLayoutCount = uint32_t(sl.size()); pi.pSetLayouts = sl.data(); pi.pushConstantRangeCount = 1; pi.pPushConstantRanges = &pr; VkPipelineLayout pl; vkCreatePipelineLayout(d, &pi, 0, &pl);
++    VkShaderModuleCreateInfo si{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; si.codeSize = w.size() * 4; si.pCode = w.data(); VkShaderModule m; vkCreateShaderModule(d, &si, 0, &m); std::printf("@@ %s\n", v[k]); std::fflush(stdout); if (!getenv("CALLA")) dprintf(2, "@@ %s\n", v[k]);
++    VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}; st.stage = modelo == 0 ? VK_SHADER_STAGE_VERTEX_BIT : modelo == 4 ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_COMPUTE_BIT; st.module = m; st.pName = ent.c_str(); VkPipeline pp = VK_NULL_HANDLE; VkResult r;
++    if (modelo == 5) { VkComputePipelineCreateInfo pc{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO}; pc.layout = pl; pc.stage = st; r = vkCreateComputePipelines(d, 0, 1, &pc, 0, &pp); }
++    else {
++      VkGraphicsPipelineLibraryCreateInfoEXT lb{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT}; lb.flags = modelo == 0 ? VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT : VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT; VkPipelineRenderingCreateInfo rc{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, &lb}; VkGraphicsPipelineCreateInfo g{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rc}; g.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR; g.stageCount = 1; g.pStages = &st; g.layout = pl;
++      VkPipelineViewportStateCreateInfo vw{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO}; VkPipelineRasterizationStateCreateInfo ra{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; ra.lineWidth = 1; VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO}; ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT; VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO}; VkDynamicState dl[2] = {VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT}; VkPipelineDynamicStateCreateInfo dn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO}; dn.dynamicStateCount = 2; dn.pDynamicStates = dl; g.pViewportState = &vw; g.pRasterizationState = &ra; g.pMultisampleState = &ms; g.pDepthStencilState = &ds; g.pDynamicState = &dn; r = vkCreateGraphicsPipelines(d, 0, 1, &g, 0, &pp); }
++    if (r) { ++mal; std::printf("@! %d\n", r); } else ++bien; std::fflush(stdout); vkDestroyPipeline(d, pp, 0); vkDestroyShaderModule(d, m, 0); }
++  std::fprintf(stderr, "compilados %d, no %d\n", bien, mal); return 0; }
+diff --git a/src/puente/mundox_gpu/banco/emula.py b/src/puente/mundox_gpu/banco/emula.py
+new file mode 100644
+index 0000000..521632b
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/emula.py
+@@ -0,0 +1,350 @@
++# Emula un sombreador ya traducido (el texto que da el desensamblador) con entradas inventadas y dice que sale.
++# Un hilo. Las texturas y la memoria devuelven valores que dependen solo de lo que se les pide.
++import re,struct,math,sys,hashlib
++M=0xffffffff
++def f2i(x):
++    try: return struct.unpack('<I',struct.pack('<f',x))[0]
++    except OverflowError: return 0x7f800000 if x>0 else 0xff800000
++def i2f(x): return struct.unpack('<f',struct.pack('<I',x&M))[0]
++def h2i(x):
++    try: return struct.unpack('<H',struct.pack('<e',x))[0]
++    except OverflowError: return 0x7c00 if x>0 else 0xfc00
++def i2h(x): return struct.unpack('<e',struct.pack('<H',x&0xffff))[0]
++def canon(v,half):
++    if half: return 0x7e00 if (v&0x7c00)==0x7c00 and v&0x3ff else v&0xffff
++    return 0x7fc00000 if (v&0x7f800000)==0x7f800000 and v&0x7fffff else v&M
++def mz(*a):
++    h=0xcbf29ce484222325
++    for x in a:
++        if isinstance(x,str): x=int.from_bytes(x.encode()[:8].ljust(8,b'\0'),'little')^len(x)
++        h=((h^(x&0xffffffffffffffff))*0x100000001b3)&0xffffffffffffffff; h^=h>>29; h=(h*0xbf58476d1ce4e5b9)&0xffffffffffffffff; h^=h>>32
++    return h
++def flotante(h,sem):
++    k=h&7
++    if sem&1 and k<3: return (h>>8)%7           # a veces enteros pequeños: contadores, tamaños, banderas
++    v=((h>>8)&0xffff)/65536.0
++    return f2i([v,v*2-1,v*4,v,1.0-v*v,v*0.1,float((h>>9)%4),v][k])
++C='xyzw'
++def rn(s): a,b=s.split('.'); return int(a)*4+C.index(b)
++LUT={'e':math.e,'pi':math.pi,'1/pi':1/math.pi,'1/log2(e)':1/math.log2(math.e),'log2(e)':math.log2(math.e),'1/log2(10)':1/math.log2(10),'log2(10)':math.log2(10)}
++class Fin(Exception): pass
++SP=re.compile(r',\s*(?![^<\[(]*[>\])])')
++class Prog:
++    def __init__(s,t):
++        s.L=[]; s.et={}; s.ent=[]; s.tex=[]; s.con={}; s.sal=[]; s.stats=None; s.inl=[]
++        for l in t.split('\n'):
++            l=l.strip()
++            if not l or l=='SIMD0': continue
++            if l[0]=='@':
++                m=re.match(r'@in\((h?)r(\d+\.\w)\)\s+in(\d+) \(wrmask=0x(\w+)\)',l)
++                if m: s.ent.append((m[1],rn(m[2]),int(m[3]),int(m[4],16))); continue
++                m=re.match(r'@const\(c(\d+)\.x\)\s+(.*)',l)
++                if m:
++                    for i,x in enumerate(m[2].split(', ')): s.con[int(m[1])*4+i]=int(x,16)
++                    continue
++                m=re.match(r'@tex\((h?)r(\d+\.\w)\)\s+(.*)',l)
++                if m: s.tex.append((m[1],rn(m[2]),dict(x.split('=') for x in re.split(r',\s*',m[3])))); continue
++                continue
++            if l[0]==';':
++                m=re.match(r'; \w+: outputs: (.*)',l)
++                if m: s.sal=[(a,rn(b),c) for a,b,c in re.findall(r'(h?)r(\d+\.\w) \((\w+)',m[1])]
++                m=re.match(r'; \w+: inputs: (.*)',l)
++                if m: s.inl=re.findall(r'(h?)r(\d+\.\w) \((\w+) slot=(\d+) cm=(\w+),il=(\d+),b=(\d)',m[1])
++                continue
++            m=re.match(r'(l\d+):$',l)
++            if m: s.et[m[1]]=len(s.L); continue
++            pre=set(); rpt=0; sat=False; nop=0
++            while l[0]=='(':
++                j=l.index(')'); k=l[1:j]; l=l[j+1:].strip()
++                if k.startswith('rpt'): rpt=int(k[3:])
++                elif k.startswith('nop'): nop=int(k[3:])
++                elif k=='sat': sat=True
++                pre.add(k)
++            op,_,a=l.partition(' '); s.L.append((op,rpt,sat,nop,[x.strip() for x in SP.split(a)] if a else [],pre))
++def reg(s):
++    fl=set()
++    while s.startswith('(') and re.match(r'\((r|last|neg|abs|absneg|ei|not|f32|u32|s32|f16|u16|s16|[xyzw]+|bnot)\)',s):
++        j=s.index(')'); fl.add(s[1:j]); s=s[j+1:].strip()
++    return fl,s
++class M_:
++    def __init__(m,p,sem,tope=60000):
++        m.p=p; m.sem=sem; m.r={}; m.c=dict(p.con); m.pr=[0]*4; m.a=[0,0]; m.mem={}; m.ali={}; m.pasos=0; m.tope=tope; m.kill=False; m.log=[]; m.espera=0
++        m.ij=[f2i(0.3),f2i(0.6)]
++        val={}
++        for i,(h,rg,sl,slot,cm,il,b) in enumerate(p.inl):
++            if b=='1' or rg=='63.x': continue
++            r0=rn(rg)
++            for k in range(4):
++                if int(cm,16)>>k&1:
++                    if 'BARYCENTRIC' in sl: v=mz(sl,k)&0x3fffff|0x3e000000; val[sl,k]=v
++                    elif 'FRAG_COORD' in sl: v=f2i([(sem*37%640)+0.5,(sem*91%480)+0.5,0.5,1.25][k])
++                    elif 'SYSTEM' in sl: v=mz(sl,k,sem)%29
++                    else: v=flotante(mz(sl,k,sem),0)
++                    m.w(('h' if h else '')+'r',r0+k,v)
++        m.bary=[val.get(('SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL',k),0) for k in (0,1)]
++        for h,d,x in p.tex:
++            co=[m.vary(int(x['src']),m.bary),m.vary(int(x['src'])+1,m.bary)]
++            for k in range(4):
++                if int(x['wrmask'],16)>>k&1: m.w(('h' if h else '')+'r',d+k,m.texel('sam',int(x['samp']),int(x['tex']),co,k,h))
++    def vary(m,loc,ij): return flotante(mz('vary',loc,m.sem,ij[0],ij[1]),0)
++    def texel(m,op,s,t,co,k,half):
++        v=flotante(mz('tex',op,s,t,k,*co),0); return h2i(i2f(v)) if half else v
++    def w(m,f,n,v):
++        if n>=252 and f=='r' or n>=252: return
++        if f=='r':
++            if n>=192: m.r['s',n]=v&M
++            else: m.r[n*2]=v&0xffff; m.r[n*2+1]=v>>16&0xffff
++        else:
++            if n>=192: m.r['sh',n]=v&0xffff
++            else: m.r[n]=v&0xffff
++    def g(m,f,n):
++        if f=='r':
++            if n>=192: return m.r.get(('s',n),0xdead0000)
++            if (f,n) in m.ali: return m.ali[f,n]
++            return m.r.get(n*2,0xdead)|m.r.get(n*2+1,0xdead)<<16
++        if (f,n) in m.ali: return m.ali[f,n]
++        return m.r.get(('sh',n),0xdead) if n>=192 else m.r.get(n,0xdead)
++    def con(m,n):
++        if n not in m.c: m.c[n]=flotante(mz('const',n,m.sem),m.sem)
++        return m.c[n]
++    # lee una fuente: (valor crudo, es de 16 bits, banderas)
++    def src(m,s,i,tipo='u',extra=0):
++        fl,s=reg(s); y=re.match(r'(h?r\d+\.\w)\+(\d+)$',s)
++        if y: v,h=m.src(y[1],0); return (v+int(y[2]))&M,h
++        k=(i if 'r' in fl else 0)+extra; half=False
++        q=re.match(r'(h?)([rc])(\d+\.\w)$',s)
++        if q:
++            half=bool(q[1]); n=rn(q[3])+k; v=m.g(q[1]+'r',n) if q[2]=='r' else (m.con(n) if not half else h2i(i2f(m.con(n))) if tipo=='f' else m.con(n)&0xffff)
++        elif s[:3]=='p0.': v=m.pr[C.index(s[3])+k]
++        elif s in('a0.x','a1.x'): v=m.a[int(s[1])]
++        else:
++            q=re.match(r'(h?)([rc])<a0\.x(?: ([+-]) (\d+))?>$',s)
++            if q:
++                n=(m.a[0]&0xffff); n=n-65536 if n>32767 else n; n+=(int(q[4] or 0)*(-1 if q[3]=='-' else 1))+k; half=bool(q[1]); v=m.con(n) if q[2]=='c' else m.g(q[1]+'r',n)
++            else:
++                q=re.match(r'(h?)\((.*)\)$',s); x=q[2] if q else s; half=bool(q and q[1])
++                if x in LUT: v=(h2i if half else f2i)(LUT[x])
++                elif re.match(r'-?0x',x) : v=int(x,16)
++                elif '.' in x: v=(h2i if half else f2i)(float(x))
++                else: v=int(x)+(i if 'r' in fl else 0)
++                v&=0xffff if half else M
++        if fl&{'neg','abs','absneg'}:
++            if tipo=='f':
++                sg=0x8000 if half else 0x80000000
++                if fl&{'abs','absneg'}: v&=~sg
++                if fl&{'neg','absneg'}: v^=sg
++            else:
++                b=16 if half else 32; x=v-(1<<b) if v>>(b-1)&1 else v
++                if fl&{'abs','absneg'}: x=abs(x)
++                if fl&{'neg','absneg'}: x=-x
++                v=x&((1<<b)-1)
++        if fl&{'not','bnot'}: v^=0xffff if half else M
++        return v,half
++    def F(m,s,i,e=0): v,h=m.src(s,i,'f',e); return i2h(v) if h else i2f(v)
++    def dst(m,s,i,v,e=0):
++        _,s=reg(s); q=re.match(r'(h?)r(\d+\.\w)$',s)
++        if q: m.w(q[1]+'r',rn(q[2])+i+e,v); return
++        if s[:3]=='p0.': m.pr[C.index(s[3])+i]=1 if v else 0; return
++        if s in('a0.x','a1.x'): m.a[int(s[1])]=v&0xffff; return
++        q=re.match(r'(h?)r<a0\.x(?: ([+-]) (\d+))?>$',s)
++        if q:
++            n=(m.a[0]&0xffff); n=n-65536 if n>32767 else n; m.w(q[1]+'r',n+(int(q[3] or 0)*(-1 if q[2]=='-' else 1))+i,v); return
++        raise Exception('dst '+s)
++    def dhalf(m,s): return bool(re.search(r'(^|\))hr',s))
++    def dF(m,s,i,x,sat):
++        if sat: x=0.0 if not x>0 else min(x,1.0)
++        m.dst(s,i,h2i(x) if m.dhalf(s) else f2i(x))
++    def corre(m):
++        L=m.p.L; pc=0; salta=None
++        try:
++            while True:
++                if pc>=len(L): raise Exception('se sale')
++                op,rpt,sat,nop,a,pre=L[pc]; pc+=1
++                if salta is not None:
++                    if op=='prede' or (op=='predf' and salta=='t') or (op=='predt'): 
++                        if op!='prede': salta=None if (bool(m.pr[C.index(a[0][3]) if a else 0])==(op=='predt')) else op[4]
++                        else: salta=None
++                    continue
++                m.pasos+=1+rpt+nop; m.espera+=nop
++                if m.pasos>m.tope: return 'tope'
++                if op=='nop': m.espera+=1+rpt; continue
++                if op in('jump',): pc=m.p.et[a[0][1:]]; continue
++                if op in('br','brao','braa'):
++                    c=[]
++                    for x in a[:-1]: n=x.startswith('!'); c.append(bool(m.pr[C.index(x.lstrip('!')[3])])!=n)
++                    if (all(c) if op=='braa' else any(c)): pc=m.p.et[a[-1][1:]]
++                    continue
++                if op in('predt','predf'):
++                    if bool(m.pr[C.index(a[0][3]) if a else 0])!=(op=='predt'): salta=op[4]
++                    continue
++                if op in('prede','shpe','shps','getone','lock','unlock','bar.g','bar.l','fence.r.w','fence.g.r.w','bar.l.g') or op.startswith('fence') or op.startswith('bar.'): continue
++                if op=='end': break
++                if op in('kill','demote'):
++                    if m.pr[C.index(a[0][3])]: m.kill=True; break
++                    continue
++                m.ej(op,rpt,sat,a)
++        except Fin: pass
++        o=[('kill',)] if m.kill else [(n,canon(m.g(h+'r',r),h)) if r<252 else (n,None) for h,r0,n in m.p.sal for r in range(r0,r0+4) if C[r-r0] in m.p.mk.get(n,'x')]
++        return o,sorted((k,v) for k,v in m.mem.items() if k[0]!='p')
++    def ej(m,op,rpt,sat,a):
++        b=op.split('.')
++        if b[0]=='alias':
++            fl,x=reg(a[0]); q=re.match(r'(h?)r(\d+\.\w)$',x)
++            if b[1]!='tex': m.dst(a[0],0,m.src(a[1],0)[0]) if False else m.log.append((x,m.src(a[1],0)[0])); return
++            v,_=m.src(a[1],0); m.pend=getattr(m,'pend',{}); m.pend[q[1]+'r',rn(q[2])]=v; return
++        if b[0] in TEX: return m.muestra(b,a)
++        if b[0] in MEMO: return m.memo(b,a)
++        for i in range(rpt+1):
++            k=ALU.get(op)
++            if not k:
++                if b[0] in('mov','cov'): m.dst(a[0],i,conv(b[1],m.src(a[1],i,'f' if b[1][0]=='f' else 'u'))); continue
++                if b[0]=='swz':
++                    v=[m.src(x,i)[0] for x in a[2:]]; m.dst(a[0],i,v[0]); m.dst(a[1],i,v[1]); continue
++                if op=='mova': m.a[0]=m.src(a[1],i)[0]&0xffff; continue
++                if op=='mova1': m.a[1]=m.src(a[1],i)[0]&0xffff; continue
++                if op=='bary.f':
++                    loc=m.src(a[1],i)[0]; ij=[m.src(a[2],0,'u',e)[0] for e in(0,1)]; v=m.vary(loc,ij); m.dst(a[0],i,h2i(i2f(v)) if m.dhalf(a[0]) else v); continue
++                if op=='flat.b': v=flotante(mz('flat',m.src(a[1],i)[0],m.sem),1); m.dst(a[0],i,v); continue
++                raise Exception('op '+op)
++            t,f=k
++            if t=='f': m.dF(a[0],i,f(*[m.F(x,i) for x in a[1:]]),sat)
++            elif t=='c': m.dst(a[0],i,1 if f(*[m.F(x,i) for x in a[1:]]) else 0)
++            else:
++                v=[m.src(x,i) for x in a[1:]]; bi=16 if v[0][1] and (len(v)<2 or v[1][1] or t!='u') else 32
++                x=[q[0] for q in v]
++                if t=='s': x=[q-(1<<(16 if h else 32)) if q>>((16 if h else 32)-1)&1 else q for q,h in v]
++                m.dst(a[0],i,f(*x)&M if not isinstance(f(*x),bool) else int(f(*x)))
++    def muestra(m,b,a):
++        fl,d=reg(a[0]); mk=[x for x in fl if re.fullmatch('[xyzw]+',x)]; mk=mk[0] if mk else 'x'; half=d[0]=='h'; ty=[x for x in fl if x in('f32','u32','s32','f16','u16','s16')]; ty=ty[0] if ty else 'f32'
++        m.ali=getattr(m,'pend',{}); m.pend={}
++        if b[0] in('dsx','dsy'):
++            q=re.match(r'(h?)r(\d+\.\w)$',d)
++            for k,c in enumerate(C):
++                if c in mk: x=m.F(a[1],0,k); m.dF('%sr%d.%s'%(q[1],(rn(q[2])+k)//4,C[(rn(q[2])+k)%4]),0,x*(0.0625 if b[0]=='dsx' else 0.03125),False)
++            m.ali={}; return
++        srcs=[x for x in a[1:] if not re.match(r'[st]#',x) and x!='a1.x']; ids=[int(x[2:]) for x in a[1:] if re.match(r'[st]#',x)]; 
++        n=1 if '1d' in b else 3 if '3d' in b else 2
++        if b[0]=='isam' and 'v' in b: n=1
++        if b[0]=='getsize': n=1
++        n+=('a' in b)+('s' in b)+('p' in b); co=[]
++        nl=(b[0] in('saml','samb','isaml'))+('o' in b)
++        if b[0]=='samgq': nl+=0
++        reales=srcs[:]
++        if any(x.startswith('s2en') for x in b): ids=[m.src(reales.pop(),0,'u',e)[0]&0xffff for e in(0,)]
++        for j,x in enumerate(reales):
++            for e in range(n if j==0 else max(nl,1)): v,h=m.src(x,0,'u',e); co.append(f2i(i2h(v)) if h and b[0][:3]=='sam' else v)
++        nom=b[0]+''.join(sorted(x for x in b[1:] if len(x)<=2)) ; nom='sam' if nom=='sam' else nom
++        base=[x for x in b if x.startswith('base')]; 
++        m.ali={}
++        q=re.match(r'(h?)r(\d+\.\w)$',d)
++        for k,c in enumerate(C):
++            if c in mk: m.w(q[1]+'r',rn(q[2])+k,m.texel(nom,ids[0] if ids else 0,ids[1] if len(ids)>1 else 0,co,k,half) if ty[0]=='f' else flotante(mz('t',nom,k,*(ids+co)),1)%17)
++    def memo(m,b,a):
++        def dire(s,e=0):
++            q=re.match(r'([gplc])\[(.*)\]$',s); x=q[2]; o=0; y=re.match(r'(h?[ra]\d+\.\w)([+-]\d+)?$',x)
++            if y: return q[1],(m.src(y[1],0)[0]+int(y[2] or 0))&M
++            return q[1],int(x)
++        o=b[0]
++        if o=='stc':
++            _,n=dire(a[0]); 
++            for k in range(int(a[2])): v,h=m.src(a[1],0,'u',k); m.c[n+k]=v if not h else f2i(i2h(v))
++            return
++        if o=='stsc':
++            _,n=dire(a[0])
++            for k in range(int(a[2])): m.c[n+k]=m.src(a[1],0)[0]
++            return
++        if o=='ldc' and 'k' in b:
++            _,n=dire(a[0]); of=m.src(a[1],0)[0]; ub=m.src(a[2],0)[0]
++            for k in range(int(b[1])*4): m.c[n+k]=flotante(mz('ubo',ub,of*4+k,m.sem),m.sem)
++            return
++        if o=='ldc':
++            of=m.src(a[1],0)[0]; ub=m.src(a[2],0)[0]; u='u' in b; oc=int([x for x in b if x.startswith('offset')][0][6:]); n=int([x for x in b if x.isdigit()][0])
++            q=re.match(r'r(\d+\.\w)$',reg(a[0])[1])
++            for k in range(n): m.w('r',rn(q[1])+k,flotante(mz('ubo',ub,of*4+oc+k,m.sem),m.sem))
++            return
++        if o in('stp','stl','stg'):
++            e,n=dire(a[0])
++            for k in range(int(a[2])): m.mem[e,n+k*4]=m.src(a[1],0,'u',k)[0]
++            return
++        if o in('ldp','ldl','ldg'):
++            e,n=dire(a[1]); q=re.match(r'(h?)r(\d+\.\w)$',reg(a[0])[1])
++            for k in range(int(a[2])): m.w(q[1]+'r',rn(q[2])+k,m.mem.get((e,n+k*4),flotante(mz(e,n+k*4,m.sem),m.sem)))
++            return
++        if o=='resinfo':
++            q=re.match(r'r(\d+\.\w)$',reg(a[0])[1]); 
++            for k in range({'1d':1,'2d':2,'3d':3}.get(b[3],1)): m.w('r',rn(q[1])+k,64)
++            return
++        dim={'1d':1,'2d':2,'3d':3}[b[3]] if len(b)>3 and b[3] in('1d','2d','3d') else {'1d':1,'2d':2,'3d':3}.get([x for x in b if x in('1d','2d','3d')][0]); 
++        q=re.match(r'(h?r\d+\.\w)([+]\d+)?$',reg(a[1] if o!='stib' else a[1])[1])
++        if o in('stib','ldib'):
++            n=int([x for x in b if x.isdigit()][0]); of=int(q[2] or 0) if q[2] else 0
++            ad=[(m.src(q[1],0,'u',e)[0]+(of if e==0 else 0))&M for e in range(dim)]; sl=m.src(a[2],0)[0]
++            if o=='stib':
++                for k in range(n): m.mem[('i',sl)+tuple(ad[1:])+((ad[0]+k,) if 'untyped' in b else (ad[0],k))]=m.src(a[0],0,'u',k)[0]
++            else:
++                z=re.match(r'(h?)r(\d+\.\w)$',reg(a[0])[1])
++                for k in range(n):
++                    c=('i',sl)+tuple(ad[1:])+((ad[0]+k,) if 'untyped' in b else (ad[0],k)); m.w(z[1]+'r',rn(z[2])+k,m.mem.get(c,flotante(mz(*c,m.sem),m.sem)))
++            return
++        raise Exception('mem '+'.'.join(b))
++def conv(t,vh):
++    v,h=vh; m_=re.match(r'([fus])(8|16|32)([fus])(8|16|32)$',t); a,an,c,cn=m_[1],int(m_[2]),m_[3],int(m_[4])
++    if a==c and an==cn: return v
++    if a=='f': x=i2h(v) if h else i2f(v)
++    else: x=v&((1<<an)-1); x=x-(1<<an) if a=='s' and x>>(an-1)&1 else x
++    if c=='f': return h2i(float(x)) if cn==16 else f2i(float(x))
++    if a=='f':
++        if x!=x: return 0
++        lo,hi=(0,(1<<cn)-1) if c=='u' else (-(1<<(cn-1)),(1<<(cn-1))-1); x=lo if x<=lo else hi if x>=hi else int(x)
++    return x&((1<<cn)-1)
++def seg(f,d=float('nan')):
++    def g(*a):
++        try: return f(*a)
++        except OverflowError: return math.inf
++        except (ValueError,ZeroDivisionError): return d
++    return g
++def rcp(x): return math.copysign(math.inf,x) if x==0 else 1/x
++def rsq(x): return math.inf if x==0 else 1/math.sqrt(x) if x>0 else float('nan')
++def mn(a,b): return b if a!=a else a if b!=b else min(a,b)
++def mx(a,b): return b if a!=a else a if b!=b else max(a,b)
++def ent(f): return lambda x: x if x!=x or math.isinf(x) else math.copysign(float(f(x)),x) if f(x)==0 else float(f(x))
++ig=lambda n:(lambda a,b:a<b,lambda a,b:a>=b,lambda a,b:a==b,lambda a,b:a!=b,lambda a,b:a>b,lambda a,b:a<=b)[n]
++ALU={'mul.f':('f',lambda a,b:a*b),'add.f':('f',lambda a,b:a+b),'mad.f32':('f',lambda a,b,c:a*b+c),'mad.f16':('f',lambda a,b,c:a*b+c),'min.f':('f',mn),'max.f':('f',mx),'floor.f':('f',ent(math.floor)),'ceil.f':('f',ent(math.ceil)),'trunc.f':('f',ent(math.trunc)),'rndne.f':('f',ent(round)),'absneg.f':('f',lambda a:a),'sign.f':('f',lambda a:float((a>0)-(a<0))),
++ 'rcp':('f',seg(rcp)),'rsq':('f',seg(rsq)),'sqrt':('f',seg(lambda x:math.sqrt(x))),'exp2':('f',seg(lambda x:0.0 if x==-math.inf else 2.0**x)),'log2':('f',seg(lambda x:-math.inf if x==0 else math.log2(x))),'sin':('f',seg(lambda x:math.sin(x))),'cos':('f',seg(lambda x:math.cos(x))),
++ 'andg':('u',lambda a,b,c:(a&b)|c),'shlm':('u',lambda a,b,c:((b<<(a&31))&M)&c),'shrm':('u',lambda a,b,c:(b>>(a&31))&c),'shlg':('u',lambda a,b,c:((b<<(a&31))&M)|c),'shrg':('u',lambda a,b,c:(b>>(a&31))|c),
++ 'add.u':('u',lambda a,b:a+b),'add.s':('u',lambda a,b:a+b),'sub.u':('u',lambda a,b:a-b),'and.b':('u',lambda a,b:a&b),'or.b':('u',lambda a,b:a|b),'xor.b':('u',lambda a,b:a^b),'not.b':('u',lambda a:~a),'shl.b':('u',lambda a,b:a<<(b&31)),'shr.b':('u',lambda a,b:a>>(b&31)),'ashr.b':('s',lambda a,b:a>>(b&31)),
++ 'min.s':('s',min),'max.s':('s',max),'min.u':('u',min),'max.u':('u',max),'absneg.s':('s',lambda a:a),'mull.u':('u',lambda a,b:(a&0xffff)*(b&0xffff)),'mul.u24':('u',lambda a,b:(a&0xffffff)*(b&0xffffff)),'mul.s24':('s',lambda a,b:a*b),'madsh.m16':('u',lambda a,b,c:((((a>>16)*(b&0xffff))<<16)+c)),'sel.b32':('u',lambda a,b,c:a if b else c),'sel.b16':('u',lambda a,b,c:a if b else c),'sad.s32':('s',lambda a,b,c:a+b+c),'mad.s24':('s',lambda a,b,c:a*b+c),'mad.u24':('u',lambda a,b,c:a*b+c),'clz.b':('u',lambda a:32-a.bit_length()),'cbits.b':('u',lambda a:bin(a).count('1'))}
++ALU['hexp2']=ALU['exp2']; ALU['hlog2']=ALU['log2']; ALU['hrsq']=ALU['rsq']
++for i,n in enumerate(('lt','ge','eq','ne','gt','le')):
++    ALU['cmps.f.'+n]=('c',ig(i)); ALU['cmps.s.'+n]=('s',ig(i)); ALU['cmps.u.'+n]=('u',ig(i))
++TEX={'sam','saml','samb','isam','isaml','isamm','gather4r','gather4g','gather4b','gather4a','getsize','dsx','dsy','samgq','samgp0','samgp1','samgp2','samgp3','dsxpp','dsypp','sam.p','getlod'}
++MEMO={'ldc','stc','stsc','ldp','stp','ldl','stl','ldg','stg','ldib','stib','resinfo','atomic'}
++def trozos(f):
++    t=open(f,errors='ignore').read().replace('MESA: info: ',''); o=[]; mk={}
++    for n,c in re.findall(r'decl_var shader_out .*?\((\w+)\.([xyzw]+)',t): mk[n]=''.join(sorted(set(mk.get(n,'')+c)))
++    for x in t.split('Native code')[1:]:
++        m=re.search(r'shader (.*?) with sha1.*\n',x)
++        i=x.index('\n'); j=re.search(r'; pos |; data0|\nNIR|\n@@|\ncompilados',x[i:]); o.append((x[:i].split(' ')[3],x[i:i+j.start()] if j else x[i:],mk))
++    return o
++def mide(args):
++    a,b,k=args; r=dict(k=k,ok=0,mal=0,tope=0,err=None,pa=0,pb=0,ej=None)
++    try:
++        A,B=trozos(a+'/'+k),trozos(b+'/'+k)
++        if len(A)!=len(B): r['err']='partes'; return r
++        for (ta,x,ma),(tb,y,mb) in zip(A,B):
++            p,q=Prog(x),Prog(y); p.mk=q.mk=ma
++            for sem in range(1,13):
++                m,n=M_(p,sem),M_(q,sem); u,v=m.corre(),n.corre()
++                if u=='tope' or v=='tope': r['tope']+=1; continue
++                r['pa']+=m.pasos; r['pb']+=n.pasos
++                if u==v: r['ok']+=1
++                else: r['mal']+=1; r['ej']=r['ej'] or (ta,sem,[z for z in zip(u[0],v[0]) if z[0]!=z[1]][:2],len(u[1]),len(v[1]))
++    except Exception as e: r['err']=type(e).__name__+' '+str(e)[:80]
++    return r
++if __name__=='__main__':
++    import os,multiprocessing as mp,collections
++    a,b=sys.argv[1:3]; K=sorted(set(os.listdir(a))&set(os.listdir(b))); K=[k for k in K if len(sys.argv)<4 or sys.argv[3] in k]
++    with mp.Pool(2) as P: R=P.map(mide,[(a,b,k) for k in K],chunksize=4)
++    print('sombreadores',len(R),'ejecuciones iguales',sum(r['ok'] for r in R),'distintas',sum(r['mal'] for r in R),'en',sum(r['mal']>0 for r in R),'tope',sum(r['tope'] for r in R),'sin emular',sum(r['err'] is not None for r in R),'| pasos %.4f'%(sum(r['pb'] for r in R)/max(1,sum(r['pa'] for r in R))))
++    for e,n in collections.Counter(r['err'] for r in R if r['err']).most_common(12): print('  ',n,e)
++    for r in [r for r in R if r['mal']][:12]: print('  ',r['k'],r['mal'],r['ej'])
+diff --git a/src/puente/mundox_gpu/banco/est.py b/src/puente/mundox_gpu/banco/est.py
+new file mode 100644
+index 0000000..97b7135
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/est.py
+@@ -0,0 +1,18 @@
++import sys,glob,re,collections
++def lee(d):
++    R={}
++    for f in sorted(glob.glob(d+'/*.txt')):
++        t=open(f,errors='ignore').read(); s=[]
++        for m in re.finditer(r'(\d+) instr, (\d+) nops, (\d+) non-nops, (\d+) mov, (\d+) cov',t): s.append(tuple(map(int,m.groups())))
++        x=[]
++        for k in (r'(\d+) sstall',r'(\d+) systall',r'(-?\d+) half, (-?\d+) full',r'max_sun=(\d+)'):
++            x.append([m.groups() for m in re.finditer(k,t)])
++        if s: R[f.split('/')[-1]]=(s,x,t)
++    return R
++if __name__=='__main__':
++    for d in sys.argv[1:]:
++        R=lee(d); T=[0]*5; ss=sy=0; full=0
++        for s,x,_ in R.values():
++            for a in s: T=[p+q for p,q in zip(T,a)]
++            ss+=sum(int(a[0]) for a in x[0]); sy+=sum(int(a[0]) for a in x[1]); full+=sum(int(a[1])+1 for a in x[2])
++        print(d,len(R),'instr %d nops %d utiles %d mov %d cov %d'%tuple(T),'espera ss %d sy %d registros %d'%(ss,sy,full))
 diff --git a/src/puente/mundox_gpu/banco/f1.frag b/src/puente/mundox_gpu/banco/f1.frag
 new file mode 100644
 index 0000000..50ccf0b
@@ -556,6 +1004,64 @@ index 0000000..905b947
 @@ -0,0 +1,2 @@
 +#version 450
 +layout(triangles) in; layout(triangle_strip, max_vertices=3) out; layout(location=0) in vec4 c[]; layout(location=0) out vec4 d; void main(){ for(int i=0;i<3;++i){ gl_Position = gl_in[i].gl_Position.yxzw; d = c[i]; EmitVertex(); } EndPrimitive(); }
+diff --git a/src/puente/mundox_gpu/banco/junta.py b/src/puente/mundox_gpu/banco/junta.py
+new file mode 100644
+index 0000000..f2259f6
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/junta.py
+@@ -0,0 +1,52 @@
++import os,re,subprocess,sys
++S='/home/claude/turnip/trad/src/'; O='/home/claude/turnip/trad/j/'; n={}
++def comp(txt,st,out,extra=[]):
++    global ult
++    T='/tmp/jj.'; open(T+st,'w').write(txt)
++    r=subprocess.run(['glslangValidator','-R','--auto-map-bindings','--auto-map-locations','--target-env','vulkan1.2','-o','/tmp/j.spv',T+st]+extra,capture_output=True)
++    if r.returncode: ult=r.stdout.decode()[-400:]; return False
++    subprocess.run(['spirv-opt','--strip-debug','/tmp/j.spv','-o',out]); return True
++def cu(k,ok): n[k]=n.get(k,0)+ok
++for d,_,f in os.walk(S+'Vulkan/shaders/glsl'):
++    for x in f:
++        if re.search(r'\.(vert|frag|comp)\.spv$',x): subprocess.run(['cp',os.path.join(d,x),O+'v_'+os.path.basename(d)+'_'+x.replace('.spv','').replace('.','_')+'.spv']); cu('vulkan',1)
++inc=S+'stk-code/data/shaders/'
++def stk(t,k=0):
++    def r(m):
++        p=inc+m.group(1); return stk(open(p).read(),k+1) if os.path.exists(p) and k<8 else ''
++    return re.sub(r'#stk_include\s+"([^"]+)"',r,t)
++hd=open(inc+'header.txt').read() if os.path.exists(inc+'header.txt') else ''
++for d,_,f in os.walk(inc):
++    for x in f:
++        e=x.split('.')[-1]
++        if e not in ('vert','frag','comp') : continue
++        t=stk(open(os.path.join(d,x),errors='ignore').read()); t=re.sub(r'#version.*','',t); t=re.sub(r'^\s*#extension.*$','',t,flags=re.M)
++        pre='#version 450\n#extension GL_GOOGLE_include_directive : enable\n#define Fragdepth_Explicit 1\n#define Explicit_Attrib_Location_Usable\n#define Use_Bindless_Texture_No\n#define VSLayer_No\n'
++        r=subprocess.run(['true']); ok=False
++        for ex in ([],['-I'+os.path.dirname(os.path.join(d,x))]):
++            for h in ('',hd):
++                if comp(pre+h+'\n'+t,e,O+'s_'+x.replace('.','_')+'.spv',ex): ok=True; break
++            if ok: break
++        cu('stk',ok); cu('stk_no',not ok); ok or print(x,ult[:200].replace(chr(10),' | ')) if n['stk_no']<6 else 0
++def sl(p,k=0):
++    o=[]
++    for l in open(p,errors='ignore'):
++        m=re.match(r'\s*#include\s+"([^"]+)"',l)
++        if m:
++            q=os.path.join(os.path.dirname(p),m.group(1)); o.append(sl(q,k+1) if os.path.exists(q) and k<10 else '')
++        else: o.append(l)
++    return '\n'.join(x.rstrip('\n') for x in o)
++for d,_,f in os.walk(S+'slang-shaders'):
++    for x in f:
++        if not x.endswith('.slang'): continue
++        try: t=sl(os.path.join(d,x))
++        except Exception: continue
++        c=v=fr=''; m='c'
++        for l in t.split('\n'):
++            if re.match(r'\s*#pragma\s+stage\s+vertex',l): m='v'; continue
++            if re.match(r'\s*#pragma\s+stage\s+fragment',l): m='f'; continue
++            if l.strip().startswith('#pragma'): continue
++            if m!='f': v+=l+'\n'
++            if m!='v': fr+=l+'\n'
++        ok=comp(fr,'frag',O+'l_'+os.path.basename(d)+'_'+re.sub(r'\W','_',x)+'_f.spv'); cu('slang',ok); cu('slang_no',not ok)
++print(n)
 diff --git a/src/puente/mundox_gpu/banco/mete.py b/src/puente/mundox_gpu/banco/mete.py
 new file mode 100644
 index 0000000..8a7b6cf
@@ -741,6 +1247,21 @@ index 0000000..1943660
 @@ -0,0 +1,2 @@
 +#version 450
 +layout(triangles) in; layout(location=0) in vec4 c[]; layout(location=0) out vec4 d; layout(push_constant) uniform P { vec4 p[4]; }; void main(){ gl_Position = gl_in[0].gl_Position*gl_TessCoord.x + gl_in[1].gl_Position*gl_TessCoord.y + gl_in[2].gl_Position*gl_TessCoord.z + p[3]; d = c[0]; }
+diff --git a/src/puente/mundox_gpu/banco/todos.sh b/src/puente/mundox_gpu/banco/todos.sh
+new file mode 100644
+index 0000000..5c81778
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/todos.sh
+@@ -0,0 +1,2 @@
++# todos.sh vi|vr entrada salida
++rm -rf $3 $3.mal; mkdir -p $3; ls $2/*.spv | xargs -P2 -I{} bash uno.sh $1 {} $3 2>/dev/null; [ -f $3.mal ] && echo "no: $(wc -l < $3.mal)"; python3 est.py $3
+diff --git a/src/puente/mundox_gpu/banco/uno.sh b/src/puente/mundox_gpu/banco/uno.sh
+new file mode 100644
+index 0000000..53a4c24
+--- /dev/null
++++ b/src/puente/mundox_gpu/banco/uno.sh
+@@ -0,0 +1 @@
++exec 2>/dev/null; o=$3/$(basename $2 .spv).txt; MESA_SHADER_CACHE_DISABLE=1 IR3_SHADER_DEBUG=vs,fs,cs,nocache${MX_DBG:+,$MX_DBG} timeout 60 bash ../$1.sh ./compila $2 > $o 2>&1 || echo "$2 $?" >> $3.mal
 diff --git a/src/puente/mundox_gpu/banco/v1.vert b/src/puente/mundox_gpu/banco/v1.vert
 new file mode 100644
 index 0000000..f35c805
@@ -835,10 +1356,10 @@ index 0000000..2c8e2ab
 +ls -la "$out"/lib{vulkan_mundox,mundox_vulkan,hook_impl,main_hook}.so
 diff --git a/src/puente/mundox_gpu/mesa-mundox.patch b/src/puente/mundox_gpu/mesa-mundox.patch
 new file mode 100644
-index 0000000..e2b84bf
+index 0000000..14ab49e
 --- /dev/null
 +++ b/src/puente/mundox_gpu/mesa-mundox.patch
-@@ -0,0 +1,988 @@
+@@ -0,0 +1,1599 @@
 +diff --git a/src/compiler/nir/nir_mundox_8bit.h b/src/compiler/nir/nir_mundox_8bit.h
 +new file mode 100644
 +index 0000000..8fead52
@@ -914,6 +1435,617 @@ index 0000000..e2b84bf
 + 
 + 
 + template<typename E>
++diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
++index 64724d9..5c62ef2 100644
++--- a/src/freedreno/ir3/ir3.h
+++++ b/src/freedreno/ir3/ir3.h
++@@ -2342,7 +2342,7 @@ bool ir3_imm_const_to_preamble(struct ir3 *ir, struct ir3_shader_variant *so);
++ 
++ /* scheduling: */
++ bool ir3_sched_add_deps(struct ir3 *ir);
++-int ir3_sched(struct ir3 *ir);
+++int ir3_sched(struct ir3 *ir, unsigned tope);
++ 
++ struct ir3_context;
++ bool ir3_postsched(struct ir3 *ir, struct ir3_shader_variant *v);
++diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
++index 378a874..37ddbec 100644
++--- a/src/freedreno/ir3/ir3_compiler_nir.c
+++++ b/src/freedreno/ir3/ir3_compiler_nir.c
++@@ -5836,7 +5836,7 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
++    /* At this point, all the dead code should be long gone: */
++    assert(!IR3_PASS(ir, ir3_dce, so));
++ 
++-   ret = ir3_sched(ir);
+++   ret = ir3_sched(ir, so->mx_tope);
++    if (ret) {
++       DBG("SCHED failed!");
++       goto out;
++diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
++index 2e8d337..cbacf96 100644
++--- a/src/freedreno/ir3/ir3_nir.c
+++++ b/src/freedreno/ir3/ir3_nir.c
++@@ -1294,6 +1294,11 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
++       OPT(s, nir_opt_cse);
++    }
++ 
+++   /* Mundo X: sacar de los bucles lo que no cambia. Va aqui, con las cuentas ya fundidas y sin otra pasada de algebra detras:
+++    * solo mueve instrucciones, asi que el resultado es el mismo hasta el ultimo bit. */
+++   if (so->mx_licm)
+++      OPT(s, nir_opt_licm);
+++
++    OPT(s, nir_opt_sink, nir_move_const_undef);
++ 
++    if (ir3_shader_debug & IR3_DBG_DISASM) {
++diff --git a/src/freedreno/ir3/ir3_postsched.c b/src/freedreno/ir3/ir3_postsched.c
++index 07e04b8..d95a934 100644
++--- a/src/freedreno/ir3/ir3_postsched.c
+++++ b/src/freedreno/ir3/ir3_postsched.c
++@@ -57,6 +57,7 @@ struct ir3_postsched_node {
++    struct dag_node dag; /* must be first for util_dynarray_foreach */
++    struct ir3_instruction *instr;
++    bool partially_evaluated_path;
+++   unsigned mx_i; /* Mundo X: su sitio en la tabla de ensayos */
++ 
++    /* The number of nops that need to be inserted if this instruction were
++     * scheduled now. This is recalculated for all DAG heads whenever a new
++@@ -672,6 +673,245 @@ get_block_legalize_state(struct ir3_block *block)
++    return bd ? &bd->legalize_state : NULL;
++ }
++ 
+++/* Mundo X: ensayos.
+++ *
+++ * El orden de siempre elige una instruccion cada vez y no mira atras. Aqui se ensaya el bloque entero varias veces, cada una con
+++ * otra manera de elegir, sobre una copia del estado del Adreno: cuantas esperas vacias, cuanto se espera a las raices y
+++ * exponenciales (ss) y cuanto a la memoria y las texturas (sy), incluida la espera del salto del final. Se queda el mejor, y solo
+++ * si no empeora ninguna de las tres cuentas. Cualquier orden que respete el grafo da el mismo resultado: las dependencias, las
+++ * esperas y las marcas de sincronizacion se calculan despues igual que siempre. */
+++struct mx_nodo {
+++   struct ir3_instruction *instr;
+++   struct ir3_postsched_node *n;
+++   unsigned padres, quedan;
+++   unsigned ini, fin;          /* hijos: mx_ensayo.hijos[ini..fin) */
+++   unsigned camino;            /* lo que falta desde aqui hasta el final del bloque */
+++   unsigned ruido;
+++};
+++
+++struct mx_cuenta {
+++   unsigned nop, ss, sy;
+++};
+++
+++struct mx_bloque {
+++   struct ir3_postsched_block_data antes;   /* como estaba el Adreno al llegar aqui */
+++   struct mx_nodo *nodos;
+++   unsigned total, *hijos, *listos;
+++   struct ir3_instruction **base, **orden, **mejor;
+++};
+++
+++static void
+++mx_prepara(struct ir3_legalize_state *st, struct ir3_compiler *c, struct ir3_instruction *instr, unsigned *delay)
+++{
+++   enum ir3_instruction_flags f = ir3_required_sync_flags(st, c, instr);
+++   instr->flags &= ~(IR3_INSTR_SS | IR3_INSTR_SY);
+++   instr->flags |= f;
+++   *delay = ir3_required_delay(st, c, instr);
+++}
+++
+++/* Un ensayo. modo < 0: repite el orden dado en sale (para contar lo que cuesta). */
+++static struct mx_cuenta
+++mx_ensaya(struct ir3_postsched_ctx *ctx, const struct ir3_postsched_block_data *bd, struct mx_nodo *nodos, unsigned total,
+++          const unsigned *hijos, int modo, struct ir3_instruction *terminator, struct ir3_instruction **sale, unsigned *listos)
+++{
+++   struct ir3_compiler *c = ctx->v->compiler;
+++   struct ir3_legalize_state st = bd->legalize_state;
+++   struct mx_cuenta r = {0};
+++   unsigned ss = bd->ss_delay, sy = bd->sy_delay, nl = 0;
+++
+++   for (unsigned i = 0; i < total; i++) {
+++      nodos[i].quedan = nodos[i].padres;
+++      if (!nodos[i].quedan)
+++         listos[nl++] = i;
+++   }
+++
+++   for (unsigned k = 0; k < total; k++) {
+++      unsigned mejor = ~0u, espera = 0;
+++      uint64_t nota = 0;
+++
+++      for (unsigned j = 0; j < nl; j++) {
+++         struct mx_nodo *x = &nodos[listos[j]];
+++         if (modo < 0) {
+++            if (x->instr != sale[k])
+++               continue;
+++         }
+++         unsigned d;
+++         if (is_meta(x->instr)) {
+++            /* no ocupa nada: en cuanto se puede */
+++            mejor = j;
+++            espera = 0;
+++            mx_prepara(&st, c, x->instr, &d);
+++            break;
+++         }
+++         mx_prepara(&st, c, x->instr, &d);
+++         if (modo < 0) {
+++            mejor = j;
+++            espera = d;
+++            break;
+++         }
+++         const bool esp_ss = x->instr->flags & IR3_INSTR_SS, esp_sy = x->instr->flags & IR3_INSTR_SY;
+++         unsigned t = d;
+++         if (esp_ss)
+++            t = MAX2(t, ss);
+++         if (esp_sy)
+++            t = MAX2(t, modo & 1 ? sy : MIN2(sy, 8));
+++         unsigned cam = x->camino + ((modo >> 3) ? x->ruido >> (5 - MIN2(modo >> 3, 4)) : 0);
+++         /* urgente primero (entradas, descartes), luego lo que no espera, luego el camino mas largo */
+++         uint64_t u = is_input(x->instr) ? 3 : is_kill_or_demote(x->instr) && !d ? 2 : 0;
+++         if (!u && (modo & 2) && !t && (is_ss_producer(x->instr) || is_sy_producer(x->instr)))
+++            u = 1;
+++         unsigned caro = (modo & 4) && t <= 1 ? 0 : t;
+++         uint64_t esta = (u << 60) | ((uint64_t)(0xffff - MIN2(caro, 0xffff)) << 40) | ((uint64_t)MIN2(cam, 0xffffff) << 8) |
+++                         (uint64_t)(0xff - MIN2(t, 0xff));
+++         if (mejor == ~0u || esta > nota) {
+++            mejor = j;
+++            nota = esta;
+++            espera = d;
+++         }
+++      }
+++      assert(mejor != ~0u);
+++
+++      const unsigned i = listos[mejor];
+++      struct ir3_instruction *instr = nodos[i].instr;
+++      listos[mejor] = listos[--nl];
+++      sale[k] = instr;
+++
+++      unsigned d;
+++      mx_prepara(&st, c, instr, &d);
+++      st.cycle += espera;
+++      ir3_update_legalize_state(&st, c, instr);
+++      if (!is_meta(instr)) {
+++         const unsigned pasa = 1 + instr->repeat + espera;
+++         r.nop += espera;
+++         if (instr->flags & IR3_INSTR_SS) {
+++            r.ss += ss;
+++            ss = 0;
+++         }
+++         if (instr->flags & IR3_INSTR_SY) {
+++            r.sy += sy;
+++            sy = 0;
+++         }
+++         ss = is_ss_producer(instr) ? soft_ss_delay(instr) : ss - MIN2(ss, pasa);
+++         sy = is_sy_producer(instr) ? soft_sy_delay(instr, ctx->ir) : sy - MIN2(sy, pasa);
+++      }
+++      for (unsigned j = nodos[i].ini; j < nodos[i].fin; j++)
+++         if (!--nodos[hijos[j]].quedan)
+++            listos[nl++] = hijos[j];
+++   }
+++
+++   if (terminator) {
+++      unsigned d;
+++      mx_prepara(&st, c, terminator, &d);
+++      r.nop += d;
+++      if (terminator->flags & IR3_INSTR_SS)
+++         r.ss += ss;
+++      if (terminator->flags & IR3_INSTR_SY)
+++         r.sy += sy;
+++   }
+++   return r;
+++}
+++
+++static struct mx_bloque *
+++mx_apunta(struct ir3_postsched_ctx *ctx, const struct ir3_postsched_block_data *bd, struct ir3_instruction *terminator)
+++{
+++   unsigned total = 0, aristas = 0;
+++   foreach_instr (instr, &ctx->unscheduled_list)
+++      total++;
+++   if (total < 3 || !ctx->v->mx_ensayos)
+++      return NULL;
+++
+++   struct mx_bloque *e = rzalloc(ctx->mem_ctx, struct mx_bloque);
+++   struct mx_nodo *nodos = e->nodos = rzalloc_array(e, struct mx_nodo, total);
+++   e->total = total;
+++   e->antes = *bd;
+++   unsigned i = 0;
+++   foreach_instr (instr, &ctx->unscheduled_list) {
+++      struct ir3_postsched_node *n = instr->data;
+++      nodos[i].instr = instr;
+++      nodos[i].n = n;
+++      n->mx_i = i++;
+++      nodos[i - 1].padres = n->dag.parent_count;
+++      aristas += util_dynarray_num_elements(&n->dag.edges, struct dag_edge);
+++   }
+++   unsigned *hijos = e->hijos = ralloc_array(e, unsigned, MAX2(aristas, 1)), a = 0, semilla = 12345 + total;
+++   /* la lista va en orden de programa: los hijos siempre estan despues */
+++   for (i = total; i-- > 0;) {
+++      struct mx_nodo *x = &nodos[i];
+++      x->ini = a;
+++      unsigned cam = 0;
+++      util_dynarray_foreach (&x->n->dag.edges, struct dag_edge, ar) {
+++         struct ir3_postsched_node *h = (struct ir3_postsched_node *)ar->child;
+++         assert(h->mx_i > i);
+++         unsigned d = ar->data;
+++         if (h->has_ss_src && needs_ss(ctx->v->compiler, x->instr, h->instr))
+++            d = MAX2(d, soft_ss_delay(x->instr));
+++         if (h->has_sy_src && is_sy_producer(x->instr))
+++            d = MAX2(d, MIN2(soft_sy_delay(x->instr, ctx->ir), 40));
+++         cam = MAX2(cam, nodos[h->mx_i].camino + d);
+++         hijos[a++] = h->mx_i;
+++      }
+++      if (terminator) {
+++         foreach_dst (dst, x->instr)
+++            if (dst->flags & IR3_REG_PREDICATE)
+++               cam = MAX2(cam, ctx->v->compiler->delay_slots.non_alu);
+++      }
+++      x->fin = a;
+++      x->camino = cam + (is_meta(x->instr) ? 0 : 1 + x->instr->repeat);
+++      semilla = semilla * 1103515245 + 12345;
+++      x->ruido = (semilla >> 16) & 63;
+++   }
+++
+++   e->listos = ralloc_array(e, unsigned, total);
+++   e->base = ralloc_array(e, struct ir3_instruction *, 3 * total);
+++   e->orden = e->base + total;
+++   e->mejor = e->orden + total;
+++   return e;
+++}
+++
+++static void
+++mx_ensayos(struct ir3_postsched_ctx *ctx, struct ir3_postsched_block_data *bd, struct mx_bloque *e,
+++           struct ir3_instruction *terminator)
+++{
+++   const unsigned total = e->total;
+++   struct ir3_compiler *c = ctx->v->compiler;
+++   const struct mx_cuenta antes = mx_ensaya(ctx, &e->antes, e->nodos, total, e->hijos, -1, terminator, e->base, e->listos);
+++   struct mx_cuenta mejor = antes;
+++   bool gana = false;
+++
+++   const unsigned veces = total > 1500 ? 4 : total > 400 ? MIN2(8, ctx->v->mx_ensayos) : ctx->v->mx_ensayos;
+++   for (unsigned modo = 0; modo < veces; modo++) {
+++      if (!mejor.nop && !mejor.ss && !mejor.sy)
+++         break;
+++      struct mx_cuenta r = mx_ensaya(ctx, &e->antes, e->nodos, total, e->hijos, modo, terminator, e->orden, e->listos);
+++      if (r.nop > antes.nop || r.ss > antes.ss || r.sy > antes.sy)
+++         continue;
+++      if (r.nop + r.ss < mejor.nop + mejor.ss || (r.nop + r.ss == mejor.nop + mejor.ss && r.sy < mejor.sy)) {
+++         mejor = r;
+++         gana = true;
+++         SWAP(e->orden, e->mejor);
+++      }
+++   }
+++
+++   /* deja el bloque y el estado de salida como si se hubiera elegido asi desde el principio */
+++   if (!gana)
+++      return;
+++   *bd = e->antes;
+++   for (unsigned k = 0; k < total; k++)
+++      list_delinit(&e->base[k]->node);
+++   for (unsigned k = 0; k < total; k++) {
+++      struct ir3_instruction *instr = e->mejor[k];
+++      struct ir3_postsched_node *n = instr->data;
+++      list_addtail(&instr->node, &ctx->block->instr_list);
+++      mx_prepara(&bd->legalize_state, c, instr, &n->delay);
+++      bd->legalize_state.cycle += n->delay;
+++      ir3_update_legalize_state(&bd->legalize_state, c, instr);
+++      if (is_meta(instr) && (instr->opc != OPC_META_TEX_PREFETCH))
+++         continue;
+++      bd->ss_delay = is_ss_producer(instr) ? soft_ss_delay(instr) : has_ss_src(instr) ? 0 : bd->ss_delay - MIN2(bd->ss_delay, 1);
+++      bd->sy_delay = is_sy_producer(instr) ? soft_sy_delay(instr, ctx->ir) : has_sy_src(instr) ? 0 : bd->sy_delay - MIN2(bd->sy_delay, 1);
+++   }
+++}
+++
++ static void
++ sched_block(struct ir3_postsched_ctx *ctx, struct ir3_block *block)
++ {
++@@ -750,7 +990,9 @@ sched_block(struct ir3_postsched_ctx *ctx, struct ir3_block *block)
++       if (instr->opc == OPC_PUSH_CONSTS_LOAD_MACRO)
++          schedule(ctx, instr);
++ 
++-   while (!list_is_empty(&ctx->unscheduled_list)) {
+++   struct mx_bloque *ensayos = mx_apunta(ctx, bd, terminator);
+++
+++   for (unsigned k = 0; !list_is_empty(&ctx->unscheduled_list); k++) {
++       struct ir3_instruction *instr = choose_instr(ctx);
++ 
++       unsigned delay = node_delay(ctx, instr->data);
++@@ -759,7 +1001,11 @@ sched_block(struct ir3_postsched_ctx *ctx, struct ir3_block *block)
++       assert(delay <= 6);
++ 
++       schedule(ctx, instr);
+++      if (ensayos)
+++         ensayos->base[k] = instr;
++    }
+++   if (ensayos)
+++      mx_ensayos(ctx, bd, ensayos, terminator);
++ 
++    sched_dag_destroy(ctx);
++ 
++diff --git a/src/freedreno/ir3/ir3_sched.c b/src/freedreno/ir3/ir3_sched.c
++index c72b7b0..552c7c3 100644
++--- a/src/freedreno/ir3/ir3_sched.c
+++++ b/src/freedreno/ir3/ir3_sched.c
++@@ -11,6 +11,9 @@
++ 
++ #include "ir3.h"
++ #include "ir3_compiler.h"
+++#include "ir3_ra.h"
+++#undef d
+++#undef di
++ 
++ #if MESA_DEBUG
++ #define SCHED_DEBUG (ir3_shader_debug & IR3_DBG_SCHEDMSGS)
++@@ -90,6 +93,11 @@ struct ir3_sched_ctx {
++ 
++    bool error;
++ 
+++   /* Mundo X: cuantos registros enteros (medidos en medios) hay vivos y hasta cuantos se puede llegar sin perder hilos.
+++    * Con sitio de sobra no se espera por ahorrar registros: se elige lo que este listo y mas camino tenga por delante. */
+++   int vivos, tope;
+++   struct ir3_liveness *vida;
+++
++    unsigned ip;
++ 
++    int sy_delay;
++@@ -246,6 +254,8 @@ cycle_count(struct ir3_instruction *instr)
++    }
++ }
++ 
+++static int mx_efecto(struct ir3_instruction *instr);
+++
++ static void
++ schedule(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
++ {
++@@ -299,6 +309,9 @@ schedule(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
++ 
++    struct ir3_sched_node *n = instr->data;
++ 
+++   if (ctx->tope)
+++      ctx->vivos += mx_efecto(instr);
+++
++    /* If this instruction is a meta:collect src, mark the remaining
++     * collect srcs as partially live.
++     */
++@@ -869,6 +882,51 @@ dump_state(struct ir3_sched_ctx *ctx)
++    }
++ }
++ 
+++/* como live_effect(), en medios registros: un valor de 16 bits ocupa la mitad */
+++static int
+++mx_efecto(struct ir3_instruction *instr)
+++{
+++   struct ir3_sched_node *n = instr->data;
+++   int e = 0;
+++   if (!n->partially_live && instr->uses && instr->uses->entries) {
+++      e = new_regs(instr);
+++      if (instr->dsts_count && !(instr->dsts[0]->flags & IR3_REG_HALF))
+++         e *= 2;
+++      if (n->collect)
+++         e *= n->collect->srcs_count;
+++   }
+++   foreach_ssa_src_n (src, i, instr) {
+++      if (__is_false_dep(instr, i) || instr->block != src->block)
+++         continue;
+++      if (is_only_nonscheduled_use(src, instr))
+++         e -= new_regs(src) * (src->dsts_count && (src->dsts[0]->flags & IR3_REG_HALF) ? 1 : 2);
+++   }
+++   return e;
+++}
+++
+++/* Mundo X: mientras haya registros libres, lo que este listo ya; entre lo listo, lo que mas camino tenga por delante. */
+++static struct ir3_sched_node *
+++mx_elige(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes, bool defer)
+++{
+++   struct ir3_sched_node *chosen = NULL;
+++   int chosen_e = 0;
+++
+++   foreach_sched_node (n, &ctx->dag->heads) {
+++      if (n->output || node_delay(ctx, n) || (defer && should_defer(ctx, n->instr)))
+++         continue;
+++      const int e = mx_efecto(n->instr);
+++      if (e > 0 && ctx->vivos + e > ctx->tope)
+++         continue;
+++      if (!check_instr(ctx, notes, n->instr))
+++         continue;
+++      if (!chosen || n->max_delay > chosen->max_delay || (n->max_delay == chosen->max_delay && e < chosen_e)) {
+++         chosen = n;
+++         chosen_e = e;
+++      }
+++   }
+++   return chosen;
+++}
+++
++ /* find instruction to schedule: */
++ static struct ir3_instruction *
++ choose_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes)
++@@ -881,6 +939,14 @@ choose_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes)
++    if (chosen)
++       return chosen->instr;
++ 
+++   if (ctx->tope && ctx->vivos < ctx->tope) {
+++      chosen = mx_elige(ctx, notes, true);
+++      if (!chosen)
+++         chosen = mx_elige(ctx, notes, false);
+++      if (chosen)
+++         return chosen->instr;
+++   }
+++
++    chosen = choose_instr_dec(ctx, notes, true);
++    if (chosen)
++       return chosen->instr;
++@@ -1139,6 +1205,16 @@ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
++    ctx->sy_index = ctx->first_outstanding_sy_index = 0;
++    ctx->ss_index = ctx->first_outstanding_ss_index = 0;
++ 
+++   ctx->vivos = 0;
+++   if (ctx->tope) {
+++      unsigned k;
+++      BITSET_FOREACH_SET (k, ctx->vida->live_in[block->index], ctx->vida->definitions_count) {
+++         struct ir3_register *r = ctx->vida->definitions[k];
+++         if (r && !(r->flags & (IR3_REG_SHARED | IR3_REG_PREDICATE)))
+++            ctx->vivos += reg_elems(r) * (r->flags & IR3_REG_HALF ? 1 : 2);
+++      }
+++   }
+++
++    /* The terminator has to stay at the end. Instead of trying to set up
++     * dependencies to achieve this, it's easier to just remove it now and add it
++     * back after scheduling.
++@@ -1246,7 +1322,7 @@ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
++ }
++ 
++ int
++-ir3_sched(struct ir3 *ir)
+++ir3_sched(struct ir3 *ir, unsigned tope)
++ {
++    struct ir3_sched_ctx *ctx = rzalloc(NULL, struct ir3_sched_ctx);
++ 
++@@ -1262,6 +1338,10 @@ ir3_sched(struct ir3 *ir)
++    ir3_clear_mark(ir);
++    ir3_find_ssa_uses(ir, ctx, false);
++ 
+++   ctx->tope = tope;
+++   if (tope)
+++      ctx->vida = ir3_calc_liveness(ctx, ir);
+++
++    foreach_block (block, &ir->block_list) {
++       sched_block(ctx, block);
++    }
++diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
++index fe9702e..c6dadab 100644
++--- a/src/freedreno/ir3/ir3_shader.c
+++++ b/src/freedreno/ir3/ir3_shader.c
++@@ -448,10 +448,118 @@ assemble_variant(struct ir3_shader_variant *v, bool internal)
++    }
++ }
++ 
+++/* Mundo X: el traductor prueba y se queda con lo mejor.
+++ *
+++ * Cada bloque se ordena por ensayos (ir3_postsched.c) y de los bucles sale lo que no cambia. Los sombreadores cortos a los que aun
+++ * les quedan muchas esperas se traducen otra vez usando los registros que sobran, y se queda la version que menos tarde. La
+++ * segunda solo gana si no quita hilos, no retrasa las entradas y no espera mas a la memoria. No se hace con los largos porque
+++ * ahi traducir dos veces se nota al cargar un juego y se gana poco. */
+++static uint64_t
+++mx_tiempo(struct ir3_shader_variant *v)
+++{
+++   uint64_t t = 0;
+++   unsigned ss = 0;
+++   bool pre = false;
+++   foreach_block (block, &v->ir->block_list) {
+++      const uint64_t peso = 1ull << (2 * MIN2(block->loop_depth, 4));
+++      foreach_instr (instr, &block->instr_list) {
+++         if (instr->opc == OPC_SHPS)
+++            pre = true;
+++         if (!pre && !is_meta(instr)) {
+++            const unsigned n = 1 + instr->repeat + instr->nop;
+++            if (instr->flags & IR3_INSTR_SS) {
+++               t += ss * peso;
+++               ss = 0;
+++            }
+++            t += n * peso;
+++            ss = is_ss_producer(instr) ? soft_ss_delay(instr) : ss - MIN2(ss, n);
+++         }
+++         if (instr->opc == OPC_SHPE)
+++            pre = false;
+++      }
+++   }
+++   return t;
+++}
+++
+++/* cuantos medios registros se pueden usar sin perder hilos ni el tamaño doble */
+++static unsigned
+++mx_registros_libres(struct ir3_shader_variant *v)
+++{
+++   unsigned r = MAX2(v->info.max_reg + 1, 1);
+++   while (r < 47 && ir3_should_double_threadsize(v, r + 1) == v->info.double_threadsize &&
+++          MIN2(ir3_get_reg_dependent_max_waves(v->compiler, r + 1, v->info.double_threadsize),
+++               ir3_get_reg_independent_max_waves(v, v->info.double_threadsize)) >= v->info.max_waves)
+++      r++;
+++   return r * 8;
+++}
+++
+++static void
+++mx_mejora(struct ir3_shader *shader, struct ir3_shader_variant *v, const struct ir3_shader_variant *limpia,
+++          const struct ir3_const_state *consts)
+++{
+++   if (shader->type != MESA_SHADER_FRAGMENT && shader->type != MESA_SHADER_VERTEX && shader->type != MESA_SHADER_COMPUTE)
+++      return;
+++
+++   ir3_collect_info(v);
+++   uint64_t mejor_t = mx_tiempo(v);
+++   if (v->info.instrs_count < 12 || v->info.instrs_count > 250 ||
+++       (v->info.nops_count + v->info.sstall) * 8 < v->info.instrs_count)
+++      return;
+++
+++   const struct ir3_info antes = v->info;
+++   const unsigned libres = mx_registros_libres(v);
+++   const unsigned topes[] = { libres * 7 / 8 };
+++
+++   struct ir3_shader_variant *mejor = ralloc_size(NULL, sizeof(*v));
+++   struct ir3_const_state mejor_c;
+++   memcpy(mejor, v, sizeof(*v));
+++   if (consts)
+++      mejor_c = *v->const_state;
+++
+++   for (unsigned i = 0; i < ARRAY_SIZE(topes); i++) {
+++      memcpy(v, limpia, sizeof(*v));
+++      if (consts)
+++         *v->const_state = *consts;
+++      v->mx_tope = topes[i];
+++      if (ir3_compile_shader_nir(shader->compiler, shader, v))
+++         continue;
+++      ir3_collect_info(v);
+++      const uint64_t t = mx_tiempo(v);
+++      if (t < mejor_t && v->info.max_waves >= antes.max_waves && v->info.double_threadsize == antes.double_threadsize &&
+++          v->info.systall <= antes.systall + antes.systall / 20 && v->info.last_baryf <= antes.last_baryf + 8 &&
+++          v->info.stp_count <= antes.stp_count && v->info.ldp_count <= antes.ldp_count &&
+++          v->info.preamble_instrs_count <= antes.preamble_instrs_count + 8) {
+++         ir3_destroy(mejor->ir);
+++         memcpy(mejor, v, sizeof(*v));
+++         if (consts)
+++            mejor_c = *v->const_state;
+++         mejor_t = t;
+++      } else {
+++         ir3_destroy(v->ir);
+++      }
+++   }
+++
+++   memcpy(v, mejor, sizeof(*v));
+++   if (consts)
+++      *v->const_state = mejor_c;
+++   ralloc_free(mejor);
+++}
+++
++ static bool
++ compile_variant(struct ir3_shader *shader, struct ir3_shader_variant *v)
++ {
+++   v->mx_ensayos = 8;
+++   v->mx_licm = true;
+++   struct ir3_shader_variant *limpia = ralloc_size(NULL, sizeof(*v));
+++   memcpy(limpia, v, sizeof(*v));
+++   struct ir3_const_state consts;
+++   if (!v->binning_pass)
+++      consts = *v->const_state;
+++
++    int ret = ir3_compile_shader_nir(shader->compiler, shader, v);
+++   if (!ret)
+++      mx_mejora(shader, v, limpia, v->binning_pass ? NULL : &consts);
+++   ralloc_free(limpia);
++    if (ret) {
++       mesa_loge("compile failed! (%s:%s)", shader->nir->info.name,
++                 shader->nir->info.label);
++diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
++index 825ae79..4b2422f 100644
++--- a/src/freedreno/ir3/ir3_shader.h
+++++ b/src/freedreno/ir3/ir3_shader.h
++@@ -627,6 +627,11 @@ struct ir3_shader_output {
++  * and necessary info for shader state setup.
++  */
++ struct ir3_shader_variant {
+++   /* Mundo X: con cuantos medios registros vivos puede jugar el ordenador (0 = el orden de Turnip) */
+++   unsigned mx_tope;
+++   bool mx_licm;   /* sacar de los bucles lo que no cambia */
+++   unsigned mx_ensayos;   /* cuantas maneras de ordenar cada bloque se prueban (0 = ninguna) */
+++
++    struct fd_bo *bo;
++ 
++    /* variant id (for debug) */
 +diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
 +index a3788c4..4bf8d00 100644
 +--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
