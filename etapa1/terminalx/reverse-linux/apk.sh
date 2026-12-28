@@ -27,9 +27,9 @@ export QRAM_APK_OUTPUT="$PWD/entrega/franky-arm64.apk"
 prime="${PRIME:-$RUNNER_TEMP/laplace-v11/Fuentes/Prime}"
 # Traductor DirectX Mundo X para el teléfono: motores DirectX nativos (D3D9, D3D11, DXGI, D3D12) + tarjeta (libmundox_dx.so).
 export QRAM_EXTRA_NATIVE_DIR="$RUNNER_TEMP/mundox-dx-lib"
-bash "$prime/src/puente/mundox_dx/construir-android.sh" "$QRAM_EXTRA_NATIVE_DIR" "$RUNNER_TEMP/mundox-dx"
 # Controlador gráfico Mundo X (y las piezas que lo abren en Android).
 bash "$prime/src/puente/mundox_gpu/construir-android.sh" "$QRAM_EXTRA_NATIVE_DIR" "$RUNNER_TEMP/mundox-gpu"
+bash "$prime/src/puente/mundox_dx/construir-android.sh" "$QRAM_EXTRA_NATIVE_DIR" "$RUNNER_TEMP/mundox-dx"
 bash "$prime/scripts/construir-apk.sh" "$prime"
 tools="$ANDROID_HOME/build-tools/35.0.0"
 apk="$QRAM_APK_OUTPUT"
