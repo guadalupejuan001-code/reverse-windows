@@ -891,10 +891,28 @@ index 1d426f1..6e794f7 100644
    std::mutex mutex_;
    std::atomic<bool> held_{false};
 diff --git a/pc-android/native/memory_fabric.hpp b/pc-android/native/memory_fabric.hpp
-index f62496e..3dffe81 100644
+index f62496e..afb686f 100644
 --- a/pc-android/native/memory_fabric.hpp
 +++ b/pc-android/native/memory_fabric.hpp
-@@ -28,6 +28,21 @@ namespace cosmic_pc {
+@@ -12,6 +12,7 @@
+ #include <bitset>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <functional>
+ #include <memory>
+@@ -21,6 +22,9 @@
+ #include <string>
+ #include <utility>
+ #include <vector>
++#if defined(__unix__) || defined(__APPLE__)
++#include <sys/mman.h>
++#endif
+ 
+ namespace cosmic_pc {
+ 
+@@ -28,6 +32,21 @@ namespace cosmic_pc {
  // authority. State-RAM builds own EtherStateRam; no SparseRam object exists in
  // that profile. A separate reserved device window remains available for the
  // board's legacy command device and is not the general RAM authority.
@@ -911,12 +929,12 @@ index f62496e..3dffe81 100644
 +inline std::atomic<std::uint64_t> code_revision{1};
 +// Measurement: watched code pages that pushed another one out of its slot (the other loses its
 +// version: its tramos are read and translated again, its origin is gone), and pages newly watched.
-+inline std::atomic<std::uint64_t> code_watch_evictions{0}, code_watch_new{0};
++inline std::atomic<std::uint64_t> code_watch_new{0};
 +
  class MemoryFabric {
   public:
  #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
-@@ -92,6 +107,7 @@ class MemoryFabric {
+@@ -92,6 +111,7 @@ class MemoryFabric {
        full_ = true;
      }
      void range(std::uint64_t base, std::size_t bytes) noexcept {
@@ -924,7 +942,7 @@ index f62496e..3dffe81 100644
        base_ = base;
        end_ = base + bytes;
        invalidate();
-@@ -174,6 +190,7 @@ class MemoryFabric {
+@@ -174,6 +194,7 @@ class MemoryFabric {
        throw std::invalid_argument("Ether memory window overlaps a physical write watch");
      invalidate_page_tables();
      if (code_page_versions_) code_page_versions_->clear();
@@ -932,7 +950,7 @@ index f62496e..3dffe81 100644
      base_ = base;
      bytes_ = bytes;
      read_ = std::move(read);
-@@ -467,6 +484,17 @@ class MemoryFabric {
+@@ -467,6 +488,17 @@ class MemoryFabric {
      if (code_page_versions_) code_page_versions_->clear();
    }
    [[nodiscard]] RamAuthority::WritePins pin_writes() noexcept { return ram_.pin_writes(); }
@@ -950,7 +968,7 @@ index f62496e..3dffe81 100644
    void commit_write_scope() noexcept {
  #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
      ram_.commit_write_scope();
-@@ -544,7 +572,25 @@ class MemoryFabric {
+@@ -544,10 +576,28 @@ class MemoryFabric {
      note_write(offset,count);
    }
  
@@ -975,8 +993,12 @@ index f62496e..3dffe81 100644
 +    code_revision.fetch_add(1, std::memory_order_relaxed);
      if (!enabled) code_page_versions_.reset();
      else if (!code_page_versions_)
-       code_page_versions_.reset(new (std::nothrow) CodePageVersions{});
-@@ -567,7 +613,7 @@ class MemoryFabric {
+-      code_page_versions_.reset(new (std::nothrow) CodePageVersions{});
++      code_page_versions_.reset(new (std::nothrow) CodePageVersions(size()));
+   }
+   std::uint64_t code_page_version(std::uint64_t offset) const noexcept {
+     if (observed_quantum_revision_ != quantum_revision()) return 0;
+@@ -567,7 +617,7 @@ class MemoryFabric {
    // True when a write to this page already invalidates cached translations.
    bool page_table_watched(std::uint64_t offset) const noexcept {
      return page_table_epoch_ && observed_quantum_revision_ == quantum_revision() &&
@@ -985,7 +1007,7 @@ index f62496e..3dffe81 100644
    }
    void watch_page_table(std::uint64_t offset) noexcept {
      if (tls_ram_lane) {
-@@ -577,7 +623,22 @@ class MemoryFabric {
+@@ -577,7 +627,22 @@ class MemoryFabric {
      if (observed_quantum_revision_ != quantum_revision()) notify_quantum_state_changed();
      if (!page_table_epoch_)
        page_table_epoch_ = next_page_table_epoch_.fetch_add(1, std::memory_order_relaxed);
@@ -1009,7 +1031,7 @@ index f62496e..3dffe81 100644
    }
    void invalidate_page_tables() noexcept {
      if (!page_table_epoch_) return;
-@@ -586,15 +647,21 @@ class MemoryFabric {
+@@ -586,15 +651,21 @@ class MemoryFabric {
        tls_lane_violation = true;
        return;
      }
@@ -1033,7 +1055,7 @@ index f62496e..3dffe81 100644
      return false;
    }
  
-@@ -775,7 +842,7 @@ class MemoryFabric {
+@@ -775,7 +846,7 @@ class MemoryFabric {
                                          std::uint8_t value) const {
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::Ram);
      check_range(offset, count);
@@ -1042,7 +1064,7 @@ index f62496e..3dffe81 100644
      if (overlaps_window(offset, count)) throw std::invalid_argument("Byte scan requires ordinary RAM");
      return ram_.scan_until_byte(offset, count, value);
    }
-@@ -848,7 +915,7 @@ class MemoryFabric {
+@@ -848,7 +919,7 @@ class MemoryFabric {
      const auto count = rule.length();
      check_range(offset, static_cast<std::size_t>(count));
      if (!count) return true;
@@ -1051,7 +1073,7 @@ index f62496e..3dffe81 100644
  #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
      if (overlaps_window(offset, static_cast<std::size_t>(count)) || !ram_.can_assign(offset, count)) return false;
      note_write(offset, static_cast<std::size_t>(count));
-@@ -873,7 +940,7 @@ class MemoryFabric {
+@@ -873,7 +944,7 @@ class MemoryFabric {
    }
  
    void fill(std::uint64_t offset, std::uint8_t value, std::size_t count) {
@@ -1060,7 +1082,7 @@ index f62496e..3dffe81 100644
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::Ram);
      check_range(offset, count);
      if (!count) return;
-@@ -956,7 +1023,7 @@ class MemoryFabric {
+@@ -956,7 +1027,7 @@ class MemoryFabric {
      if (!count) return;
      if (tls_ram_lane) {
        // Nothing to materialize on a lane: every target must already be lane-writable.
@@ -1069,7 +1091,7 @@ index f62496e..3dffe81 100644
        return;
      }
      if (!overlaps_window(offset, count)) {
-@@ -998,10 +1065,129 @@ class MemoryFabric {
+@@ -998,10 +1069,128 @@ class MemoryFabric {
  
    // RAM lane, under the bus: turn the page of offset into a dense, owned,
    // dirty page so lane writes to it need no bus. False when it cannot be.
@@ -1131,8 +1153,7 @@ index f62496e..3dffe81 100644
 +    return nullptr;
 +#endif
 +  }
-+  // The cell that holds a watched page's version (0 once the page is written, another number
-+  // once the slot is given to another page), or nullptr when nobody watches the page.
++  // The cell that holds a watched page's version (0 once the page is written), or nullptr when nobody watches the page.
 +  const std::uint64_t* code_page_version_cell(std::uint64_t offset) const noexcept {
 +    if (!code_page_versions_ || observed_quantum_revision_ != quantum_revision()) return nullptr;
 +    return code_page_versions_->cell(offset / kPageSize);
@@ -1200,61 +1221,102 @@ index f62496e..3dffe81 100644
  #else
      (void)offset;
      return false;
-@@ -1077,7 +1263,12 @@ class MemoryFabric {
+@@ -1071,37 +1260,75 @@ class MemoryFabric {
+   // Tokens are unique across slot collisions, RAM replacement and reset.
+   class CodePageVersions {
+    public:
+-    std::uint64_t get(std::uint64_t page) const noexcept {
+-      const auto& slot = slots_[index(page)];
+-      return slot.page == page ? slot.version : 0;
++    // Una casilla por página física, sin compartir: el número de página ES la casilla. Antes eran 1,048,576 casillas para los
++    // 16,777,216 páginas de 64 GiB: si a dos páginas de código en uso les tocaba la misma, cada una borraba la versión de la
++    // otra, y la máquina creía que su código había cambiado (2.3 millones de veces en 1,000 fork, contra 15). Según qué memoria
++    // repartiera Linux en ese arranque, abrir programas tardaba lo normal o el doble. Son 8 bytes por página, reservados y no
++    // ocupados: el sistema sólo da los trozos que se escriben.
++    explicit CodePageVersions(std::uint64_t ram_bytes) noexcept : pages_((ram_bytes + kPageSize - 1) / kPageSize) {
++#if defined(__unix__) || defined(__APPLE__)
++      auto* at = ::mmap(nullptr, bytes(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++      versions_ = pages_ && at != MAP_FAILED ? static_cast<std::uint64_t*>(at) : nullptr;
++#if defined(MADV_NOHUGEPAGE)
++      if (versions_) (void)::madvise(versions_, bytes(), MADV_NOHUGEPAGE);
++#endif
++#else
++      versions_ = static_cast<std::uint64_t*>(std::calloc(std::size_t(pages_), sizeof(std::uint64_t)));
++#endif
++      if (!versions_) pages_ = 0;   // sin tabla nadie tiene versión: el código se compara byte a byte
++    }
++    ~CodePageVersions() {
++      if (!versions_) return;
++#if defined(__unix__) || defined(__APPLE__)
++      ::munmap(versions_, bytes());
++#else
++      std::free(versions_);
++#endif
      }
++    CodePageVersions(const CodePageVersions&) = delete;
++    CodePageVersions& operator=(const CodePageVersions&) = delete;
++
++    std::uint64_t get(std::uint64_t page) const noexcept { return page < pages_ ? versions_[page] : 0; }
      std::uint64_t watch(std::uint64_t page) noexcept {
-       auto& slot = slots_[index(page)];
+-      auto& slot = slots_[index(page)];
 -      if (slot.page != page || !slot.version) slot = {page, next_version()};
-+      if (slot.page != page || !slot.version) {
-+        if (slot.page != page && slot.version) { code_revision.fetch_add(1, std::memory_order_relaxed); code_watch_evictions.fetch_add(1, std::memory_order_relaxed); }
+-      return slot.version;
++      if (page >= pages_) return 0;
++      auto& version = versions_[page];
++      if (!version) {
 +        code_watch_new.fetch_add(1, std::memory_order_relaxed);
 +        watch_revision.fetch_add(1, std::memory_order_relaxed);
-+        slot = {page, next_version()};
++        version = next_version();
 +      }
-       return slot.version;
++      return version;
      }
      void note(std::uint64_t offset, std::size_t count) noexcept {
-@@ -1086,16 +1277,34 @@ class MemoryFabric {
-       if (last - first >= slots_.size()) { clear(); return; }
-       for (auto page = first; page <= last; ++page) {
-         auto& slot = slots_[index(page)];
+       const auto first = offset / kPageSize;
+       const auto last = (offset + count - 1) / kPageSize;
+-      if (last - first >= slots_.size()) { clear(); return; }
+-      for (auto page = first; page <= last; ++page) {
+-        auto& slot = slots_[index(page)];
 -        if (slot.page == page) slot.version = 0;
-+        if (slot.page == page && slot.version) {
-+          slot.version = 0;
-+          code_revision.fetch_add(1, std::memory_order_relaxed);
-+        }
++      if (last - first >= (std::uint64_t{1} << 20)) { clear(); return; }
++      for (auto page = first; page <= last && page < pages_; ++page) {
++        if (!versions_[page]) continue;
++        versions_[page] = 0;
++        code_revision.fetch_add(1, std::memory_order_relaxed);
        }
      }
 -    void clear() noexcept { slots_.fill({}); }
++    // Las direcciones de las casillas no cambian: el código nativo las guarda (ver cell()).
 +    void clear() noexcept {
 +      watch_revision.fetch_add(1, std::memory_order_relaxed);
 +      code_revision.fetch_add(1, std::memory_order_relaxed);
-+      slots_.fill({});
++      if (!versions_) return;
++#if defined(__linux__)
++      if (::madvise(versions_, bytes(), MADV_DONTNEED) == 0) return;   // vuelve a leerse como ceros
++#endif
++      std::memset(versions_, 0, bytes());
 +    }
 +    const std::uint64_t* cell(std::uint64_t page) const noexcept {
-+      const auto& slot = slots_[index(page)];
-+      return slot.page == page && slot.version ? &slot.version : nullptr;
++      return page < pages_ && versions_[page] ? &versions_[page] : nullptr;
 +    }
  
     private:
-     struct Slot { std::uint64_t page = 0, version = 0; };
+-    struct Slot { std::uint64_t page = 0, version = 0; };
 -    // One table for executable pages and read witnesses. Bound it to
 -    // 32 KiB per machine, shared by the processors. Eviction means miss.
 -    static constexpr std::size_t kSlots = 2048;
-+    // One table for executable pages and read witnesses, shared by the processors. Eviction
-+    // means miss. 2048 slots (8 MiB of code) evicted each other on the RDL desktop: 4.6 M
-+    // plans a boot lost their version. 32768 slots are 512 KiB per machine.
-+    // 32768 were too few again with the whole desktop: 16,460 of 41,934 watched pages pushed another
-+    // out (2.3 M tramos of programs lost their origin, the code revision moved 19,354 times).
-+    // With 1,048,576 (16 MiB): 661 pushed out, 20,718 tramos, 3,687.
-+#ifndef MUNDO_X_CODE_WATCH_SLOTS
-+#define MUNDO_X_CODE_WATCH_SLOTS 1048576
-+#endif
-+    static constexpr std::size_t kSlots = MUNDO_X_CODE_WATCH_SLOTS;
-     std::array<Slot, kSlots> slots_{};
+-    std::array<Slot, kSlots> slots_{};
++    std::uint64_t pages_ = 0;
++    std::uint64_t* versions_ = nullptr;
++    std::size_t bytes() const noexcept { return std::size_t(pages_ * sizeof(std::uint64_t)); }
      inline static std::atomic<std::uint64_t> next_{1};
  
-@@ -1115,26 +1324,63 @@ class MemoryFabric {
+-    static std::size_t index(std::uint64_t page) noexcept {
+-      return (page ^ (page >> 6) ^ (page >> 12)) & (kSlots - 1);
+-    }
+     static std::uint64_t next_version() noexcept {
+       auto next = next_.load(std::memory_order_relaxed);
+       // Exhaustion leaves code on the exact byte-comparison path.
+@@ -1115,26 +1342,63 @@ class MemoryFabric {
  
    BootScalarTiming* boot_scalar_timing_ = nullptr;
    bool exclusive_ram_reads_ = false;
@@ -1322,7 +1384,7 @@ index f62496e..3dffe81 100644
    bool lane_writable(std::uint64_t offset, std::size_t count) const noexcept {
  #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
      if (!lane_write_permitted(offset, count)) return false;
-@@ -1149,20 +1395,84 @@ class MemoryFabric {
+@@ -1149,20 +1413,84 @@ class MemoryFabric {
      (void)offset;
      (void)count;
      return false;
@@ -1409,7 +1471,7 @@ index f62496e..3dffe81 100644
        offset += chunk;
        source += chunk;
        if (previous) previous += chunk;
-@@ -1173,15 +1483,23 @@ class MemoryFabric {
+@@ -1173,15 +1501,23 @@ class MemoryFabric {
      (void)source;
      (void)count;
      (void)previous;
@@ -1436,7 +1498,7 @@ index f62496e..3dffe81 100644
        offset += chunk;
        destination += chunk;
        count -= chunk;
-@@ -1190,12 +1508,28 @@ class MemoryFabric {
+@@ -1190,12 +1526,28 @@ class MemoryFabric {
      (void)offset;
      (void)destination;
      (void)count;
@@ -1467,7 +1529,7 @@ index f62496e..3dffe81 100644
      if (code_page_versions_ && count) code_page_versions_->note(offset, count);
    }
    RamAuthority ram_;
-@@ -1205,7 +1539,9 @@ class MemoryFabric {
+@@ -1205,7 +1557,9 @@ class MemoryFabric {
    bool quantum_attached_ = false;
  #endif
    std::uint64_t observed_quantum_revision_ = 0;
@@ -2200,7 +2262,7 @@ index 0000000..27ba1b3
 +  return bad_forms ? 1 : 0;
 +}
 diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
-index dfab035..6310edf 100644
+index dfab035..051e35c 100644
 --- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
 +++ b/pc-android/native/tests/x86_ether_fuzz_test.cpp
 @@ -13,6 +13,10 @@
@@ -3207,7 +3269,7 @@ index dfab035..6310edf 100644
    for (std::size_t i = 0; i < a.data.size(); ++i) {
      if (a.data[i] == b.data[i]) continue;
      out << " memory@" << (kData + i) << " ref=" << unsigned(a.data[i]) << " got=" << unsigned(b.data[i]);
-@@ -788,21 +1651,1470 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
+@@ -788,21 +1651,1492 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
  int main(int argc, char** argv) {
    std::uint64_t seed = 0x45746865724655ULL, programs = 400;
    unsigned show = 4;
@@ -3594,6 +3656,28 @@ index dfab035..6310edf 100644
 +      }
 +      std::cout << "permiso: hechos=" << done << " malos=" << wrong << " fallos_por_permiso=" << faults << (split ? "" : " SIN PARTIR") << " nativo=" << nucleus.machine.cpu.mundo_x_stats().native_steps << '\n';
 +      return wrong ? 1 : 0;
++    }
++    if (std::getenv("PRUEBA_PAGINAS")) {
++      // Con 64 GiB cada página de código tiene su casilla. Antes 16 páginas compartían cada una y dos en uso se borraban la
++      // versión sin parar. Se vigilan a la vez las que chocaban, y ninguna puede perder la suya; escribir en una borra sólo ésa.
++      constexpr std::uint64_t page = 4096, total = std::uint64_t{64} << 30;
++      cosmic_pc::MemoryFabric ram(total, 16U << 20);
++      ram.enable_code_page_versions(true);
++      const auto old_slot = [](std::uint64_t p) { return (p ^ (p >> 6) ^ (p >> 12)) & 1048575U; };
++      std::vector<std::pair<std::uint64_t, std::uint64_t>> watched;
++      for (std::uint64_t p = 0; p < total / page; ++p) if (old_slot(p) == old_slot(5)) watched.emplace_back(p * page, ram.watch_code_page(p * page));
++      unsigned lost = 0;
++      for (unsigned round = 0; round < 3; ++round)
++        for (const auto& [at, version] : watched) lost += !version || ram.watch_code_page(at) != version || ram.code_page_version(at) != version;
++      const std::uint8_t byte = 1;
++      ram.write_block(watched[3].first + 7, &byte, 1);
++      const bool own = !ram.code_page_version(watched[3].first) && ram.code_page_version(watched[4].first) == watched[4].second;
++      const bool outside = !ram.watch_code_page(total) && !ram.code_page_version(total + page);
++      ram.reset_zero();
++      const bool cleared = !ram.code_page_version(watched[4].first) && ram.watch_code_page(watched[4].first) != watched[4].second;
++      const bool good = watched.size() == 16 && !lost && own && outside && cleared;
++      std::cout << "paginas: juntas=" << watched.size() << " perdidas=" << lost << " propia=" << own << " fuera=" << outside << " borrada=" << cleared << " malos=" << !good << '\n';
++      return good ? 0 : 1;
 +    }
 +    if (std::getenv("PRUEBA_LOCK") || (std::getenv("BANCO_LOCK") && bench)) {
 +      // Atómicas. Cada forma se repite en un bucle y se compara con la referencia. En el teléfono, además, de verdad: otro
@@ -4680,7 +4764,7 @@ index dfab035..6310edf 100644
      for (std::uint64_t n = 0; n < programs; ++n) {
        Rng program_rng{rng.next()};
        Generator generator(program_rng);
-@@ -811,6 +3123,10 @@ int main(int argc, char** argv) {
+@@ -811,6 +3145,10 @@ int main(int argc, char** argv) {
        const auto initial = random_initial(program_rng);
        const auto code = assemble(program);
        const auto expected = reference.run(code, initial, cap);
@@ -4691,7 +4775,7 @@ index dfab035..6310edf 100644
        if (!expected.halted || expected.faulted) {
          std::cerr << "program " << n << " did not finish in the reference: " << expected.fault << '\n';
          return 1;
-@@ -823,6 +3139,7 @@ int main(int argc, char** argv) {
+@@ -823,6 +3161,7 @@ int main(int argc, char** argv) {
          prefix += got.prefix_steps;
          chain_links += got.chain_links;
          candidate_ns += got.elapsed_ns;
@@ -4699,7 +4783,7 @@ index dfab035..6310edf 100644
          ++compared;
          const auto diff = difference(expected, got);
          if (diff.empty()) continue;
-@@ -849,7 +3166,32 @@ int main(int argc, char** argv) {
+@@ -849,7 +3188,32 @@ int main(int argc, char** argv) {
                << " reference_steps=" << steps << " translated_steps=" << translated
                << " arm64_blocks=" << (Cpu::ether_arm64_host() ? "yes" : "no")
                << " prefix_steps=" << prefix << " chain_links=" << chain_links << " reference_ns=" << reference_ns
