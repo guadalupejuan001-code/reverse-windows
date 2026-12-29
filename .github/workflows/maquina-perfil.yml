@@ -1,0 +1,43 @@
+name: Perfil - por que varia con 16 procesadores (ARM64 real)
+'on':
+  push:
+    branches: [franky/app-1]
+    paths: [.github/workflows/maquina-perfil.yml]
+permissions:
+  contents: read
+jobs:
+  perfil:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        copia: [1, 2, 3, 4, 5, 6]
+    env:
+      RL: ${{ github.workspace }}/etapa1/terminalx/reverse-linux
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Preparar
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y cmake ninja-build zlib1g-dev autoconf automake libtool perl pkg-config unzip zip libegl-dev libgles-dev libegl1 libgles2 mesa-vulkan-drivers || true
+        bash "$RL/restaurar-q3.sh"
+        PRIME="${PRIME:-$RUNNER_TEMP/q3/laplace/salto-1/Q3-Salto-1/Prime}"
+        git -C "$PRIME" apply "$RL/experimento/prime.patch"
+        cmake -S "$PRIME" -B "$RUNNER_TEMP/b" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
+        cmake --build "$RUNNER_TEMP/b" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu 2>&1 | tail -2
+    - name: Perfil
+      shell: bash
+      run: |
+        set +e
+        lscpu | grep -E "Model name|^CPU\(s\)|L2|L3" | sed 's/^/=== /'
+        I="$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso"
+        p=$(find "$RUNNER_TEMP/b" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
+        for v in 1 2 3 4 5 6 7 8; do
+          NC=8 bash "$RL/experimento/fases.sh" "$p" v${{ matrix.copia }}$v "$I" | sed 's/^/=== /'
+          grep -a "^\[reparto" v${{ matrix.copia }}$v.log | sed "s/^/=== v${{ matrix.copia }}$v /"
+        done
+        true

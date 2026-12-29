@@ -1,0 +1,60 @@
+--- a/src/android_boot_session.hpp
++++ b/src/android_boot_session.hpp
+@@ -1754,6 +1754,25 @@
+   void enable_laplace_circuit(bool on){ board_->enable_laplace_circuit(on); }
+   void enable_adaptive_bus(bool on){ board_->enable_adaptive_bus(on); }
+   void enable_pc_details(){ board_->set_pc_details(true); }
++  // Sólo medida (la sonda de Linux): cómo se repartió el trabajo entre procesadores y dónde se esperó. Contadores que sólo suben.
++  std::vector<std::pair<std::string, std::uint64_t>> reparto() const {
++    std::vector<std::pair<std::string, std::uint64_t>> t;
++    const auto put = [&](std::string name, std::uint64_t v) { t.emplace_back(std::move(name), v); };
++    for (unsigned id = 0; id < board_->logical_processors(); ++id) put("cpu" + std::to_string(id), board_->processor_steps(id));
++    const auto& d = board_->threaded_smp_stats();
++    put("tandas", d.dispatches); put("tandas_varios", d.multi_worker_dispatches); put("pasos_tandas", d.guest_steps);
++    put("rondas_solo", d.coordinator_shared_bus_rounds); put("retiradas", d.bus_backoffs); put("rondas_retirada", d.bus_backoff_rounds);
++    const auto l = board_->ram_lane_stats();
++    put("carril", l.runs); put("carril_pasos", l.steps); put("escaladas", l.escalations); put("paradas", l.state_stops); put("negados", l.refusals);
++    put("espera_entrar", l.entry_waits); put("promovidas", l.promotions);
++    const char* waits[3]{"bus_espera_carriles", "carril_espera_bus", "bus_espera_bus"};
++    for (unsigned i = 0; i < 3; ++i) { put(std::string(waits[i]) + "_us", cosmic_pc::lane_wait_ns[i] / 1000U); put(waits[i], cosmic_pc::lane_wait_count[i]); }
++    for (unsigned i = 0; i < 3; ++i) { put("bus" + std::to_string(i) + "_us", cosmic_pc::bus_hold_ns[i] / 1000U); put("bus" + std::to_string(i), cosmic_pc::bus_hold_count[i]); }
++    for (unsigned i = 0; i < cosmic_pc::bus_turn_why.size(); ++i) put("turno" + std::to_string(i), cosmic_pc::bus_turn_why[i]);
++    for (unsigned i = 0; i < cosmic_pc::lane_causes.size(); ++i) put("causa" + std::to_string(i), cosmic_pc::lane_causes[i]);
++    put("dormidos", board_->lane_halts()); put("eois", board_->lane_eois());
++    return t;
++  }
+   // Intérprete Mundo X across every processor of the board.
+   cosmic_pc::Cpu::MundoXStats mundo_x_stats() const {
+     cosmic_pc::Cpu::MundoXStats t;
+--- a/tests/linux_boot_probe.cpp
++++ b/tests/linux_boot_probe.cpp
+@@ -420,6 +420,8 @@
+     // Medida por fases: lo que pasó entre una línea MEDE<n> y la siguiente, dentro del mismo arranque.
+     if (std::getenv("PROBE_FASES")) {
+       static std::size_t at = 0; static int phase = -1;
++      static decltype(session.reparto()) before_r; static std::uint64_t cpu0 = 0;
++      const auto cpu_ms = [] { timespec t{}; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t); return std::uint64_t(t.tv_sec) * 1000U + std::uint64_t(t.tv_nsec) / 1000000U; };
+       static cosmic_pc::Cpu::MundoXStats before; static std::uint64_t steps0 = 0; static std::chrono::steady_clock::time_point t0;
+       if (const auto pos = seen.find("\nMEDE", at); pos != std::string::npos && seen.find('\n', pos + 1) != std::string::npos) {
+         at = pos + 5;
+@@ -442,12 +444,20 @@
+           for (unsigned i = 0; i < 12; ++i) std::cerr << ' ' << i << '=' << b.region_why[i] - a.region_why[i];
+           std::cerr << " olvidos " << b.native_forgotten - a.native_forgotten << " choques " << b.collisions - a.collisions << " cambiado " << b.stale - a.stale;
+ #endif
++          {
++            const auto now_r = session.reparto();
++            std::cerr << "\n[reparto " << phase << "] cpu_ms " << cpu_ms() - cpu0;
++            for (std::size_t i = 0; i < now_r.size() && i < before_r.size(); ++i)
++              if (now_r[i].second != before_r[i].second) std::cerr << ' ' << now_r[i].first << '=' << now_r[i].second - before_r[i].second;
++            std::cerr << "\n[resto " << phase << "]";
++          }
+           std::cerr << " | soltadas";
+           for (std::size_t i = 0; i < b.drop_why.size(); ++i) std::cerr << ' ' << i << '=' << b.drop_why[i] - a.drop_why[i];
+           std::cerr << " | vuelve";
+           for (std::size_t i = 0; i < b.native_exit_kinds.size(); ++i) if (b.native_exit_kinds[i] - a.native_exit_kinds[i] > 20000) std::cerr << ' ' << i << '=' << b.native_exit_kinds[i] - a.native_exit_kinds[i];
+           std::cerr << "\n";
+         }
++        before_r = session.reparto(); cpu0 = cpu_ms();
+         before = now_stats; steps0 = session.session_steps(); t0 = std::chrono::steady_clock::now(); ++phase;
+       }
+     }
