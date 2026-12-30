@@ -2262,7 +2262,7 @@ index 0000000..27ba1b3
 +  return bad_forms ? 1 : 0;
 +}
 diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
-index dfab035..93c76e4 100644
+index dfab035..01b5e86 100644
 --- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
 +++ b/pc-android/native/tests/x86_ether_fuzz_test.cpp
 @@ -13,6 +13,10 @@
@@ -3574,7 +3574,7 @@ index dfab035..93c76e4 100644
    for (std::size_t i = 0; i < a.data.size(); ++i) {
      if (a.data[i] == b.data[i]) continue;
      out << " memory@" << (kData + i) << " ref=" << unsigned(a.data[i]) << " got=" << unsigned(b.data[i]);
-@@ -788,21 +1923,2288 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
+@@ -788,21 +1923,2296 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
  int main(int argc, char** argv) {
    std::uint64_t seed = 0x45746865724655ULL, programs = 400;
    unsigned show = 4;
@@ -4415,7 +4415,13 @@ index dfab035..93c76e4 100644
 +      }
 +      std::uint64_t done = 0, wrong = 0, forms = 0, pieces = 0, bare = 0;
 +      const auto native_steps = [&] { return nucleus.machine.cpu.mundo_x_stats().native_steps; };
-+      const auto check = [&](const std::string& name, const std::vector<std::uint8_t>& code, unsigned turns, bool native) {
++      const auto check = [&](const std::string& name, const std::vector<std::uint8_t>& bare_code, unsigned turns, bool native) {
++        // La mitad lleva delante una suma o una resta: sus banderas quedan pendientes, y ésta no las puede perder ni leer mal.
++        auto code = bare_code;
++        const auto before_it = v.below(6);
++        if (before_it == 0) code.insert(code.begin(), {0x48, 0x01, 0xd6});        // add rsi, rdx
++        if (before_it == 1) code.insert(code.begin(), {0x29, 0xd6});              // sub esi, edx
++        if (before_it == 2) code.insert(code.begin(), {0x84, 0xc9});              // test cl, cl
 +        const auto before = native_steps();
 +        ++forms;
 +        pieces += native;
@@ -4582,6 +4588,7 @@ index dfab035..93c76e4 100644
 +          if (over && !back) (v.chance(50) ? initial.regs[RDI] : initial.regs[RSI]) = edge - w * (1U + v.below(5));
 +          std::vector<std::uint8_t> code;
 +          if (back) code.push_back(0xfd);
++          if (turn % 2) code.insert(code.end(), {0x48, 0x39, 0xd3});      // cmp rbx, rdx: banderas pendientes; con cuenta cero tienen que seguir ahí
 +          code.insert(code.end(), {0x48, 0xc7, 0xc1, std::uint8_t(count), std::uint8_t(count >> 8), 0, 0});
 +          const auto c = form_code(form, w, prefix);
 +          for (std::uint64_t k = 0; k < (prefix ? 1U : count); ++k) code.insert(code.end(), c.begin(), c.end());
@@ -4662,6 +4669,7 @@ index dfab035..93c76e4 100644
 +          if (!(turn & 7U)) {
 +            const std::uint32_t disp = turn % 5 == 0 ? 0x800U - v.below(w + 2U) : v.below(0x700);
 +            code = one(what, w, mem != 0, free_regs[v.below(6)], v.below(8), disp, v.chance(40));
++            if (v.chance(50)) code.insert(code.begin(), {0x48, std::uint8_t(v.chance(50) ? 0x01 : 0x29), 0xd6});   // add o sub rsi, rdx: banderas pendientes
 +            code.push_back(0xf4);
 +          }
 +          judge("adx " + std::to_string(what) + " de " + std::to_string(w) + (mem ? " mem" : " reg"), code);
@@ -5865,7 +5873,7 @@ index dfab035..93c76e4 100644
      for (std::uint64_t n = 0; n < programs; ++n) {
        Rng program_rng{rng.next()};
        Generator generator(program_rng);
-@@ -811,8 +4213,17 @@ int main(int argc, char** argv) {
+@@ -811,8 +4221,17 @@ int main(int argc, char** argv) {
        const auto initial = random_initial(program_rng);
        const auto code = assemble(program);
        const auto expected = reference.run(code, initial, cap);
@@ -5883,7 +5891,7 @@ index dfab035..93c76e4 100644
          return 1;
        }
        steps += expected.retired;
-@@ -823,6 +4234,7 @@ int main(int argc, char** argv) {
+@@ -823,6 +4242,7 @@ int main(int argc, char** argv) {
          prefix += got.prefix_steps;
          chain_links += got.chain_links;
          candidate_ns += got.elapsed_ns;
@@ -5891,7 +5899,7 @@ index dfab035..93c76e4 100644
          ++compared;
          const auto diff = difference(expected, got);
          if (diff.empty()) continue;
-@@ -849,7 +4261,32 @@ int main(int argc, char** argv) {
+@@ -849,7 +4269,32 @@ int main(int argc, char** argv) {
                << " reference_steps=" << steps << " translated_steps=" << translated
                << " arm64_blocks=" << (Cpu::ether_arm64_host() ? "yes" : "no")
                << " prefix_steps=" << prefix << " chain_links=" << chain_links << " reference_ns=" << reference_ns
@@ -9572,10 +9580,10 @@ index 0df3bdc..cfab46b 100644
      wim_stop_=0;
 diff --git a/pc-android/native/x86_mundo_x_arm64.inc b/pc-android/native/x86_mundo_x_arm64.inc
 new file mode 100644
-index 0000000..a10f0c9
+index 0000000..de57bda
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_arm64.inc
-@@ -0,0 +1,4920 @@
+@@ -0,0 +1,4925 @@
 +// Núcleo Mundo X nativo: a plan that keeps coming back is emitted once as ARM64 code and from
 +// then on runs on the phone's processor itself, with nothing dispatching its operations one by one.
 +//
@@ -12619,6 +12627,11 @@ index 0000000..a10f0c9
 +        break;
 +      case MxKind::Xadd: case MxKind::Cmpxchg: break;   // como una suma y una comparación: pisan todas
 +      case MxKind::Xchg: break;                          // no toca ninguna
++      case MxKind::Movbe: case MxKind::Crc32: case MxKind::Mmx: break;   // tampoco
++      case MxKind::Strings: break;                       // las que comparan las pisan todas; las demás sólo miran DF
++      case MxKind::X87:                                  // FCMOVcc las lee; FCOMI las pisa todas; el resto ni las mira
++        if (!op.mem && (op.opcode == 0xda || op.opcode == 0xdb) && op.group <= 3) settle();
++        break;
 +      default: settle(); break;
 +    }
 +    MxOp sister;

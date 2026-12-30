@@ -19,7 +19,7 @@ export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EM
 export GIT_AUTHOR_DATE=2026-12-18T12:00:00Z GIT_COMMITTER_DATE=2026-12-18T12:00:00Z
 git -C "$prime/deps/mundo-X" apply --index --binary "$r/q3-mundox.patch"
 git -C "$prime/deps/mundo-X" -c commit.gpgsign=false commit -qm "Mundo X: Éter de Reverse D Linux e intérprete Mundo X sobre Q3 + Salto"
-test "$(git -C "$prime/deps/mundo-X" rev-parse HEAD)" = fad13ffff09fefaf9f7bcd73e3a99f3ebe4a101a
+test "$(git -C "$prime/deps/mundo-X" rev-parse HEAD)" = 2652bc1a44b79025eda2e20e609bee6ee212ff1c
 git -C "$prime" apply --index --binary "$r/q3-prime.patch"
 git -C "$prime" -c commit.gpgsign=false commit -qm "franky sobre Q3 + Salto: Reverse D Linux, Laplace completo, IA encima y máquina debajo"
 # salida.patch: la gráfica entrega la pantalla y el puntero directo al teléfono (la imagen no pasa por la CPU).
