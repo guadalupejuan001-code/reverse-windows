@@ -2271,7 +2271,7 @@ index 0000000..27ba1b3
 +  return bad_forms ? 1 : 0;
 +}
 diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
-index dfab035..8a26e07 100644
+index dfab035..efe5b8f 100644
 --- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
 +++ b/pc-android/native/tests/x86_ether_fuzz_test.cpp
 @@ -13,6 +13,11 @@
@@ -3620,7 +3620,7 @@ index dfab035..8a26e07 100644
    for (std::size_t i = 0; i < a.data.size(); ++i) {
      if (a.data[i] == b.data[i]) continue;
      out << " memory@" << (kData + i) << " ref=" << unsigned(a.data[i]) << " got=" << unsigned(b.data[i]);
-@@ -788,21 +1953,2503 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
+@@ -788,21 +1953,2504 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
  int main(int argc, char** argv) {
    std::uint64_t seed = 0x45746865724655ULL, programs = 400;
    unsigned show = 4;
@@ -4755,11 +4755,13 @@ index dfab035..8a26e07 100644
 +        const auto put = [&](std::initializer_list<unsigned> b) { for (auto c : b) code.push_back(std::uint8_t(c)); };
 +        // Relleno: inc/dec/add/cmp/adc de rsi, rdi y rdx, de tres bytes; el tercero (ModRM) es el que se cambia.
 +        const auto filler = [&] { static constexpr unsigned ops[6][2] = {{0xff, 0xc6}, {0xff, 0xc7}, {0x01, 0xd6}, {0x39, 0xf7}, {0x11, 0xfe}, {0x29, 0xd7}}; const auto& o = ops[v.below(6)]; put({0x48, o[0], o[1]}); };
-+        const bool looped = v.chance(40);
++        const unsigned how = v.below(20);
++        // Las que calculan el valor nuevo con el viejo van sin vueltas: a medio camino darían instrucciones que tocan memoria de fuera de la prueba.
++        const bool steps = (how >= 2 && how <= 4) || how == 6 || how == 7 || how == 14 || how == 16 || how == 17;
++        const bool looped = !steps && v.chance(50);
 +        if (looped) put({0xb9, 3, 0, 0, 0});                                // tres vueltas: la segunda entra con lo cambiado
 +        const std::size_t head = code.size();
 +        for (unsigned k = v.below(3); k; --k) filler();
-+        const unsigned how = v.below(20);
 +        const std::size_t patch = code.size();
 +        const unsigned value = std::array<unsigned, 6>{0xc6, 0xc7, 0xd6, 0xd7, 0xfe, 0xf7}[v.below(6)];
 +        const auto rel = [&](std::size_t tail) { (void)tail; put({0, 0, 0, 0}); };
@@ -4804,7 +4806,7 @@ index dfab035..8a26e07 100644
 +        const std::uint32_t good = 0x90c7ff48U;
 +        std::memcpy(initial.xmm[0].data(), &good, 4); for (unsigned k = 0; k < 16; k += 4) std::memcpy(initial.xmm[1].data() + k, &good, 4);
 +        initial.regs[RAX] = kBaseA + 0x100U; initial.regs[R8] = 0x90c7ff4890c6ff48ULL;
-+        const auto expected = reference.run(code, initial, 300);
++        const auto expected = reference.run(code, initial, 300), got = nucleus.run(code, initial, 300);   // siempre las dos: lo que una deje en la memoria lo deja la otra
 +        std::vector<std::uint8_t> left(code.size());
 +        reference.machine.cpu.memory.read_block(kCode, left.data(), left.size());
 +        if (!expected.halted && !expected.faulted) continue;                // no acaba: el corte por pasos cae en otro sitio
@@ -4813,7 +4815,6 @@ index dfab035..8a26e07 100644
 +          if (how != 11 && (c[2] < 0xc0 || (c[1] == 0xff && c[2] >= 0xd0 && c[2] < 0xf0))) continue;
 +          if (how == 11 && c[2] >= 0xd0 && c[2] < 0xf0) continue;
 +        }
-+        const auto got = nucleus.run(code, initial, 300);
 +        ++done;
 +        changed += left != code;
 +        if (const auto d = difference(expected, got); !d.empty()) { ++bad[how]; if (++wrong < 8) { std::cout << "pisa manera " << how << (nucleus.alone ? " carril" : " bus") << d << "\n   antes "; for (auto b : code) std::printf("%02x ", b); std::fflush(stdout); std::cout << "\n   luego "; for (auto b : left) std::printf("%02x ", b); std::fflush(stdout); std::cout << std::endl; } }
@@ -6126,7 +6127,7 @@ index dfab035..8a26e07 100644
      for (std::uint64_t n = 0; n < programs; ++n) {
        Rng program_rng{rng.next()};
        Generator generator(program_rng);
-@@ -811,8 +4458,17 @@ int main(int argc, char** argv) {
+@@ -811,8 +4459,17 @@ int main(int argc, char** argv) {
        const auto initial = random_initial(program_rng);
        const auto code = assemble(program);
        const auto expected = reference.run(code, initial, cap);
@@ -6144,7 +6145,7 @@ index dfab035..8a26e07 100644
          return 1;
        }
        steps += expected.retired;
-@@ -823,6 +4479,7 @@ int main(int argc, char** argv) {
+@@ -823,6 +4480,7 @@ int main(int argc, char** argv) {
          prefix += got.prefix_steps;
          chain_links += got.chain_links;
          candidate_ns += got.elapsed_ns;
@@ -6152,7 +6153,7 @@ index dfab035..8a26e07 100644
          ++compared;
          const auto diff = difference(expected, got);
          if (diff.empty()) continue;
-@@ -849,7 +4506,32 @@ int main(int argc, char** argv) {
+@@ -849,7 +4507,32 @@ int main(int argc, char** argv) {
                << " reference_steps=" << steps << " translated_steps=" << translated
                << " arm64_blocks=" << (Cpu::ether_arm64_host() ? "yes" : "no")
                << " prefix_steps=" << prefix << " chain_links=" << chain_links << " reference_ns=" << reference_ns
