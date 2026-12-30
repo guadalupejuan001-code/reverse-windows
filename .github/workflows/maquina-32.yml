@@ -1,0 +1,43 @@
+name: Maquina - programas de 32 bits (exactitud y velocidad en ARM64 real)
+'on':
+  push:
+    branches: [gpu/directx]
+    paths: [.github/workflows/maquina-32.yml, etapa1/terminalx/reverse-linux/bits32.patch]
+permissions:
+  contents: read
+jobs:
+  medir:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      RL: ${{ github.workspace }}/etapa1/terminalx/reverse-linux
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Preparar y compilar
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update -qq
+        sudo apt-get install -y cmake ninja-build zlib1g-dev autoconf automake libtool perl pkg-config unzip zip libegl-dev libgles-dev libegl1 libgles2 mesa-vulkan-drivers > /dev/null
+        bash "$RL/restaurar-q3.sh" | tail -2
+        PRIME="${PRIME:-$RUNNER_TEMP/q3/laplace/salto-1/Q3-Salto-1/Prime}"
+        for k in con sin; do
+          export CXXFLAGS=""; [ $k = sin ] && export CXXFLAGS="-DMUNDO_X_MEDIR_SIN_32=1"
+          cmake -S "$PRIME" -B "$RUNNER_TEMP/$k" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
+          cmake --build "$RUNNER_TEMP/$k" --parallel 4 --target reverse_windows_x86_ether_fuzz_test 2>&1 | tail -1
+        done
+    - name: Exactitud y velocidad
+      shell: bash
+      run: |
+        set -uo pipefail
+        b=$(find "$RUNNER_TEMP/con" -name reverse_windows_x86_ether_fuzz_test -type f | head -1); s=$(find "$RUNNER_TEMP/sin" -name reverse_windows_x86_ether_fuzz_test -type f | head -1)
+        for v in 1 2 3; do BANCO_32=1 "$b" --bench 200000 | sed "s/^/=== con $v /"; BANCO_32=1 "$s" --bench 200000 | sed "s/^/=== sin $v /"; done
+        mal=0
+        for n in 1 2 3 4; do (PRUEBA_32=1 VUELTAS_32=250000 "$b" --seed $n > a$n.txt 2>&1 || echo mal > m$n) & done; wait
+        for n in 1 2 3 4; do sed "s/^/=== EXACTO $n /" a$n.txt | cut -c1-400 | tail -8; done
+        (PAGINA_CIFRADA=1 PRUEBA_32=1 VUELTAS_32=150000 "$b" --seed 9 > a9.txt 2>&1 || echo mal > m9); sed "s/^/=== CIFRADA /" a9.txt | cut -c1-400 | tail -4
+        for p in LOCK CUENTAS DESPLAZA BANDERAS PISA FIJAS ADX CADENAS X87 PARTIDAS RESTO SSE NUCLEO PERMISO REP LLAMADAS TEXTOS SALTEA BLOQUES PAGINAS; do env PRUEBA_$p=1 "$b" --seed 5 > p.txt 2>&1 || { echo "$p" >> m64; }; echo "=== 64 $p: $(tail -1 p.txt | cut -c1-200)"; done
+        echo "=== 64 general: $("$b" --seed 9 --programs 300 | tail -1 | cut -c1-220)"
+        ls m* 2>/dev/null && cat m* && exit 1 || true

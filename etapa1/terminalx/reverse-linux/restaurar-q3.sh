@@ -22,6 +22,12 @@ git -C "$prime/deps/mundo-X" -c commit.gpgsign=false commit -qm "Mundo X: Éter 
 test "$(git -C "$prime/deps/mundo-X" rev-parse HEAD)" = 843245f4c9e5027d5f3c43199e2656d817df300f
 git -C "$prime" apply --index --binary "$r/q3-prime.patch"
 git -C "$prime" -c commit.gpgsign=false commit -qm "franky sobre Q3 + Salto: Reverse D Linux, Laplace completo, IA encima y máquina debajo"
+# bits32.patch: los programas de 32 bits también van por el traductor. Cada instrucción se lee como su gemela de 64 bits y usa sus piezas ARM.
+antes="$(git -C "$prime/deps/mundo-X" rev-parse HEAD)"
+git -C "$prime/deps/mundo-X" apply --index --binary "$r/bits32.patch"
+git -C "$prime/deps/mundo-X" -c commit.gpgsign=false commit -qm "Mundo X: programas de 32 bits por el traductor"
+sed -i "s/$antes/$(git -C "$prime/deps/mundo-X" rev-parse HEAD)/" "$prime/config/dependencies.lock.json"
+git -C "$prime" add config/dependencies.lock.json
 # salida.patch: la gráfica entrega la pantalla y el puntero directo al teléfono (la imagen no pasa por la CPU).
 git -C "$prime" apply --index --binary "$r/salida.patch"
 # sombreadores.patch: el motor OpenGL entiende a los programas GTK4 (sombreadores largos, recorte 0..1, puntos contados desde abajo).

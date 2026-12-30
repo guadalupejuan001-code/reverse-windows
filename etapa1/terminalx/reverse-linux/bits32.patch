@@ -1,0 +1,965 @@
+diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
+index 4544481..6f67b15 100644
+--- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
++++ b/pc-android/native/tests/x86_ether_fuzz_test.cpp
+@@ -2664,6 +2664,132 @@ int main(int argc, char** argv) {
+       }
+       return 0;
+     }
++    if (std::getenv("PRUEBA_32") || (std::getenv("BANCO_32") && bench)) {
++      // Programas de 32 bits al azar (modo compatible, anillo 3), en bucle, contra la referencia: direcciones que dan la vuelta en
++      // 4 GiB, pila de 4 bytes, llamadas, INC y DEC cortos, GS con base, x87, MMX, SSE y AVX. Sólo sus páginas existen.
++      Fixture reference(Mode::Reference), nucleus(Mode::Nucleus);
++      Cpu::set_mundo_x_native_after(0);
++      Rng v{seed};
++      constexpr std::uint64_t kTables = 0x500000;
++      for (auto* f : {&reference, &nucleus}) {
++        auto& memory = f->machine.cpu.memory;
++        const auto put = [&](std::uint64_t at, std::uint64_t value) { std::uint8_t b[8]; std::memcpy(b, &value, 8); memory.write_block(at, b, 8); };
++        std::array<std::uint8_t, 0x1000> zero{};
++        for (unsigned k = 0; k < 4; ++k) memory.write_block(kTables + 0x1000U * k, zero.data(), zero.size());
++        for (unsigned k = 0; k < 3; ++k) put(kTables + 0x1000U * k, (kTables + 0x1000U * (k + 1U)) | 7U);
++        for (std::uint64_t page = kData; page < kData + kDataBytes; page += 0x1000) put(kTables + 0x3000U + 8U * (page >> 12), page | 7U);
++        for (std::uint64_t page = kCode; page < kCode + 0x4000; page += 0x1000) put(kTables + 0x3000U + 8U * (page >> 12), page | 7U);
++        f->machine.cpu.cr3 = kTables;
++        f->machine.cpu.cr0 |= 0x20U;   // NE, como todo sistema
++      }
++      const auto user = [&] { for (auto* f : {&reference, &nucleus}) f->machine.cpu.prueba_programa_de_32(kBaseC); };
++      const auto native_steps = [&] { return nucleus.machine.cpu.mundo_x_stats().native_steps; };
++      struct Form { std::vector<std::uint8_t> op; int modrm; unsigned imm; };   // modrm: -1 no lleva; -2 cualquiera; 0-7 el grupo. imm 4: del ancho
++      std::vector<Form> forms;
++      for (unsigned a = 0; a < 8; ++a) { for (unsigned k = 0; k < 4; ++k) forms.push_back({{std::uint8_t(a * 8 + k)}, -2, 0}); forms.push_back({{std::uint8_t(a * 8 + 4)}, -1, 1}); forms.push_back({{std::uint8_t(a * 8 + 5)}, -1, 4}); }
++      for (unsigned k = 0x40; k < 0x60; ++k) { forms.push_back({{std::uint8_t(k)}, -1, 0}); forms.push_back({{std::uint8_t(k)}, -1, 0}); }
++      for (unsigned g = 0; g < 8; ++g) { forms.push_back({{0x80}, int(g), 1}); forms.push_back({{0x81}, int(g), 4}); forms.push_back({{0x83}, int(g), 1}); forms.push_back({{0xc1}, int(g), 1}); forms.push_back({{0xd3}, int(g), 0}); forms.push_back({{0xd0}, int(g), 0}); forms.push_back({{0xf7}, int(g), g < 2 ? 4U : 0U}); forms.push_back({{0xf6}, int(g), g < 2 ? 1U : 0U}); }
++      for (const unsigned k : {0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x89, 0x8b, 0x8b, 0x8d, 0x8d}) forms.push_back({{std::uint8_t(k)}, -2, 0});
++      forms.push_back({{0x68}, -1, 4}); forms.push_back({{0x6a}, -1, 1}); forms.push_back({{0x69}, -2, 4}); forms.push_back({{0x6b}, -2, 1});
++      forms.push_back({{0xc6}, 0, 1}); forms.push_back({{0xc7}, 0, 4}); forms.push_back({{0x8f}, 0, 0}); forms.push_back({{0xc9}, -1, 0});
++      for (unsigned g : {0U, 1U, 6U, 6U}) forms.push_back({{0xff}, int(g), 0}); forms.push_back({{0xfe}, 0, 0}); forms.push_back({{0xfe}, 1, 0});
++      for (unsigned k = 0x90; k < 0x9a; ++k) forms.push_back({{std::uint8_t(k)}, -1, 0});
++      for (const unsigned k : {0x9e, 0x9f, 0xf5, 0xf8, 0xf9, 0xfc}) forms.push_back({{std::uint8_t(k)}, -1, 0});
++      for (unsigned k = 0xb0; k < 0xc0; ++k) forms.push_back({{std::uint8_t(k)}, -1, k < 0xb8 ? 1U : 4U});
++      forms.push_back({{0xa8}, -1, 1}); forms.push_back({{0xa9}, -1, 4});
++      for (unsigned k = 0; k < 16; ++k) { forms.push_back({{0x0f, std::uint8_t(0x40 + k)}, -2, 0}); forms.push_back({{0x0f, std::uint8_t(0x90 + k)}, 0, 0}); }
++      for (const unsigned k : {0xa3, 0xab, 0xb3, 0xbb, 0xa5, 0xad, 0xaf, 0xb0, 0xb1, 0xb6, 0xb7, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xc1}) forms.push_back({{0x0f, std::uint8_t(k)}, -2, 0});
++      forms.push_back({{0x0f, 0xa4}, -2, 1}); forms.push_back({{0x0f, 0xac}, -2, 1}); for (unsigned g = 4; g < 8; ++g) forms.push_back({{0x0f, 0xba}, int(g), 1});
++      for (unsigned k = 0xc8; k < 0xd0; ++k) forms.push_back({{0x0f, std::uint8_t(k)}, -1, 0});
++      const std::size_t plain_forms = forms.size();
++      for (unsigned pre : {0U, 0x66U, 0xf2U, 0xf3U}) for (const unsigned x : {0x10, 0x11, 0x14, 0x15, 0x2a, 0x2c, 0x2d, 0x2e, 0x51, 0x54, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x62, 0x6e, 0x6f, 0x70, 0x74, 0x7e, 0x7f, 0xc2, 0xc6, 0xd4, 0xd6, 0xd7, 0xe7, 0xeb, 0xef, 0xfa, 0xfe}) {
++        std::vector<std::uint8_t> op; if (pre) op.push_back(std::uint8_t(pre)); op.push_back(0x0f); op.push_back(std::uint8_t(x));
++        forms.push_back({op, -2, x == 0x70 || x == 0xc2 || x == 0xc6 ? 1U : 0U});
++      }
++      for (unsigned op8 = 0xd8; op8 < 0xe0; ++op8) for (unsigned g = 0; g < 8; ++g) forms.push_back({{std::uint8_t(op8)}, int(g), 0});
++      for (const unsigned x : {0x58, 0x59, 0x5c, 0x5b, 0x28, 0x10, 0x11, 0x2a, 0x2d, 0x6e, 0x7e, 0xef, 0xfe}) for (unsigned pp = 0; pp < 4; ++pp) forms.push_back({{0xc5, std::uint8_t(0xc0U | (v.below(16) << 3) | pp), std::uint8_t(x)}, -2, 0});
++      for (const unsigned x : {0xf2, 0xf3, 0xf5, 0xf6, 0xf7}) for (unsigned pp = 0; pp < 4; ++pp) forms.push_back({{0xc4, 0xe2, std::uint8_t((v.below(16) << 3) | pp | (v.chance(30) ? 0x80U : 0U)), std::uint8_t(x)}, x == 0xf3 ? int(1 + v.below(3)) : -2, 0});
++      const auto number = [&](std::vector<std::uint8_t>& c, unsigned n) { const auto q = interesting(v); for (unsigned k = 0; k < n; ++k) c.push_back(std::uint8_t(q >> (8 * k))); };
++      const auto one = [&](std::vector<std::uint8_t>& c) {
++        const auto& f = forms[v.chance(75) ? v.below(unsigned(plain_forms)) : v.below(unsigned(forms.size()))];
++        if (v.chance(2)) { c.insert(c.end(), {0x66, std::uint8_t(0x70U | v.below(16)), 0x00}); return; }
++        const bool word = &f - forms.data() < std::ptrdiff_t(plain_forms) && v.chance(12), gs = v.chance(12);
++        if (gs) c.push_back(0x65); else if (v.chance(3)) c.push_back(0x3e); else if (v.chance(1)) c.push_back(0x64); else if (v.chance(1)) c.push_back(0x67);
++        if (word) c.push_back(0x66);
++        c.insert(c.end(), f.op.begin(), f.op.end());
++        if (f.modrm != -1) {
++          const unsigned g = f.modrm >= 0 ? unsigned(f.modrm) : v.below(8);
++          const auto put4 = [&](std::uint32_t d) { for (unsigned k = 0; k < 4; ++k) c.push_back(std::uint8_t(d >> (8 * k))); };
++          if (v.chance(45)) c.push_back(std::uint8_t(0xc0U | (g << 3) | v.below(8)));
++          else if (gs) { c.push_back(std::uint8_t(0x05U | (g << 3))); put4(std::uint32_t(v.below(0x700)) - 0x300U); }                        // la vuelta: base + negativo
++          else switch (v.below(6)) {
++            case 0: c.push_back(std::uint8_t(0x43U | (g << 3))); c.push_back(std::uint8_t(v.next())); break;
++            case 1: c.push_back(std::uint8_t(0x85U | (g << 3))); put4(std::uint32_t(v.below(0x700)) - 0x300U); break;
++            case 2: c.push_back(std::uint8_t(0x05U | (g << 3))); put4(std::uint32_t(kData + v.below(0x1ff0))); break;                      // fija
++            case 3: c.push_back(std::uint8_t(0x44U | (g << 3))); c.push_back(0x24); c.push_back(std::uint8_t(v.below(0x60))); break;        // [esp+n]
++            case 4: c.push_back(std::uint8_t(0x44U | (g << 3))); c.push_back(std::uint8_t(0x33U | (v.below(4) << 6))); c.push_back(std::uint8_t(v.next())); break;   // [ebx+esi*k+n]
++            default: c.push_back(std::uint8_t(0x04U | (g << 3))); c.push_back(std::uint8_t(0x3dU | (v.below(3) << 6))); put4(std::uint32_t(kBaseA + v.below(0x200))); break;      // [edi*k+fija]
++          }
++        }
++        if (f.imm) number(c, f.imm == 4 && word ? 2U : f.imm);
++      };
++      std::uint64_t done = 0, wrong = 0, ended = 0;
++      const auto fill = [&](Initial& s) {
++        for (unsigned k = 0; k < 8; ++k) s.regs[k] = std::uint32_t(s.regs[k]);
++        s.regs[6] = v.chance(80) ? v.below(64) : std::uint32_t(-int(v.below(64))); s.regs[7] = v.chance(80) ? v.below(64) : std::uint32_t(-int(v.below(64)));
++        if (v.chance(60)) random_x87(v, s);
++      };
++      const std::uint64_t many = std::getenv("VUELTAS_32") ? std::strtoull(std::getenv("VUELTAS_32"), nullptr, 0) : 20000U;
++      for (std::uint64_t turn = 0; !bench && turn < many; ++turn) {
++        auto initial = random_initial(v); fill(initial);
++        std::vector<std::uint8_t> code;
++        const unsigned n = 1 + v.below(turn & 1U ? 2 : 7);
++        for (unsigned k = 0; k < n; ++k) {
++          if (!v.chance(12)) { one(code); continue; }
++          std::vector<std::uint8_t> inside; one(inside);
++          const auto rel = [&](unsigned opcode, std::uint32_t d) { code.push_back(std::uint8_t(opcode)); for (unsigned q = 0; q < 4; ++q) code.push_back(std::uint8_t(d >> (8 * q))); };
++          switch (v.below(5)) {
++            case 0: code.push_back(std::uint8_t(0x70U | v.below(16))); code.push_back(std::uint8_t(inside.size())); code.insert(code.end(), inside.begin(), inside.end()); break;
++            case 1: rel(0xe8, 0); code.push_back(std::uint8_t(0x58U | v.below(4))); break;                                             // call $+5; pop: así se busca el código PIC
++            case 2: rel(0xe9, std::uint32_t(inside.size())); code.insert(code.end(), inside.begin(), inside.end()); break;
++            case 3: { rel(0xe8, 2); code.push_back(0xeb); code.push_back(std::uint8_t(inside.size() + (v.chance(50) ? 1U : 3U))); code.insert(code.end(), inside.begin(), inside.end()); if (code[code.size() - inside.size() - 1U] == inside.size() + 1U) code.push_back(0xc3); else code.insert(code.end(), {0xc2, 0x04, 0x00}); break; }   // función y su vuelta
++            default: rel(0xbau, std::uint32_t(kCode + 0x100U + code.size() + 7U)); code.push_back(0xff); code.push_back(v.chance(50) ? 0xe2 : 0xd2); break;   // jmp o call edx
++          }
++        }
++        // dec dword [contador]; jnz al principio
++        const std::uint32_t counter = std::uint32_t(kData + 0x1ff8U), turns = 1 + v.below(5);
++        std::memcpy(initial.data.data() + 0x1ff8U, &turns, 4);
++        code.insert(code.end(), {0xff, 0x0d}); for (unsigned q = 0; q < 4; ++q) code.push_back(std::uint8_t(counter >> (8 * q)));
++        code.insert(code.end(), {0x0f, 0x85}); const auto back = std::uint32_t(-int(code.size()) - 4); for (unsigned q = 0; q < 4; ++q) code.push_back(std::uint8_t(back >> (8 * q)));
++        code.push_back(0xf4);
++        if (const char* given = std::getenv("PROGRAMA_32")) {                // uno solo, con muchos comienzos
++          code.clear(); std::istringstream in(given); for (std::string t; in >> t;) code.push_back(std::uint8_t(std::stoul(t, nullptr, 16)));
++        }
++        reference.entry = nucleus.entry = kCode + 0x100U;
++        user(); const auto a = reference.run(code, initial, 300);
++        if (!a.faulted) { const std::vector<std::uint8_t> clean(0x4000, 0xf4); for (auto* f : {&reference, &nucleus}) f->machine.cpu.memory.write_block(kCode, clean.data(), clean.size()); continue; }                                          // un bucle sin fin: no hay final que comparar
++        user(); const auto b = nucleus.run(code, initial, 300);
++        ++done; ended += a.rip == kCode + 0x100U + code.size() - 1U;
++        if (auto d = difference(a, b); !d.empty() && ++wrong < 12) std::cout << "32 bits " << turn << ": " << hex(code) << " ::" << d << std::endl;
++      }
++      if (bench) {
++        struct Speed { const char* name; std::vector<std::uint8_t> bytes; };
++        for (const auto& f : std::vector<Speed>{{"add eax, edx", {0x01, 0xd0}}, {"mov eax, [ebx+16]", {0x8b, 0x43, 0x10}}, {"mov [ebx+16], eax", {0x89, 0x43, 0x10}}, {"push eax; pop edx", {0x50, 0x5a}}, {"inc eax", {0x40}},
++                                                {"call y ret", {0xe8, 0x02, 0, 0, 0, 0xeb, 0x01, 0xc3}}, {"mov eax, gs:[-16]", {0x65, 0xa1, 0xf0, 0xff, 0xff, 0xff}}, {"fld fstp", {0xdd, 0x43, 0x10, 0xdd, 0x5b, 0x18}}, {"addps", {0x0f, 0x58, 0xc1}}}) {
++          std::vector<std::uint8_t> code{0xb9, 0, 0, 0, 0}; const std::uint32_t turns = std::uint32_t(bench); std::memcpy(code.data() + 1, &turns, 4);
++          code.insert(code.end(), f.bytes.begin(), f.bytes.end());
++          code.insert(code.end(), {0x49, 0x75, std::uint8_t(-int(f.bytes.size()) - 3), 0xf4});
++          auto initial = random_initial(v); fill(initial);
++          user(); const auto a = reference.run(code, initial, 9ULL * bench);
++          std::uint64_t best = ~std::uint64_t{0}; std::string verdict = "igual";
++          for (unsigned round = 0; round < 5; ++round) { user(); const auto b = nucleus.run(code, initial, 9ULL * bench); best = std::min(best, b.elapsed_ns); if (const auto d = difference(a, b); !d.empty()) verdict = "DISTINTO" + d; }
++          std::cout << "32 bits " << f.name << ": " << verdict << " ns=" << double(best) / double(bench) << " exacto=" << double(a.elapsed_ns) / double(bench) << '\n';
++        }
++        return 0;
++      }
++      std::cout << "32: hechas=" << done << " hasta_el_final=" << ended << " malos=" << wrong << " pasos=" << nucleus.machine.cpu.mundo_x_stats().steps << " nativo=" << native_steps() << '\n';
++      return wrong ? 1 : 0;
++    }
+     if (std::getenv("PRUEBA_PARTIDAS")) {
+       // Instrucciones cortadas entre dos páginas. Las páginas del código van a páginas físicas que NO son seguidas. Primero,
+       // programas al azar con el corte en muchos sitios. Después, lo peligroso: código que se cambia a sí mismo a los dos lados
+diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
+index e870cdc..0a8b576 100644
+--- a/pc-android/native/x86_cpu.hpp
++++ b/pc-android/native/x86_cpu.hpp
+@@ -491,6 +491,17 @@ class Cpu {
+   static void set_mundo_x_everywhere(bool on) noexcept { mx_all_enabled_ = on; }
+   // Runs of a plan before it is emitted as ARM64 code (tests: 0, from the first run).
+   static void set_mundo_x_native_after(std::uint32_t runs) noexcept { mx_native_after_ = runs; }
++  // Sólo pruebas: como lo deja un núcleo de 64 bits al volver a un programa de 32 (anillo 3, segmentos planos, GS con su base).
++  void prueba_programa_de_32(std::uint64_t gs) noexcept {
++    const auto put = [&](unsigned s, std::uint16_t selector, bool code, std::uint64_t base) {
++      segments[s] = selector;
++      auto& c = cache_[s]; c = SegmentCache{};
++      c.selector = selector; c.valid = true; c.code = code; c.readable = true; c.writable = !code; c.big = true; c.dpl = 3; c.base = base; c.limit = 0xffffffffU;
++    };
++    put(CS, 0x23, true, 0); put(SS, 0x2b, false, 0); put(DS, 0x2b, false, 0); put(ES, 0x2b, false, 0); put(GS, 0x63, false, gs);
++    segments[FS] = 0; cache_[FS] = SegmentCache{}; cache_[FS].valid = false; cache_[FS].writable = cache_[FS].readable = false;
++    fs_base = 0; gs_base = gs;
++  }
+   static void set_mundo_x_measure_emits(bool on) noexcept { mx_measure_emits_ = on; }
+   unsigned try_ether_arm64_block(unsigned budget, std::unique_lock<BusMutex>* bus = nullptr,
+       std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
+@@ -3377,6 +3388,7 @@ class Cpu {
+     std::uint8_t vsrc = 0; // su primera fuente (vvvv)
+     std::uint8_t base = 0xff, index = 0xff, scale = 0;
+     bool mem = false, rip = false;
++    bool narrow = false;  // de un programa de 32 bits: sus direcciones y su pila son de 4 bytes
+     bool stores = false;  // puede guardar en memoria (mx_may_store), anotado al leer el tramo
+     bool lock = false;  // LOCK prefix: the read-modify-write is one atomic step for the other processors
+     // Flags materialized only where observed: index of the later op in this plan that overwrites
+@@ -3400,6 +3412,7 @@ class Cpu {
+     // para que un enlace hecho con ella no sirva si se volvió a leer con otra segunda página (otro programa, otro mapa).
+     std::uint64_t near_version = 0, far_physical = 0, far_version = 0;
+     bool split = false;
++    std::uint8_t mode = 0;  // cómo se leyeron sus bytes (mx_mode_)
+     std::uint8_t count = 0, size = 0;
+     std::uint16_t ended_by = 0;  // 0x100 | second byte for 0F xx, the opcode otherwise; 0 = transfer or page end
+     std::uint32_t ended_head = 0;  // the first four bytes of the instruction that did not fit (prefixes included)
+@@ -3597,6 +3610,7 @@ class Cpu {
+   struct MxjTramo { std::uint32_t first = 0; std::uint32_t count = 0; };
+   struct MxjRegion {
+     std::uint64_t version = 0, generation = 0, page = ~std::uint64_t{0};
++    std::uint8_t mode = 0;
+     std::vector<unsigned> offsets;          // desplazamiento en la página de cada tramo
+     // De cada tramo sólo queda lo que hace falta al volver: sus instrucciones, 16 bytes cada una (el tramo entero son 900).
+     std::vector<MxjOp> ops;
+@@ -3650,6 +3664,7 @@ class Cpu {
+   // Code already emitted, by the plan's own bytes: the code does not depend on where the plan
+   // lives, so a plan read again (its slot was taken and given back) finds its code here.
+   struct MxjCode {
++    std::uint8_t mode = 0;
+     std::uint64_t hash = 0, generation = 0;
+     void* entry = nullptr;
+     std::uint8_t size = 0, count = 0;
+@@ -3838,6 +3853,17 @@ class Cpu {
+   static inline bool mx_all_enabled_ = true;
+   static unsigned mx_page_slot(std::uint64_t physical) noexcept;
+   bool mx_ready() const noexcept;
++  // Programas de 32 bits (modo compatible, anillo 3, segmentos planos): cada instrucción se lee como su gemela de 64 bits y va
++  // por las mismas piezas. mx_mode_: 0 = 64 bits; bit 0 = 32 bits; bits 1 y 2 = FS y GS se pueden usar tal cual.
++  std::uint8_t mx_narrow_mode() const noexcept;
++  std::uint8_t mx_mode_ = 0;
++  // Con FS o GS la dirección da la vuelta dentro del segmento, pero el dato no puede pasar de su final (4 GiB): cuánto ocupa, por lo alto.
++  static unsigned mx_narrow_span(const MxOp& op) noexcept {
++    if (op.kind == MxKind::MovExtend) return (op.opcode & 1U) ? 2U : 1U;
++    if (op.kind == MxKind::ScalarOp) return 32U;
++    if (op.kind == MxKind::Mmx || op.kind == MxKind::CmpxchgPair) return 16U;
++    return op.width;
++  }
+   void mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned avail, unsigned most = kMxOps) noexcept;
+   // La página siguiente, vista desde una instrucción que empieza en ésta y acaba en aquélla.
+   struct MxFar { std::uint64_t physical = 0, version = 0; bool given = false, tracked = false; };
+diff --git a/pc-android/native/x86_mundo_x_arm64.inc b/pc-android/native/x86_mundo_x_arm64.inc
+index d1f236c..656da27 100644
+--- a/pc-android/native/x86_mundo_x_arm64.inc
++++ b/pc-android/native/x86_mundo_x_arm64.inc
+@@ -579,13 +579,13 @@ inline bool Cpu::mxj_emits(const MxOp& op) noexcept {
+ // What this processor already translated, found again by the tramo's own bytes (the code does not
+ // depend on where the tramo lives). True: plan.native is set. Leaves the slot for mxj_compile.
+ inline bool Cpu::mxj_recall(const MxPlan& plan) {
+-  std::uint64_t hash = 0xcbf29ce484222325ULL ^ plan.count;
++  std::uint64_t hash = 0xcbf29ce484222325ULL ^ plan.count ^ (std::uint64_t(plan.mode) << 32);
+   for (unsigned i = 0; i < plan.size; ++i) hash = (hash ^ plan.bytes[i]) * 0x100000001b3ULL;
+   if (mxj_codes_.empty()) mxj_codes_.resize(kMxjCodes);
+   mxj_hash_ = hash;
+   mxj_slot_ = unsigned((hash ^ (hash >> 29)) & (kMxjCodes - 1));
+   auto& known = mxj_codes_[mxj_slot_];
+-  if (known.entry && known.hash == hash && known.size == plan.size && known.count == plan.count &&
++  if (known.entry && known.hash == hash && known.size == plan.size && known.count == plan.count && known.mode == plan.mode &&
+       mxj_valid(known.generation) && std::memcmp(known.bytes.data(), plan.bytes.data(), plan.size) == 0) {
+     plan.native = known.entry;
+     plan.native_generation = known.generation;
+@@ -653,6 +653,7 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+     a.bind(skip);
+   };
+   // The address of the operand, as mx_address() and the FS/GS bases: in A.
++  unsigned limit_out = ~0U;      // por dónde se sale si el dato no cabe en un segmento de 32 bits con base
+   const auto address = [&](const MxOp& op, bool segment) {
+     const auto disp = std::uint64_t(std::int64_t(op.disp));
+     if (op.rip) {
+@@ -664,7 +665,14 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+       if (op.base != kMxNone) { a.field(true, T4, o_regs + 8U * op.base, 8); a.add(true, A, A, T4); }
+     }
+     if (op.index != kMxNone) { a.field(true, T4, o_regs + 8U * op.index, 8); a.add(true, A, A, T4, op.scale); }
++    if (op.narrow && segment && op.seg) {
++      a.mov(false, A, A);
++      a.mov_imm(T4, 0x100000000ULL - mx_narrow_span(op));
++      a.cmp(true, A, T4);
++      a.b_cond(Asm::HI, limit_out);
++    }
+     if (segment && (op.seg == FS || op.seg == GS)) { a.field(true, T4, op.seg == FS ? o_fs : o_gs, 8); a.add(true, A, A, T4); }
++    if (op.narrow) a.mov(false, A, A);                       // 32 bits: la vuelta se da en 4 GiB
+   };
+   // BT, BTS, BTR y BTC de memoria con el número en un registro: una tira de bits. El número, con signo, elige antes la palabra.
+   const auto bit_string = [&](const MxOp& op) {
+@@ -674,6 +682,7 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+     if (w < 8) a.sxt(B, B, w);
+     a.asr(true, B, B, step + 3U);
+     a.add(true, A, A, B, step);
++    if (op.narrow) a.mov(false, A, A);
+   };
+   // La página que falta la busca el propio código (mxj_fill_): si la instrucción aún no ha hecho nada, se pide y se
+   // empieza otra vez; sólo se sale a C++ cuando de verdad no se puede dar. `fill_out` = la salida que lo permite.
+@@ -2897,6 +2906,8 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+     const unsigned w = op.width;
+     const auto rex = op.rex;
+     const auto here_out = exits[i];
++    limit_out = here_out;
++    [[maybe_unused]] const unsigned sw = op.narrow ? 4U : 8U;   // un hueco de la pila
+     // El código no guarda nada del invitado en registros del teléfono entre una operación y la siguiente: se puede
+     // entrar por cualquiera. Aquí queda anotado dónde empieza ésta.
+     if (at) (*at)[i] = a.code.size() - base0 < 0xffffU ? std::uint16_t(a.code.size() - base0) : std::uint16_t(0xffffU);
+@@ -3120,6 +3131,7 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+       case MxKind::MovFixed:
+         a.mov_num(A, op.imm);
+         if (op.seg == FS || op.seg == GS) { a.field(true, T4, op.seg == FS ? o_fs : o_gs, 8); a.add(true, A, A, T4); }
++        if (op.narrow) a.mov(false, A, A);
+         resolve(op.alu != 0, w, here_out);
+         if (op.alu) { reg_get(R, EAX, w, op.rex); store(R, w); }
+         else { load(R, w); reg_put(R, EAX, w, op.rex); }
+@@ -3478,24 +3490,25 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+       case MxKind::PushImm:
+       case MxKind::PushRm: {
+         if (op.kind == MxKind::PushRm && op.mem) {
+-          address(op, true); resolve(false, 8, here_out); load(B, 8);
++          address(op, true); resolve(false, sw, here_out); load(B, sw);
+         } else if (op.kind == MxKind::PushImm) a.mov_num(B, op.imm);
+         else a.field(true, B, o_regs + 8U * (op.kind == MxKind::Push ? op.reg : op.rm), 8);
+         a.field(true, A, o_regs + 8U * ESP, 8);
+-        a.mov_imm(T4, 8);
++        a.mov_imm(T4, sw);
+         a.sub(true, A, A, T4);
++        if (op.narrow) a.mov(false, A, A);
+         a.mov(true, F0, A);  // the new stack pointer
+-        resolve(true, 8, here_out);
+-        store(B, 8);
++        resolve(true, sw, here_out);
++        store(B, sw);
+         a.field(false, F0, o_regs + 8U * ESP, 8);
+         break;
+       }
+       case MxKind::Pop:
+         a.field(true, A, o_regs + 8U * ESP, 8);
+         a.mov(true, F0, A);
+-        resolve(false, 8, here_out);
+-        load(R, 8);
+-        a.add_imm(F0, F0, 8);
++        resolve(false, sw, here_out);
++        load(R, sw);
++        a.add_imm(F0, F0, sw);
+         a.field(false, F0, o_regs + 8U * ESP, 8);
+         a.field(false, R, o_regs + 8U * op.reg, 8);
+         break;
+@@ -3541,9 +3554,9 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+       case MxKind::Leave:
+         a.field(true, A, o_regs + 8U * EBP, 8);
+         a.mov(true, F0, A);
+-        resolve(false, 8, here_out);
+-        load(R, 8);
+-        a.add_imm(F0, F0, 8);
++        resolve(false, sw, here_out);
++        load(R, sw);
++        a.add_imm(F0, F0, sw);
+         a.field(false, F0, o_regs + 8U * ESP, 8);
+         a.field(false, R, o_regs + 8U * EBP, 8);
+         break;
+@@ -3694,19 +3707,20 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+         a.field(true, F1, o_rip, 8);
+         a.mov_num(T4, std::uint64_t(op.begin) + op.len);
+         a.add(true, F1, F1, T4);       // the return address
+-        if (op.kind == MxKind::Call) { a.mov_num(T4, op.imm); a.add(true, F2, F1, T4); }
+-        else if (op.mem) { address(op, true); resolve(false, 8, here_out); load(F2, 8); }
+-        else a.field(true, F2, o_regs + 8U * op.rm, 8);
++        if (op.kind == MxKind::Call) { a.mov_num(T4, op.imm); a.add(true, F2, F1, T4); if (op.narrow) a.mov(false, F2, F2); }
++        else if (op.mem) { address(op, true); resolve(false, sw, here_out); load(F2, sw); }
++        else a.field(true, F2, o_regs + 8U * op.rm, sw);
+         a.asr(true, T4, F2, 47);       // canonical target, or mx_run's general tier
+         a.add_imm(T4, T4, 1);
+         a.cmp_imm(true, T4, 1);
+         a.b_cond(Asm::HI, here_out);
+         if (op.kind != MxKind::JmpInd) {
+           a.field(true, A, o_regs + 8U * ESP, 8);
+-          a.sub_imm(A, A, 8);
++          a.sub_imm(A, A, sw);
++          if (op.narrow) a.mov(false, A, A);
+           a.mov(true, F0, A);
+-          resolve(true, 8, here_out);
+-          store(F1, 8);
++          resolve(true, sw, here_out);
++          store(F1, sw);
+           a.field(false, F0, o_regs + 8U * ESP, 8);
+         }
+         a.field(false, F2, o_rip, 8);
+@@ -4667,13 +4681,13 @@ inline bool Cpu::mxj_emit(mxj::Asm& a, const MxPlan& plan, const MxjGlue* glue,
+       case MxKind::Ret: {
+         a.field(true, A, o_regs + 8U * ESP, 8);
+         a.mov(true, F0, A);
+-        resolve(false, 8, here_out);
+-        load(R, 8);
++        resolve(false, sw, here_out);
++        load(R, sw);
+         a.asr(true, T4, R, 47);  // canonical: bits 63-47 all equal
+         a.add_imm(T4, T4, 1);
+         a.cmp_imm(true, T4, 1);
+         a.b_cond(Asm::HI, here_out);
+-        a.mov_num(T4, 8U + op.imm);
++        a.mov_num(T4, sw + op.imm);
+         a.add(true, F0, F0, T4);
+         a.field(false, F0, o_regs + 8U * ESP, 8);
+         a.field(false, R, o_rip, 8);
+@@ -4907,7 +4921,7 @@ inline bool Cpu::mxj_compile(const MxPlan& plan) {
+     known.hash = hash;
+     known.generation = generation;
+     known.entry = placed.entry;
+-    known.size = plan.size;
++    known.size = plan.size; known.mode = plan.mode;
+     known.count = plan.count;
+     std::memcpy(known.bytes.data(), plan.bytes.data(), plan.size);
+   } catch (const std::exception&) {
+@@ -4933,7 +4947,7 @@ inline const Cpu::MxjRegion* Cpu::mxj_region_of(const MxPlan& plan) {
+   const unsigned entry_off = unsigned(plan.physical & 0xfffU);
+   // La hoja de este tramo sólo vale si sigue siendo la de SU página, su versión y su entrada
+   // (un tramo guardado se reutiliza para otro código: lo que recordaba de antes no cuenta).
+-  if (plan.region && plan.region->page == page && plan.region->version == plan.version && mxj_valid(plan.region->generation) &&
++  if (plan.region && plan.region->mode == plan.mode && plan.region->page == page && plan.region->version == plan.version && mxj_valid(plan.region->generation) &&
+       plan.region_index < plan.region->offsets.size() && plan.region->offsets[plan.region_index] == entry_off) { ++why[10]; return plan.region; }
+   plan.region = nullptr;
+   const auto refuse = [&](unsigned reason) -> const MxjRegion* { ++why[reason]; plan.region_refused = true; return nullptr; };
+@@ -4945,7 +4959,7 @@ inline const Cpu::MxjRegion* Cpu::mxj_region_of(const MxPlan& plan) {
+     seen.doors.push_back(std::uint16_t(entry_off));
+   ++seen.asks;
+   auto& sheets = mxj_regions_[page];
+-  const auto alive = [&](const MxjRegion& rg) { return rg.version == plan.version && mxj_valid(rg.generation); };
++  const auto alive = [&](const MxjRegion& rg) { return rg.mode == plan.mode && rg.version == plan.version && mxj_valid(rg.generation); };
+   std::size_t living = 0, spare = sheets.size();
+   for (std::size_t n = 0; n < sheets.size(); ++n) {
+     auto& rg = *sheets[n];
+@@ -4963,7 +4977,7 @@ inline const Cpu::MxjRegion* Cpu::mxj_region_of(const MxPlan& plan) {
+     return nullptr;
+   }
+   auto rg = std::make_unique<MxjRegion>();
+-  rg->version = plan.version; rg->page = page;
++  rg->version = plan.version; rg->page = page; rg->mode = plan.mode;
+   std::array<std::uint8_t, 0x1000> bytes{};
+   // La página entera tiene que ser RAM corriente (no un dispositivo ni una ROM con efectos): si no, no hay página nativa.
+   try {
+diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
+index 850c2c9..d8a3593 100644
+--- a/pc-android/native/x86_mundo_x_interpreter.inc
++++ b/pc-android/native/x86_mundo_x_interpreter.inc
+@@ -21,15 +21,33 @@ inline unsigned Cpu::mx_page_slot(std::uint64_t physical) noexcept {
+ 
+ inline bool Cpu::mx_ready() const noexcept {
+   // Long mode, paging, nothing that watches every single instruction.
+-  return mx_enabled_ && is_long_mode() && !fault && !halted && !(eflags & TF) && !interrupt_shadow_ &&
++  return mx_enabled_ && (is_long_mode() || mx_narrow_mode()) && !fault && !halted && !(eflags & TF) && !interrupt_shadow_ &&
+       !stack_segment_shadow_ && !oracle_before_step && !step_trace_hook && !user_probe_needs_step() &&
+       !boot_scalar_timing_ && !observed_loop_.active && !wim_stop_ &&
+       (cr0 & 0x80000001U) == 0x80000001U && (efer & 0x400U);
+ }
+ 
++inline std::uint8_t Cpu::mx_narrow_mode() const noexcept {
++#if defined(MUNDO_X_MEDIR_SIN_32)
++  return 0;
++#else
++  if ((efer & 0x400U) == 0 || (segments[CS] & 3U) != 3U) return 0;
++  const auto& code = cache_[CS];
++  if (code.long_code || !code.big || !code.valid || code.base || code.limit != 0xffffffffU) return 0;
++  const auto flat = [&](unsigned s, bool based) {
++    const auto& c = cache_[s];
++    return c.valid && c.readable && c.writable && !c.code && !c.expand_down && c.limit == 0xffffffffU && c.dpl == 3 && (based || !c.base);
++  };
++  if (!flat(SS, false) || !cache_[SS].big || (segments[SS] & 3U) != 3U || !flat(DS, false) || !flat(ES, false)) return 0;
++  return std::uint8_t(1U | (flat(FS, true) && cache_[FS].base == fs_base ? 2U : 0U) | (flat(GS, true) && cache_[GS].base == gs_base ? 4U : 0U));
++#endif
++}
++
+ // One plan: up to kMxOps instructions in one code page, ending at the first transfer
+ // (Jcc, JMP, CALL, RET) or before the first form the plan does not own.
+ inline void Cpu::mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned avail, unsigned most) noexcept {
++  const bool n32 = mx_mode_ != 0;
++  plan.mode = mx_mode_;
+   plan.count = 0;
+   plan.size = 0;
+   plan.ended_by = 0;
+@@ -63,9 +81,11 @@ inline void Cpu::mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned ava
+     const unsigned begin = pos;
+     MxOp op{};
+     op.begin = std::uint8_t(begin);
++    op.narrow = n32;
+     unsigned seg = 0, rep = 0;
+     bool narrow = false;                            // prefijo 67: direcciones de 32 bits. Sólo se toma en LOOP* y JRCXZ (la cuenta es ECX)
+     bool word = false, lock = false, flat = true;   // flat: sin un prefijo CS, DS, ES o SS (x87 anota qué segmento se pidió)
++    bool from_code = false;                         // prefijo CS: en 32 bits por ahí no se puede guardar
+     unsigned rex = 0;
+     // ENDBR64: no-op without CET.
+     if (avail - pos >= 4 && bytes[pos] == 0xf3 && bytes[pos + 1] == 0x0f && bytes[pos + 2] == 0x1e &&
+@@ -85,15 +105,26 @@ inline void Cpu::mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned ava
+       if (b == 0x66) { word = true; ++pos; continue; }
+       if (b == 0x67 && kMxFlagOps) { narrow = true; ++pos; continue; }
+       if (b == 0xf2 || b == 0xf3) { rep = b; ++pos; continue; }
+-      if (b == 0x2e || b == 0x3e || b == 0x26 || b == 0x36) { flat = false; ++pos; continue; }
++      if (b == 0x2e || b == 0x3e || b == 0x26 || b == 0x36) { flat = false; from_code = b == 0x2e; ++pos; continue; }
+       if (b == 0xf0 && !lock) { lock = true; ++pos; continue; }
+       break;
+     }
+     if (pos >= avail) return;
+-    if (bytes[pos] >= 0x40 && bytes[pos] <= 0x4f) { rex = bytes[pos++]; if (pos >= avail) return; }
++    if (n32 && seg && !(mx_mode_ & (seg == FS ? 2U : 4U))) { note_end(begin); break; }
++    if (!n32 && bytes[pos] >= 0x40 && bytes[pos] <= 0x4f) { rex = bytes[pos++]; if (pos >= avail) return; }
+     unsigned opcode = bytes[pos++];
+     if (narrow && !(opcode >= 0xe0 && opcode <= 0xe3)) { note_end(begin); break; }
+     bool vex = false, vsib = false;
++    if (n32) {
++      // Lo que en 32 bits es otra cosa, o cambia de forma y casi no se usa: el paso exacto.
++      if (narrow || opcode == 0xd7 || opcode == 0xc8 || opcode == 0x63 || opcode == 0x9c || opcode == 0x9d || (opcode >= 0xe0 && opcode <= 0xe3)) { note_end(begin); break; }
++      if (word && ((opcode >= 0x70 && opcode <= 0x7f) || (opcode == 0x0f && pos < avail && (bytes[pos] & 0xf0U) == 0x80U))) { note_end(begin); break; }   // el destino se recorta a 16 bits
++      if (opcode == 0x0f && pos < avail && (bytes[pos] == 0x05 || bytes[pos] == 0x07)) { note_end(begin); break; }
++      if (opcode == 0xc4 || opcode == 0xc5) {
++        if (pos >= avail) return;
++        if (bytes[pos] < 0xc0U) { note_end(begin); break; }                 // LES y LDS
++      }
++    }
+     if (opcode == 0xc4 || opcode == 0xc5) {
+       // VEX (AVX): el prefijo lleva dentro lo que en SSE son REX, 66/F2/F3 y los bytes 0F, 0F 38, 0F 3A.
+       if (rex || word || rep || lock) { note_end(begin); break; }
+@@ -143,6 +174,15 @@ inline void Cpu::mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned ava
+         if (x == 0xf0 && pp == 3 && !(tail & 4U) && op.vsrc == 0) { fits = true; op.vex |= 4U; }   // RORX
+         opcode = 0x0f3a; op.sub = std::uint8_t(x);
+       }
++      if (n32) {
++        // Aquí sólo hay ocho registros, y W no hace de 64 bits a los generales.
++        op.vsrc &= 7U; rex &= ~7U;
++        const unsigned t = opcode & 0xffU;
++        if (op.vex & 4U) rex &= ~8U;
++        else if ((rex & 8U) && ((map == 1 && (t == 0x6e || t == 0x7e || t == 0x2a || t == 0x2c || t == 0x2d)) ||
++                                (map == 3 && ((x >= 0x14 && x <= 0x17) || (x >= 0x20 && x <= 0x22))))) fits = false;
++        if (map == 3 && x >= 0x4a && x <= 0x4c) fits = false;
++      }
+       if (!fits) { note_end(begin); break; }
+       vex = true;
+     } else
+@@ -250,7 +290,7 @@ inline void Cpu::mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned ava
+       unsigned disp_bytes = mod == 1 ? 1 : mod == 2 ? 4 : 0;
+       if (mod == 0 && base == 5) {
+         disp_bytes = 4;
+-        if (rm == 5) op.rip = true; else op.base = kMxNone;
++        if (rm == 5) op.rip = !n32; else op.base = kMxNone;
+       } else {
+         op.base = std::uint8_t(base + ((rex & 1) ? 8U : 0U));
+       }
+@@ -291,6 +331,12 @@ inline void Cpu::mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned ava
+         op.kind = (opcode & 2U) ? MxKind::AluRegRm : MxKind::AluRmReg;
+         ok = modrm();
+       }
++    } else if (n32 && opcode >= 0x40 && opcode <= 0x4f) {
++      op.kind = MxKind::IncDec;                                            // INC y DEC cortos: los de FF /0 y /1
++      op.opcode = 0xff;
++      op.group = std::uint8_t((opcode >> 3) & 1U);
++      op.reg = op.group;
++      op.rm = std::uint8_t(opcode & 7U);
+     } else if (opcode >= 0x50 && opcode <= 0x5f && !(kMxOwnCode && word && !(rex & 8U))) {
+       if (word) break;
+       op.kind = opcode < 0x58 ? MxKind::Push : MxKind::Pop;
+@@ -386,7 +432,7 @@ inline void Cpu::mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned ava
+       op.kind = MxKind::MovFixed;
+       op.alu = std::uint8_t((opcode >> 1) & 1U);
+       op.width = std::uint8_t((opcode & 1U) ? full : 1);
+-      ok = imm(8, false);
++      ok = imm(n32 ? 4 : 8, false);
+     } else if (kMxOwnCode && word && !(rex & 8U) && ((opcode >= 0x50 && opcode <= 0x57) || opcode == 0x68 || opcode == 0x6a)) {
+       op.kind = MxKind::PushSmall;
+       op.width = 2;
+@@ -400,7 +446,7 @@ inline void Cpu::mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned ava
+     } else if (kMxFixed && opcode == 0x8f) {
+       ok = modrm();
+       if (ok && op.group) { note_end(begin); break; }                     // reservada: el paso exacto da el fallo
+-      op.width = std::uint8_t(word && !(rex & 8U) ? 2 : 8);
++      op.width = std::uint8_t(word && !(rex & 8U) ? 2 : n32 ? 4 : 8);
+       op.kind = MxKind::PopRm;
+     } else if (adx_form || crc_form) {
+       op.kind = adx_form ? MxKind::Adx : MxKind::Crc32;
+@@ -492,7 +538,7 @@ inline void Cpu::mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned ava
+       else if (kMxOwnCode && opcode == 0xff && word && !(rex & 8U) && op.group == 6) { op.kind = MxKind::PushSmall; op.width = 2; op.alu = op.mem ? 2 : 0; }
+       else if (opcode == 0xff && !word && (op.group == 2 || op.group == 4 || op.group == 6)) {
+         // CALL/JMP through a register or a pointer in RAM, PUSH r/m: always 64-bit here.
+-        op.width = 8;
++        op.width = n32 ? 4 : 8;
+         op.kind = op.group == 2 ? MxKind::CallInd : op.group == 4 ? MxKind::JmpInd : MxKind::PushRm;
+         transfer = op.group != 6;
+       } else {
+@@ -555,7 +601,7 @@ inline void Cpu::mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned ava
+       }
+     } else if (kMxX87 && opcode == 0x9b && !rep && !word && !lock) {
+       op.kind = MxKind::X87;
+-    } else if (kMxX87 && opcode >= 0xd8 && opcode <= 0xdf && !rep && !word && !lock && flat) {
++    } else if (kMxX87 && opcode >= 0xd8 && opcode <= 0xdf && !rep && !word && !lock && flat && !(n32 && seg)) {
+       if (pos >= avail) return;
+       const unsigned enc = bytes[pos];
+       if (!mx_x87_form(opcode, enc).ok) { note_end(begin); break; }
+@@ -575,6 +621,9 @@ inline void Cpu::mx_decode(MxPlan& plan, const std::uint8_t* bytes, unsigned ava
+       break;
+     }
+     if (!ok || pos > avail) { note_end(begin); break; }
++    if (n32 && from_code && op.mem && op.kind != MxKind::Lea && op.kind != MxKind::Nop) { note_end(begin); break; }
++    if (n32 && seg && (op.kind == MxKind::BitTest || op.kind == MxKind::Rep || op.kind == MxKind::Strings || op.kind == MxKind::PopRm ||
++                          (op.kind == MxKind::MovFixed && op.imm + op.width > 0x100000000ULL))) { note_end(begin); break; }
+     if (lock) {
+       // LOCK is valid on a read-modify-write of memory; anything else stays with the scalar, which
+       // also delivers the invalid-opcode fault.
+@@ -631,7 +680,7 @@ inline std::uint64_t Cpu::mx_address(const MxOp& op, std::uint64_t next) const n
+   if (op.rip) offset += next;
+   else if (op.base != kMxNone) offset += regs[op.base];
+   if (op.index != kMxNone) offset += regs[op.index] << op.scale;
+-  return offset;
++  return op.narrow ? std::uint64_t(std::uint32_t(offset)) : offset;
+ }
+ 
+ // The plan already held for RIP, without reading or replacing anything (nullptr if none).
+@@ -666,6 +715,12 @@ inline void Cpu::mxn_enter() noexcept {
+   // Tener abierto el permiso (STAC) no es otro contexto: ver mx_open_.
+   const unsigned policy = (paging_policy(Access::Read) & (kMxAccess65 ? ~32U : ~0U)) >> 2;
+   mx_xpolicy_ = paging_policy(Access::Execute) & (kMxAccess65 ? ~32U : ~0U);
++  mx_mode_ = is_long_mode() ? std::uint8_t(0) : mx_narrow_mode();
++  if (mx_mode_) {
++    // La mitad alta de los registros no existe para un programa de 32 bits: se deja a cero al entrar y así las piezas valen tal cual.
++    mx_xpolicy_ |= unsigned(mx_mode_) << 24;
++    for (unsigned r = 0; r < 8; ++r) regs[r] = std::uint32_t(regs[r]);
++  }
+   if (mx_open_count_ && (!mxn_access_open() || cr3 != mx_seen_.cr3 || policy != mx_seen_.policy || ram_lane_ != mx_seen_.lane)) mxn_close();
+   mx_cacheable_ = epoch != 0 && can_cache_translations();
+   bool drop = ram_lane_ != mx_seen_.lane;
+@@ -898,6 +953,7 @@ inline unsigned Cpu::try_mundo_x_block(unsigned budget) {
+     const auto head = eip;
+     const auto* antes = first ? nullptr : mx_plan_;
+     const auto n = mx_plan_run(budget - total);
++    if (mx_mode_) eip = std::uint32_t(eip);
+     if (antes && n && mx_plan_) {  // medición: ¿el tramo siguiente vive en la misma página de código que el anterior?
+       const auto pa = antes->physical >> 12, pb = mx_plan_->physical >> 12;
+       ++mx_stats_.paso_pagina[pa == pb ? 0 : (pa > pb ? pa - pb : pb - pa) <= 16 ? 1 : 2];
+@@ -988,9 +1044,10 @@ inline unsigned Cpu::mx_plan_run(unsigned budget) {
+   // (the stamp says the page tables and every version are the ones the link was made under)
+   const auto* from = mx_from_;
+   mx_from_ = nullptr;
++  if (mx_guarded_code_ != ~std::uint64_t{0}) mx_guarded_code_ = ~std::uint64_t{0};   // la del tramo anterior
+   const auto current = [&](const MxNext& way) __attribute__((always_inline)) {
+     return way.rip == eip && way.stamp == mx_stamp_ && way.cr3 == cr3 && way.policy == mx_xpolicy_ &&
+-           way.plan->physical == way.physical && way.plan->version == way.version && way.plan->size;
++           way.plan->physical == way.physical && way.plan->version == way.version && way.plan->size && way.plan->mode == mx_mode_;
+   };
+   if (from) {
+     for (const auto& way : from->next) {
+@@ -1031,6 +1088,7 @@ inline unsigned Cpu::mx_plan_run(unsigned budget) {
+   mx_recent_[set] = std::uint8_t(way);
+   auto& plan = mx_plans_[2 * set + way];
+   const unsigned avail = std::min<unsigned>(kMxBytes, 0x1000U - unsigned(code_physical & 0xfffU));
++  if (plan.mode != mx_mode_) { plan.physical = ~std::uint64_t{0}; plan.mode = mx_mode_; }   // los mismos bytes, leídos de otro modo
+   bool hit = plan.physical == code_physical && plan.size && version && plan.version == version;
+   MxFar beyond;
+   if (plan.split && plan.physical == code_physical && plan.size) {
+@@ -1272,7 +1330,7 @@ inline unsigned Cpu::mx_rep(const MxOp& op, const MxPlan& plan, std::uint64_t he
+       if (room - total < 2 || regs[ECX] < 2) break;
+       start_ip_ = eip = here; start_cs_ = segments[CS]; cursor_ = next;
+       opcode_ = op.opcode; repeat_ = 0xf3; rex_ = op.rex;
+-      op32_ = op.width != 2 || !(op.opcode & 1U); addr32_ = false;
++      op32_ = op.width != 2 || !(op.opcode & 1U); addr32_ = op.narrow;
+       operand_override_ = !op32_; address_override_ = false; lock_prefix_ = false;
+       override_ = op.seg ? int(op.seg) : -1;
+       decoded_.assign(plan.bytes.begin() + op.begin, plan.bytes.begin() + op.begin + op.len);
+@@ -1585,6 +1643,8 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+     // Por el camino general: si guarda, puede cortar el tramo detrás, y sus banderas se verían.
+     const bool hidden = unobserved && !(kMxOwnCode && op.stores);
+     // Tests only (PROBE_PRUEBA bit 32): the forms the scalar step used to keep go back to it.
++    [[maybe_unused]] const unsigned sw = op.narrow ? 4U : 8U;   // un hueco de la pila
++    if (op.narrow && op.seg && op.mem && mx_address(op, next) + mx_narrow_span(op) > 0x100000000ULL) goto stop;
+     if ((lane_test_ & 32U) && (op.lock || unsigned(op.kind) >= unsigned(MxKind::Xchg))) goto stop;
+     if (op.kind == MxKind::Rep) {
+       bool closed = false, handed = false;
+@@ -1617,7 +1677,8 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+       };
+       const auto linear_of = [&]() __attribute__((always_inline)) -> std::uint64_t {
+         const auto offset = mx_address(op, next);
+-        return op.seg == FS ? offset + fs_base : op.seg == GS ? offset + gs_base : offset;
++        const auto linear = op.seg == FS ? offset + fs_base : op.seg == GS ? offset + gs_base : offset;
++        return op.narrow ? std::uint64_t(std::uint32_t(linear)) : linear;
+       };
+       const std::uint8_t* key = nullptr;
+ #define MXN_RETIRED { eflags |= 2; eip = next; ++instructions; ++retired; continue; }
+@@ -1769,19 +1830,19 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+         case MxKind::Lea: reg_put(op.reg, mx_address(op, next)); MXN_RETIRED
+         case MxKind::Push:
+         case MxKind::PushImm: {
+-          const auto sp = regs[ESP] - 8;
+-          auto* at = mxn_at(mx_dwrite_, sp, 8, Access::Write, key);
++          const auto sp = op.narrow ? std::uint64_t(std::uint32_t(regs[ESP] - 4U)) : regs[ESP] - 8;
++          auto* at = mxn_at(mx_dwrite_, sp, sw, Access::Write, key);
+           if (!at) break;
+-          mxn_store(at, key, 8, op.kind == MxKind::Push ? regs[op.reg] : op.imm);
++          mxn_store(at, key, sw, op.kind == MxKind::Push ? regs[op.reg] : op.imm);
+           regs[ESP] = sp;
+           MXN_RETIRED
+         }
+         case MxKind::Pop: {
+           const auto sp = regs[ESP];
+-          const auto* at = mxn_at(mx_dread_, sp, 8, Access::Read, key);
++          const auto* at = mxn_at(mx_dread_, sp, sw, Access::Read, key);
+           if (!at) break;
+-          const auto value = mxn_load(at, key, 8);
+-          regs[ESP] = sp + 8;
++          const auto value = mxn_load(at, key, sw);
++          regs[ESP] = op.narrow ? std::uint64_t(std::uint32_t(sp + 4U)) : sp + 8;
+           regs[op.reg] = value;
+           MXN_RETIRED
+         }
+@@ -1829,10 +1890,10 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+         }
+         case MxKind::Leave: {
+           const auto sp = regs[EBP];
+-          const auto* at = mxn_at(mx_dread_, sp, 8, Access::Read, key);
++          const auto* at = mxn_at(mx_dread_, sp, sw, Access::Read, key);
+           if (!at) break;
+-          const auto value = mxn_load(at, key, 8);
+-          regs[ESP] = sp + 8;
++          const auto value = mxn_load(at, key, sw);
++          regs[ESP] = op.narrow ? std::uint64_t(std::uint32_t(sp + 4U)) : sp + 8;
+           regs[EBP] = value;
+           MXN_RETIRED
+         }
+@@ -1840,14 +1901,14 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+           std::uint64_t value;
+           if (!op.mem) value = regs[op.rm];
+           else {
+-            const auto* from = mxn_at(mx_dread_, linear_of(), 8, Access::Read, key);
++            const auto* from = mxn_at(mx_dread_, linear_of(), sw, Access::Read, key);
+             if (!from) break;
+-            value = mxn_load(from, key, 8);
++            value = mxn_load(from, key, sw);
+           }
+-          const auto sp = regs[ESP] - 8;
+-          auto* at = mxn_at(mx_dwrite_, sp, 8, Access::Write, key);
++          const auto sp = op.narrow ? std::uint64_t(std::uint32_t(regs[ESP] - 4U)) : regs[ESP] - 8;
++          auto* at = mxn_at(mx_dwrite_, sp, sw, Access::Write, key);
+           if (!at) break;
+-          mxn_store(at, key, 8, value);
++          mxn_store(at, key, sw, value);
+           regs[ESP] = sp;
+           MXN_RETIRED
+         }
+@@ -1991,7 +2052,7 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+         }
+         case MxKind::Jcc:
+           if (condition(op.alu)) {
+-            const auto target = next + op.imm;
++            const auto target = op.narrow ? std::uint64_t(std::uint32_t(next + op.imm)) : next + op.imm;
+             if (!canonical(target)) break;
+             eip = target;
+             mx_back_edge_ = target <= here;
+@@ -2000,19 +2061,19 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+           }
+           MXN_LEFT
+         case MxKind::Jmp: {
+-          const auto target = next + op.imm;
++          const auto target = op.narrow ? std::uint64_t(std::uint32_t(next + op.imm)) : next + op.imm;
+           if (!canonical(target)) break;
+           eip = target;
+           mx_back_edge_ = target <= here;
+           MXN_LEFT
+         }
+         case MxKind::Call: {
+-          const auto target = next + op.imm;
++          const auto target = op.narrow ? std::uint64_t(std::uint32_t(next + op.imm)) : next + op.imm;
+           if (!canonical(target)) break;
+-          const auto sp = regs[ESP] - 8;
+-          auto* at = mxn_at(mx_dwrite_, sp, 8, Access::Write, key);
++          const auto sp = op.narrow ? std::uint64_t(std::uint32_t(regs[ESP] - 4U)) : regs[ESP] - 8;
++          auto* at = mxn_at(mx_dwrite_, sp, sw, Access::Write, key);
+           if (!at) break;
+-          mxn_store(at, key, 8, next);
++          mxn_store(at, key, sw, next);
+           regs[ESP] = sp;
+           eip = target;
+           last_relative_call_return_ip_ = next;
+@@ -2027,7 +2088,7 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+               goto stop;
+             } catch (const LaneEscalation&) {
+               if (!ram_lane_) throw;
+-              regs[ESP] = sp + 8;
++              regs[ESP] = op.narrow ? std::uint64_t(std::uint32_t(sp + 4U)) : sp + 8;
+               goto stop;
+             }
+           }
+@@ -2041,16 +2102,16 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+           std::uint64_t target;
+           if (!op.mem) target = regs[op.rm];
+           else {
+-            const auto* from = mxn_at(mx_dread_, linear_of(), 8, Access::Read, key);
++            const auto* from = mxn_at(mx_dread_, linear_of(), sw, Access::Read, key);
+             if (!from) break;
+-            target = mxn_load(from, key, 8);
++            target = mxn_load(from, key, sw);
+           }
+           if (!canonical(target)) break;
+           if (op.kind == MxKind::CallInd) {
+-            const auto sp = regs[ESP] - 8;
+-            auto* at = mxn_at(mx_dwrite_, sp, 8, Access::Write, key);
++            const auto sp = op.narrow ? std::uint64_t(std::uint32_t(regs[ESP] - 4U)) : regs[ESP] - 8;
++            auto* at = mxn_at(mx_dwrite_, sp, sw, Access::Write, key);
+             if (!at) break;
+-            mxn_store(at, key, 8, next);
++            mxn_store(at, key, sw, next);
+             regs[ESP] = sp;
+             eip = target;
+             if ((here >> 63) && cpl() == 0)
+@@ -2062,11 +2123,11 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+         }
+         case MxKind::Ret: {
+           const auto sp = regs[ESP];
+-          const auto* at = mxn_at(mx_dread_, sp, 8, Access::Read, key);
++          const auto* at = mxn_at(mx_dread_, sp, sw, Access::Read, key);
+           if (!at) break;
+-          const auto target = mxn_load(at, key, 8);
++          const auto target = mxn_load(at, key, sw);
+           if (!canonical(target)) break;
+-          regs[ESP] = sp + 8 + op.imm;
++          regs[ESP] = op.narrow ? std::uint64_t(std::uint32_t(sp + 4U + op.imm)) : sp + 8 + op.imm;
+           eip = target;
+           MXN_LEFT
+         }
+@@ -2457,6 +2518,7 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+     if (!memory_writes) memory_writes.emplace(memory.pin_writes());
+     // The scalar helpers read these: RIP-relative and return addresses, operand size.
+     op32_ = true;
++    addr32_ = op.narrow;
+     operand_override_ = op.width == 2;
+     start_ip_ = here;
+     cursor_ = next;
+@@ -2577,19 +2639,19 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+         case MxKind::Push:
+         case MxKind::PushImm: {
+           const auto value = op.kind == MxKind::Push ? regs[op.reg] : op.imm;
+-          const auto sp = regs[ESP] - 8;
++          const auto sp = op.narrow ? std::uint64_t(std::uint32_t(regs[ESP] - 4U)) : regs[ESP] - 8;
+           std::uint64_t bus;
+-          if (!mx_resolve(segment_linear(SS, sp, 8, Access::Write), 8, Access::Write, bus)) goto stop;
+-          write_ram_word(bus, 8, value);
++          if (!mx_resolve(segment_linear(SS, sp, sw, Access::Write), sw, Access::Write, bus)) goto stop;
++          write_ram_word(bus, sw, value);
+           regs[ESP] = sp;
+           break;
+         }
+         case MxKind::Pop: {
+           const auto sp = regs[ESP];
+           std::uint64_t bus;
+-          if (!mx_resolve(segment_linear(SS, sp, 8, Access::Read), 8, Access::Read, bus)) goto stop;
+-          const auto value = read_ram_span(bus, 8);
+-          regs[ESP] = sp + 8;
++          if (!mx_resolve(segment_linear(SS, sp, sw, Access::Read), sw, Access::Read, bus)) goto stop;
++          const auto value = read_ram_span(bus, sw);
++          regs[ESP] = op.narrow ? std::uint64_t(std::uint32_t(sp + 4U)) : sp + 8;
+           regs[op.reg] = value;
+           break;
+         }
+@@ -2903,7 +2965,7 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+         }
+         case MxKind::Jcc:
+           if (condition(op.alu)) {
+-            const auto target = next + op.imm;
++            const auto target = op.narrow ? std::uint64_t(std::uint32_t(next + op.imm)) : next + op.imm;
+             (void)segment_linear(CS, target, 1, Access::Execute);
+             eip = target;
+             mx_back_edge_ = target <= here;
+@@ -2914,7 +2976,7 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+           ++retired;
+           goto done;
+         case MxKind::Jmp: {
+-          const auto target = next + op.imm;
++          const auto target = op.narrow ? std::uint64_t(std::uint32_t(next + op.imm)) : next + op.imm;
+           (void)segment_linear(CS, target, 1, Access::Execute);
+           eip = target;
+           mx_back_edge_ = target <= here;
+@@ -2923,12 +2985,12 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+           goto done;
+         }
+         case MxKind::Call: {
+-          const auto target = next + op.imm;
++          const auto target = op.narrow ? std::uint64_t(std::uint32_t(next + op.imm)) : next + op.imm;
+           (void)segment_linear(CS, target, 1, Access::Execute);
+-          const auto sp = regs[ESP] - 8;
++          const auto sp = op.narrow ? std::uint64_t(std::uint32_t(regs[ESP] - 4U)) : regs[ESP] - 8;
+           std::uint64_t bus;
+-          if (!mx_resolve(segment_linear(SS, sp, 8, Access::Write), 8, Access::Write, bus)) goto stop;
+-          write_ram_word(bus, 8, next);
++          if (!mx_resolve(segment_linear(SS, sp, sw, Access::Write), sw, Access::Write, bus)) goto stop;
++          write_ram_word(bus, sw, next);
+           regs[ESP] = sp;
+           eip = target;
+           last_relative_call_return_ip_ = next;
+@@ -2945,9 +3007,9 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+           // RSP = RBP, then POP RBP (the scalar's order).
+           const auto sp = regs[EBP];
+           std::uint64_t bus;
+-          if (!mx_resolve(segment_linear(SS, sp, 8, Access::Read), 8, Access::Read, bus)) goto stop;
+-          const auto value = read_ram_span(bus, 8);
+-          regs[ESP] = sp + 8;
++          if (!mx_resolve(segment_linear(SS, sp, sw, Access::Read), sw, Access::Read, bus)) goto stop;
++          const auto value = read_ram_span(bus, sw);
++          regs[ESP] = op.narrow ? std::uint64_t(std::uint32_t(sp + 4U)) : sp + 8;
+           regs[EBP] = value;
+           break;
+         }
+@@ -2956,14 +3018,14 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+           if (!op.mem) value = regs[op.rm];
+           else {
+             std::uint64_t bus;
+-            if (!mx_resolve(segment_linear(seg, mx_address(op, next), 8, Access::Read), 8, Access::Read, bus))
++            if (!mx_resolve(segment_linear(seg, mx_address(op, next), sw, Access::Read), sw, Access::Read, bus))
+               goto stop;
+-            value = read_ram_span(bus, 8);
++            value = read_ram_span(bus, sw);
+           }
+-          const auto sp = regs[ESP] - 8;
++          const auto sp = op.narrow ? std::uint64_t(std::uint32_t(regs[ESP] - 4U)) : regs[ESP] - 8;
+           std::uint64_t bus;
+-          if (!mx_resolve(segment_linear(SS, sp, 8, Access::Write), 8, Access::Write, bus)) goto stop;
+-          write_ram_word(bus, 8, value);
++          if (!mx_resolve(segment_linear(SS, sp, sw, Access::Write), sw, Access::Write, bus)) goto stop;
++          write_ram_word(bus, sw, value);
+           regs[ESP] = sp;
+           break;
+         }
+@@ -2973,16 +3035,16 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+           if (!op.mem) target = regs[op.rm];
+           else {
+             std::uint64_t bus;
+-            if (!mx_resolve(segment_linear(seg, mx_address(op, next), 8, Access::Read), 8, Access::Read, bus))
++            if (!mx_resolve(segment_linear(seg, mx_address(op, next), sw, Access::Read), sw, Access::Read, bus))
+               goto stop;
+-            target = read_ram_span(bus, 8);
++            target = read_ram_span(bus, sw);
+           }
+           (void)segment_linear(CS, target, 1, Access::Execute);
+           if (op.kind == MxKind::CallInd) {
+-            const auto sp = regs[ESP] - 8;
++            const auto sp = op.narrow ? std::uint64_t(std::uint32_t(regs[ESP] - 4U)) : regs[ESP] - 8;
+             std::uint64_t bus;
+-            if (!mx_resolve(segment_linear(SS, sp, 8, Access::Write), 8, Access::Write, bus)) goto stop;
+-            write_ram_word(bus, 8, next);
++            if (!mx_resolve(segment_linear(SS, sp, sw, Access::Write), sw, Access::Write, bus)) goto stop;
++            write_ram_word(bus, sw, next);
+             regs[ESP] = sp;
+             eip = target;
+             if (codec_enabled_ && cpl() == 3) laplace_codec_call(eip, next);
+@@ -2999,10 +3061,10 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+         case MxKind::Ret: {
+           const auto sp = regs[ESP];
+           std::uint64_t bus;
+-          if (!mx_resolve(segment_linear(SS, sp, 8, Access::Read), 8, Access::Read, bus)) goto stop;
+-          const auto target = read_ram_span(bus, 8);
++          if (!mx_resolve(segment_linear(SS, sp, sw, Access::Read), sw, Access::Read, bus)) goto stop;
++          const auto target = read_ram_span(bus, sw);
+           (void)segment_linear(CS, target, 1, Access::Execute);
+-          regs[ESP] = sp + 8 + op.imm;
++          regs[ESP] = op.narrow ? std::uint64_t(std::uint32_t(sp + 4U + op.imm)) : sp + 8 + op.imm;
+           eip = target;
+           ++instructions;
+           ++retired;
+@@ -3030,7 +3092,13 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+     // Código que se reescribe a sí mismo. Sólo por este camino (y por las atómicas de carril) se puede guardar en la página del
+     // propio tramo: con versión no se da a mano, y sin ella mxn_guard_code la retira; por eso el nativo y el camino directo salen
+     // hasta aquí. Si lo que queda del tramo ya no es lo que se leyó, se deja y se vuelve a leer.
+-    if (kMxOwnCode && op.stores && mx_own_code_changed(plan, i + 1U)) break;
++    if (kMxOwnCode && op.stores) {
++      if (mx_own_code_changed(plan, i + 1U)) break;
++      // Guardó en la página del tramo, pero no en lo que queda: la página ya no está vigilada, y el siguiente guardado podría ir a
++      // mano y no notarse. Hasta el final del tramo se trata como código sin versión.
++      if (plan.version && !plan.split && memory.code_page_version_now(plan.physical) != plan.version)
++        mxn_guard_code(bus_address(plan.physical) & ~std::uint64_t{0xfff});
++    }
+     continue;
+   stop:
+     eip = here;
+@@ -3050,7 +3118,7 @@ native_next:
+     const MxPlan* cur = &plan;
+     const auto vigente = [&](const MxNext& way) __attribute__((always_inline)) {
+       return way.rip == eip && way.stamp == mx_stamp_ && way.cr3 == cr3 && way.policy == mx_xpolicy_ && way.plan &&
+-             way.plan->physical == way.physical && way.plan->version == way.version && way.plan->size;
++             way.plan->physical == way.physical && way.plan->version == way.version && way.plan->size && way.plan->mode == mx_mode_;
+     };
+     unsigned blocks = 0;
+     for (;;) {
+@@ -3161,7 +3229,7 @@ inline bool Cpu::mx_scalar_op(std::uint64_t here, std::uint64_t next) {
+   std::uint8_t op;
+   for (;;) {
+     op = fetch8();
+-    if (op >= 0x40 && op <= 0x4f) { rex_ = op; continue; }
++    if (!mx_mode_ && op >= 0x40 && op <= 0x4f) { rex_ = op; continue; }
+     if (op == 0x66) { operand_override_ = true; rex_ = 0; continue; }
+     if (op == 0x67) { address_override_ = true; rex_ = 0; continue; }
+     if (op == 0xf2 || op == 0xf3) { repeat_ = op; rex_ = 0; continue; }
+@@ -3175,7 +3243,7 @@ inline bool Cpu::mx_scalar_op(std::uint64_t here, std::uint64_t next) {
+     break;
+   }
+   op32_ = true != operand_override_;
+-  addr32_ = address_override_;
++  addr32_ = address_override_ != (mx_mode_ != 0);
+   execute(op);
+   if (fault) fail(fault->reason, fault->code);
+   if (!ip_written_) eip = cursor_ & code_mask();
