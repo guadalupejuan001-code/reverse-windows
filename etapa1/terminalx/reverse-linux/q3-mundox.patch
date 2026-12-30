@@ -2262,7 +2262,7 @@ index 0000000..27ba1b3
 +  return bad_forms ? 1 : 0;
 +}
 diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
-index dfab035..df29beb 100644
+index dfab035..1842d42 100644
 --- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
 +++ b/pc-android/native/tests/x86_ether_fuzz_test.cpp
 @@ -13,6 +13,10 @@
@@ -2339,7 +2339,7 @@ index dfab035..df29beb 100644
  struct Generator {
    Rng& r;
    std::vector<unsigned> locked;      // loop counters of enclosing loops
-@@ -203,9 +240,786 @@ struct Generator {
+@@ -203,9 +240,807 @@ struct Generator {
    // would write RSP/RBP/RSI/RDI's neighbours' high bytes. Force REX then.
    void byte_safe(Insn& in, unsigned bytes) { if (bytes == 1) in.rex_force = true; }
  
@@ -2356,6 +2356,27 @@ index dfab035..df29beb 100644
 +    const auto raw = [&](std::initializer_list<unsigned> bytes) { for (auto b : bytes) in.opcode.push_back(std::uint8_t(b)); };
 +    static const bool mucho_lock = std::getenv("FUZZ_LOCK") != nullptr;   // FUZZ_LOCK=1: casi todo atómicas, de 1 a 8 bytes y sin alinear
 +    static const bool pareja = std::getenv("FUZZ_PAREJA") != nullptr;     // FUZZ_PAREJA=1: casi todo CMPXCHG8B/16B y POPCNT
++    static const bool texts = std::getenv("FUZZ_CADENAS") != nullptr;      // FUZZ_CADENAS=1: muchas cadenas y MOVBE
++    if (!is_locked(RCX) && r.chance(texts ? 70 : 5)) {
++      // push rsi; push rdi; mov ecx, n; lea rsi, [rbx+a]; lea rdi, [rbx+b]; [rep] op; pop rdi; pop rsi: los punteros vuelven como estaban
++      if (r.chance(20)) {
++        const unsigned wide = r.below(3), d = low3();
++        if (!wide) raw({0x66});
++        if (wide == 2) raw({0x48});
++        raw({0x0f, 0x38, r.chance(50) ? 0xf0U : 0xf1U, 0x43U | (d << 3), 8 * r.below(14)});
++        return in;
++      }
++      const unsigned form = std::array<unsigned, 5>{0xa4, 0xa6, 0xaa, 0xac, 0xae}[r.below(5)] | r.below(2), n = r.chance(60) ? r.below(12) : r.below(100), wide = r.below(3);
++      const unsigned prefix = r.chance(35) ? 0U : r.chance(50) ? 0xf3U : form == 0xa6 || form == 0xa7 || form >= 0xae ? 0xf2U : 0xf3U;
++      if (!prefix || form < 0xac || form > 0xad || !is_locked(RAX)) {
++        raw({0x56, 0x57, 0xb9, n, 0, 0, 0, 0x48, 0x8d, 0x73, r.below(64), 0x48, 0x8d, 0x7b, r.below(100)});
++        if ((form & 1U) && !wide) raw({0x66});
++        if (prefix) raw({prefix});
++        if ((form & 1U) && wide == 2) raw({0x48});
++        raw({form, 0x5f, 0x5e});
++        return in;
++      }
++    }
 +    static const bool old_ones = std::getenv("FUZZ_X87") != nullptr;       // FUZZ_X87=1: casi todo x87 y MMX, mezcladas
 +    if (r.chance(old_ones ? 92 : 0)) {
 +      static bool mmx = false;
@@ -3119,7 +3140,7 @@ index dfab035..df29beb 100644
 -    const auto pick = r.below(100);
 +    static const bool atomicas = std::getenv("FUZZ_LOCK") != nullptr;
 +    static const bool parejas = std::getenv("FUZZ_PAREJA") != nullptr;
-+    static const bool cuentas = std::getenv("FUZZ_ARITMETICA") != nullptr || std::getenv("FUZZ_X87") != nullptr || std::getenv("FUZZ_DESPLAZA") != nullptr || std::getenv("FUZZ_SSE") != nullptr || std::getenv("FUZZ_RESTO") != nullptr;
++    static const bool cuentas = std::getenv("FUZZ_ARITMETICA") != nullptr || std::getenv("FUZZ_CADENAS") != nullptr || std::getenv("FUZZ_X87") != nullptr || std::getenv("FUZZ_DESPLAZA") != nullptr || std::getenv("FUZZ_SSE") != nullptr || std::getenv("FUZZ_RESTO") != nullptr;
 +    if (r.chance(atomicas || parejas || cuentas ? 75 : 16)) return extra();
 +    // FUZZ_VECTORES=1: casi todo vectorial, para cubrir cada forma muchas veces.
 +    static const bool vectores = std::getenv("FUZZ_VECTORES") != nullptr;
@@ -3127,7 +3148,7 @@ index dfab035..df29beb 100644
      if (pick < 22) {  // MOV
        const unsigned form = r.below(5);
        const unsigned bytes = pick_width(form < 3);
-@@ -364,10 +1178,140 @@ struct Generator {
+@@ -364,10 +1199,140 @@ struct Generator {
        in.prefixes.push_back(0x66);
        in.modrm = true;
        in.reg = r.below(16);
@@ -3271,7 +3292,7 @@ index dfab035..df29beb 100644
        else if (form == 3) {  // MOVDQU load/store
          in.prefixes.back() = 0xf3;
          in.opcode = {0x0f, std::uint8_t(r.chance(50) ? 0x6f : 0x7f)};
-@@ -386,16 +1330,28 @@ struct Generator {
+@@ -386,16 +1351,28 @@ struct Generator {
      }
      // Instructions the translator does not take: they end its blocks and
      // must read and write the exact flag image the translated code left.
@@ -3302,7 +3323,7 @@ index dfab035..df29beb 100644
        case 7: in.w = r.chance(50); in.opcode = {0xf7}; in.reg = 2 + r.below(2); in.rm = free_reg(); break;
        case 8: {  // XCHG between free registers
          in.w = r.chance(50); in.opcode = {0x87}; in.reg = free_reg(); in.rm = free_reg(); break;
-@@ -619,9 +1575,60 @@ struct Initial {
+@@ -619,9 +1596,60 @@ struct Initial {
    std::uint32_t eflags = 2;
    std::uint32_t mxcsr = 0x1f80;
    std::array<std::array<std::uint8_t, 16>, 16> xmm{};
@@ -3363,7 +3384,7 @@ index dfab035..df29beb 100644
  Initial random_initial(Rng& r) {
    Initial s;
    for (auto& v : s.regs) v = interesting(r);
-@@ -632,16 +1639,71 @@ Initial random_initial(Rng& r) {
+@@ -632,16 +1660,71 @@ Initial random_initial(Rng& r) {
    s.regs[RSP] = kStack;
    s.eflags = 2 | std::uint32_t(r.next() & kArith);
    for (auto& x : s.xmm) for (auto& b : x) b = std::uint8_t(r.chance(20) ? 0 : r.next());
@@ -3437,7 +3458,7 @@ index dfab035..df29beb 100644
  
  struct Result {
    bool faulted = false, halted = false;
-@@ -650,8 +1712,11 @@ struct Result {
+@@ -650,8 +1733,11 @@ struct Result {
    std::array<std::uint64_t, 16> regs{};
    std::uint32_t eflags = 0, mxcsr = 0;
    std::array<std::array<std::uint8_t, 16>, 16> xmm{};
@@ -3449,7 +3470,7 @@ index dfab035..df29beb 100644
  };
  
  struct Fixture {
-@@ -659,17 +1724,21 @@ struct Fixture {
+@@ -659,17 +1745,21 @@ struct Fixture {
    Mode mode;
    cosmic_pc::BusMutex bus_mutex;
    explicit Fixture(Mode m) : mode(m) {
@@ -3473,7 +3494,7 @@ index dfab035..df29beb 100644
  #if defined(MUNDO_X_PC_ETHER_NEXT)
      cpu.enable_ether_next();
  #endif
-@@ -682,6 +1751,16 @@ struct Fixture {
+@@ -682,6 +1772,16 @@ struct Fixture {
                                   dispatch);
    }
  
@@ -3490,7 +3511,7 @@ index dfab035..df29beb 100644
    Result run(const std::vector<std::uint8_t>& code, const Initial& s, std::uint64_t cap) {
      auto& cpu = machine.cpu;
      cpu.fault.reset();
-@@ -690,11 +1769,23 @@ struct Fixture {
+@@ -690,11 +1790,23 @@ struct Fixture {
      cpu.eflags = s.eflags;
      cpu.mxcsr = s.mxcsr;
      cpu.xmm = s.xmm;
@@ -3516,7 +3537,7 @@ index dfab035..df29beb 100644
      const auto before = cpu.instructions;
      const auto native_before = cpu.ether_arm64_stats().steps;
      const auto prefix_before = cpu.ether_arm64_stats().prefix_steps;
-@@ -730,6 +1821,9 @@ struct Fixture {
+@@ -730,6 +1842,9 @@ struct Fixture {
      out.eflags = cpu.eflags;
      out.mxcsr = cpu.mxcsr;
      out.xmm = cpu.xmm;
@@ -3526,7 +3547,7 @@ index dfab035..df29beb 100644
      out.data.resize(kDataBytes);
      cpu.memory.read_block(kData, out.data.data(), kDataBytes);
      out.translated_steps = cpu.ether_arm64_stats().steps - native_before;
-@@ -753,6 +1847,14 @@ std::string difference(const Result& a, const Result& b) {
+@@ -753,6 +1868,14 @@ std::string difference(const Result& a, const Result& b) {
    if ((a.eflags & mask) != (b.eflags & mask)) out << " eflags ref=" << (a.eflags & mask) << " got=" << (b.eflags & mask);
    if (a.mxcsr != b.mxcsr) out << " mxcsr ref=" << a.mxcsr << " got=" << b.mxcsr;
    for (unsigned i = 0; i < 16; ++i) if (a.xmm[i] != b.xmm[i]) out << " xmm" << std::dec << i << std::hex;
@@ -3541,7 +3562,7 @@ index dfab035..df29beb 100644
    for (std::size_t i = 0; i < a.data.size(); ++i) {
      if (a.data[i] == b.data[i]) continue;
      out << " memory@" << (kData + i) << " ref=" << unsigned(a.data[i]) << " got=" << unsigned(b.data[i]);
-@@ -788,21 +1890,2106 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
+@@ -788,21 +1911,2209 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
  int main(int argc, char** argv) {
    std::uint64_t seed = 0x45746865724655ULL, programs = 400;
    unsigned show = 4;
@@ -4466,6 +4487,109 @@ index dfab035..df29beb 100644
 +      }
 +      std::cout << "x87mmx: formas=" << forms << " con_pieza=" << pieces << " hechas=" << done << " malos=" << wrong + bare << " nativo=" << native_steps() << '\n';
 +      return wrong || bare ? 1 : 0;
++    }
++    if (std::getenv("PRUEBA_CADENAS") || (std::getenv("BANCO_CADENAS") && bench)) {
++      // Cadenas y MOVBE. Todas las formas y anchos; con repetición, textos iguales hasta un sitio cualquiera, cuentas de 0 a
++      // miles, hacia delante y hacia atrás, cruzando de página y chocando con el final de la memoria. Se comparan también los pasos.
++      Fixture reference(Mode::Reference), nucleus(Mode::Nucleus);
++      Cpu::set_mundo_x_native_after(0);
++      Rng v{seed};
++      constexpr std::uint64_t edge = 0x200000;                           // la primera dirección sin memoria en este banco
++      const auto form_code = [](unsigned form, unsigned w, unsigned prefix) {
++        std::vector<std::uint8_t> c;
++        if (w == 2) c.push_back(0x66);
++        if (prefix) c.push_back(std::uint8_t(prefix));
++        if (w == 8) c.push_back(0x48);
++        c.push_back(std::uint8_t(form | (w > 1)));
++        return c;
++      };
++      if (bench) {
++        struct Form { const char* name; unsigned form, w, prefix, count; };
++        for (const auto& f : {Form{"movsb", 0xa4, 1, 0, 0}, Form{"stosq", 0xaa, 8, 0, 0}, Form{"lodsb", 0xac, 1, 0, 0}, Form{"scasb", 0xae, 1, 0, 0}, Form{"cmpsb", 0xa6, 1, 0, 0},
++                              Form{"repne scasb de 16", 0xae, 1, 0xf2, 16}, Form{"repne scasb de 200", 0xae, 1, 0xf2, 200}, Form{"repe cmpsb de 8", 0xa6, 1, 0xf3, 8}, Form{"repe cmpsb de 64", 0xa6, 1, 0xf3, 64},
++                              Form{"repe cmpsb de 1000", 0xa6, 1, 0xf3, 1000}, Form{"movbe eax, [m]", 0, 4, 0, 0}, Form{"movbe [m], rax", 1, 8, 0, 0}}) {
++          std::vector<std::uint8_t> code{0xba, 0, 0, 0, 0};               // mov edx, vueltas
++          const std::uint32_t turns = std::uint32_t(f.count ? bench / f.count + 100U : bench);
++          std::memcpy(code.data() + 1, &turns, 4);
++          if (f.form > 1) code.insert(code.end(), {0x48, 0x8d, 0x33, 0x48, 0x8d, 0xbb, 0x00, 0x08, 0x00, 0x00});   // lea rsi, [rbx]; lea rdi, [rbx+0x800]
++          if (f.count) code.insert(code.end(), {0xb9, std::uint8_t(f.count), std::uint8_t(f.count >> 8), 0, 0});
++          if (f.form > 1) { const auto c = form_code(f.form, f.w, f.prefix); code.insert(code.end(), c.begin(), c.end()); }
++          else if (!f.form) code.insert(code.end(), {0x0f, 0x38, 0xf0, 0x43, 0x10});
++          else code.insert(code.end(), {0x48, 0x0f, 0x38, 0xf1, 0x43, 0x10});
++          code.insert(code.end(), {0xff, 0xca, 0x75});
++          code.push_back(std::uint8_t(5 - int(code.size()) - 1));
++          code.push_back(0xf4);
++          auto initial = random_initial(v);
++          initial.regs[RBX] = kData;
++          std::fill(initial.data.begin(), initial.data.end(), std::uint8_t('a'));
++          initial.regs[RAX] = 0;
++          const std::uint64_t cap = (8ULL + f.count) * turns + 100;
++          const auto expected = reference.run(code, initial, cap);
++          std::uint64_t best = ~std::uint64_t{0};
++          std::string verdict = expected.halted ? "igual" : "LA REFERENCIA NO TERMINO " + expected.fault;
++          for (unsigned round = 0; round < 5; ++round) {
++            const auto got = nucleus.run(code, initial, cap);
++            best = std::min(best, got.elapsed_ns);
++            if (const auto d = difference(expected, got); !d.empty()) verdict = "DISTINTO" + d;
++          }
++          std::cout << "forma " << f.name << ": " << verdict << " ns=" << double(best) / double(turns) << '\n';
++        }
++        return 0;
++      }
++      std::uint64_t done = 0, wrong = 0, faults = 0;
++      const auto judge = [&](const std::string& what, const std::vector<std::uint8_t>& code, const Initial& initial, std::uint64_t cap) {
++        const auto expected = reference.run(code, initial, cap), got = nucleus.run(code, initial, cap);
++        ++done; faults += expected.faulted;
++        if (const auto d = difference(expected, got); !d.empty() && ++wrong < 12) std::cout << what << d << std::endl;
++      };
++      for (const unsigned form : {0xa4U, 0xa6U, 0xaaU, 0xacU, 0xaeU}) for (const unsigned w : {1U, 2U, 4U, 8U}) for (const unsigned prefix : {0U, 0xf3U, 0xf2U}) {
++        if (prefix == 0xf2 && form != 0xa6 && form != 0xae) continue;
++        for (unsigned turn = 0; turn < 500; ++turn) {
++          auto initial = random_initial(v);
++          const bool back = turn % 6 == 5, over = turn % 37 == 36;
++          const std::uint64_t count = !prefix ? 1U + v.below(4) : turn < 80 ? turn : turn % 9 == 0 ? v.below(4000U / w) : v.below(400U / w + 2U);
++          const std::uint64_t bytes = count * w, room = kDataBytes - 0x200 > bytes ? kDataBytes - 0x200 - bytes : 1;
++          initial.regs[RSI] = kData + v.below(unsigned(room));
++          initial.regs[RDI] = kData + v.below(unsigned(room));
++          if (v.chance(30)) initial.regs[RDI] = kData + 0x1000U - v.below(unsigned(std::min<std::uint64_t>(bytes + 20U, 0xf00U)));   // cruza la página
++          // Letras de pocas clases, y dos textos iguales hasta un sitio: así las búsquedas y comparaciones llegan lejos.
++          const unsigned kinds = 1U + v.below(3);
++          for (auto& c : initial.data) c = std::uint8_t('a' + v.below(kinds));
++          const auto at = [&](std::uint64_t linear) -> std::uint8_t* { return initial.data.data() + (linear - kData); };
++          if (form == 0xa6 && v.chance(75) && bytes) { std::vector<std::uint8_t> copy(at(initial.regs[RSI]), at(initial.regs[RSI]) + bytes); std::copy(copy.begin(), copy.end(), at(initial.regs[RDI])); if (v.chance(70)) *(at(initial.regs[RDI]) + v.below(unsigned(bytes))) ^= std::uint8_t(1U << v.below(8)); }
++          if (form == 0xae) {
++            std::uint64_t letter = 0x6161616161616161ULL;
++            if (prefix == 0xf2) letter = v.chance(50) ? 0 : v.next();
++            initial.regs[RAX] = letter;
++            if (bytes && prefix == 0xf2 && v.chance(70)) { std::memcpy(at(initial.regs[RDI]) + w * v.below(unsigned(count)), &letter, w); }
++          }
++          if (back) { initial.regs[RSI] += bytes ? bytes - w : 0; initial.regs[RDI] += bytes ? bytes - w : 0; }
++          if (over && !back) (v.chance(50) ? initial.regs[RDI] : initial.regs[RSI]) = edge - w * (1U + v.below(5));
++          std::vector<std::uint8_t> code;
++          if (back) code.push_back(0xfd);
++          code.insert(code.end(), {0x48, 0xc7, 0xc1, std::uint8_t(count), std::uint8_t(count >> 8), 0, 0});
++          const auto c = form_code(form, w, prefix);
++          for (std::uint64_t k = 0; k < (prefix ? 1U : count); ++k) code.insert(code.end(), c.begin(), c.end());
++          code.insert(code.end(), {0x9c, 0x5b});                          // pushf; pop rbx: las banderas, enteras
++          if (prefix) { code.insert(code.end(), c.begin(), c.end()); }    // y otra vez, con lo que quedó
++          if (back) code.push_back(0xfc);
++          code.push_back(0xf4);
++          judge("cadena " + std::to_string(form) + " de " + std::to_string(w) + " rep " + std::to_string(prefix) + " cuenta " + std::to_string(count) + (back ? " atras" : "") + (over ? " borde" : ""), code, initial, 20000);
++        }
++      }
++      for (const unsigned store : {0U, 1U}) for (const unsigned w : {2U, 4U, 8U}) for (unsigned turn = 0; turn < 300; ++turn) {
++        std::vector<std::uint8_t> code;
++        if (w == 2) code.push_back(0x66);
++        const unsigned reg = v.below(8);
++        if (reg == 3 || reg == 4) continue;
++        const bool high = v.chance(40);
++        if (w == 8 || high) code.push_back(std::uint8_t(0x40 | (w == 8 ? 8 : 0) | (high ? 4 : 0)));
++        code.insert(code.end(), {0x0f, 0x38, std::uint8_t(0xf0 | store), std::uint8_t(0x83 | (reg << 3)), std::uint8_t(v.below(256)), std::uint8_t(v.below(8)), 0, 0, 0xf4});
++        if (turn % 10 == 0) { code[code.size() - 5] = 0xfa; code[code.size() - 4] = 0x07; }   // cruza la página: 0x100800 + 0x7fa
++        judge("movbe", code, random_initial(v), 10);
++      }
++      std::cout << "cadenas: hechas=" << done << " malos=" << wrong << " fallos_de_pagina=" << faults << " nativo=" << nucleus.machine.cpu.mundo_x_stats().native_steps << '\n';
++      return wrong ? 1 : 0;
 +    }
 +    if (std::getenv("PRUEBA_DESPLAZA")) {
 +      // Todos los desplazamientos de todos los anchos, con número, con uno y con CL, en registro y en memoria, contra la
@@ -5650,7 +5774,7 @@ index dfab035..df29beb 100644
      for (std::uint64_t n = 0; n < programs; ++n) {
        Rng program_rng{rng.next()};
        Generator generator(program_rng);
-@@ -811,8 +3998,17 @@ int main(int argc, char** argv) {
+@@ -811,8 +4122,17 @@ int main(int argc, char** argv) {
        const auto initial = random_initial(program_rng);
        const auto code = assemble(program);
        const auto expected = reference.run(code, initial, cap);
@@ -5668,7 +5792,7 @@ index dfab035..df29beb 100644
          return 1;
        }
        steps += expected.retired;
-@@ -823,6 +4019,7 @@ int main(int argc, char** argv) {
+@@ -823,6 +4143,7 @@ int main(int argc, char** argv) {
          prefix += got.prefix_steps;
          chain_links += got.chain_links;
          candidate_ns += got.elapsed_ns;
@@ -5676,7 +5800,7 @@ index dfab035..df29beb 100644
          ++compared;
          const auto diff = difference(expected, got);
          if (diff.empty()) continue;
-@@ -849,7 +4046,32 @@ int main(int argc, char** argv) {
+@@ -849,7 +4170,32 @@ int main(int argc, char** argv) {
                << " reference_steps=" << steps << " translated_steps=" << translated
                << " arm64_blocks=" << (Cpu::ether_arm64_host() ? "yes" : "no")
                << " prefix_steps=" << prefix << " chain_links=" << chain_links << " reference_ns=" << reference_ns
@@ -6650,7 +6774,7 @@ index b001edb..9777458 100644
      const auto rhs = get_reg(EDX, bytes);
      const auto product = resolve_wide_product(value, rhs);
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index 96f4171..3608aa9 100644
+index 96f4171..96d266a 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -9,6 +9,9 @@
@@ -7147,7 +7271,7 @@ index 96f4171..3608aa9 100644
    struct Snapshot {
      std::array<std::uint64_t, 16> regs;
      std::array<std::uint16_t, 6> segments;
-@@ -2909,6 +3135,738 @@ class Cpu {
+@@ -2909,6 +3135,745 @@ class Cpu {
    std::uint8_t apic_task_priority_ = 0;
    static constexpr std::uint64_t kApicBsp = 1U << 8, kApicEnable = 1U << 11;
    enum class Access { Read, Write, Execute };
@@ -7162,6 +7286,11 @@ index 96f4171..3608aa9 100644
 +  static constexpr bool kMxShortXchg51 = false, kMxAccess65 = false;
 +#else
 +  static constexpr bool kMxShortXchg51 = true, kMxAccess65 = true;
++#endif
++#if defined(MUNDO_X_MEDIR_SIN_CADENAS)  // sólo el banco de medida: cadenas y MOVBE por el paso exacto
++  static constexpr bool kMxStrings = false;
++#else
++  static constexpr bool kMxStrings = true;
 +#endif
 +#if defined(MUNDO_X_MEDIR_SIN_X87)  // sólo el banco de medida: x87 y MMX por el paso exacto
 +  static constexpr bool kMxX87 = false;
@@ -7334,7 +7463,9 @@ index 96f4171..3608aa9 100644
 +    AcFlag,    // CLAC (alu 0) y STAC (alu 1)
 +    CmpxchgPair,  // CMPXCHG8B (alu 0) y CMPXCHG16B (alu 1), siempre con memoria
 +    X87,          // D8 a DF y FWAIT. alu: su ModRM
-+    Mmx           // las de registros MMX. alu: su prefijo
++    Mmx,          // las de registros MMX. alu: su prefijo
++    Strings,      // MOVS, CMPS, STOS, LODS y SCAS sueltas (alu 0), y CMPS, SCAS y LODS con REPE (1) o REPNE (2)
++    Movbe         // MOVBE: siempre con memoria
 +  };
 +  static constexpr std::uint8_t kMxNone = 0xff;
 +  static constexpr unsigned kMxOps = 16, kMxBytes = 64, kMxSets = 16384, kMxPlans = 2 * kMxSets;  // 2-way
@@ -7886,7 +8017,7 @@ index 96f4171..3608aa9 100644
  #include "x86_laplace_wim.inc"
    std::optional<std::uint64_t> counted_loop_ram_address(unsigned segment, std::uint64_t offset,
                                                          unsigned bytes, Access access,
-@@ -3108,6 +4066,8 @@ class Cpu {
+@@ -3108,6 +4073,8 @@ class Cpu {
    std::uint64_t open_bus_reads_ = 0, open_bus_writes_ = 0;
    // Every MMIO or port access the processor made (see the Laplace director).
    mutable std::uint64_t device_touches_ = 0;
@@ -7895,7 +8026,7 @@ index 96f4171..3608aa9 100644
    // Steps the Laplace director ran on the interpreter in the last translated dispatch.
    unsigned last_director_steps_ = 0;
    std::uint16_t last_open_bus_port_ = 0;
-@@ -3768,16 +4728,30 @@ class Cpu {
+@@ -3768,16 +4735,30 @@ class Cpu {
          !irq_trace_hook && (!mmio_claim_hook || mmio_range_claim_hook);
    }
    unsigned paging_policy(Access access) const noexcept {
@@ -7928,7 +8059,7 @@ index 96f4171..3608aa9 100644
        before_timestamp_read_hook();
      }
      return sampled_tsc();
-@@ -3851,7 +4825,7 @@ class Cpu {
+@@ -3851,7 +4832,7 @@ class Cpu {
      ldtr = s.ldtr; tr = s.tr;
      if (s.floating) {
        const auto& floating = *s.floating;
@@ -7937,7 +8068,7 @@ index 96f4171..3608aa9 100644
        fpu_control = floating.control; fpu_status = floating.status; fpu_tags = floating.tags;
        fpu_opcode = floating.opcode; fpu_cs = floating.cs; fpu_ds = floating.ds;
        fpu_ip = floating.ip; fpu_dp = floating.dp;
-@@ -3993,7 +4967,18 @@ class Cpu {
+@@ -3993,7 +4974,18 @@ class Cpu {
    std::optional<Word> read_mmio(std::uint64_t address,
        const std::function<std::optional<Word>(std::uint64_t)>& hook) const {
      if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return std::nullopt;
@@ -7957,7 +8088,7 @@ index 96f4171..3608aa9 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      return hook(bus_address(address));
-@@ -4002,7 +4987,18 @@ class Cpu {
+@@ -4002,7 +4994,18 @@ class Cpu {
    bool write_mmio(std::uint64_t address, Word value,
                    const std::function<std::optional<bool>(std::uint64_t, Word)>& hook) {
      if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return false;
@@ -7977,7 +8108,7 @@ index 96f4171..3608aa9 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto written = hook(bus_address(address), value);
-@@ -4360,7 +5356,7 @@ class Cpu {
+@@ -4360,7 +5363,7 @@ class Cpu {
      const auto encoded = prefetched < 0 ? fetch8() : unsigned(prefetched);
      const unsigned mod = encoded >> 6, group = (encoded >> 3) & 7, rm = encoded & 7;
      const unsigned reg = group + ((rex_ & 4) ? 8 : 0), rm_reg = rm + ((rex_ & 1) ? 8 : 0);
@@ -7986,7 +8117,7 @@ index 96f4171..3608aa9 100644
      std::uint64_t offset = 0;
      unsigned default_segment = DS;
      bool uses_esp = false, rip_relative = false;
-@@ -4403,7 +5399,7 @@ class Cpu {
+@@ -4403,7 +5406,7 @@ class Cpu {
      return {reg, Operand{false, 0, data_segment(default_segment), offset, uses_esp, rip_relative}, group};
    }
    std::uint64_t operand_offset(const Operand& operand) const {
@@ -7995,7 +8126,7 @@ index 96f4171..3608aa9 100644
    }
    std::uint64_t get(const Operand& operand, unsigned bytes) {
      return operand.is_register ? get_reg(operand.index, bytes)
-@@ -4417,7 +5413,145 @@ class Cpu {
+@@ -4417,7 +5420,145 @@ class Cpu {
      if (lock_prefix_ && (operand.is_register || !modifies_memory))
        fail("LOCK requires a writable memory destination", FaultCode::InvalidInstruction);
    }
@@ -8141,7 +8272,7 @@ index 96f4171..3608aa9 100644
      AtomicRam indices{};
      // The single-vCPU board ticks between instructions. Resolve all page and
      // bus addresses before reading the operand, using write-sense access for RMW.
-@@ -4460,6 +5594,10 @@ class Cpu {
+@@ -4460,6 +5601,10 @@ class Cpu {
                        bool implicit_atomic = false) {
      if (!operand.is_register && (lock_prefix_ || implicit_atomic)) {
        const auto address = segment_linear(operand.segment, operand_offset(operand), bytes, Access::Write);
@@ -8152,7 +8283,7 @@ index 96f4171..3608aa9 100644
        const auto indices = atomic_ram(address, bytes);
        write_atomic_ram(indices, 0, bytes, update(read_atomic_ram(indices, 0, bytes)));
      } else {
-@@ -4718,6 +5856,68 @@ class Cpu {
+@@ -4718,6 +5863,68 @@ class Cpu {
      }
    }
    unsigned xmm_count() const {return is_long_mode()?16U:8U;}
@@ -8221,7 +8352,7 @@ index 96f4171..3608aa9 100644
    void require_xmm(unsigned index) const {
      if(index>=xmm_count())fail("XMM register index unavailable",FaultCode::InvalidInstruction);
    }
-@@ -4757,7 +5957,7 @@ class Cpu {
+@@ -4757,7 +5964,7 @@ class Cpu {
    std::array<std::uint8_t,16> read_xmm_operand(const Operand& m,bool aligned) {
      if(m.is_register){require_xmm(m.index);return xmm[m.index];}
      const auto address=segment_linear(m.segment,operand_offset(m),16,Access::Read);
@@ -8230,7 +8361,7 @@ index 96f4171..3608aa9 100644
      std::array<std::uint8_t,16> result{};
      if (result.size() <= MemoryFabric::kPageSize - (address % MemoryFabric::kPageSize)) {
        const auto physical = translate(address, Access::Read);
-@@ -4772,7 +5972,7 @@ class Cpu {
+@@ -4772,7 +5979,7 @@ class Cpu {
    void write_xmm_operand(const Operand& m,const std::array<std::uint8_t,16>& value,bool aligned) {
      if(m.is_register){require_xmm(m.index);xmm[m.index]=value;return;}
      const auto address=segment_linear(m.segment,operand_offset(m),16,Access::Write);
@@ -8239,7 +8370,7 @@ index 96f4171..3608aa9 100644
      if (value.size() <= MemoryFabric::kPageSize - (address % MemoryFabric::kPageSize) &&
          (!(cr0 & 0x80000000U) || can_cache_translations())) {
        const auto physical = translate(address, Access::Write);
-@@ -5405,15 +6605,16 @@ class Cpu {
+@@ -5405,15 +6612,16 @@ class Cpu {
      const auto m=modrm();
      require_xmm(m.reg);
      // Decode imm8 first: RIP-relative address is based on the next IP.
@@ -8259,7 +8390,7 @@ index 96f4171..3608aa9 100644
      for(unsigned off=0;off<(scalar?n:16U);off+=n){
        bool unordered,snan,denormal;
        std::uint64_t a,b;
-@@ -5435,7 +6636,15 @@ class Cpu {
+@@ -5435,7 +6643,15 @@ class Cpu {
        if(!unordered&&denormal)status|=2U;
        if((unordered&&signaling)||snan)status|=1U;
        bool matching=false;
@@ -8276,7 +8407,7 @@ index 96f4171..3608aa9 100644
          case 0:matching=!unordered&&a==b;break;          // EQ
          case 1:matching=!unordered&&a<b;break;           // LT
          case 2:matching=!unordered&&a<=b;break;          // LE
-@@ -5689,6 +6898,20 @@ class Cpu {
+@@ -5689,6 +6905,20 @@ class Cpu {
      set_flag(PF, (parity & 1U) == 0);
    }
    // Group 1: ADD, OR, ADC, SBB, AND, SUB, XOR, CMP.
@@ -8297,7 +8428,7 @@ index 96f4171..3608aa9 100644
    std::uint64_t alu(unsigned operation, std::uint64_t a, std::uint64_t b, unsigned bytes) {
      const auto m = mask(bytes), sign = sign_bit(bytes);
      a &= m; b &= m;
-@@ -5829,7 +7052,7 @@ class Cpu {
+@@ -5829,7 +7059,7 @@ class Cpu {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for IN (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
      if (!in_hook) fail("IN has no port backend", FaultCode::UnsupportedPort);
@@ -8306,7 +8437,7 @@ index 96f4171..3608aa9 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto value = in_hook(port, bytes);
-@@ -5846,7 +7069,7 @@ class Cpu {
+@@ -5846,7 +7076,7 @@ class Cpu {
    void port_out(std::uint16_t port, unsigned bytes, std::uint32_t value) {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for OUT (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
@@ -8315,7 +8446,7 @@ index 96f4171..3608aa9 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto payload = std::uint32_t(value & mask(bytes));
-@@ -5888,7 +7111,7 @@ class Cpu {
+@@ -5888,7 +7118,7 @@ class Cpu {
      }
      eip = cursor_ & code_mask(); ip_written_ = true;
      if (interrupt_hook) {
@@ -8324,7 +8455,7 @@ index 96f4171..3608aa9 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (interrupt_hook(*this, vector)) return;
-@@ -6427,14 +7650,18 @@ inline void Cpu::write_cr3(std::uint64_t value) {
+@@ -6427,14 +7657,18 @@ inline void Cpu::write_cr3(std::uint64_t value) {
    // Legacy Windows paging ignores unused CR3 address bits in its 32-bit
    // operand. Bits 11:5 can become significant when switching to PAE.
    const bool legacy_windows = windows_x64_profile_ && !(efer & 0x100U);
@@ -8345,7 +8476,7 @@ index 96f4171..3608aa9 100644
  }
  
  inline void Cpu::write_cr4(std::uint64_t value) {
-@@ -6443,7 +7670,9 @@ inline void Cpu::write_cr4(std::uint64_t value) {
+@@ -6443,7 +7677,9 @@ inline void Cpu::write_cr4(std::uint64_t value) {
    if (!windows_x64_profile_ && !(efer & 0x400) && (cr0 & 0x80000000U) && (value & 0x20))
      fail("legacy PAE paging is not implemented", FaultCode::UnsupportedState);
    // PSE, PAE and PGE. Discard software translations on changes.
@@ -8356,7 +8487,7 @@ index 96f4171..3608aa9 100644
        (windows_x64_profile_ ? 1U << 6 : 0); // CR4.MCE in the Windows profile.
    if (value & ~std::uint64_t(supported))
      fail("CR4 requests an unimplemented feature (e.g. SIMD, PCID, LA57, SMEP or SMAP)", FaultCode::UnsupportedState);
-@@ -6455,7 +7684,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
+@@ -6455,7 +7691,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
  }
  
  inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
@@ -8365,7 +8496,7 @@ index 96f4171..3608aa9 100644
    if (number == kTscMsr) return timestamp_counter();
    if (number == kTscDeadlineMsr) {
      if (!tsc_deadline_available()) fail("IA32_TSC_DEADLINE is unavailable", FaultCode::ProtectionFault);
-@@ -6486,7 +7715,23 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
+@@ -6486,7 +7722,23 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
  }
  
  inline void Cpu::write_msr(std::uint32_t number, std::uint64_t value) {
@@ -8390,7 +8521,7 @@ index 96f4171..3608aa9 100644
    if (number == kTscMsr) {
      tsc_offset_ += value - timestamp_counter();
      if (after_timestamp_write_hook) after_timestamp_write_hook();
-@@ -6705,6 +7950,13 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -6705,6 +7957,13 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
          page_fault(address, access, true, false, "page is read-only for this privilege");
        if (access == Access::Execute && !executable)
          page_fault(address, access, true, false, "instruction fetch denied by NX page permissions");
@@ -8404,7 +8535,7 @@ index 96f4171..3608aa9 100644
      }
      const auto marked = entry | 0x20U | (leaf && access == Access::Write ? 0x40U : 0U);
      if constexpr (!Inspect) {
-@@ -6715,7 +7967,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -6715,7 +7974,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
        if constexpr (!ParallelRead)
          if (marked != entry) {
            // A/D updates are atomic on a real walker: the control bus does them.
@@ -8413,7 +8544,7 @@ index 96f4171..3608aa9 100644
            write64(entry_address, marked);
          }
      }
-@@ -6859,7 +8111,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+@@ -6859,7 +8118,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
        elements = LaplaceDispatch::lane_elements(elements, width_bytes, memory.lane_write_limit());
      const auto port=reg16(EDX);
      if (pio) {
@@ -8422,7 +8553,7 @@ index 96f4171..3608aa9 100644
        if (io_breakpoint_mask(port, width_bytes)) return refuse(RepRefusal::PortIo);
        elements = std::min(elements, pio_batch_limit_hook(port, width_bytes, input, elements));
      }
-@@ -6997,6 +8249,8 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+@@ -6997,6 +8256,8 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
  }
  
  #include "x86_ether_arm64.inc"
@@ -8431,7 +8562,7 @@ index 96f4171..3608aa9 100644
  #include "x86_shift_loop.inc"
  #include "x86_counted_call_loop.inc"
  #include "x86_sse_copy_loop.inc"
-@@ -8125,7 +9379,7 @@ inline bool Cpu::try_adx(unsigned subopcode) {
+@@ -8125,7 +9386,7 @@ inline bool Cpu::try_adx(unsigned subopcode) {
  #include "x86_aes.inc"
  
  inline void Cpu::extended() {
@@ -8440,7 +8571,7 @@ index 96f4171..3608aa9 100644
    const auto bytes = width();
    if (lock_prefix_) {
      switch (op) {
-@@ -8523,6 +9777,21 @@ inline void Cpu::extended() {
+@@ -8523,6 +9784,21 @@ inline void Cpu::extended() {
        return;
      }
      case 0xae: { // FX state, MXCSR, fences and CLFLUSH
@@ -8462,7 +8593,7 @@ index 96f4171..3608aa9 100644
        if(operand_override_||repeat_)
          fail("unsupported 0F AE mandatory prefix",FaultCode::InvalidInstruction);
        const auto m=modrm();
-@@ -8536,6 +9805,7 @@ inline void Cpu::extended() {
+@@ -8536,6 +9812,7 @@ inline void Cpu::extended() {
        }
        require_memory(m.rm);
        if(m.group==0||m.group==1){fxstate(m.rm,m.group==1);return;}
@@ -8470,7 +8601,7 @@ index 96f4171..3608aa9 100644
        if(m.group!=2&&m.group!=3)
          fail("0F AE operation not implemented",FaultCode::UnsupportedOpcode);
        require_sse_state();
-@@ -8606,10 +9876,18 @@ inline void Cpu::extended() {
+@@ -8606,10 +9883,18 @@ inline void Cpu::extended() {
        set_flag(ZF, source == 0);
        return;
      }
@@ -8491,7 +8622,7 @@ index 96f4171..3608aa9 100644
        set_flag(ZF, source == 0);
        // The architecture leaves the zero-input destination undefined.
        if (source == 0) return;
-@@ -8671,8 +9949,34 @@ inline void Cpu::extended() {
+@@ -8671,8 +9956,34 @@ inline void Cpu::extended() {
        if(large && (address&15U))
          fail("CMPXCHG16B requires 16-byte aligned address",
               FaultCode::ProtectionFault);
@@ -8527,7 +8658,7 @@ index 96f4171..3608aa9 100644
        const auto low=read_atomic_ram(indices,0,half);
        const auto high=read_atomic_ram(indices,half,half);
        const auto rax=get_reg(EAX,half);
-@@ -8880,6 +10184,23 @@ inline void Cpu::extended() {
+@@ -8880,6 +10191,23 @@ inline void Cpu::extended() {
      }
      case 0x01: {
        const auto m = modrm();
@@ -8551,7 +8682,7 @@ index 96f4171..3608aa9 100644
        if (m.group == 7) { // INVLPG m, SWAPGS, RDTSCP
          if (m.rm.is_register && (m.rm.index & 7U) == EAX) { // SWAPGS
            if (!is_long_mode()) fail("SWAPGS requires 64-bit mode", FaultCode::InvalidInstruction);
-@@ -9007,6 +10328,32 @@ inline void Cpu::extended() {
+@@ -9007,6 +10335,32 @@ inline void Cpu::extended() {
        if (cpl() != 0) fail("WRMSR requires CPL0", FaultCode::ProtectionFault);
        write_msr(std::uint32_t(regs[ECX]), (std::uint64_t(std::uint32_t(regs[EDX])) << 32) | std::uint32_t(regs[EAX])); return;
      case 0x05: case 0x07: system_call(op == 0x07); return;
@@ -8584,7 +8715,7 @@ index 96f4171..3608aa9 100644
      case 0x32: {
        if (cpl() != 0) fail("RDMSR requires CPL0", FaultCode::ProtectionFault);
        const auto value = read_msr(std::uint32_t(regs[ECX]));
-@@ -9042,7 +10389,7 @@ inline void Cpu::extended() {
+@@ -9042,7 +10396,7 @@ inline void Cpu::extended() {
        };
        if (requested_leaf==0x4c505831U && laplace_request && laplace_mode_==LaplaceCycleMode::Act &&
            cpl()==3 && is_long_mode() && !supervisor_internal_ && (cr0 & 0x80000000U)) {
@@ -8593,7 +8724,7 @@ index 96f4171..3608aa9 100644
          ++device_touches_;
          auto reply=laplace_request(*this,subleaf);
          eax=reply[0]; ebx=reply[1]; ecx=reply[2]; edx=reply[3];
-@@ -9064,12 +10411,15 @@ inline void Cpu::extended() {
+@@ -9064,12 +10418,15 @@ inline void Cpu::extended() {
          if (local_apic_present() && apic_global_enabled()) edx |= 1U << 9;
          if (logical > 1) edx |= 1U << 28; // Logical processors share the package.
          ecx=(1U<<13); // CMPXCHG16B guest primitive
@@ -8609,7 +8740,7 @@ index 96f4171..3608aa9 100644
          }
  
        }else if(windows_x64_profile_ && leaf==2) {
-@@ -9097,12 +10447,26 @@ inline void Cpu::extended() {
+@@ -9097,12 +10454,26 @@ inline void Cpu::extended() {
        }else if(windows_x64_profile_ && leaf==6){
          ++declared_use_.power_leaf_queries;
          if (declared_.apic_timer_always_running) eax = 1U << 2; // ARAT.
@@ -8636,7 +8767,7 @@ index 96f4171..3608aa9 100644
        }else if(leaf==0x80000000U){
          eax=max_extended;
        }else if(leaf==0x80000001U){
-@@ -9112,6 +10476,7 @@ inline void Cpu::extended() {
+@@ -9112,6 +10483,7 @@ inline void Cpu::extended() {
            if (platform_msrs_.misc_enable & kMiscXdDisable) edx &= ~(1U<<20);
          }
          ecx=(1U<<0)|(1U<<8); // tested LAHF/SAHF and non-faulting PREFETCHW
@@ -8644,7 +8775,7 @@ index 96f4171..3608aa9 100644
        }else if(windows_x64_profile_ && leaf>=0x80000002U && leaf<=0x80000004U){
          static constexpr char brand[48]="Mundo X Virtual x86-64";
          const auto* part=brand+16*(leaf-0x80000002U);
-@@ -9171,6 +10536,7 @@ inline void Cpu::extended() {
+@@ -9171,6 +10543,7 @@ inline void Cpu::extended() {
  }
  
  #include "x86_bmi2.inc"
@@ -8652,7 +8783,7 @@ index 96f4171..3608aa9 100644
  
  inline void Cpu::execute(std::uint8_t op) {
    if (lock_prefix_ && !(op <= 0x31 && (op & 7U) <= 1)) {
-@@ -9372,7 +10738,7 @@ inline void Cpu::execute(std::uint8_t op) {
+@@ -9372,7 +10745,7 @@ inline void Cpu::execute(std::uint8_t op) {
        // Outside 64-bit mode VEX is distinguished from LES/LDS by the
        // apparent ModRM register form, which those legacy opcodes forbid.
        if (is_long_mode() || (second & 0xc0U) == 0xc0U) {
@@ -9343,10 +9474,10 @@ index 0df3bdc..cfab46b 100644
      wim_stop_=0;
 diff --git a/pc-android/native/x86_mundo_x_arm64.inc b/pc-android/native/x86_mundo_x_arm64.inc
 new file mode 100644
-index 0000000..4206fae
+index 0000000..85c20d2
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_arm64.inc
-@@ -0,0 +1,4911 @@
+@@ -0,0 +1,4917 @@
 +// Núcleo Mundo X nativo: a plan that keeps coming back is emitted once as ARM64 code and from
 +// then on runs on the phone's processor itself, with nothing dispatching its operations one by one.
 +//
@@ -9836,6 +9967,8 @@ index 0000000..4206fae
 +      return kMxKernel;
 +    case MxKind::Xchg: return op.mem ? kMxLock && mxj_host_lse() : kMxShortXchg51;
 +    case MxKind::Xadd: case MxKind::Cmpxchg: return kMxLock && mxj_host_lse();
++    case MxKind::Strings: return !(op.alu && (op.opcode & 0xfeU) == 0xacU);   // REP LODS: C++
++    case MxKind::Movbe: return true;
 +    case MxKind::X87: return op.opcode == 0x9b || mx_x87_form(op.opcode, op.alu).native;
 +    case MxKind::Mmx: return mx_mmx_form(op.opcode, op.sub, op.alu, (op.rex & 8U) != 0, op.group).native;
 +    case MxKind::CmpxchgPair: return true;
@@ -10489,6 +10622,7 @@ index 0000000..4206fae
 +    return kind == Row::Fma || kind == Row::Fp || kind == Row::Across || kind == Row::Point || (kind == Row::Convert && op.opcode == 0x0f5a && op.alu == 0x66) || (kind == Row::Short && !short_near(op));
 +  };
 +#include "x86_mundo_x_x87_arm64.inc"
++#include "x86_mundo_x_strings_arm64.inc"
 +  constexpr unsigned kRowRegs = 8;                                       // v16-v31: ocho registros anchos dentro del chip
 +  const auto row_length = [&](unsigned first) -> unsigned {
 +    unsigned used = 0, count = 0, last_dot = 0, mode = 0;                // mode: 1 enteros, 2 decimales; no se mezclan
@@ -12296,7 +12430,8 @@ index 0000000..4206fae
 +                   op.kind == MxKind::ScalarOp || op.kind == MxKind::Push || op.kind == MxKind::PushImm || op.kind == MxKind::PushRm ||
 +                   op.kind == MxKind::Pop || op.kind == MxKind::Leave || op.kind == MxKind::Ret ||
 +                   (op.kind == MxKind::Group3 && op.group >= 6) || op.kind == MxKind::Cli || op.kind == MxKind::Sti ||
-+                   op.kind == MxKind::Pushf || op.kind == MxKind::Rdtsc || op.kind == MxKind::Swapgs || op.kind == MxKind::X87 || op.kind == MxKind::Mmx;
++                   op.kind == MxKind::Pushf || op.kind == MxKind::Rdtsc || op.kind == MxKind::Swapgs || op.kind == MxKind::X87 || op.kind == MxKind::Mmx ||
++                   op.kind == MxKind::Strings || op.kind == MxKind::Movbe;
 +    if (op.kind == MxKind::Jcc || op.kind == MxKind::Jmp) {
 +      // mx_run commits the transfer (its target, the canonical check, the back edge).
 +      const std::int64_t here_off = glue ? std::int64_t(glue->offset) + op.begin : 0, next_off = here_off + op.len;
@@ -12416,6 +12551,8 @@ index 0000000..4206fae
 +        break;
 +      }
 +      case MxKind::Nop: break;
++      case MxKind::Strings: strings_emit(op, here_out, op_again); break;
++      case MxKind::Movbe: movbe_emit(op, here_out); break;
 +      case MxKind::X87: x87_emit(op, here_out); break;
 +      case MxKind::Mmx: mmx_emit(op, here_out); break;
 +      case MxKind::Xchg:
@@ -14260,10 +14397,10 @@ index 0000000..4206fae
 +#endif
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
 new file mode 100644
-index 0000000..8a2f14b
+index 0000000..66b6abf
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
-@@ -0,0 +1,2961 @@
+@@ -0,0 +1,3001 @@
 +// Intérprete Mundo X: lee cada tramo de código una vez, lo guarda como plan y lo
 +// ejecuta sin volver a leer ni descifrar sus bytes y sin el armazón por paso del
 +// intérprete escalar (copia completa de la CPU, oráculos, trazas, clasificación).
@@ -14481,7 +14618,10 @@ index 0000000..8a2f14b
 +    const bool scan_form = opcode == 0x0fbc || opcode == 0x0fbd || (kMxPair && rep == 0xf3 && opcode == 0x0fb8);  // F3 BSF/BSR: no BMI1/ABM here
 +    const bool pause = rep == 0xf3 && opcode == 0x90 && !rex && !lock;  // PAUSE: a NOP here, as in the scalar
 +    const bool string_form = kMxRep25 && rep == 0xf3 && !lock && (opcode == 0xa4 || opcode == 0xa5 || opcode == 0xaa || opcode == 0xab);
-+    if (rep && !sse_form && !mmx_form && !scan_form && !pause && !vex && !string_form) { note_end(begin); break; }
++    // Las sueltas, y buscar o comparar con repetición. MOVS y STOS con F3 ya son de Rep.
++    const bool text_form = kMxStrings && !lock && !vex && !string_form && opcode >= 0xa4 && opcode <= 0xaf && opcode != 0xa8 && opcode != 0xa9 &&
++        (!rep || (opcode & 0xfeU) == 0xa6 || (opcode & 0xfeU) == 0xae || (rep == 0xf3 && (opcode & 0xfeU) == 0xac));
++    if (rep && !sse_form && !mmx_form && !scan_form && !pause && !vex && !string_form && !text_form) { note_end(begin); break; }
 +    if (lock && rep) { note_end(begin); break; }
 +    const unsigned full = (rex & 8) ? 8 : word ? 2 : 4;
 +    op.width = std::uint8_t(full);
@@ -14613,6 +14753,14 @@ index 0000000..8a2f14b
 +    } else if (opcode == 0xfc || opcode == 0xfd) {
 +      op.kind = MxKind::FlagDf;
 +      op.alu = std::uint8_t(opcode & 1U);
++    } else if (text_form) {
++      op.kind = MxKind::Strings;
++      op.alu = std::uint8_t(rep == 0xf3 ? 1U : rep ? 2U : 0U);
++      op.width = std::uint8_t((opcode & 1U) ? full : 1);
++    } else if (kMxStrings && opcode == 0x0f38 && !rep && !lock && (op.sub == 0xf0 || op.sub == 0xf1)) {
++      op.kind = MxKind::Movbe;
++      ok = modrm();
++      if (ok && !op.mem) { note_end(begin); break; }
 +    } else if (string_form) {
 +      op.kind = MxKind::Rep;
 +      op.width = std::uint8_t((opcode & 1U) ? full : 1);
@@ -15600,7 +15748,7 @@ index 0000000..8a2f14b
 +        instructions += n;
 +        retired = n + mxj_more_;
 +        if (!(answer & kMxjRip)) eip = start + plan.ops[n - 1].begin + plan.ops[n - 1].len;
-+      }
++      } else retired = mxj_more_;                                        // una repetición a medias al principio: sus pasos ya cuentan
 +      if (answer & kMxjRip) {
 +        // RET, an indirect jump or a CALL: the code wrote RIP. A CALL keeps the scalar's records.
 +        const auto& last = plan.ops[n - 1];
@@ -16887,6 +17035,35 @@ index 0000000..8a2f14b
 +          }
 +          break;
 +        }
++        case MxKind::Strings:
++        case MxKind::Movbe: {
++          // Un elemento, por su misma función, con los dos sitios ya comprobados. Repetida: vuelve a ella misma hasta acabar.
++          const auto known = [&](std::uint64_t offset, unsigned segment, Access access) {
++            const auto linear = segment_linear(segment, offset, w, access);
++            std::uint64_t bus;
++            if (!mx_resolve(linear, w, access, bus)) return false;
++            if (plain) { const std::uint8_t* unused = nullptr; (void)mxn_at(access == Access::Write ? mx_dwrite_ : mx_dread_, linear, w, access, unused); }
++            return true;
++          };
++          if (op.kind == MxKind::Movbe) {
++            if (!known(mx_address(op, next), seg, op.sub == 0xf1 ? Access::Write : Access::Read)) goto stop;
++          } else if (!op.alu || regs[ECX]) {
++            const unsigned form = op.opcode & 0xfeU;
++            if ((form == 0xa4 || form == 0xa6 || form == 0xac) && !known(regs[ESI], seg, Access::Read)) goto stop;
++            if (form != 0xac && !known(regs[EDI], ES, form == 0xa4 || form == 0xaa ? Access::Write : Access::Read)) goto stop;
++          }
++          const bool whole = mx_scalar_op(here, next);
++          if (ram_lane_ && tls_lane_violation) { regs = lane_regs; eflags = lane_flags; goto stop; }
++          if (!whole) {
++            if (cursor_ == here) goto stop;
++            if (!ip_written_) eip = cursor_ & code_mask();
++            eflags |= 2;
++            ++instructions;
++            ++retired;
++            goto done;
++          }
++          break;
++        }
 +        case MxKind::X87:
 +        case MxKind::Mmx: {
 +          // Con la unidad apagada o un aviso pendiente, el paso exacto entrega el fallo. El resto lo hace su misma función, con el
@@ -17225,6 +17402,176 @@ index 0000000..8a2f14b
 +  if (!ip_written_) eip = cursor_ & code_mask();
 +  return cursor_ == next && !ip_written_;
 +}
+diff --git a/pc-android/native/x86_mundo_x_strings_arm64.inc b/pc-android/native/x86_mundo_x_strings_arm64.inc
+new file mode 100644
+index 0000000..1c7341d
+--- /dev/null
++++ b/pc-android/native/x86_mundo_x_strings_arm64.inc
+@@ -0,0 +1,164 @@
++// Cadenas (MOVS, CMPS, STOS, LODS, SCAS sueltas; REPE y REPNE CMPS y SCAS) y MOVBE. Va dentro de mxj_emit.
++//
++// Buscar o comparar letra a letra es un paso de x86 por letra. Aquí se miran 16 bytes de una vez con NEON, se para justo donde
++// x86 pararía y se dejan los mismos registros, las mismas banderas (las de la última letra mirada) y los mismos pasos contados.
++// Sólo se lee dentro de páginas ya dadas. Si se acaba la página, lo hecho queda hecho y la instrucción empieza otra vez desde ahí.
++alignas(16) static const std::array<std::uint8_t, 0x1000> no_mask{};      // la «máscara» de una página guardada tal cual
++const auto strings_emit = [&](const MxOp& op, unsigned out, unsigned restart) {
++  enum : unsigned { COUNT = 13, MASKA = 14, SRC = 15, LEFT = 16 };       // LEFT: elementos que se miran en esta vuelta
++  const unsigned w = op.width, shift = Asm::size_of(w), form = op.opcode & 0xfeU;
++  const auto reg_at = [&](unsigned r) { return o_regs + 8U * r; };
++  const auto source_at = [&] {
++    a.field(true, A, reg_at(ESI), 8);
++    if (op.seg == FS || op.seg == GS) { a.field(true, T4, op.seg == FS ? o_fs : o_gs, 8); a.add(true, A, A, T4); }
++  };
++  const auto csel = [&](unsigned rd, unsigned rn, unsigned rm, unsigned cond) { a.w(0x9A800000U | (rm << 16) | (cond << 12) | (rn << 5) | rd); };
++  if (!op.alu) {                                                         // una sola
++    const bool from = form == 0xa4 || form == 0xa6 || form == 0xac, to = form != 0xac;
++    if (from) { source_at(); resolve(false, w, out); load(COUNT, w); }
++    if (to) {
++      a.field(true, A, reg_at(EDI), 8);
++      if (form == 0xaa) a.field(true, COUNT, reg_at(EAX), w);
++      const bool writes = form == 0xa4 || form == 0xaa;
++      resolve(writes, w, out);
++      if (writes) store(COUNT, w);
++      else {
++        load(B, w);
++        if (form == 0xa6) a.mov(true, A, COUNT); else a.field(true, A, reg_at(EAX), w);
++        alu(7, w, true, false);
++      }
++    } else reg_put(COUNT, EAX, w, 0x40);
++    a.field(true, T4, o_flags, 4);                                       // hacia delante, o hacia atrás con DF
++    a.ubfx(false, T4, T4, 10, 1);
++    a.mov_imm(T5, w);
++    a.rrr(0x4B000000U, true, T5, T5, T4, 0, shift + 1U);                 // w - 2w si va hacia atrás
++    if (from) { a.field(true, T4, reg_at(ESI), 8); a.add(true, T4, T4, T5); a.field(false, T4, reg_at(ESI), 8); }
++    if (to) { a.field(true, T4, reg_at(EDI), 8); a.add(true, T4, T4, T5); a.field(false, T4, reg_at(EDI), 8); }
++    return;
++  }
++  // ---- Con REPE (alu 1: sigue mientras son iguales) o REPNE (2: mientras son distintas) ----
++  const bool two = form == 0xa6, while_equal = op.alu == 1;
++  const auto end = a.label(), wide = a.label(), single = a.label(), hit = a.label(), miss = a.label(), settled = a.label(), room = a.label();
++  a.field(true, T4, o_flags, 4);
++  a.tbz(T4, 10, true, out);                                              // hacia atrás: C++
++  a.field(true, COUNT, reg_at(ECX), 8);
++  a.cbz(true, COUNT, end);                                               // cuenta cero: un paso, y nada cambia
++  a.field(true, T4, o_more_left, 4);
++  a.cbnz(false, T4, room);
++  a.cmp_imm(true, COUNT, 1);
++  a.b_cond(Asm::NE, out);                                                // se acabó el turno
++  a.bind(room);
++  const auto place = [&](unsigned data, unsigned mask, bool narrow) {    // dónde leer, con su máscara, y cuántos bytes quedan de página
++    const auto masked = a.label(), ready = a.label();
++    if (data != HA) a.mov(true, data, HA);
++    a.cbnz(true, MK, masked);
++    a.mov_imm(mask, std::uint64_t(reinterpret_cast<std::uintptr_t>(no_mask.data())));
++    a.b(ready);
++    a.bind(masked);
++    a.add(true, mask, MK, IN);
++    a.bind(ready);
++    a.mov_imm(T4, 0x1000U);
++    if (narrow) { a.sub(true, T5, T4, IN); a.cmp(true, T5, LEFT); csel(LEFT, T5, LEFT, Asm::CC); }
++    else a.sub(true, LEFT, T4, IN);
++  };
++  if (two) { source_at(); resolve(false, w, out); place(SRC, MASKA, false); }
++  a.field(true, A, reg_at(EDI), 8);
++  resolve(false, w, out);
++  place(HA, MK, two);
++  // T7: bytes que se pueden leer sin salir de página. LEFT: bytes que tocan ahora (la cuenta, el turno, la página).
++  a.mov(true, T7, LEFT);
++  a.lsr(true, LEFT, LEFT, shift);
++  a.cmp(true, COUNT, LEFT);
++  csel(LEFT, COUNT, LEFT, Asm::CC);
++  a.field(true, T4, o_more_left, 4);
++  a.cmp_imm(true, T4, 0);
++  a.w(0x9A800400U | (31U << 16) | (Asm::NE << 12) | (T4 << 5) | T4);     // csinc x4, x4, xzr, ne: al menos uno
++  a.cmp(true, T4, LEFT);
++  csel(LEFT, T4, LEFT, Asm::CC);
++  a.lsl(true, LEFT, LEFT, shift);
++  if (!two) {
++    a.field(true, R, reg_at(EAX), w);
++    a.w(0x4E000C00U | (w << 16) | (R << 5) | 4U);                        // dup v4, la letra que se busca
++  }
++  a.mov_imm(IN, 0);
++  const std::uint32_t size = shift << 22;
++  const auto q_at = [&](unsigned v, unsigned base) { a.ldr_q_rr(v, base, IN); };
++  a.bind(wide);
++  a.cmp(true, IN, LEFT);
++  a.b_cond(Asm::CS, miss);
++  a.add_imm(T4, IN, 16);
++  a.cmp(true, T4, T7);
++  a.b_cond(Asm::HI, single);                                             // el final de la página: de una en una
++  q_at(0, HA); q_at(1, MK); a.vec(0x6E201C00U, 0, 0, 1);
++  if (two) { q_at(2, SRC); q_at(3, MASKA); a.vec(0x6E201C00U, 4, 2, 3); }
++  a.vec(0x6E208C00U | size, 0, 0, 4);                                    // cmeq
++  if (while_equal) a.w(0x6E205800U | (0U << 5) | 0U);                    // mvn: lo que para es ser distinta
++  a.w(0x0F0C8400U | (0U << 5) | 0U);                                     // shrn #4: cuatro bits por byte
++  a.w(0x9E660000U | (0U << 5) | T5);
++  a.cbnz(true, T5, hit);
++  a.mov(true, IN, T4);
++  a.b(wide);
++  a.bind(hit);
++  a.rbit(T5, T5);
++  a.clz(T5, T5);
++  a.add(true, IN, IN, 31);
++  a.lsr(true, T5, T5, 2);
++  a.add(true, IN, IN, T5);                                               // el byte donde empieza la que para
++  a.cmp(true, IN, LEFT);
++  a.b_cond(Asm::CS, miss);                                               // estaba más allá de lo que toca
++  a.add_imm(IN, IN, w);
++  a.mov_imm(T6, 1);
++  a.b(settled);
++  a.bind(single);
++  a.ldr_rr(B, HA, IN, w); a.ldr_rr(T5, MK, IN, w); a.eor(true, B, B, T5);
++  if (two) { a.ldr_rr(R, SRC, IN, w); a.ldr_rr(T5, MASKA, IN, w); a.eor(true, R, R, T5); }
++  a.add_imm(IN, IN, w);
++  a.mov_imm(T6, 1);
++  a.cmp(true, R, B);
++  a.b_cond(while_equal ? Asm::NE : Asm::EQ, settled);
++  a.cmp(true, IN, LEFT);
++  a.b_cond(Asm::CC, single);
++  a.bind(miss);
++  a.mov(true, IN, LEFT);
++  a.mov_imm(T6, 0);
++  a.bind(settled);
++  // IN: bytes hechos. T6: paró por la comparación. La última letra mirada da las banderas.
++  a.sub_imm(T7, IN, w);
++  a.ldr_rr(B, HA, T7, w); a.ldr_rr(T5, MK, T7, w); a.eor(true, B, B, T5);
++  if (two) { a.ldr_rr(A, SRC, T7, w); a.ldr_rr(T5, MASKA, T7, w); a.eor(true, A, A, T5); }
++  else a.mov(true, A, R);
++  a.mov(true, SRC, T6);
++  lane_fence();
++  if (two) { a.field(true, T4, reg_at(ESI), 8); a.add(true, T4, T4, IN); a.field(false, T4, reg_at(ESI), 8); }
++  a.field(true, T4, reg_at(EDI), 8); a.add(true, T4, T4, IN); a.field(false, T4, reg_at(EDI), 8);
++  a.lsr(true, LEFT, IN, shift);                                          // elementos
++  a.sub(true, COUNT, COUNT, LEFT);
++  a.field(false, COUNT, reg_at(ECX), 8);
++  a.cmp_imm(true, COUNT, 0);                                             // acabada: se paró, o no quedan. Entonces el último paso lo cuenta la instrucción
++  a.cset(T5, Asm::EQ);
++  a.orr(true, SRC, SRC, T5);
++  a.sub(true, LEFT, LEFT, SRC);
++  a.field(true, T4, o_more, 4); a.add(true, T4, T4, LEFT); a.field(false, T4, o_more, 4);
++  a.field(true, T4, o_more_left, 4); a.sub(true, T4, T4, LEFT); a.field(false, T4, o_more_left, 4);
++  a.w(0x9E670000U | (SRC << 5) | 5U);                                    // fmov d5: alu usa los registros que quedan
++  alu(7, w, true, false);
++  a.w(0x9E660000U | (5U << 5) | T4);
++  a.cbz(true, T4, restart);
++  a.bind(end);
++};
++const auto movbe_emit = [&](const MxOp& op, unsigned out) {
++  const unsigned w = op.width;
++  const bool storing = op.sub == 0xf1;
++  const auto turn = [&] { if (w == 2) a.w(0x5AC00400U | (R << 5) | R); else a.rev(w == 8, R, R); };   // rev16, rev
++  if (storing) {
++    address(op, true); resolve(true, w, out);
++    reg_get(R, op.reg, w, op.rex);
++    turn();
++    store(R, w);
++  } else {
++    address(op, true); resolve(false, w, out);
++    load(R, w);
++    turn();
++    reg_put(R, op.reg, w, op.rex);
++  }
++};
 diff --git a/pc-android/native/x86_mundo_x_x87_arm64.inc b/pc-android/native/x86_mundo_x_x87_arm64.inc
 new file mode 100644
 index 0000000..a4f6b56
