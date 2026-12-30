@@ -2262,7 +2262,7 @@ index 0000000..27ba1b3
 +  return bad_forms ? 1 : 0;
 +}
 diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
-index dfab035..45c30a4 100644
+index dfab035..c4e162e 100644
 --- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
 +++ b/pc-android/native/tests/x86_ether_fuzz_test.cpp
 @@ -13,6 +13,10 @@
@@ -5399,7 +5399,7 @@ index dfab035..45c30a4 100644
      for (std::uint64_t n = 0; n < programs; ++n) {
        Rng program_rng{rng.next()};
        Generator generator(program_rng);
-@@ -811,6 +3759,10 @@ int main(int argc, char** argv) {
+@@ -811,6 +3759,14 @@ int main(int argc, char** argv) {
        const auto initial = random_initial(program_rng);
        const auto code = assemble(program);
        const auto expected = reference.run(code, initial, cap);
@@ -5407,10 +5407,14 @@ index dfab035..45c30a4 100644
 +        std::cout << "program " << n << " es mas largo que el tope: saltado\n";
 +        continue;
 +      }
++      if (expected.faulted && expected.fault.find("page-table entry") != std::string::npos) {   // el programa al azar leyó donde no hay memoria: tampoco es una cuenta que comparar
++        std::cout << "program " << n << " lee fuera de la memoria en la referencia: saltado\n";
++        continue;
++      }
        if (!expected.halted || expected.faulted) {
          std::cerr << "program " << n << " did not finish in the reference: " << expected.fault << '\n';
          return 1;
-@@ -823,6 +3775,7 @@ int main(int argc, char** argv) {
+@@ -823,6 +3779,7 @@ int main(int argc, char** argv) {
          prefix += got.prefix_steps;
          chain_links += got.chain_links;
          candidate_ns += got.elapsed_ns;
@@ -5418,7 +5422,7 @@ index dfab035..45c30a4 100644
          ++compared;
          const auto diff = difference(expected, got);
          if (diff.empty()) continue;
-@@ -849,7 +3802,32 @@ int main(int argc, char** argv) {
+@@ -849,7 +3806,32 @@ int main(int argc, char** argv) {
                << " reference_steps=" << steps << " translated_steps=" << translated
                << " arm64_blocks=" << (Cpu::ether_arm64_host() ? "yes" : "no")
                << " prefix_steps=" << prefix << " chain_links=" << chain_links << " reference_ns=" << reference_ns
@@ -13907,7 +13911,7 @@ index 0000000..2a56419
 +#endif
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
 new file mode 100644
-index 0000000..1aa7ee9
+index 0000000..9b819e4
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
 @@ -0,0 +1,2901 @@
@@ -14734,21 +14738,21 @@ index 0000000..1aa7ee9
 +// La página que sigue a la de `linear`, traducida como lo haría el paso exacto al ir a buscar los bytes que faltan. Si no está,
 +// o no se puede ejecutar, no se da: la instrucción la hace el paso exacto y él entrega el fallo.
 +inline Cpu::MxFar Cpu::mx_far_page(std::uint64_t linear) {
-+  MxFar far;
++  MxFar beyond;
 +  const auto next = (linear | 0xfffU) + 1U;
-+  if (!canonical(next)) return far;
++  if (!canonical(next)) return beyond;
 +  struct Keep { Cpu& cpu; InstructionPage page; ~Keep() { cpu.instruction_page_ = page; } } keep{*this, instruction_page_};
 +  try {
 +    bool ordinary = false;
 +    const auto physical = translate_instruction(next, ordinary);
-+    if (!ordinary || !bulk_memory_range(physical, 1, false)) return far;
-+    far.physical = physical;
-+    far.version = memory.watch_code_page(physical);
-+    far.tracked = instruction_page_.tracked && instruction_page_.linear == next && instruction_page_.memory_epoch == memory.page_table_epoch();
-+    far.given = true;
++    if (!ordinary || !bulk_memory_range(physical, 1, false)) return beyond;
++    beyond.physical = physical;
++    beyond.version = memory.watch_code_page(physical);
++    beyond.tracked = instruction_page_.tracked && instruction_page_.linear == next && instruction_page_.memory_epoch == memory.page_table_epoch();
++    beyond.given = true;
 +  } catch (const Trap&) {
 +  }
-+  return far;
++  return beyond;
 +}
 +
 +// El tramo se quedó sin bytes antes de acabar su primera instrucción. Primero se comprueba que de verdad cruza (con cualquier
@@ -14765,15 +14769,15 @@ index 0000000..1aa7ee9
 +    if (trial.count && trial.size > avail) { crosses = true; break; }
 +  }
 +  if (!crosses) return true;
-+  const auto far = mx_far_page(eip);
-+  if (!far.given) return false;
-+  memory.read_block(bus_address(far.physical), plan.bytes.data() + avail, 15);
++  const auto beyond = mx_far_page(eip);
++  if (!beyond.given) return false;
++  memory.read_block(bus_address(beyond.physical), plan.bytes.data() + avail, 15);
 +  mx_decode(plan, plan.bytes.data(), avail + 15U, 1);
 +  if (!plan.count || plan.size <= avail || plan.size > 15) { plan.count = plan.size = 0; return true; }
 +  plan.split = true;
 +  plan.near_version = plan.version;
-+  plan.far_physical = far.physical;
-+  plan.far_version = far.version;
++  plan.far_physical = beyond.physical;
++  plan.far_version = beyond.version;
 +  plan.version = (++mx_split_seq_) | (std::uint64_t{1} << 63);
 +  return true;
 +}
@@ -14835,17 +14839,17 @@ index 0000000..1aa7ee9
 +  auto& plan = mx_plans_[2 * set + way];
 +  const unsigned avail = std::min<unsigned>(kMxBytes, 0x1000U - unsigned(code_physical & 0xfffU));
 +  bool hit = plan.physical == code_physical && plan.size && version && plan.version == version;
-+  MxFar far;
++  MxFar beyond;
 +  if (plan.split && plan.physical == code_physical && plan.size) {
-+    far = mx_far_page(eip);
-+    if (!far.given) return 0;            // la segunda página no está: el fallo lo entrega el paso exacto
-+    const bool same = far.physical == plan.far_physical && (!version || plan.near_version == version) &&
-+                      (!far.version || plan.far_version == far.version);
-+    hit = same && version && far.version;
++    beyond = mx_far_page(eip);
++    if (!beyond.given) return 0;            // la segunda página no está: el fallo lo entrega el paso exacto
++    const bool same = beyond.physical == plan.far_physical && (!version || plan.near_version == version) &&
++                      (!beyond.version || plan.far_version == beyond.version);
++    hit = same && version && beyond.version;
 +    if (same && !hit) {                  // alguna sin versión: se comparan los bytes de las dos
 +      std::array<std::uint8_t, kMxBytes> now{};
 +      memory.read_block(bus_address(code_physical), now.data(), avail);
-+      memory.read_block(bus_address(far.physical), now.data() + avail, plan.size - avail);
++      memory.read_block(bus_address(beyond.physical), now.data() + avail, plan.size - avail);
 +      hit = std::memcmp(now.data(), plan.bytes.data(), plan.size) == 0;
 +    }
 +  } else if (!hit && plan.physical == code_physical && plan.size && !version) {
@@ -14896,7 +14900,7 @@ index 0000000..1aa7ee9
 +      try { settled = mx_decode_split(plan, avail); }
 +      catch (...) { plan.physical = ~std::uint64_t{0}; throw; }
 +      if (!settled) { plan.physical = ~std::uint64_t{0}; mx_plan_ = nullptr; return 0; }
-+      if (plan.split) far = mx_far_page(eip);
++      if (plan.split) beyond = mx_far_page(eip);
 +    }
 +    mx_mark_flags(plan);
 +    if (plan.ended_by) ++mx_stats_.ended_by[plan.ended_by & 0x1ffU];
@@ -14909,8 +14913,8 @@ index 0000000..1aa7ee9
 +  }
 +  mx_plan_ = &plan;
 +  // Remember the way here while the page tables stay watched and the page has a version.
-+  const bool kept = plan.split ? version && plan.near_version == version && plan.far_version && far.version == plan.far_version &&
-+                                     far.physical == plan.far_physical && far.tracked && mxn_static_ram(far.physical)
++  const bool kept = plan.split ? version && plan.near_version == version && plan.far_version && beyond.version == plan.far_version &&
++                                     beyond.physical == plan.far_physical && beyond.tracked && mxn_static_ram(beyond.physical)
 +                               : plan.version == version;
 +  if (mx_cacheable_ && plan.version && kept && instruction_page_.tracked &&
 +      instruction_page_.linear == (eip & ~std::uint64_t{0xfff}) && instruction_page_.memory_epoch == mx_seen_.epoch &&
