@@ -2309,7 +2309,7 @@ index 0000000..27ba1b3
 +  return bad_forms ? 1 : 0;
 +}
 diff --git a/pc-android/native/tests/x86_ether_fuzz_test.cpp b/pc-android/native/tests/x86_ether_fuzz_test.cpp
-index dfab035..ae48ca6 100644
+index dfab035..a3a1ddb 100644
 --- a/pc-android/native/tests/x86_ether_fuzz_test.cpp
 +++ b/pc-android/native/tests/x86_ether_fuzz_test.cpp
 @@ -13,6 +13,11 @@
@@ -3752,7 +3752,7 @@ index dfab035..ae48ca6 100644
    for (std::size_t i = 0; i < a.data.size(); ++i) {
      if (a.data[i] == b.data[i]) continue;
      out << " memory@" << (kData + i) << " ref=" << unsigned(a.data[i]) << " got=" << unsigned(b.data[i]);
-@@ -788,21 +2044,3438 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
+@@ -788,21 +2044,3457 @@ void reduce(std::vector<Node>& nodes, const std::function<bool()>& still_fails)
  int main(int argc, char** argv) {
    std::uint64_t seed = 0x45746865724655ULL, programs = 400;
    unsigned show = 4;
@@ -5173,8 +5173,22 @@ index dfab035..ae48ca6 100644
 +        ++done; faults += expected.faulted;
 +        auto d = difference(expected, got);
 +        if (d.empty() && reference.machine.cpu.xcr0 != nucleus.machine.cpu.xcr0) d = " xcr0";
++        if (const char* one = std::getenv("ESTADO_CASO"); one && done == std::uint64_t(std::strtoll(one, nullptr, 0))) {
++          // Ese caso, paso a paso en la referencia: dónde va, qué hay ahí y cómo quedan las banderas y RAX.
++          auto& cpu = reference.machine.cpu;
++          set(reference, s);
++          (void)reference.run(code, initial, 0);
++          std::printf("caso %llu: rax=%llx rcx=%llx rdx=%llx rdi=%llx rsi=%llx eflags=%x\n", (unsigned long long)done, (unsigned long long)initial.regs[RAX], (unsigned long long)initial.regs[RCX], (unsigned long long)initial.regs[RDX], (unsigned long long)initial.regs[RDI], (unsigned long long)initial.regs[RSI], initial.eflags);
++          for (unsigned n = 0; n < 40 && !cpu.halted && !cpu.fault; ++n) {
++            std::uint8_t at[8]; cpu.memory.read_block(cpu.eip, at, 8);
++            std::printf("  %llx: %02x %02x %02x %02x %02x %02x", (unsigned long long)cpu.eip, at[0], at[1], at[2], at[3], at[4], at[5]);
++            (void)cpu.step();
++            std::printf("  -> eflags=%x rax=%llx%s\n", cpu.eflags, (unsigned long long)cpu.regs[RAX], cpu.fault ? " FALLO" : "");
++          }
++          std::printf("  nucleo: eflags=%x rax=%llx rip=%llx retirados=%llu\n", got.eflags, (unsigned long long)got.regs[RAX], (unsigned long long)got.rip, (unsigned long long)got.retired);
++        }
 +        if (!d.empty() && ++wrong < 12) {
-+          std::cout << what << d << "\n   xcr0=" << s.xcr0 << " xsave=" << s.xsave << " fxsr=" << s.fxsr << " off=" << s.off << " rbx=" << std::hex << initial.regs[RBX] << " eax=" << initial.regs[RAX] << std::dec << " [" << expected.fault << "]\n   ";
++          std::cout << what << " (caso " << done << ")" << d << "\n   xcr0=" << s.xcr0 << " xsave=" << s.xsave << " fxsr=" << s.fxsr << " off=" << s.off << " rbx=" << std::hex << initial.regs[RBX] << " eax=" << initial.regs[RAX] << std::dec << " [" << expected.fault << "]\n   ";
 +          for (auto b : code) std::printf("%02x ", b);
 +          std::fflush(stdout); std::cout << std::endl;
 +        }
@@ -5224,6 +5238,7 @@ index dfab035..ae48ca6 100644
 +        }
 +        if (turn & 2U) put(code, {0x48, 0x11, 0xc7});
 +        put(code, {0x9c, 0x41, 0x5e, 0xf4});                                // pushf; pop r14; hlt
++        if (std::getenv("ESTADO_SALTA_PREGUNTAS")) continue;                // se hacen (gastan el mismo azar) pero no se corren
 +        judge("pregunta", code, initial, s);
 +      }
 +      for (unsigned turn = 0; turn < (only_asks ? 0U : 60000U / short_run); ++turn) {      // las imágenes
@@ -5238,8 +5253,11 @@ index dfab035..ae48ca6 100644
 +        initial.ftw = std::uint16_t(v.chance(30) ? 0xffffU : v.chance(30) ? 0U : std::uint32_t(v.next()));
 +        initial.mxcsr = v.chance(60) ? 0x1f80U : (0x1f80U | (v.below(4) << 13) | (v.next() & 0x807fU)) & 0xffffU;
 +        const auto where = v.below(40);
++        // Junto al programa: en la página de antes, acabando donde él empieza, o en su misma página, detrás de él. Encima del
++        // propio programa no: lo que queda después es un programa al azar que puede no acabar nunca, y ahí la prueba no compara igual.
++        const auto code_side = [](unsigned r) -> std::uint64_t { return r < 4 ? kCode - 64U * (17U + r) : kCode + 64U * (6U + r); };
 +        std::uint64_t at = where < 8 ? kData + 0x1000U - 64U * (1U + v.below(13)) : where < 10 ? kData + 0x2000U - 64U * (1U + v.below(13)) : where == 10 ? 0x8000000000000000ULL | (v.next() & ~std::uint64_t{63})
-+                         : where == 11 ? kCode - 64U * v.below(13) : kData + 64U * v.below(100);
++                         : where == 11 ? code_side(v.below(13)) : kData + 64U * v.below(100);
 +        if (v.chance(8)) at += v.chance(50) ? 16U * (1U + v.below(3)) : 1U + v.below(63);
 +        initial.regs[RBX] = at;
 +        initial.regs[RAX] = v.chance(45) ? 7U : v.chance(60) ? v.below(8) : v.next();
@@ -5277,6 +5295,7 @@ index dfab035..ae48ca6 100644
 +        }
 +        if (turn & 2U) put(code, {0x48, 0x11, 0xc7});
 +        put(code, {0x9c, 0x41, 0x5e, 0xf4});
++        if (const char* only = std::getenv("ESTADO_SOLO_CODIGO"); only && where != 11 && (turn % 16U) >= unsigned(std::strtol(only, nullptr, 0))) continue;   // las que caen sobre el propio programa, y de las demás unas pocas
 +        judge("imagen", code, initial, s);
 +      }
 +      std::cout << "estado: hechas=" << done << " malos=" << wrong << " fallos=" << faults << " nativo=" << nucleus.machine.cpu.mundo_x_stats().native_steps << '\n';
@@ -7193,7 +7212,7 @@ index dfab035..ae48ca6 100644
      for (std::uint64_t n = 0; n < programs; ++n) {
        Rng program_rng{rng.next()};
        Generator generator(program_rng);
-@@ -811,8 +5484,17 @@ int main(int argc, char** argv) {
+@@ -811,8 +5503,17 @@ int main(int argc, char** argv) {
        const auto initial = random_initial(program_rng);
        const auto code = assemble(program);
        const auto expected = reference.run(code, initial, cap);
@@ -7211,7 +7230,7 @@ index dfab035..ae48ca6 100644
          return 1;
        }
        steps += expected.retired;
-@@ -823,6 +5505,7 @@ int main(int argc, char** argv) {
+@@ -823,6 +5524,7 @@ int main(int argc, char** argv) {
          prefix += got.prefix_steps;
          chain_links += got.chain_links;
          candidate_ns += got.elapsed_ns;
@@ -7219,7 +7238,7 @@ index dfab035..ae48ca6 100644
          ++compared;
          const auto diff = difference(expected, got);
          if (diff.empty()) continue;
-@@ -849,7 +5532,32 @@ int main(int argc, char** argv) {
+@@ -849,7 +5551,32 @@ int main(int argc, char** argv) {
                << " reference_steps=" << steps << " translated_steps=" << translated
                << " arm64_blocks=" << (Cpu::ether_arm64_host() ? "yes" : "no")
                << " prefix_steps=" << prefix << " chain_links=" << chain_links << " reference_ns=" << reference_ns
