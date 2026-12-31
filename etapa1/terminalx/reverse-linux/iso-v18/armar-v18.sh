@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reverse D Linux v18: la ISO v17 con DirectX de 32 bits (ajustes-v18.sh) y el arranque que deja ver los archivos a los programas de
+# Reverse D Linux v18: la ISO v17 con DirectX de 32 bits y DirectX 10 (ajustes-v18.sh) y el arranque que deja ver los archivos a los programas de
 # 32 bits (iso-v15/init, xino=off). Como la v17, se cambia en su sitio: un disco hecho con la v16 o la v17 sigue leyendo bien.
 # Antes: Prime/src/puente/mundox_dx/construir-todo.sh. Uso: armar-v18.sh CARPETA_mundox_dx
 set -euo pipefail

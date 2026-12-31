@@ -51,7 +51,7 @@ git -C "$prime" apply --index --binary "$r/directx.patch"
 git -C "$prime" apply --index --binary "$r/tarjeta.patch"
 # sonido.patch: la tarjeta de sonido avanza a tiempo real (antes devolvía todo de golpe, Linux la daba por parada y salía silencio).
 git -C "$prime" apply --index --binary "$r/sonido.patch"
-# directx32.patch: DirectX 9 y 11 de los juegos de Windows de 32 bits, por la misma GPU Mundo X (wine/construir-32.sh).
+# directx32.patch: DirectX 9, 10 y 11 en 32 bits y DirectX 10 en 64, por la misma GPU Mundo X; un rechazo de la tarjeta llega al juego como error.
 git -C "$prime" apply --index --binary "$r/directx32.patch"
 git -C "$prime" -c commit.gpgsign=false commit -qm "Salida directa: Adreno a pantalla, puntero en la gráfica y orden en la corriente del motor"
 test -z "$(git -C "$prime" status --porcelain)"
