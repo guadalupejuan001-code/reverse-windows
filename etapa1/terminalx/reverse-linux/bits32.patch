@@ -602,7 +602,7 @@ index 236212b..2e0b109 100644
    // La página entera tiene que ser RAM corriente (no un dispositivo ni una ROM con efectos): si no, no hay página nativa.
    try {
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
-index 6a66b73..ab8fa6f 100644
+index 6a66b73..7451a84 100644
 --- a/pc-android/native/x86_mundo_x_interpreter.inc
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
 @@ -21,7 +21,7 @@ inline unsigned Cpu::mx_page_slot(std::uint64_t physical) noexcept {
@@ -1127,7 +1127,18 @@ index 6a66b73..ab8fa6f 100644
            regs[op.reg] = value;
            break;
          }
-@@ -3155,7 +3227,7 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+@@ -2929,8 +3001,9 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+               (op.vex && (!(cr4 & 0x200U) || (cr0 & 0xcU) || !(cr4 & (1U << 18)) || (xcr0 & 6U) != 6U || !wide_ready_))) {
+             const auto old_xmm = xmm;
+             const auto old_ymm = ymm_hi;
++            const auto old_mxcsr = mxcsr;   // las marcas de las celdas que sí pasaron antes de la que falla no se quedan: sólo las de la falta
+             try { whole = mx_scalar_op(here, next); }
+-            catch (const Trap&) { xmm = old_xmm; ymm_hi = old_ymm; throw; }
++            catch (const Trap&) { xmm = old_xmm; ymm_hi = old_ymm; mxcsr = old_mxcsr; throw; }
+           } else whole = mx_scalar_op(here, next);
+           if (!whole) {
+             if (cursor_ == here) goto stop;  // nothing ran
+@@ -3155,7 +3228,7 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
          }
          case MxKind::Jcc:
            if (condition(op.alu)) {
@@ -1136,7 +1147,7 @@ index 6a66b73..ab8fa6f 100644
              (void)segment_linear(CS, target, 1, Access::Execute);
              eip = target;
              mx_back_edge_ = target <= here;
-@@ -3166,7 +3238,7 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+@@ -3166,7 +3239,7 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
            ++retired;
            goto done;
          case MxKind::Jmp: {
@@ -1145,7 +1156,7 @@ index 6a66b73..ab8fa6f 100644
            (void)segment_linear(CS, target, 1, Access::Execute);
            eip = target;
            mx_back_edge_ = target <= here;
-@@ -3175,12 +3247,12 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+@@ -3175,12 +3248,12 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
            goto done;
          }
          case MxKind::Call: {
@@ -1162,7 +1173,7 @@ index 6a66b73..ab8fa6f 100644
            regs[ESP] = sp;
            eip = target;
            last_relative_call_return_ip_ = next;
-@@ -3197,9 +3269,9 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+@@ -3197,9 +3270,9 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
            // RSP = RBP, then POP RBP (the scalar's order).
            const auto sp = regs[EBP];
            std::uint64_t bus;
@@ -1175,7 +1186,7 @@ index 6a66b73..ab8fa6f 100644
            regs[EBP] = value;
            break;
          }
-@@ -3208,14 +3280,14 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+@@ -3208,14 +3281,14 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
            if (!op.mem) value = regs[op.rm];
            else {
              std::uint64_t bus;
@@ -1195,7 +1206,7 @@ index 6a66b73..ab8fa6f 100644
            regs[ESP] = sp;
            break;
          }
-@@ -3225,16 +3297,16 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+@@ -3225,16 +3298,16 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
            if (!op.mem) target = regs[op.rm];
            else {
              std::uint64_t bus;
@@ -1217,7 +1228,7 @@ index 6a66b73..ab8fa6f 100644
              regs[ESP] = sp;
              eip = target;
              if (codec_enabled_ && cpl() == 3) laplace_codec_call(eip, next);
-@@ -3251,10 +3323,10 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+@@ -3251,10 +3324,10 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
          case MxKind::Ret: {
            const auto sp = regs[ESP];
            std::uint64_t bus;
@@ -1231,7 +1242,7 @@ index 6a66b73..ab8fa6f 100644
            eip = target;
            ++instructions;
            ++retired;
-@@ -3282,7 +3354,13 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
+@@ -3282,7 +3355,13 @@ inline unsigned Cpu::mx_run(const MxPlan& plan, unsigned budget) {
      // Código que se reescribe a sí mismo. Sólo por este camino (y por las atómicas de carril) se puede guardar en la página del
      // propio tramo: con versión no se da a mano, y sin ella mxn_guard_code la retira; por eso el nativo y el camino directo salen
      // hasta aquí. Si lo que queda del tramo ya no es lo que se leyó, se deja y se vuelve a leer.
@@ -1246,7 +1257,7 @@ index 6a66b73..ab8fa6f 100644
      continue;
    stop:
      eip = here;
-@@ -3302,7 +3380,7 @@ native_next:
+@@ -3302,7 +3381,7 @@ native_next:
      const MxPlan* cur = &plan;
      const auto vigente = [&](const MxNext& way) __attribute__((always_inline)) {
        return way.rip == eip && way.stamp == mx_stamp_ && way.cr3 == cr3 && way.policy == mx_xpolicy_ && way.plan &&
@@ -1255,7 +1266,7 @@ index 6a66b73..ab8fa6f 100644
      };
      unsigned blocks = 0;
      for (;;) {
-@@ -3413,7 +3491,7 @@ inline bool Cpu::mx_scalar_op(std::uint64_t here, std::uint64_t next) {
+@@ -3413,7 +3492,7 @@ inline bool Cpu::mx_scalar_op(std::uint64_t here, std::uint64_t next) {
    std::uint8_t op;
    for (;;) {
      op = fetch8();
@@ -1264,7 +1275,7 @@ index 6a66b73..ab8fa6f 100644
      if (op == 0x66) { operand_override_ = true; rex_ = 0; continue; }
      if (op == 0x67) { address_override_ = true; rex_ = 0; continue; }
      if (op == 0xf2 || op == 0xf3) { repeat_ = op; rex_ = 0; continue; }
-@@ -3427,7 +3505,7 @@ inline bool Cpu::mx_scalar_op(std::uint64_t here, std::uint64_t next) {
+@@ -3427,7 +3506,7 @@ inline bool Cpu::mx_scalar_op(std::uint64_t here, std::uint64_t next) {
      break;
    }
    op32_ = true != operand_override_;
