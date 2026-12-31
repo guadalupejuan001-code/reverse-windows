@@ -1,0 +1,125 @@
+diff --git a/src/virtio_sound.hpp b/src/virtio_sound.hpp
+index 3c09379..1a4b41f 100644
+--- a/src/virtio_sound.hpp
++++ b/src/virtio_sound.hpp
+@@ -7,8 +7,8 @@
+ //
+ // Ofrece un solo flujo de salida: U8 o S16, de 8 000 a 48 000 Hz, mono o
+ // estéreo. Cada mensaje de la cola tx es un periodo del búfer del invitado; el
+-// dispositivo lo copia a un anillo (AudioRing) y lo devuelve, y así el
+-// invitado cree que ya sonó. El anillo es pequeño (unos 80 ms), y lo vacía
++// dispositivo lo copia a un anillo (AudioRing) y lo devuelve cuando habría
++// terminado de sonar. El anillo es pequeño (unos 80 ms), y lo vacía
+ // quien reproduce de verdad (AudioTrack en Android, a ritmo real), así que el
+ // ritmo del invitado lo marca el reloj de audio del teléfono.
+ 
+@@ -135,7 +135,7 @@ class VirtioSound final {
+ 
+   struct Evidence {
+     std::uint64_t control = 0, periods = 0, bytes = 0, interrupts = 0, notifies = 0, bad_descriptors = 0;
+-    std::uint64_t starts = 0, stops = 0, refused = 0;
++    std::uint64_t starts = 0, stops = 0, refused = 0, lost = 0;
+     std::uint8_t status = 0;
+   };
+ 
+@@ -248,7 +248,7 @@ class VirtioSound final {
+         << ",\"control\":" << evidence_.control << ",\"periods\":" << evidence_.periods
+         << ",\"bytes\":" << evidence_.bytes << ",\"played\":" << ring_->taken()
+         << ",\"starts\":" << evidence_.starts << ",\"stops\":" << evidence_.stops
+-        << ",\"refused\":" << evidence_.refused << ",\"interrupts\":" << evidence_.interrupts
++        << ",\"refused\":" << evidence_.refused << ",\"lost\":" << evidence_.lost << ",\"interrupts\":" << evidence_.interrupts
+         << ",\"notifies\":" << evidence_.notifies << ",\"bad_descriptors\":" << evidence_.bad_descriptors << '}';
+   }
+ 
+@@ -291,6 +291,10 @@ class VirtioSound final {
+   unsigned rate_ = 48000, channels_ = 2, bits_ = 16;
+   std::uint32_t period_bytes_ = 0;
+   std::deque<Chain> periods_;
++  using Clock = std::chrono::steady_clock;
++  std::size_t placed_ = 0;             // cuántos de los primeros ya están en el anillo
++  Clock::time_point due_{};            // cuándo termina de sonar el primero
++  bool clocked_ = false, late_ = false;
+   std::vector<std::uint8_t> scratch_;
+ 
+   static constexpr std::uint64_t kFeatures = 1ULL << 32;  // VIRTIO_F_VERSION_1
+@@ -340,6 +344,8 @@ class VirtioSound final {
+     isr_ = 0;
+     for (auto& q : queue_) q = Queue{};
+     periods_.clear();
++    placed_ = 0;
++    clocked_ = late_ = false;
+     state_ = State::Idle;
+   }
+ 
+@@ -574,6 +580,7 @@ class VirtioSound final {
+           return kOk;
+         case 0x0104:  // START
+           state_ = State::Running;
++          clocked_ = false;
+           ++evidence_.starts;
+           pump();
+           return kOk;
+@@ -587,6 +594,8 @@ class VirtioSound final {
+             finish(periods_.front(), kOk);
+             periods_.pop_front();
+           }
++          placed_ = 0;
++          clocked_ = late_ = false;
+           return kOk;
+       }
+     }
+@@ -635,22 +644,41 @@ class VirtioSound final {
+     used(index, chain.head, scatter(chain, reply, sizeof reply));
+   }
+ 
+-  // While running, each period that fits in the ring goes in and back.
++  // Como una tarjeta de verdad: lo que el invitado manda pasa al altavoz en cuanto cabe, pero cada periodo vuelve cuando
++  // habría terminado de sonar, uno tras otro. Devolverlos todos de golpe daba la vuelta entera a su búfer: Linux veía la
++  // posición en el mismo sitio, creía que nada avanzaba y a los 100 ms cerraba el sonido ("Input/output error") para siempre.
++  // Tampoco se para si el altavoz del teléfono se atrasa o aún se está abriendo: ese trozo se pierde y el ritmo sigue.
+   void pump() {
+-    while (state_ == State::Running && !periods_.empty()) {
+-      const auto& chain = periods_.front();
+-      const auto bytes = chain.in_bytes - 4;
+-      if (bytes > ring_->room()) break;
+-      scratch_.resize(bytes);
+-      if (gather(chain, 4, scratch_.data(), bytes)) {
+-        ring_->put(scratch_.data(), bytes);
+-        evidence_.bytes += bytes;
+-        ++evidence_.periods;
+-        finish(chain, kOk);
+-      } else {
+-        finish(chain, kIoErr);
++    while (state_ == State::Running) {
++      while (placed_ < periods_.size()) {
++        auto& chain = periods_[placed_];
++        const auto bytes = chain.in_bytes - 4;
++        if (bytes > ring_->room()) break;
++        scratch_.resize(bytes);
++        if (gather(chain, 4, scratch_.data(), bytes)) {
++          ring_->put(scratch_.data(), bytes);
++          evidence_.bytes += bytes;
++        } else chain.ok = false;
++        ++placed_;
+       }
++      if (periods_.empty()) { clocked_ = false; return; }
++      const auto now = Clock::now();
++      const auto& front = periods_.front();
++      const auto lasts = std::chrono::microseconds((front.in_bytes - 4) * 1000000ULL / (std::uint64_t(rate_) * channels_ * (bits_ / 8)));
++      if (!clocked_) { clocked_ = true; due_ = now + lasts; }
++      if (now < due_) return;
++      if (!placed_) {
++        if (now < due_ + (late_ ? std::chrono::microseconds(0) : std::chrono::microseconds(40000))) return;
++        late_ = true;
++        ++evidence_.lost;
++      } else { --placed_; late_ = false; ++evidence_.periods; }
++      finish(front, front.ok ? kOk : kIoErr);
+       periods_.pop_front();
++      // El reloj del altavoz no es éste: si se queda sin nada, un poco más deprisa; si se le acumula, un poco más despacio. Y un
++      // atraso de la máquina no se recupera de golpe.
++      const auto left = ring_->queued(), free = ring_->room();
++      const auto step = left == 0 ? lasts * 9 / 10 : left > 3 * free ? lasts * 51 / 50 : lasts;
++      due_ = std::max(due_ + step, now + lasts / 2);
+     }
+   }
+ };

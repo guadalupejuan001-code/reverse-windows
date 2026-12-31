@@ -47,6 +47,10 @@ git -C "$prime" apply --index --binary "$r/directx.patch"
 # tarjeta.patch: GPU Mundo X. Una sola puerta de Vulkan para OpenGL, Vulkan y DirectX; detrás, el controlador propio (Turnip reconstruido:
 # memoria de 8 bits, estado mínimo compacto) y, si no puede, el del teléfono.
 git -C "$prime" apply --index --binary "$r/tarjeta.patch"
+# sonido.patch: la tarjeta de sonido avanza a tiempo real (antes devolvía todo de golpe, Linux la daba por parada y salía silencio).
+git -C "$prime" apply --index --binary "$r/sonido.patch"
+# directx32.patch: DirectX 9 y 11 de los juegos de Windows de 32 bits, por la misma GPU Mundo X (wine/construir-32.sh).
+git -C "$prime" apply --index --binary "$r/directx32.patch"
 git -C "$prime" -c commit.gpgsign=false commit -qm "Salida directa: Adreno a pantalla, puntero en la gráfica y orden en la corriente del motor"
 test -z "$(git -C "$prime" status --porcelain)"
 (cd "$prime" && python3 scripts/verify_deps.py)

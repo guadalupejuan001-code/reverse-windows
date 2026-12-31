@@ -1,0 +1,1604 @@
+diff --git a/src/puente/mundox_dx/LEEME.md b/src/puente/mundox_dx/LEEME.md
+index 48d8da1..006ebeb 100644
+--- a/src/puente/mundox_dx/LEEME.md
++++ b/src/puente/mundox_dx/LEEME.md
+@@ -56,6 +56,10 @@ de DXGI sirven a D3D12; D3D9 vive en la tarjeta de D3D11.
+ - `construir-android.sh`: los motores y la tarjeta para arm64 (seis bibliotecas para el APK).
+ - `construir-todo.sh`: todo en el host (banco, tarjeta, invitado Linux, DLL de Wine).
+ - `wine/`: `dxgi.dll` (todo el cartero) y `d3d9.dll`, `d3d11.dll`, `d3d12.dll` que reenvían a él.
++- `wine/32/` (`construir-32.sh`): las mismas piezas para juegos de Windows de 32 bits (D3D9, D3D11 y DXGI; los de D3D12 son de
++  64). Por el canal viaja siempre el formato de 64 bits, así que la tarjeta es la misma: `mx_dx_ancho*.hpp` tiene las gemelas
++  de 64 bits de las estructuras que cambian de tamaño y el generador las usa. `pruebas/datos.cpp` escribe esas estructuras:
++  la salida de 32 y la de 64 tienen que ser iguales.
+ - Un objeto tiene una sola cuenta de referencias para todas sus caras (como en el motor) y la
+   tarjeta le da un solo número (identidad COM por IUnknown).
+ - `banco/`, `pruebas/`: banco en un proceso, invitado Linux por virtio-gpu y fuzz con ASan
+diff --git a/src/puente/mundox_dx/construir-todo.sh b/src/puente/mundox_dx/construir-todo.sh
+index 4563bfd..1b530c6 100755
+--- a/src/puente/mundox_dx/construir-todo.sh
++++ b/src/puente/mundox_dx/construir-todo.sh
+@@ -35,4 +35,5 @@ $CXX -std=c++17 -O2 -shared $L wine/d3d11_mx.cpp -o wine/d3d11.dll
+ $CXX -std=c++17 -O2 -shared $L wine/d3d12_mx.cpp -o wine/d3d12.dll
+ $CXX -std=c++17 -O2 -shared $L wine/d3d9_mx.cpp -o wine/d3d9.dll
+ x86_64-w64-mingw32-strip wine/*.dll
++bash wine/construir-32.sh   # las mismas para juegos de 32 bits (D3D9, D3D11 y DXGI)
+ echo hecho
+diff --git a/src/puente/mundox_dx/gen/generar_dx.py b/src/puente/mundox_dx/gen/generar_dx.py
+index 7cef948..0229d20 100644
+--- a/src/puente/mundox_dx/gen/generar_dx.py
++++ b/src/puente/mundox_dx/gen/generar_dx.py
+@@ -626,6 +626,16 @@ def out_count(n, c):
+         return c
+     return '1'
+ 
++# Lo que mide distinto en un juego de 32 bits (mx_dx_ancho.hpp)
++ANCHO = ('DXGI_SWAP_CHAIN_DESC', 'HWND', 'D3DPRESENT_PARAMETERS', 'D3DDEVICE_CREATION_PARAMETERS', 'D3DPRESENTSTATS', 'D3DADAPTER_IDENTIFIER9')
++SUELTO = ('SIZE_T', 'HANDLE', 'HWND')
++
++def ancho(b):
++    return FAM != 'd3d12' and b in ANCHO
++
++def suelto(p):
++    return FAM != 'd3d12' and '*' not in p['type'] and base_type(p['type']) in SUELTO
++
+ def wide(b):
+     return FAM == 'd3d11' and b in WIDE
+ 
+@@ -668,7 +678,7 @@ for s in (WIDE if FAM == 'd3d11' else []):
+     fields = structs[s]['fields']
+     w('struct W_%s {' % s)
+     for f in fields:
+-        t = 'uint16_t' if f['type'] == 'WCHAR' else f['type']
++        t = {'WCHAR': 'uint16_t', 'SIZE_T': 'uint64_t', 'HMONITOR': 'uint64_t'}.get(f['type'], f['type'])
+         w('  %s %s%s;' % (t, f['name'], '[%s]' % f['arr'] if f['arr'] else ''))
+     w('};')
+     w('inline void to_wire(const %s& a, W_%s& b) {' % (s, s))
+@@ -678,7 +688,7 @@ for s in (WIDE if FAM == 'd3d11' else []):
+         elif f['arr']:
+             w('  std::memcpy(b.%s, a.%s, sizeof b.%s);' % (f['name'], f['name'], f['name']))
+         else:
+-            w('  b.%s = a.%s;' % (f['name'], f['name']))
++            w(('  b.%s = uint64_t(uintptr_t(a.%s));' if f['type'] == 'HMONITOR' else '  b.%s = a.%s;') % (f['name'], f['name']))
+     w('}')
+     w('inline void from_wire(const W_%s& b, %s& a) {' % (s, s))
+     for f in fields:
+@@ -687,7 +697,8 @@ for s in (WIDE if FAM == 'd3d11' else []):
+         elif f['arr']:
+             w('  std::memcpy(a.%s, b.%s, sizeof a.%s);' % (f['name'], f['name'], f['name']))
+         else:
+-            w('  a.%s = b.%s;' % (f['name'], f['name']))
++            w(('  a.%s = reinterpret_cast<HMONITOR>(uintptr_t(b.%s));' if f['type'] == 'HMONITOR' else '  a.%s = mx_cabe<SIZE_T>(b.%s);' if f['type'] == 'SIZE_T'
++               else '  a.%s = b.%s;') % (f['name'], f['name']))
+     w('}')
+ w('}  // namespace mxdx')
+ 
+@@ -734,6 +745,8 @@ def guest_method(cls, owner, m):
+                 g('    e.u8(%s != nullptr);' % n)
+             else:
+                 g('    e.put(%s, sizeof(%s) * %s);' % (n, b, p['fixed']))
++        elif k == 'escalar' and suelto(p):
++            g('    mx_put_ancho(e, %s);' % n)
+         elif k == 'escalar' or k == 'struct_valor':
+             g('    e.put(&%s, sizeof(%s));' % (n, n))
+         elif k == 'guid':
+@@ -745,14 +758,14 @@ def guest_method(cls, owner, m):
+         elif k == 'entrada' and F9 and n in NULLED_INPUTS:
+             g('    (void)%s; e.u8(0);   // opcional: el motor no la usa' % n)
+         elif k == 'salida' and is_inout_struct(owner, m, p):
+-            g('    e.arr(%s, sizeof(%s), 1);   // de ida y vuelta' % (n, b))
++            g(('    mx_arr_64(e, %s, 1);   // de ida y vuelta' % n) if ancho(b) else '    e.arr(%s, sizeof(%s), 1);   // de ida y vuelta' % (n, b))
+         elif k == 'salida' and F9 and n in SHARED_OUT:
+             g('    // %s: sin recursos compartidos entre procesos' % n)
+         elif k == 'entrada':
+             if wide(b):
+                 g('    if (%s) { W_%s t; to_wire(*%s, t); e.u8(1); e.put(&t, sizeof t); } else e.u8(0);' % (n, b, n))
+             else:
+-                g('    e.arr(%s, sizeof(%s), %s);' % (n, b, c or '1'))
++                g(('    mx_arr_64(e, %s, size_t(%s));' % (n, c or '1')) if ancho(b) else '    e.arr(%s, sizeof(%s), %s);' % (n, b, c or '1'))
+         elif k == 'salida':
+             # contadores de entrada y salida: el valor de entrada viaja
+             g('    e.u8(%s != nullptr);' % n)
+@@ -762,7 +775,8 @@ def guest_method(cls, owner, m):
+             else:
+                 g('    const size_t %s_sz = size_t(%s);' % (n, out_count(n, c)))
+                 if out_roundtrip(owner, m, p):
+-                    g('    if (%s) { e.u64(%s_sz); e.put(%s, sizeof(%s) * %s_sz); }   // lo que hay ahora: lo que el motor no toque queda igual' % (n, n, n, b, n))
++                    put = 'mx_put_64(e, %s, %s_sz)' % (n, n) if ancho(b) else 'e.put(%s, sizeof(%s) * %s_sz)' % (n, b, n)
++                    g('    if (%s) { e.u64(%s_sz); %s; }   // lo que hay ahora: lo que el motor no toque queda igual' % (n, n, put))
+         elif k in ('objeto_salida', 'objeto_salida_riid'):
+             g('    e.u8(%s != nullptr);' % n)
+             g('    const size_t %s_sz = size_t(%s);' % (n, c or '1'))
+@@ -790,14 +804,14 @@ def guest_method(cls, owner, m):
+         return 'async'
+     g('    auto& d = mx_conn().%s();' % ('call_memo' if memo_ok(owner, m) else 'call'))
+     if ret != 'void' and not agg_ret(m):
+-        g('    %s r{}; d.get(&r, sizeof r);' % ret)
++        g('    HANDLE r = mx_get_handle(d);' if ret == 'HANDLE' and FAM != 'd3d12' else '    %s r{}; d.get(&r, sizeof r);' % ret)
+     for i, p in enumerate(ps):
+         k, n, b = p['kind'], p['name'], base_type(p['type'])
+         c = count_expr(m, i)
+         if is_out_fixed(p):
+             g('    if (%s) d.get(%s, sizeof(%s) * %s);' % (n, n, b, p['fixed']))
+         elif k == 'salida' and is_inout_struct(owner, m, p):
+-            g('    if (%s) d.get(%s, sizeof(%s));' % (n, n, b))
++            g(('    if (%s) mx_get_64(d, %s, 1);' % (n, n)) if ancho(b) else '    if (%s) d.get(%s, sizeof(%s));' % (n, n, b))
+         elif k == 'salida' and F9 and n in SHARED_OUT:
+             g('    if (%s) *%s = nullptr;' % (n, n))
+         elif k == 'salida':
+@@ -805,9 +819,10 @@ def guest_method(cls, owner, m):
+                 g('    if (%s) { W_%s t; d.get(&t, sizeof t); from_wire(t, *%s); }' % (n, b, n))
+             elif ret == 'HRESULT' and (owner, m['name']) in MEMO and not is_inout(n, b) and n != '__ret':
+                 # pregunta recordada (sin ida y vuelta): si el motor falla, lo del juego queda como estaba
+-                g('    if (%s) { if (SUCCEEDED(r)) d.get(%s, sizeof(%s) * %s_sz); else { std::vector<uint8_t> skip(sizeof(%s) * %s_sz); d.get(skip.data(), skip.size()); } }' % (n, n, b, n, b, n))
++                get = 'mx_get_64(d, %s, %s_sz)' % (n, n) if ancho(b) else 'd.get(%s, sizeof(%s) * %s_sz)' % (n, b, n)
++                g('    if (%s) { if (SUCCEEDED(r)) %s; else { std::vector<uint8_t> skip(sizeof(%s) * %s_sz); d.get(skip.data(), skip.size()); } }' % (n, get, 'de_64<%s>' % b if ancho(b) else b, n))
+             else:
+-                g('    if (%s) d.get(%s, sizeof(%s) * %s_sz);' % (n, n, b, n))
++                g(('    if (%s) mx_get_64(d, %s, %s_sz);' % (n, n, n)) if ancho(b) else '    if (%s) d.get(%s, sizeof(%s) * %s_sz);' % (n, n, b, n))
+         elif k == 'objeto_salida':
+             if c:
+                 g('    if (%s) for (size_t i = 0; i < %s_sz; ++i) %s[i] = mx_take<%s>(d);' % (n, n, n, b))
+diff --git a/src/puente/mundox_dx/mxdx/mx_dx_ancho.hpp b/src/puente/mundox_dx/mxdx/mx_dx_ancho.hpp
+new file mode 100644
+index 0000000..9c2ceb8
+--- /dev/null
++++ b/src/puente/mundox_dx/mxdx/mx_dx_ancho.hpp
+@@ -0,0 +1,63 @@
++// Juegos de 32 bits: la tarjeta es siempre de 64. Lo que mide distinto en los dos (punteros, ventanas, SIZE_T y las estructuras
++// que los llevan dentro) viaja con la forma de 64 bits; el cartero lo ensancha al mandar y lo estrecha al recibir.
++// En un juego de 64 bits el flujo es, byte a byte, el de siempre.
++#pragma once
++#include <cstddef>
++#include <type_traits>
++
++#include "mx_dx_runtime.hpp"
++
++namespace mxdx {
++
++template <class T> struct Ancho {                 // lo demás mide igual en los dos lados
++  using W = T;
++  static void a64(const T& a, W& b) { std::memcpy(&b, &a, sizeof b); }
++  static void de64(const W& b, T& a) { std::memcpy(&a, &b, sizeof a); }
++};
++
++struct L64_SwapDesc { uint32_t modo[7], muestras[2], uso, cuantos, hueco; uint64_t ventana; uint32_t enventana, efecto, banderas, hueco2; };
++static_assert(sizeof(L64_SwapDesc) == 72, "DXGI_SWAP_CHAIN_DESC de 64 bits");
++template <> struct Ancho<DXGI_SWAP_CHAIN_DESC> {
++  using W = L64_SwapDesc;
++  static void a64(const DXGI_SWAP_CHAIN_DESC& a, W& b) {
++    b = {};
++    static_assert(sizeof a.BufferDesc == 28 && sizeof a.SampleDesc == 8, "modo");
++    std::memcpy(b.modo, &a.BufferDesc, 28); std::memcpy(b.muestras, &a.SampleDesc, 8);
++    b.uso = a.BufferUsage; b.cuantos = a.BufferCount; b.ventana = uint64_t(uintptr_t(a.OutputWindow));
++    b.enventana = uint32_t(a.Windowed); b.efecto = uint32_t(a.SwapEffect); b.banderas = a.Flags;
++  }
++  static void de64(const W& b, DXGI_SWAP_CHAIN_DESC& a) {
++    std::memcpy(&a.BufferDesc, b.modo, 28); std::memcpy(&a.SampleDesc, b.muestras, 8);
++    a.BufferUsage = b.uso; a.BufferCount = b.cuantos; a.OutputWindow = reinterpret_cast<HWND>(uintptr_t(b.ventana));
++    a.Windowed = BOOL(b.enventana); a.SwapEffect = DXGI_SWAP_EFFECT(b.efecto); a.Flags = b.banderas;
++  }
++};
++template <> struct Ancho<HWND> {
++  using W = uint64_t;
++  static void a64(const HWND& a, W& b) { b = uint64_t(uintptr_t(a)); }
++  static void de64(const W& b, HWND& a) { a = reinterpret_cast<HWND>(uintptr_t(b)); }
++};
++
++template <class T> using de_64 = typename Ancho<T>::W;
++// Si en este programa ya mide y se ordena como en 64 bits, va tal cual (también el relleno, como siempre).
++template <class T> constexpr bool igual_que_64() { return sizeof(void*) == 8 || std::is_same<de_64<T>, T>::value; }
++
++inline void mx_put_ancho(Enc& e, uint64_t v) { e.u64(v); }                                      // SIZE_T
++inline void mx_put_ancho(Enc& e, const void* v) { e.u64(uint64_t(uintptr_t(v))); }              // HANDLE, HWND
++template <class T> void mx_put_64(Enc& e, const T* p, size_t n) {
++  if constexpr (igual_que_64<T>()) e.put(p, sizeof(T) * n);
++  else for (size_t i = 0; i < n; ++i) { de_64<T> w; Ancho<T>::a64(p[i], w); e.put(&w, sizeof w); }
++}
++template <class T> void mx_arr_64(Enc& e, const T* p, size_t n) {
++  e.u8(p != nullptr);
++  if (!p) return;
++  e.u64(n);
++  mx_put_64(e, p, n);
++}
++template <class T> void mx_get_64(Dec& d, T* p, size_t n) {
++  if constexpr (igual_que_64<T>()) d.get(p, sizeof(T) * n);
++  else for (size_t i = 0; i < n; ++i) { de_64<T> w; d.get(&w, sizeof w); Ancho<T>::de64(w, p[i]); }
++}
++inline HANDLE mx_get_handle(Dec& d) { return reinterpret_cast<HANDLE>(uintptr_t(d.u64())); }
++
++}  // namespace mxdx
+diff --git a/src/puente/mundox_dx/mxdx/mx_dx_ancho9.hpp b/src/puente/mundox_dx/mxdx/mx_dx_ancho9.hpp
+new file mode 100644
+index 0000000..04ab944
+--- /dev/null
++++ b/src/puente/mundox_dx/mxdx/mx_dx_ancho9.hpp
+@@ -0,0 +1,41 @@
++// Lo de mx_dx_ancho.hpp para Direct3D 9.
++#pragma once
++#include "mx_dx_ancho.hpp"
++
++namespace mxdx {
++
++struct L64_Present9 { uint32_t antes[7], hueco; uint64_t ventana; uint32_t despues[6]; };
++static_assert(sizeof(L64_Present9) == 64, "D3DPRESENT_PARAMETERS de 64 bits");
++template <> struct Ancho<D3DPRESENT_PARAMETERS> {
++  using W = L64_Present9;
++  using T = D3DPRESENT_PARAMETERS;
++  static_assert(offsetof(T, SwapEffect) == 24, "antes de la ventana");
++  static_assert(sizeof(T) - offsetof(T, Windowed) == 24, "después de la ventana");
++  static void a64(const T& a, W& b) { b = {}; std::memcpy(b.antes, &a, 28); b.ventana = uint64_t(uintptr_t(a.hDeviceWindow)); std::memcpy(b.despues, &a.Windowed, 24); }
++  static void de64(const W& b, T& a) { std::memcpy(&a, b.antes, 28); a.hDeviceWindow = reinterpret_cast<HWND>(uintptr_t(b.ventana)); std::memcpy(&a.Windowed, b.despues, 24); }
++};
++struct L64_Creation9 { uint32_t adaptador, tipo; uint64_t ventana; uint32_t banderas, hueco; };
++static_assert(sizeof(L64_Creation9) == 24, "D3DDEVICE_CREATION_PARAMETERS de 64 bits");
++template <> struct Ancho<D3DDEVICE_CREATION_PARAMETERS> {
++  using W = L64_Creation9;
++  static void a64(const D3DDEVICE_CREATION_PARAMETERS& a, W& b) { b = {a.AdapterOrdinal, uint32_t(a.DeviceType), uint64_t(uintptr_t(a.hFocusWindow)), a.BehaviorFlags, 0}; }
++  static void de64(const W& b, D3DDEVICE_CREATION_PARAMETERS& a) { a.AdapterOrdinal = b.adaptador; a.DeviceType = D3DDEVTYPE(b.tipo); a.hFocusWindow = reinterpret_cast<HWND>(uintptr_t(b.ventana)); a.BehaviorFlags = b.banderas; }
++};
++struct L64_Stats9 { uint32_t cuentas[3], hueco; uint32_t tiempos[4]; };
++static_assert(sizeof(L64_Stats9) == 32, "D3DPRESENTSTATS de 64 bits");
++template <> struct Ancho<D3DPRESENTSTATS> {
++  using W = L64_Stats9;
++  static void a64(const D3DPRESENTSTATS& a, W& b) { b = {}; std::memcpy(b.cuentas, &a, 12); std::memcpy(b.tiempos, &a.SyncQPCTime, 8); std::memcpy(b.tiempos + 2, &a.SyncGPUTime, 8); }
++  static void de64(const W& b, D3DPRESENTSTATS& a) { std::memcpy(&a, b.cuentas, 12); std::memcpy(&a.SyncQPCTime, b.tiempos, 8); std::memcpy(&a.SyncGPUTime, b.tiempos + 2, 8); }
++};
++struct L64_Identifier9 { char textos[1056]; uint32_t version[2], ids[4]; uint8_t guid[16]; uint32_t whql, hueco; };
++static_assert(sizeof(L64_Identifier9) == 1104, "D3DADAPTER_IDENTIFIER9 de 64 bits");
++template <> struct Ancho<D3DADAPTER_IDENTIFIER9> {
++  using W = L64_Identifier9;
++  using T = D3DADAPTER_IDENTIFIER9;
++  static_assert(offsetof(T, DriverVersion) == 1056 && offsetof(T, VendorId) == 1064 && offsetof(T, DeviceIdentifier) == 1080 && offsetof(T, WHQLLevel) == 1096, "identificador");
++  static void a64(const T& a, W& b) { b = {}; std::memcpy(&b, &a, 1100); }
++  static void de64(const W& b, T& a) { std::memcpy(&a, &b, 1100); }
++};
++
++}  // namespace mxdx
+diff --git a/src/puente/mundox_dx/mxdx/mx_dx_gen9_guest.hpp b/src/puente/mundox_dx/mxdx/mx_dx_gen9_guest.hpp
+index 4b2f678..407f753 100644
+--- a/src/puente/mundox_dx/mxdx/mx_dx_gen9_guest.hpp
++++ b/src/puente/mundox_dx/mxdx/mx_dx_gen9_guest.hpp
+@@ -26,7 +26,7 @@ class MxP_IDirect3D9 final : public IDirect3D9, public MxProxy {
+     const size_t pIdentifier_sz = size_t(1);
+     auto& d = mx_conn().call_memo();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pIdentifier) { if (SUCCEEDED(r)) d.get(pIdentifier, sizeof(D3DADAPTER_IDENTIFIER9) * pIdentifier_sz); else { std::vector<uint8_t> skip(sizeof(D3DADAPTER_IDENTIFIER9) * pIdentifier_sz); d.get(skip.data(), skip.size()); } }
++    if (pIdentifier) { if (SUCCEEDED(r)) mx_get_64(d, pIdentifier, pIdentifier_sz); else { std::vector<uint8_t> skip(sizeof(de_64<D3DADAPTER_IDENTIFIER9>) * pIdentifier_sz); d.get(skip.data(), skip.size()); } }
+     mx_conn().end_call();
+     return r;
+   }
+@@ -147,14 +147,14 @@ class MxP_IDirect3D9 final : public IDirect3D9, public MxProxy {
+     auto& e = mx_conn().begin(MXDX_IDirect3D9_CreateDevice, mx_id);
+     e.put(&Adapter, sizeof(Adapter));
+     e.put(&DeviceType, sizeof(DeviceType));
+-    e.put(&hFocusWindow, sizeof(hFocusWindow));
++    mx_put_ancho(e, hFocusWindow);
+     e.put(&BehaviorFlags, sizeof(BehaviorFlags));
+-    e.arr(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS), 1);   // de ida y vuelta
++    mx_arr_64(e, pPresentationParameters, 1);   // de ida y vuelta
+     e.u8(ppReturnedDeviceInterface != nullptr);
+     const size_t ppReturnedDeviceInterface_sz = size_t(1);
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pPresentationParameters) d.get(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS));
++    if (pPresentationParameters) mx_get_64(d, pPresentationParameters, 1);
+     if (ppReturnedDeviceInterface) *ppReturnedDeviceInterface = mx_take<IDirect3DDevice9>(d);
+     mx_conn().end_call();
+     return r;
+@@ -184,7 +184,7 @@ class MxP_IDirect3D9Ex final : public IDirect3D9Ex, public MxProxy {
+     const size_t pIdentifier_sz = size_t(1);
+     auto& d = mx_conn().call_memo();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pIdentifier) { if (SUCCEEDED(r)) d.get(pIdentifier, sizeof(D3DADAPTER_IDENTIFIER9) * pIdentifier_sz); else { std::vector<uint8_t> skip(sizeof(D3DADAPTER_IDENTIFIER9) * pIdentifier_sz); d.get(skip.data(), skip.size()); } }
++    if (pIdentifier) { if (SUCCEEDED(r)) mx_get_64(d, pIdentifier, pIdentifier_sz); else { std::vector<uint8_t> skip(sizeof(de_64<D3DADAPTER_IDENTIFIER9>) * pIdentifier_sz); d.get(skip.data(), skip.size()); } }
+     mx_conn().end_call();
+     return r;
+   }
+@@ -305,14 +305,14 @@ class MxP_IDirect3D9Ex final : public IDirect3D9Ex, public MxProxy {
+     auto& e = mx_conn().begin(MXDX_IDirect3D9_CreateDevice, mx_id);
+     e.put(&Adapter, sizeof(Adapter));
+     e.put(&DeviceType, sizeof(DeviceType));
+-    e.put(&hFocusWindow, sizeof(hFocusWindow));
++    mx_put_ancho(e, hFocusWindow);
+     e.put(&BehaviorFlags, sizeof(BehaviorFlags));
+-    e.arr(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS), 1);   // de ida y vuelta
++    mx_arr_64(e, pPresentationParameters, 1);   // de ida y vuelta
+     e.u8(ppReturnedDeviceInterface != nullptr);
+     const size_t ppReturnedDeviceInterface_sz = size_t(1);
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pPresentationParameters) d.get(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS));
++    if (pPresentationParameters) mx_get_64(d, pPresentationParameters, 1);
+     if (ppReturnedDeviceInterface) *ppReturnedDeviceInterface = mx_take<IDirect3DDevice9>(d);
+     mx_conn().end_call();
+     return r;
+@@ -360,15 +360,15 @@ class MxP_IDirect3D9Ex final : public IDirect3D9Ex, public MxProxy {
+     auto& e = mx_conn().begin(MXDX_IDirect3D9Ex_CreateDeviceEx, mx_id);
+     e.put(&adapter_idx, sizeof(adapter_idx));
+     e.put(&device_type, sizeof(device_type));
+-    e.put(&focus_window, sizeof(focus_window));
++    mx_put_ancho(e, focus_window);
+     e.put(&flags, sizeof(flags));
+-    e.arr(parameters, sizeof(D3DPRESENT_PARAMETERS), 1);   // de ida y vuelta
++    mx_arr_64(e, parameters, 1);   // de ida y vuelta
+     e.arr(mode, sizeof(D3DDISPLAYMODEEX), 1);   // de ida y vuelta
+     e.u8(device != nullptr);
+     const size_t device_sz = size_t(1);
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (parameters) d.get(parameters, sizeof(D3DPRESENT_PARAMETERS));
++    if (parameters) mx_get_64(d, parameters, 1);
+     if (mode) d.get(mode, sizeof(D3DDISPLAYMODEEX));
+     if (device) *device = mx_take<IDirect3DDevice9Ex>(d);
+     mx_conn().end_call();
+@@ -625,10 +625,10 @@ class MxP_IDirect3DDevice9 final : public IDirect3DDevice9, public MxProxy {
+     auto& e = mx_conn().begin(MXDX_IDirect3DDevice9_GetCreationParameters, mx_id);
+     e.u8(pParameters != nullptr);
+     const size_t pParameters_sz = size_t(1);
+-    if (pParameters) { e.u64(pParameters_sz); e.put(pParameters, sizeof(D3DDEVICE_CREATION_PARAMETERS) * pParameters_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
++    if (pParameters) { e.u64(pParameters_sz); mx_put_64(e, pParameters, pParameters_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pParameters) d.get(pParameters, sizeof(D3DDEVICE_CREATION_PARAMETERS) * pParameters_sz);
++    if (pParameters) mx_get_64(d, pParameters, pParameters_sz);
+     mx_conn().end_call();
+     return r;
+   }
+@@ -657,12 +657,12 @@ class MxP_IDirect3DDevice9 final : public IDirect3DDevice9, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateAdditionalSwapChain(D3DPRESENT_PARAMETERS * pPresentationParameters, IDirect3DSwapChain9 ** pSwapChain) override {
+     auto& e = mx_conn().begin(MXDX_IDirect3DDevice9_CreateAdditionalSwapChain, mx_id);
+-    e.arr(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS), 1);   // de ida y vuelta
++    mx_arr_64(e, pPresentationParameters, 1);   // de ida y vuelta
+     e.u8(pSwapChain != nullptr);
+     const size_t pSwapChain_sz = size_t(1);
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pPresentationParameters) d.get(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS));
++    if (pPresentationParameters) mx_get_64(d, pPresentationParameters, 1);
+     if (pSwapChain) *pSwapChain = mx_take<IDirect3DSwapChain9>(d);
+     mx_conn().end_call();
+     return r;
+@@ -687,16 +687,16 @@ class MxP_IDirect3DDevice9 final : public IDirect3DDevice9, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE Reset(D3DPRESENT_PARAMETERS * pPresentationParameters) override {
+     auto& e = mx_conn().begin(MXDX_IDirect3DDevice9_Reset, mx_id);
+-    e.arr(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS), 1);   // de ida y vuelta
++    mx_arr_64(e, pPresentationParameters, 1);   // de ida y vuelta
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pPresentationParameters) d.get(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS));
++    if (pPresentationParameters) mx_get_64(d, pPresentationParameters, 1);
+     mx_conn().end_call();
+     return r;
+   }
+   HRESULT STDMETHODCALLTYPE Present(const RECT * src_rect, const RECT * dst_rect, HWND dst_window_override, const RGNDATA * dirty_region) override {
+     auto& e = mx_conn().begin(MXDX_IDirect3DDevice9_Present, mx_id);
+-    e.put(&dst_window_override, sizeof(dst_window_override));
++    mx_put_ancho(e, dst_window_override);
+     e.arr(src_rect, sizeof(RECT), 1);
+     e.arr(dst_rect, sizeof(RECT), 1);
+     (void)dirty_region; e.u8(0);   // opcional: el motor no la usa
+@@ -1706,10 +1706,10 @@ class MxP_IDirect3DDevice9Ex final : public IDirect3DDevice9Ex, public MxProxy {
+     auto& e = mx_conn().begin(MXDX_IDirect3DDevice9_GetCreationParameters, mx_id);
+     e.u8(pParameters != nullptr);
+     const size_t pParameters_sz = size_t(1);
+-    if (pParameters) { e.u64(pParameters_sz); e.put(pParameters, sizeof(D3DDEVICE_CREATION_PARAMETERS) * pParameters_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
++    if (pParameters) { e.u64(pParameters_sz); mx_put_64(e, pParameters, pParameters_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pParameters) d.get(pParameters, sizeof(D3DDEVICE_CREATION_PARAMETERS) * pParameters_sz);
++    if (pParameters) mx_get_64(d, pParameters, pParameters_sz);
+     mx_conn().end_call();
+     return r;
+   }
+@@ -1738,12 +1738,12 @@ class MxP_IDirect3DDevice9Ex final : public IDirect3DDevice9Ex, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateAdditionalSwapChain(D3DPRESENT_PARAMETERS * pPresentationParameters, IDirect3DSwapChain9 ** pSwapChain) override {
+     auto& e = mx_conn().begin(MXDX_IDirect3DDevice9_CreateAdditionalSwapChain, mx_id);
+-    e.arr(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS), 1);   // de ida y vuelta
++    mx_arr_64(e, pPresentationParameters, 1);   // de ida y vuelta
+     e.u8(pSwapChain != nullptr);
+     const size_t pSwapChain_sz = size_t(1);
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pPresentationParameters) d.get(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS));
++    if (pPresentationParameters) mx_get_64(d, pPresentationParameters, 1);
+     if (pSwapChain) *pSwapChain = mx_take<IDirect3DSwapChain9>(d);
+     mx_conn().end_call();
+     return r;
+@@ -1768,16 +1768,16 @@ class MxP_IDirect3DDevice9Ex final : public IDirect3DDevice9Ex, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE Reset(D3DPRESENT_PARAMETERS * pPresentationParameters) override {
+     auto& e = mx_conn().begin(MXDX_IDirect3DDevice9_Reset, mx_id);
+-    e.arr(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS), 1);   // de ida y vuelta
++    mx_arr_64(e, pPresentationParameters, 1);   // de ida y vuelta
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pPresentationParameters) d.get(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS));
++    if (pPresentationParameters) mx_get_64(d, pPresentationParameters, 1);
+     mx_conn().end_call();
+     return r;
+   }
+   HRESULT STDMETHODCALLTYPE Present(const RECT * src_rect, const RECT * dst_rect, HWND dst_window_override, const RGNDATA * dirty_region) override {
+     auto& e = mx_conn().begin(MXDX_IDirect3DDevice9_Present, mx_id);
+-    e.put(&dst_window_override, sizeof(dst_window_override));
++    mx_put_ancho(e, dst_window_override);
+     e.arr(src_rect, sizeof(RECT), 1);
+     e.arr(dst_rect, sizeof(RECT), 1);
+     (void)dirty_region; e.u8(0);   // opcional: el motor no la usa
+@@ -2748,7 +2748,7 @@ class MxP_IDirect3DDevice9Ex final : public IDirect3DDevice9Ex, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE PresentEx(const RECT * src_rect, const RECT * dst_rect, HWND dst_window_override, const RGNDATA * dirty_region, DWORD flags) override {
+     auto& e = mx_conn().begin(MXDX_IDirect3DDevice9Ex_PresentEx, mx_id);
+-    e.put(&dst_window_override, sizeof(dst_window_override));
++    mx_put_ancho(e, dst_window_override);
+     e.put(&flags, sizeof(flags));
+     e.arr(src_rect, sizeof(RECT), 1);
+     e.arr(dst_rect, sizeof(RECT), 1);
+@@ -2808,7 +2808,7 @@ class MxP_IDirect3DDevice9Ex final : public IDirect3DDevice9Ex, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CheckDeviceState(HWND dst_window) override {
+     auto& e = mx_conn().begin(MXDX_IDirect3DDevice9Ex_CheckDeviceState, mx_id);
+-    e.put(&dst_window, sizeof(dst_window));
++    mx_put_ancho(e, dst_window);
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+     mx_conn().end_call();
+@@ -2871,11 +2871,11 @@ class MxP_IDirect3DDevice9Ex final : public IDirect3DDevice9Ex, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE ResetEx(D3DPRESENT_PARAMETERS * parameters, D3DDISPLAYMODEEX * mode) override {
+     auto& e = mx_conn().begin(MXDX_IDirect3DDevice9Ex_ResetEx, mx_id);
+-    e.arr(parameters, sizeof(D3DPRESENT_PARAMETERS), 1);   // de ida y vuelta
++    mx_arr_64(e, parameters, 1);   // de ida y vuelta
+     e.arr(mode, sizeof(D3DDISPLAYMODEEX), 1);   // de ida y vuelta
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (parameters) d.get(parameters, sizeof(D3DPRESENT_PARAMETERS));
++    if (parameters) mx_get_64(d, parameters, 1);
+     if (mode) d.get(mode, sizeof(D3DDISPLAYMODEEX));
+     mx_conn().end_call();
+     return r;
+@@ -3182,7 +3182,7 @@ class MxP_IDirect3DSwapChain9 final : public IDirect3DSwapChain9, public MxProxy
+   MX_PROXY_UNKNOWN(IDirect3DSwapChain9)
+   HRESULT STDMETHODCALLTYPE Present(const RECT * src_rect, const RECT * dst_rect, HWND dst_window_override, const RGNDATA * dirty_region, DWORD flags) override {
+     auto& e = mx_conn().begin(MXDX_IDirect3DSwapChain9_Present, mx_id);
+-    e.put(&dst_window_override, sizeof(dst_window_override));
++    mx_put_ancho(e, dst_window_override);
+     e.put(&flags, sizeof(flags));
+     e.arr(src_rect, sizeof(RECT), 1);
+     e.arr(dst_rect, sizeof(RECT), 1);
+@@ -3246,10 +3246,10 @@ class MxP_IDirect3DSwapChain9 final : public IDirect3DSwapChain9, public MxProxy
+   }
+   HRESULT STDMETHODCALLTYPE GetPresentParameters(D3DPRESENT_PARAMETERS * pPresentationParameters) override {
+     auto& e = mx_conn().begin(MXDX_IDirect3DSwapChain9_GetPresentParameters, mx_id);
+-    e.arr(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS), 1);   // de ida y vuelta
++    mx_arr_64(e, pPresentationParameters, 1);   // de ida y vuelta
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pPresentationParameters) d.get(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS));
++    if (pPresentationParameters) mx_get_64(d, pPresentationParameters, 1);
+     mx_conn().end_call();
+     return r;
+   }
+@@ -3261,7 +3261,7 @@ class MxP_IDirect3DSwapChain9Ex final : public IDirect3DSwapChain9Ex, public MxP
+   MX_PROXY_UNKNOWN(IDirect3DSwapChain9Ex)
+   HRESULT STDMETHODCALLTYPE Present(const RECT * src_rect, const RECT * dst_rect, HWND dst_window_override, const RGNDATA * dirty_region, DWORD flags) override {
+     auto& e = mx_conn().begin(MXDX_IDirect3DSwapChain9_Present, mx_id);
+-    e.put(&dst_window_override, sizeof(dst_window_override));
++    mx_put_ancho(e, dst_window_override);
+     e.put(&flags, sizeof(flags));
+     e.arr(src_rect, sizeof(RECT), 1);
+     e.arr(dst_rect, sizeof(RECT), 1);
+@@ -3325,10 +3325,10 @@ class MxP_IDirect3DSwapChain9Ex final : public IDirect3DSwapChain9Ex, public MxP
+   }
+   HRESULT STDMETHODCALLTYPE GetPresentParameters(D3DPRESENT_PARAMETERS * pPresentationParameters) override {
+     auto& e = mx_conn().begin(MXDX_IDirect3DSwapChain9_GetPresentParameters, mx_id);
+-    e.arr(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS), 1);   // de ida y vuelta
++    mx_arr_64(e, pPresentationParameters, 1);   // de ida y vuelta
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pPresentationParameters) d.get(pPresentationParameters, sizeof(D3DPRESENT_PARAMETERS));
++    if (pPresentationParameters) mx_get_64(d, pPresentationParameters, 1);
+     mx_conn().end_call();
+     return r;
+   }
+@@ -3347,10 +3347,10 @@ class MxP_IDirect3DSwapChain9Ex final : public IDirect3DSwapChain9Ex, public MxP
+     auto& e = mx_conn().begin(MXDX_IDirect3DSwapChain9Ex_GetPresentStats, mx_id);
+     e.u8(stats != nullptr);
+     const size_t stats_sz = size_t(1);
+-    if (stats) { e.u64(stats_sz); e.put(stats, sizeof(D3DPRESENTSTATS) * stats_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
++    if (stats) { e.u64(stats_sz); mx_put_64(e, stats, stats_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (stats) d.get(stats, sizeof(D3DPRESENTSTATS) * stats_sz);
++    if (stats) mx_get_64(d, stats, stats_sz);
+     mx_conn().end_call();
+     return r;
+   }
+diff --git a/src/puente/mundox_dx/mxdx/mx_dx_gen_guest.hpp b/src/puente/mundox_dx/mxdx/mx_dx_gen_guest.hpp
+index bf319e1..3ff1884 100644
+--- a/src/puente/mundox_dx/mxdx/mx_dx_gen_guest.hpp
++++ b/src/puente/mundox_dx/mxdx/mx_dx_gen_guest.hpp
+@@ -558,7 +558,7 @@ class MxP_ID3D11Device final : public ID3D11Device, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateVertexShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11VertexShader ** ppVertexShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateVertexShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppVertexShader != nullptr);
+@@ -571,7 +571,7 @@ class MxP_ID3D11Device final : public ID3D11Device, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateGeometryShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11GeometryShader ** ppGeometryShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateGeometryShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppGeometryShader != nullptr);
+@@ -587,7 +587,7 @@ class MxP_ID3D11Device final : public ID3D11Device, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreatePixelShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11PixelShader ** ppPixelShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreatePixelShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppPixelShader != nullptr);
+@@ -600,7 +600,7 @@ class MxP_ID3D11Device final : public ID3D11Device, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateHullShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11HullShader ** ppHullShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateHullShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppHullShader != nullptr);
+@@ -613,7 +613,7 @@ class MxP_ID3D11Device final : public ID3D11Device, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateDomainShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11DomainShader ** ppDomainShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateDomainShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppDomainShader != nullptr);
+@@ -626,7 +626,7 @@ class MxP_ID3D11Device final : public ID3D11Device, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateComputeShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11ComputeShader ** ppComputeShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateComputeShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppComputeShader != nullptr);
+@@ -922,7 +922,7 @@ class MxP_ID3D11Device1 final : public ID3D11Device1, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateVertexShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11VertexShader ** ppVertexShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateVertexShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppVertexShader != nullptr);
+@@ -935,7 +935,7 @@ class MxP_ID3D11Device1 final : public ID3D11Device1, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateGeometryShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11GeometryShader ** ppGeometryShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateGeometryShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppGeometryShader != nullptr);
+@@ -951,7 +951,7 @@ class MxP_ID3D11Device1 final : public ID3D11Device1, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreatePixelShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11PixelShader ** ppPixelShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreatePixelShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppPixelShader != nullptr);
+@@ -964,7 +964,7 @@ class MxP_ID3D11Device1 final : public ID3D11Device1, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateHullShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11HullShader ** ppHullShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateHullShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppHullShader != nullptr);
+@@ -977,7 +977,7 @@ class MxP_ID3D11Device1 final : public ID3D11Device1, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateDomainShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11DomainShader ** ppDomainShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateDomainShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppDomainShader != nullptr);
+@@ -990,7 +990,7 @@ class MxP_ID3D11Device1 final : public ID3D11Device1, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateComputeShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11ComputeShader ** ppComputeShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateComputeShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppComputeShader != nullptr);
+@@ -1361,7 +1361,7 @@ class MxP_ID3D11Device2 final : public ID3D11Device2, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateVertexShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11VertexShader ** ppVertexShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateVertexShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppVertexShader != nullptr);
+@@ -1374,7 +1374,7 @@ class MxP_ID3D11Device2 final : public ID3D11Device2, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateGeometryShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11GeometryShader ** ppGeometryShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateGeometryShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppGeometryShader != nullptr);
+@@ -1390,7 +1390,7 @@ class MxP_ID3D11Device2 final : public ID3D11Device2, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreatePixelShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11PixelShader ** ppPixelShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreatePixelShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppPixelShader != nullptr);
+@@ -1403,7 +1403,7 @@ class MxP_ID3D11Device2 final : public ID3D11Device2, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateHullShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11HullShader ** ppHullShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateHullShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppHullShader != nullptr);
+@@ -1416,7 +1416,7 @@ class MxP_ID3D11Device2 final : public ID3D11Device2, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateDomainShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11DomainShader ** ppDomainShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateDomainShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppDomainShader != nullptr);
+@@ -1429,7 +1429,7 @@ class MxP_ID3D11Device2 final : public ID3D11Device2, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateComputeShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11ComputeShader ** ppComputeShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateComputeShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppComputeShader != nullptr);
+@@ -1857,7 +1857,7 @@ class MxP_ID3D11Device3 final : public ID3D11Device3, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateVertexShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11VertexShader ** ppVertexShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateVertexShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppVertexShader != nullptr);
+@@ -1870,7 +1870,7 @@ class MxP_ID3D11Device3 final : public ID3D11Device3, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateGeometryShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11GeometryShader ** ppGeometryShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateGeometryShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppGeometryShader != nullptr);
+@@ -1886,7 +1886,7 @@ class MxP_ID3D11Device3 final : public ID3D11Device3, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreatePixelShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11PixelShader ** ppPixelShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreatePixelShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppPixelShader != nullptr);
+@@ -1899,7 +1899,7 @@ class MxP_ID3D11Device3 final : public ID3D11Device3, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateHullShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11HullShader ** ppHullShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateHullShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppHullShader != nullptr);
+@@ -1912,7 +1912,7 @@ class MxP_ID3D11Device3 final : public ID3D11Device3, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateDomainShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11DomainShader ** ppDomainShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateDomainShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppDomainShader != nullptr);
+@@ -1925,7 +1925,7 @@ class MxP_ID3D11Device3 final : public ID3D11Device3, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateComputeShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11ComputeShader ** ppComputeShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateComputeShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppComputeShader != nullptr);
+@@ -2442,7 +2442,7 @@ class MxP_ID3D11Device4 final : public ID3D11Device4, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateVertexShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11VertexShader ** ppVertexShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateVertexShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppVertexShader != nullptr);
+@@ -2455,7 +2455,7 @@ class MxP_ID3D11Device4 final : public ID3D11Device4, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateGeometryShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11GeometryShader ** ppGeometryShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateGeometryShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppGeometryShader != nullptr);
+@@ -2471,7 +2471,7 @@ class MxP_ID3D11Device4 final : public ID3D11Device4, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreatePixelShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11PixelShader ** ppPixelShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreatePixelShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppPixelShader != nullptr);
+@@ -2484,7 +2484,7 @@ class MxP_ID3D11Device4 final : public ID3D11Device4, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateHullShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11HullShader ** ppHullShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateHullShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppHullShader != nullptr);
+@@ -2497,7 +2497,7 @@ class MxP_ID3D11Device4 final : public ID3D11Device4, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateDomainShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11DomainShader ** ppDomainShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateDomainShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppDomainShader != nullptr);
+@@ -2510,7 +2510,7 @@ class MxP_ID3D11Device4 final : public ID3D11Device4, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateComputeShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11ComputeShader ** ppComputeShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateComputeShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppComputeShader != nullptr);
+@@ -2958,7 +2958,7 @@ class MxP_ID3D11Device4 final : public ID3D11Device4, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE RegisterDeviceRemovedEvent(HANDLE event, DWORD * cookie) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device4_RegisterDeviceRemovedEvent, mx_id);
+-    e.put(&event, sizeof(event));
++    mx_put_ancho(e, event);
+     e.u8(cookie != nullptr);
+     const size_t cookie_sz = size_t(1);
+     if (cookie) { e.u64(cookie_sz); e.put(cookie, sizeof(DWORD) * cookie_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+@@ -3044,7 +3044,7 @@ class MxP_ID3D11Device5 final : public ID3D11Device5, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateVertexShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11VertexShader ** ppVertexShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateVertexShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppVertexShader != nullptr);
+@@ -3057,7 +3057,7 @@ class MxP_ID3D11Device5 final : public ID3D11Device5, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateGeometryShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11GeometryShader ** ppGeometryShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateGeometryShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppGeometryShader != nullptr);
+@@ -3073,7 +3073,7 @@ class MxP_ID3D11Device5 final : public ID3D11Device5, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreatePixelShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11PixelShader ** ppPixelShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreatePixelShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppPixelShader != nullptr);
+@@ -3086,7 +3086,7 @@ class MxP_ID3D11Device5 final : public ID3D11Device5, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateHullShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11HullShader ** ppHullShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateHullShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppHullShader != nullptr);
+@@ -3099,7 +3099,7 @@ class MxP_ID3D11Device5 final : public ID3D11Device5, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateDomainShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11DomainShader ** ppDomainShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateDomainShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppDomainShader != nullptr);
+@@ -3112,7 +3112,7 @@ class MxP_ID3D11Device5 final : public ID3D11Device5, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateComputeShader(const void * pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage * pClassLinkage, ID3D11ComputeShader ** ppComputeShader) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device_CreateComputeShader, mx_id);
+-    e.put(&BytecodeLength, sizeof(BytecodeLength));
++    mx_put_ancho(e, BytecodeLength);
+     e.bytes(pShaderBytecode, size_t(BytecodeLength));
+     e.u64(mx_id_of(pClassLinkage));
+     e.u8(ppComputeShader != nullptr);
+@@ -3560,7 +3560,7 @@ class MxP_ID3D11Device5 final : public ID3D11Device5, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE RegisterDeviceRemovedEvent(HANDLE event, DWORD * cookie) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Device4_RegisterDeviceRemovedEvent, mx_id);
+-    e.put(&event, sizeof(event));
++    mx_put_ancho(e, event);
+     e.u8(cookie != nullptr);
+     const size_t cookie_sz = size_t(1);
+     if (cookie) { e.u64(cookie_sz); e.put(cookie, sizeof(DWORD) * cookie_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+@@ -8180,7 +8180,7 @@ class MxP_ID3D11DeviceContext3 final : public ID3D11DeviceContext3, public MxPro
+   void STDMETHODCALLTYPE Flush1(D3D11_CONTEXT_TYPE type, HANDLE event) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11DeviceContext3_Flush1, mx_id);
+     e.put(&type, sizeof(type));
+-    e.put(&event, sizeof(event));
++    mx_put_ancho(e, event);
+     mx_conn().end_async();
+   }
+   void STDMETHODCALLTYPE SetHardwareProtectionState(WINBOOL enable) override {
+@@ -9431,7 +9431,7 @@ class MxP_ID3D11DeviceContext4 final : public ID3D11DeviceContext4, public MxPro
+   void STDMETHODCALLTYPE Flush1(D3D11_CONTEXT_TYPE type, HANDLE event) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11DeviceContext3_Flush1, mx_id);
+     e.put(&type, sizeof(type));
+-    e.put(&event, sizeof(event));
++    mx_put_ancho(e, event);
+     mx_conn().end_async();
+   }
+   void STDMETHODCALLTYPE SetHardwareProtectionState(WINBOOL enable) override {
+@@ -9529,7 +9529,7 @@ class MxP_ID3D11Fence final : public ID3D11Fence, public MxProxy {
+   HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64 value, HANDLE event) override {
+     auto& e = mx_conn().begin(MXDX_ID3D11Fence_SetEventOnCompletion, mx_id);
+     e.put(&value, sizeof(value));
+-    e.put(&event, sizeof(event));
++    mx_put_ancho(e, event);
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+     mx_conn().end_call();
+@@ -13246,7 +13246,7 @@ class MxP_IDXGIDevice2 final : public IDXGIDevice2, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE EnqueueSetEvent(HANDLE hEvent) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIDevice2_EnqueueSetEvent, mx_id);
+-    e.put(&hEvent, sizeof(hEvent));
++    mx_put_ancho(e, hEvent);
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+     mx_conn().end_call();
+@@ -13373,7 +13373,7 @@ class MxP_IDXGIDevice3 final : public IDXGIDevice3, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE EnqueueSetEvent(HANDLE hEvent) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIDevice2_EnqueueSetEvent, mx_id);
+-    e.put(&hEvent, sizeof(hEvent));
++    mx_put_ancho(e, hEvent);
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+     mx_conn().end_call();
+@@ -13504,7 +13504,7 @@ class MxP_IDXGIDevice4 final : public IDXGIDevice4, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE EnqueueSetEvent(HANDLE hEvent) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIDevice2_EnqueueSetEvent, mx_id);
+-    e.put(&hEvent, sizeof(hEvent));
++    mx_put_ancho(e, hEvent);
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+     mx_conn().end_call();
+@@ -13633,7 +13633,7 @@ class MxP_IDXGIFactory final : public IDXGIFactory, public MxProxy {
+   HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown * device, DXGI_SWAP_CHAIN_DESC * desc, IDXGISwapChain ** swapchain) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory_CreateSwapChain, mx_id);
+     e.u64(mx_id_of(device));
+-    e.arr(desc, sizeof(DXGI_SWAP_CHAIN_DESC), 1);
++    mx_arr_64(e, desc, size_t(1));
+     e.u8(swapchain != nullptr);
+     const size_t swapchain_sz = size_t(1);
+     auto& d = mx_conn().call();
+@@ -13694,7 +13694,7 @@ class MxP_IDXGIFactory1 final : public IDXGIFactory1, public MxProxy {
+   HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown * device, DXGI_SWAP_CHAIN_DESC * desc, IDXGISwapChain ** swapchain) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory_CreateSwapChain, mx_id);
+     e.u64(mx_id_of(device));
+-    e.arr(desc, sizeof(DXGI_SWAP_CHAIN_DESC), 1);
++    mx_arr_64(e, desc, size_t(1));
+     e.u8(swapchain != nullptr);
+     const size_t swapchain_sz = size_t(1);
+     auto& d = mx_conn().call();
+@@ -13773,7 +13773,7 @@ class MxP_IDXGIFactory2 final : public IDXGIFactory2, public MxProxy {
+   HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown * device, DXGI_SWAP_CHAIN_DESC * desc, IDXGISwapChain ** swapchain) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory_CreateSwapChain, mx_id);
+     e.u64(mx_id_of(device));
+-    e.arr(desc, sizeof(DXGI_SWAP_CHAIN_DESC), 1);
++    mx_arr_64(e, desc, size_t(1));
+     e.u8(swapchain != nullptr);
+     const size_t swapchain_sz = size_t(1);
+     auto& d = mx_conn().call();
+@@ -13815,7 +13815,7 @@ class MxP_IDXGIFactory2 final : public IDXGIFactory2, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown * pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 * pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC * pFullscreenDesc, IDXGIOutput * pRestrictToOutput, IDXGISwapChain1 ** ppSwapChain) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory2_CreateSwapChainForHwnd, mx_id);
+-    e.put(&hWnd, sizeof(hWnd));
++    mx_put_ancho(e, hWnd);
+     e.u64(mx_id_of(pDevice));
+     e.arr(pDesc, sizeof(DXGI_SWAP_CHAIN_DESC1), 1);
+     e.arr(pFullscreenDesc, sizeof(DXGI_SWAP_CHAIN_FULLSCREEN_DESC), 1);
+@@ -13839,7 +13839,7 @@ class MxP_IDXGIFactory2 final : public IDXGIFactory2, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE GetSharedResourceAdapterLuid(HANDLE hResource, LUID * pLuid) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory2_GetSharedResourceAdapterLuid, mx_id);
+-    e.put(&hResource, sizeof(hResource));
++    mx_put_ancho(e, hResource);
+     e.u8(pLuid != nullptr);
+     const size_t pLuid_sz = size_t(1);
+     if (pLuid) { e.u64(pLuid_sz); e.put(pLuid, sizeof(LUID) * pLuid_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+@@ -13935,7 +13935,7 @@ class MxP_IDXGIFactory3 final : public IDXGIFactory3, public MxProxy {
+   HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown * device, DXGI_SWAP_CHAIN_DESC * desc, IDXGISwapChain ** swapchain) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory_CreateSwapChain, mx_id);
+     e.u64(mx_id_of(device));
+-    e.arr(desc, sizeof(DXGI_SWAP_CHAIN_DESC), 1);
++    mx_arr_64(e, desc, size_t(1));
+     e.u8(swapchain != nullptr);
+     const size_t swapchain_sz = size_t(1);
+     auto& d = mx_conn().call();
+@@ -13977,7 +13977,7 @@ class MxP_IDXGIFactory3 final : public IDXGIFactory3, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown * pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 * pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC * pFullscreenDesc, IDXGIOutput * pRestrictToOutput, IDXGISwapChain1 ** ppSwapChain) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory2_CreateSwapChainForHwnd, mx_id);
+-    e.put(&hWnd, sizeof(hWnd));
++    mx_put_ancho(e, hWnd);
+     e.u64(mx_id_of(pDevice));
+     e.arr(pDesc, sizeof(DXGI_SWAP_CHAIN_DESC1), 1);
+     e.arr(pFullscreenDesc, sizeof(DXGI_SWAP_CHAIN_FULLSCREEN_DESC), 1);
+@@ -14001,7 +14001,7 @@ class MxP_IDXGIFactory3 final : public IDXGIFactory3, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE GetSharedResourceAdapterLuid(HANDLE hResource, LUID * pLuid) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory2_GetSharedResourceAdapterLuid, mx_id);
+-    e.put(&hResource, sizeof(hResource));
++    mx_put_ancho(e, hResource);
+     e.u8(pLuid != nullptr);
+     const size_t pLuid_sz = size_t(1);
+     if (pLuid) { e.u64(pLuid_sz); e.put(pLuid, sizeof(LUID) * pLuid_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+@@ -14104,7 +14104,7 @@ class MxP_IDXGIFactory4 final : public IDXGIFactory4, public MxProxy {
+   HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown * device, DXGI_SWAP_CHAIN_DESC * desc, IDXGISwapChain ** swapchain) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory_CreateSwapChain, mx_id);
+     e.u64(mx_id_of(device));
+-    e.arr(desc, sizeof(DXGI_SWAP_CHAIN_DESC), 1);
++    mx_arr_64(e, desc, size_t(1));
+     e.u8(swapchain != nullptr);
+     const size_t swapchain_sz = size_t(1);
+     auto& d = mx_conn().call();
+@@ -14146,7 +14146,7 @@ class MxP_IDXGIFactory4 final : public IDXGIFactory4, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown * pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 * pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC * pFullscreenDesc, IDXGIOutput * pRestrictToOutput, IDXGISwapChain1 ** ppSwapChain) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory2_CreateSwapChainForHwnd, mx_id);
+-    e.put(&hWnd, sizeof(hWnd));
++    mx_put_ancho(e, hWnd);
+     e.u64(mx_id_of(pDevice));
+     e.arr(pDesc, sizeof(DXGI_SWAP_CHAIN_DESC1), 1);
+     e.arr(pFullscreenDesc, sizeof(DXGI_SWAP_CHAIN_FULLSCREEN_DESC), 1);
+@@ -14170,7 +14170,7 @@ class MxP_IDXGIFactory4 final : public IDXGIFactory4, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE GetSharedResourceAdapterLuid(HANDLE hResource, LUID * pLuid) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory2_GetSharedResourceAdapterLuid, mx_id);
+-    e.put(&hResource, sizeof(hResource));
++    mx_put_ancho(e, hResource);
+     e.u8(pLuid != nullptr);
+     const size_t pLuid_sz = size_t(1);
+     if (pLuid) { e.u64(pLuid_sz); e.put(pLuid, sizeof(LUID) * pLuid_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+@@ -14296,7 +14296,7 @@ class MxP_IDXGIFactory5 final : public IDXGIFactory5, public MxProxy {
+   HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown * device, DXGI_SWAP_CHAIN_DESC * desc, IDXGISwapChain ** swapchain) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory_CreateSwapChain, mx_id);
+     e.u64(mx_id_of(device));
+-    e.arr(desc, sizeof(DXGI_SWAP_CHAIN_DESC), 1);
++    mx_arr_64(e, desc, size_t(1));
+     e.u8(swapchain != nullptr);
+     const size_t swapchain_sz = size_t(1);
+     auto& d = mx_conn().call();
+@@ -14338,7 +14338,7 @@ class MxP_IDXGIFactory5 final : public IDXGIFactory5, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown * pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 * pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC * pFullscreenDesc, IDXGIOutput * pRestrictToOutput, IDXGISwapChain1 ** ppSwapChain) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory2_CreateSwapChainForHwnd, mx_id);
+-    e.put(&hWnd, sizeof(hWnd));
++    mx_put_ancho(e, hWnd);
+     e.u64(mx_id_of(pDevice));
+     e.arr(pDesc, sizeof(DXGI_SWAP_CHAIN_DESC1), 1);
+     e.arr(pFullscreenDesc, sizeof(DXGI_SWAP_CHAIN_FULLSCREEN_DESC), 1);
+@@ -14362,7 +14362,7 @@ class MxP_IDXGIFactory5 final : public IDXGIFactory5, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE GetSharedResourceAdapterLuid(HANDLE hResource, LUID * pLuid) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory2_GetSharedResourceAdapterLuid, mx_id);
+-    e.put(&hResource, sizeof(hResource));
++    mx_put_ancho(e, hResource);
+     e.u8(pLuid != nullptr);
+     const size_t pLuid_sz = size_t(1);
+     if (pLuid) { e.u64(pLuid_sz); e.put(pLuid, sizeof(LUID) * pLuid_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+@@ -14499,7 +14499,7 @@ class MxP_IDXGIFactory6 final : public IDXGIFactory6, public MxProxy {
+   HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown * device, DXGI_SWAP_CHAIN_DESC * desc, IDXGISwapChain ** swapchain) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory_CreateSwapChain, mx_id);
+     e.u64(mx_id_of(device));
+-    e.arr(desc, sizeof(DXGI_SWAP_CHAIN_DESC), 1);
++    mx_arr_64(e, desc, size_t(1));
+     e.u8(swapchain != nullptr);
+     const size_t swapchain_sz = size_t(1);
+     auto& d = mx_conn().call();
+@@ -14541,7 +14541,7 @@ class MxP_IDXGIFactory6 final : public IDXGIFactory6, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown * pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 * pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC * pFullscreenDesc, IDXGIOutput * pRestrictToOutput, IDXGISwapChain1 ** ppSwapChain) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory2_CreateSwapChainForHwnd, mx_id);
+-    e.put(&hWnd, sizeof(hWnd));
++    mx_put_ancho(e, hWnd);
+     e.u64(mx_id_of(pDevice));
+     e.arr(pDesc, sizeof(DXGI_SWAP_CHAIN_DESC1), 1);
+     e.arr(pFullscreenDesc, sizeof(DXGI_SWAP_CHAIN_FULLSCREEN_DESC), 1);
+@@ -14565,7 +14565,7 @@ class MxP_IDXGIFactory6 final : public IDXGIFactory6, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE GetSharedResourceAdapterLuid(HANDLE hResource, LUID * pLuid) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory2_GetSharedResourceAdapterLuid, mx_id);
+-    e.put(&hResource, sizeof(hResource));
++    mx_put_ancho(e, hResource);
+     e.u8(pLuid != nullptr);
+     const size_t pLuid_sz = size_t(1);
+     if (pLuid) { e.u64(pLuid_sz); e.put(pLuid, sizeof(LUID) * pLuid_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+@@ -14715,7 +14715,7 @@ class MxP_IDXGIFactory7 final : public IDXGIFactory7, public MxProxy {
+   HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown * device, DXGI_SWAP_CHAIN_DESC * desc, IDXGISwapChain ** swapchain) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory_CreateSwapChain, mx_id);
+     e.u64(mx_id_of(device));
+-    e.arr(desc, sizeof(DXGI_SWAP_CHAIN_DESC), 1);
++    mx_arr_64(e, desc, size_t(1));
+     e.u8(swapchain != nullptr);
+     const size_t swapchain_sz = size_t(1);
+     auto& d = mx_conn().call();
+@@ -14757,7 +14757,7 @@ class MxP_IDXGIFactory7 final : public IDXGIFactory7, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown * pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 * pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC * pFullscreenDesc, IDXGIOutput * pRestrictToOutput, IDXGISwapChain1 ** ppSwapChain) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory2_CreateSwapChainForHwnd, mx_id);
+-    e.put(&hWnd, sizeof(hWnd));
++    mx_put_ancho(e, hWnd);
+     e.u64(mx_id_of(pDevice));
+     e.arr(pDesc, sizeof(DXGI_SWAP_CHAIN_DESC1), 1);
+     e.arr(pFullscreenDesc, sizeof(DXGI_SWAP_CHAIN_FULLSCREEN_DESC), 1);
+@@ -14781,7 +14781,7 @@ class MxP_IDXGIFactory7 final : public IDXGIFactory7, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE GetSharedResourceAdapterLuid(HANDLE hResource, LUID * pLuid) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory2_GetSharedResourceAdapterLuid, mx_id);
+-    e.put(&hResource, sizeof(hResource));
++    mx_put_ancho(e, hResource);
+     e.u8(pLuid != nullptr);
+     const size_t pLuid_sz = size_t(1);
+     if (pLuid) { e.u64(pLuid_sz); e.put(pLuid, sizeof(LUID) * pLuid_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+@@ -14887,7 +14887,7 @@ class MxP_IDXGIFactory7 final : public IDXGIFactory7, public MxProxy {
+   }
+   HRESULT STDMETHODCALLTYPE RegisterAdaptersChangedEvent(HANDLE event, DWORD * cookie) override {
+     auto& e = mx_conn().begin(MXDX_IDXGIFactory7_RegisterAdaptersChangedEvent, mx_id);
+-    e.put(&event, sizeof(event));
++    mx_put_ancho(e, event);
+     e.u8(cookie != nullptr);
+     const size_t cookie_sz = size_t(1);
+     if (cookie) { e.u64(cookie_sz); e.put(cookie, sizeof(DWORD) * cookie_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+@@ -16900,10 +16900,10 @@ class MxP_IDXGISwapChain final : public IDXGISwapChain, public MxProxy {
+     auto& e = mx_conn().begin(MXDX_IDXGISwapChain_GetDesc, mx_id);
+     e.u8(desc != nullptr);
+     const size_t desc_sz = size_t(1);
+-    if (desc) { e.u64(desc_sz); e.put(desc, sizeof(DXGI_SWAP_CHAIN_DESC) * desc_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
++    if (desc) { e.u64(desc_sz); mx_put_64(e, desc, desc_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (desc) d.get(desc, sizeof(DXGI_SWAP_CHAIN_DESC) * desc_sz);
++    if (desc) mx_get_64(d, desc, desc_sz);
+     mx_conn().end_call();
+     return r;
+   }
+@@ -17044,10 +17044,10 @@ class MxP_IDXGISwapChain1 final : public IDXGISwapChain1, public MxProxy {
+     auto& e = mx_conn().begin(MXDX_IDXGISwapChain_GetDesc, mx_id);
+     e.u8(desc != nullptr);
+     const size_t desc_sz = size_t(1);
+-    if (desc) { e.u64(desc_sz); e.put(desc, sizeof(DXGI_SWAP_CHAIN_DESC) * desc_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
++    if (desc) { e.u64(desc_sz); mx_put_64(e, desc, desc_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (desc) d.get(desc, sizeof(DXGI_SWAP_CHAIN_DESC) * desc_sz);
++    if (desc) mx_get_64(d, desc, desc_sz);
+     mx_conn().end_call();
+     return r;
+   }
+@@ -17129,10 +17129,10 @@ class MxP_IDXGISwapChain1 final : public IDXGISwapChain1, public MxProxy {
+     auto& e = mx_conn().begin(MXDX_IDXGISwapChain1_GetHwnd, mx_id);
+     e.u8(pHwnd != nullptr);
+     const size_t pHwnd_sz = size_t(1);
+-    if (pHwnd) { e.u64(pHwnd_sz); e.put(pHwnd, sizeof(HWND) * pHwnd_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
++    if (pHwnd) { e.u64(pHwnd_sz); mx_put_64(e, pHwnd, pHwnd_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pHwnd) d.get(pHwnd, sizeof(HWND) * pHwnd_sz);
++    if (pHwnd) mx_get_64(d, pHwnd, pHwnd_sz);
+     mx_conn().end_call();
+     return r;
+   }
+@@ -17285,10 +17285,10 @@ class MxP_IDXGISwapChain2 final : public IDXGISwapChain2, public MxProxy {
+     auto& e = mx_conn().begin(MXDX_IDXGISwapChain_GetDesc, mx_id);
+     e.u8(desc != nullptr);
+     const size_t desc_sz = size_t(1);
+-    if (desc) { e.u64(desc_sz); e.put(desc, sizeof(DXGI_SWAP_CHAIN_DESC) * desc_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
++    if (desc) { e.u64(desc_sz); mx_put_64(e, desc, desc_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (desc) d.get(desc, sizeof(DXGI_SWAP_CHAIN_DESC) * desc_sz);
++    if (desc) mx_get_64(d, desc, desc_sz);
+     mx_conn().end_call();
+     return r;
+   }
+@@ -17370,10 +17370,10 @@ class MxP_IDXGISwapChain2 final : public IDXGISwapChain2, public MxProxy {
+     auto& e = mx_conn().begin(MXDX_IDXGISwapChain1_GetHwnd, mx_id);
+     e.u8(pHwnd != nullptr);
+     const size_t pHwnd_sz = size_t(1);
+-    if (pHwnd) { e.u64(pHwnd_sz); e.put(pHwnd, sizeof(HWND) * pHwnd_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
++    if (pHwnd) { e.u64(pHwnd_sz); mx_put_64(e, pHwnd, pHwnd_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pHwnd) d.get(pHwnd, sizeof(HWND) * pHwnd_sz);
++    if (pHwnd) mx_get_64(d, pHwnd, pHwnd_sz);
+     mx_conn().end_call();
+     return r;
+   }
+@@ -17487,7 +17487,7 @@ class MxP_IDXGISwapChain2 final : public IDXGISwapChain2, public MxProxy {
+   HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override {
+     auto& e = mx_conn().begin(MXDX_IDXGISwapChain2_GetFrameLatencyWaitableObject, mx_id);
+     auto& d = mx_conn().call();
+-    HANDLE r{}; d.get(&r, sizeof r);
++    HANDLE r = mx_get_handle(d);
+     mx_conn().end_call();
+     return r;
+   }
+@@ -17595,10 +17595,10 @@ class MxP_IDXGISwapChain3 final : public IDXGISwapChain3, public MxProxy {
+     auto& e = mx_conn().begin(MXDX_IDXGISwapChain_GetDesc, mx_id);
+     e.u8(desc != nullptr);
+     const size_t desc_sz = size_t(1);
+-    if (desc) { e.u64(desc_sz); e.put(desc, sizeof(DXGI_SWAP_CHAIN_DESC) * desc_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
++    if (desc) { e.u64(desc_sz); mx_put_64(e, desc, desc_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (desc) d.get(desc, sizeof(DXGI_SWAP_CHAIN_DESC) * desc_sz);
++    if (desc) mx_get_64(d, desc, desc_sz);
+     mx_conn().end_call();
+     return r;
+   }
+@@ -17680,10 +17680,10 @@ class MxP_IDXGISwapChain3 final : public IDXGISwapChain3, public MxProxy {
+     auto& e = mx_conn().begin(MXDX_IDXGISwapChain1_GetHwnd, mx_id);
+     e.u8(pHwnd != nullptr);
+     const size_t pHwnd_sz = size_t(1);
+-    if (pHwnd) { e.u64(pHwnd_sz); e.put(pHwnd, sizeof(HWND) * pHwnd_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
++    if (pHwnd) { e.u64(pHwnd_sz); mx_put_64(e, pHwnd, pHwnd_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pHwnd) d.get(pHwnd, sizeof(HWND) * pHwnd_sz);
++    if (pHwnd) mx_get_64(d, pHwnd, pHwnd_sz);
+     mx_conn().end_call();
+     return r;
+   }
+@@ -17797,7 +17797,7 @@ class MxP_IDXGISwapChain3 final : public IDXGISwapChain3, public MxProxy {
+   HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override {
+     auto& e = mx_conn().begin(MXDX_IDXGISwapChain2_GetFrameLatencyWaitableObject, mx_id);
+     auto& d = mx_conn().call();
+-    HANDLE r{}; d.get(&r, sizeof r);
++    HANDLE r = mx_get_handle(d);
+     mx_conn().end_call();
+     return r;
+   }
+@@ -17946,10 +17946,10 @@ class MxP_IDXGISwapChain4 final : public IDXGISwapChain4, public MxProxy {
+     auto& e = mx_conn().begin(MXDX_IDXGISwapChain_GetDesc, mx_id);
+     e.u8(desc != nullptr);
+     const size_t desc_sz = size_t(1);
+-    if (desc) { e.u64(desc_sz); e.put(desc, sizeof(DXGI_SWAP_CHAIN_DESC) * desc_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
++    if (desc) { e.u64(desc_sz); mx_put_64(e, desc, desc_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (desc) d.get(desc, sizeof(DXGI_SWAP_CHAIN_DESC) * desc_sz);
++    if (desc) mx_get_64(d, desc, desc_sz);
+     mx_conn().end_call();
+     return r;
+   }
+@@ -18031,10 +18031,10 @@ class MxP_IDXGISwapChain4 final : public IDXGISwapChain4, public MxProxy {
+     auto& e = mx_conn().begin(MXDX_IDXGISwapChain1_GetHwnd, mx_id);
+     e.u8(pHwnd != nullptr);
+     const size_t pHwnd_sz = size_t(1);
+-    if (pHwnd) { e.u64(pHwnd_sz); e.put(pHwnd, sizeof(HWND) * pHwnd_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
++    if (pHwnd) { e.u64(pHwnd_sz); mx_put_64(e, pHwnd, pHwnd_sz); }   // lo que hay ahora: lo que el motor no toque queda igual
+     auto& d = mx_conn().call();
+     HRESULT r{}; d.get(&r, sizeof r);
+-    if (pHwnd) d.get(pHwnd, sizeof(HWND) * pHwnd_sz);
++    if (pHwnd) mx_get_64(d, pHwnd, pHwnd_sz);
+     mx_conn().end_call();
+     return r;
+   }
+@@ -18148,7 +18148,7 @@ class MxP_IDXGISwapChain4 final : public IDXGISwapChain4, public MxProxy {
+   HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override {
+     auto& e = mx_conn().begin(MXDX_IDXGISwapChain2_GetFrameLatencyWaitableObject, mx_id);
+     auto& d = mx_conn().call();
+-    HANDLE r{}; d.get(&r, sizeof r);
++    HANDLE r = mx_get_handle(d);
+     mx_conn().end_call();
+     return r;
+   }
+diff --git a/src/puente/mundox_dx/mxdx/mx_dx_gen_ids.hpp b/src/puente/mundox_dx/mxdx/mx_dx_gen_ids.hpp
+index 8bcd1c1..3f691cb 100644
+--- a/src/puente/mundox_dx/mxdx/mx_dx_gen_ids.hpp
++++ b/src/puente/mundox_dx/mxdx/mx_dx_gen_ids.hpp
+@@ -538,9 +538,9 @@ struct W_DXGI_ADAPTER_DESC {
+   UINT DeviceId;
+   UINT SubSysId;
+   UINT Revision;
+-  SIZE_T DedicatedVideoMemory;
+-  SIZE_T DedicatedSystemMemory;
+-  SIZE_T SharedSystemMemory;
++  uint64_t DedicatedVideoMemory;
++  uint64_t DedicatedSystemMemory;
++  uint64_t SharedSystemMemory;
+   LUID AdapterLuid;
+ };
+ inline void to_wire(const DXGI_ADAPTER_DESC& a, W_DXGI_ADAPTER_DESC& b) {
+@@ -560,9 +560,9 @@ inline void from_wire(const W_DXGI_ADAPTER_DESC& b, DXGI_ADAPTER_DESC& a) {
+   a.DeviceId = b.DeviceId;
+   a.SubSysId = b.SubSysId;
+   a.Revision = b.Revision;
+-  a.DedicatedVideoMemory = b.DedicatedVideoMemory;
+-  a.DedicatedSystemMemory = b.DedicatedSystemMemory;
+-  a.SharedSystemMemory = b.SharedSystemMemory;
++  a.DedicatedVideoMemory = mx_cabe<SIZE_T>(b.DedicatedVideoMemory);
++  a.DedicatedSystemMemory = mx_cabe<SIZE_T>(b.DedicatedSystemMemory);
++  a.SharedSystemMemory = mx_cabe<SIZE_T>(b.SharedSystemMemory);
+   a.AdapterLuid = b.AdapterLuid;
+ }
+ struct W_DXGI_ADAPTER_DESC1 {
+@@ -571,9 +571,9 @@ struct W_DXGI_ADAPTER_DESC1 {
+   UINT DeviceId;
+   UINT SubSysId;
+   UINT Revision;
+-  SIZE_T DedicatedVideoMemory;
+-  SIZE_T DedicatedSystemMemory;
+-  SIZE_T SharedSystemMemory;
++  uint64_t DedicatedVideoMemory;
++  uint64_t DedicatedSystemMemory;
++  uint64_t SharedSystemMemory;
+   LUID AdapterLuid;
+   UINT Flags;
+ };
+@@ -595,9 +595,9 @@ inline void from_wire(const W_DXGI_ADAPTER_DESC1& b, DXGI_ADAPTER_DESC1& a) {
+   a.DeviceId = b.DeviceId;
+   a.SubSysId = b.SubSysId;
+   a.Revision = b.Revision;
+-  a.DedicatedVideoMemory = b.DedicatedVideoMemory;
+-  a.DedicatedSystemMemory = b.DedicatedSystemMemory;
+-  a.SharedSystemMemory = b.SharedSystemMemory;
++  a.DedicatedVideoMemory = mx_cabe<SIZE_T>(b.DedicatedVideoMemory);
++  a.DedicatedSystemMemory = mx_cabe<SIZE_T>(b.DedicatedSystemMemory);
++  a.SharedSystemMemory = mx_cabe<SIZE_T>(b.SharedSystemMemory);
+   a.AdapterLuid = b.AdapterLuid;
+   a.Flags = b.Flags;
+ }
+@@ -607,9 +607,9 @@ struct W_DXGI_ADAPTER_DESC2 {
+   UINT DeviceId;
+   UINT SubSysId;
+   UINT Revision;
+-  SIZE_T DedicatedVideoMemory;
+-  SIZE_T DedicatedSystemMemory;
+-  SIZE_T SharedSystemMemory;
++  uint64_t DedicatedVideoMemory;
++  uint64_t DedicatedSystemMemory;
++  uint64_t SharedSystemMemory;
+   LUID AdapterLuid;
+   UINT Flags;
+   DXGI_GRAPHICS_PREEMPTION_GRANULARITY GraphicsPreemptionGranularity;
+@@ -635,9 +635,9 @@ inline void from_wire(const W_DXGI_ADAPTER_DESC2& b, DXGI_ADAPTER_DESC2& a) {
+   a.DeviceId = b.DeviceId;
+   a.SubSysId = b.SubSysId;
+   a.Revision = b.Revision;
+-  a.DedicatedVideoMemory = b.DedicatedVideoMemory;
+-  a.DedicatedSystemMemory = b.DedicatedSystemMemory;
+-  a.SharedSystemMemory = b.SharedSystemMemory;
++  a.DedicatedVideoMemory = mx_cabe<SIZE_T>(b.DedicatedVideoMemory);
++  a.DedicatedSystemMemory = mx_cabe<SIZE_T>(b.DedicatedSystemMemory);
++  a.SharedSystemMemory = mx_cabe<SIZE_T>(b.SharedSystemMemory);
+   a.AdapterLuid = b.AdapterLuid;
+   a.Flags = b.Flags;
+   a.GraphicsPreemptionGranularity = b.GraphicsPreemptionGranularity;
+@@ -649,9 +649,9 @@ struct W_DXGI_ADAPTER_DESC3 {
+   UINT DeviceId;
+   UINT SubSysId;
+   UINT Revision;
+-  SIZE_T DedicatedVideoMemory;
+-  SIZE_T DedicatedSystemMemory;
+-  SIZE_T SharedSystemMemory;
++  uint64_t DedicatedVideoMemory;
++  uint64_t DedicatedSystemMemory;
++  uint64_t SharedSystemMemory;
+   LUID AdapterLuid;
+   DXGI_ADAPTER_FLAG3 Flags;
+   DXGI_GRAPHICS_PREEMPTION_GRANULARITY GraphicsPreemptionGranularity;
+@@ -677,9 +677,9 @@ inline void from_wire(const W_DXGI_ADAPTER_DESC3& b, DXGI_ADAPTER_DESC3& a) {
+   a.DeviceId = b.DeviceId;
+   a.SubSysId = b.SubSysId;
+   a.Revision = b.Revision;
+-  a.DedicatedVideoMemory = b.DedicatedVideoMemory;
+-  a.DedicatedSystemMemory = b.DedicatedSystemMemory;
+-  a.SharedSystemMemory = b.SharedSystemMemory;
++  a.DedicatedVideoMemory = mx_cabe<SIZE_T>(b.DedicatedVideoMemory);
++  a.DedicatedSystemMemory = mx_cabe<SIZE_T>(b.DedicatedSystemMemory);
++  a.SharedSystemMemory = mx_cabe<SIZE_T>(b.SharedSystemMemory);
+   a.AdapterLuid = b.AdapterLuid;
+   a.Flags = b.Flags;
+   a.GraphicsPreemptionGranularity = b.GraphicsPreemptionGranularity;
+@@ -690,28 +690,28 @@ struct W_DXGI_OUTPUT_DESC {
+   RECT DesktopCoordinates;
+   WINBOOL AttachedToDesktop;
+   DXGI_MODE_ROTATION Rotation;
+-  HMONITOR Monitor;
++  uint64_t Monitor;
+ };
+ inline void to_wire(const DXGI_OUTPUT_DESC& a, W_DXGI_OUTPUT_DESC& b) {
+   for (size_t i = 0; i < 32; ++i) b.DeviceName[i] = uint16_t(a.DeviceName[i]);
+   b.DesktopCoordinates = a.DesktopCoordinates;
+   b.AttachedToDesktop = a.AttachedToDesktop;
+   b.Rotation = a.Rotation;
+-  b.Monitor = a.Monitor;
++  b.Monitor = uint64_t(uintptr_t(a.Monitor));
+ }
+ inline void from_wire(const W_DXGI_OUTPUT_DESC& b, DXGI_OUTPUT_DESC& a) {
+   for (size_t i = 0; i < 32; ++i) a.DeviceName[i] = WCHAR(b.DeviceName[i]);
+   a.DesktopCoordinates = b.DesktopCoordinates;
+   a.AttachedToDesktop = b.AttachedToDesktop;
+   a.Rotation = b.Rotation;
+-  a.Monitor = b.Monitor;
++  a.Monitor = reinterpret_cast<HMONITOR>(uintptr_t(b.Monitor));
+ }
+ struct W_DXGI_OUTPUT_DESC1 {
+   uint16_t DeviceName[32];
+   RECT DesktopCoordinates;
+   WINBOOL AttachedToDesktop;
+   DXGI_MODE_ROTATION Rotation;
+-  HMONITOR Monitor;
++  uint64_t Monitor;
+   UINT BitsPerColor;
+   DXGI_COLOR_SPACE_TYPE ColorSpace;
+   FLOAT RedPrimary[2];
+@@ -727,7 +727,7 @@ inline void to_wire(const DXGI_OUTPUT_DESC1& a, W_DXGI_OUTPUT_DESC1& b) {
+   b.DesktopCoordinates = a.DesktopCoordinates;
+   b.AttachedToDesktop = a.AttachedToDesktop;
+   b.Rotation = a.Rotation;
+-  b.Monitor = a.Monitor;
++  b.Monitor = uint64_t(uintptr_t(a.Monitor));
+   b.BitsPerColor = a.BitsPerColor;
+   b.ColorSpace = a.ColorSpace;
+   std::memcpy(b.RedPrimary, a.RedPrimary, sizeof b.RedPrimary);
+@@ -743,7 +743,7 @@ inline void from_wire(const W_DXGI_OUTPUT_DESC1& b, DXGI_OUTPUT_DESC1& a) {
+   a.DesktopCoordinates = b.DesktopCoordinates;
+   a.AttachedToDesktop = b.AttachedToDesktop;
+   a.Rotation = b.Rotation;
+-  a.Monitor = b.Monitor;
++  a.Monitor = reinterpret_cast<HMONITOR>(uintptr_t(b.Monitor));
+   a.BitsPerColor = b.BitsPerColor;
+   a.ColorSpace = b.ColorSpace;
+   std::memcpy(a.RedPrimary, b.RedPrimary, sizeof a.RedPrimary);
+diff --git a/src/puente/mundox_dx/mxdx/mx_dx_guest.hpp b/src/puente/mundox_dx/mxdx/mx_dx_guest.hpp
+index 77d0ead..edd9aeb 100644
+--- a/src/puente/mundox_dx/mxdx/mx_dx_guest.hpp
++++ b/src/puente/mundox_dx/mxdx/mx_dx_guest.hpp
+@@ -15,6 +15,7 @@
+ #include "mx_dx_guest_core.hpp"
+ #include "mx_dx_sizes.hpp"
+ #include "mx_dx_gen_ids.hpp"
++#include "mx_dx_ancho.hpp"
+ 
+ namespace mxdx {
+ 
+diff --git a/src/puente/mundox_dx/mxdx/mx_dx_guest9.hpp b/src/puente/mundox_dx/mxdx/mx_dx_guest9.hpp
+index 6c4ab8f..c23bd15 100644
+--- a/src/puente/mundox_dx/mxdx/mx_dx_guest9.hpp
++++ b/src/puente/mundox_dx/mxdx/mx_dx_guest9.hpp
+@@ -8,6 +8,7 @@
+ #include <d3d9.h>
+ 
+ #include "mx_dx_gen9_ids.hpp"
++#include "mx_dx_ancho9.hpp"
+ 
+ namespace mxdx {
+ 
+diff --git a/src/puente/mundox_dx/mxdx/mx_dx_runtime.hpp b/src/puente/mundox_dx/mxdx/mx_dx_runtime.hpp
+index 1145ab5..f8f45fb 100644
+--- a/src/puente/mundox_dx/mxdx/mx_dx_runtime.hpp
++++ b/src/puente/mundox_dx/mxdx/mx_dx_runtime.hpp
+@@ -87,6 +87,9 @@ struct Dec {
+   }
+ };
+ 
++// La memoria que declara la tarjeta puede no caber en un SIZE_T de 32 bits: se dice lo más que un programa así entiende.
++template <class S> S mx_cabe(uint64_t v) { return sizeof(S) >= 8 || v <= 0xC0000000ull ? S(v) : S(0xC0000000u); }
++
+ // REFIID / REFGUID: en C pueden llegar nulos (D3D12 lo usa para preguntar). El puntero se esconde
+ // del optimizador (una referencia "no puede" ser nula) y viaja con su marca de presencia.
+ inline const void* mx_hide(const void* p) {
+diff --git a/src/puente/mundox_dx/mxdx/mx_dx_sys_raw.hpp b/src/puente/mundox_dx/mxdx/mx_dx_sys_raw.hpp
+index dc19d1e..e063e26 100644
+--- a/src/puente/mundox_dx/mxdx/mx_dx_sys_raw.hpp
++++ b/src/puente/mundox_dx/mxdx/mx_dx_sys_raw.hpp
+@@ -1,6 +1,6 @@
+ // Llamadas directas al núcleo Linux desde la DLL de Windows (Wine): el código PE corre en el
+ // mismo proceso de Linux, así que el cartero abre la GPU y hace sus ioctl sin pasar por Wine.
+-// Solo x86-64. Las estructuras y números son los de <drm/virtgpu_drm.h> (uapi estable).
++// x86-64 y x86 de 32 bits. Las estructuras y números son los de <drm/virtgpu_drm.h> (uapi estable).
+ #pragma once
+ #include <cstdint>
+ #include <cstdio>
+@@ -17,6 +17,7 @@ struct drm_virtgpu_resource_create_blob {
+   uint64_t cmd, blob_id;
+ };
+ struct drm_virtgpu_map { uint64_t offset; uint32_t handle; uint32_t pad; };
++static_assert(sizeof(drm_virtgpu_map) == 16 && sizeof(drm_virtgpu_resource_create_blob) == 48 && sizeof(drm_virtgpu_context_init) == 16, "uapi de virtgpu");
+ struct drm_virtgpu_execbuffer {
+   uint32_t flags, size;
+   uint64_t command, bo_handles;
+@@ -25,6 +26,7 @@ struct drm_virtgpu_execbuffer {
+   uint32_t ring_idx, syncobj_stride, num_in_syncobjs, num_out_syncobjs;
+   uint64_t in_syncobjs, out_syncobjs;
+ };
++static_assert(sizeof(drm_virtgpu_execbuffer) == 64, "uapi de virtgpu");
+ #define VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs 7
+ #define VIRTGPU_CONTEXT_PARAM_CAPSET_ID 1
+ #define VIRTGPU_CONTEXT_PARAM_NUM_RINGS 2
+@@ -40,6 +42,44 @@ constexpr unsigned long long mx_iowr(unsigned nr, unsigned long long size) { ret
+ #define DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB mx_iowr(0x0a, sizeof(drm_virtgpu_resource_create_blob))
+ #define DRM_IOCTL_VIRTGPU_CONTEXT_INIT mx_iowr(0x0b, sizeof(drm_virtgpu_context_init))
+ 
++#if defined(__i386__)
++// Un programa de 32 bits entra al núcleo por int 0x80, con los números de i386. Vale igual si el proceso es de 32 bits o si es uno
++// de 64 que corre código de 32 (WoW64). Punteros y largos son de 32 bits; las estructuras de virtgpu miden lo mismo en los dos.
++namespace mxdx {
++inline int mx_int80(int n, int a, int b, int c, int d, int e, int f) {
++  int v[3] = {n, a, f};                      // EBX y EBP los usa el compilador: se guardan y se cargan a mano desde aquí
++  __asm__ volatile("pushl %%ebx\n\tpushl %%ebp\n\tmovl 4(%%eax), %%ebx\n\tmovl 8(%%eax), %%ebp\n\tmovl (%%eax), %%eax\n\tint $0x80\n\tpopl %%ebp\n\tpopl %%ebx"
++                   : "=a"(n) : "0"(int(v)), "c"(b), "d"(c), "S"(d), "D"(e) : "memory", "cc");
++  return n;
++}
++struct MxSys {
++  static int open_rw(const char* p) {
++    const int r = mx_int80(5 /*open*/, int(p), 02 | 02000000 /*O_RDWR|O_CLOEXEC*/, 0, 0, 0, 0);
++    return r < 0 ? -1 : r;
++  }
++  static int close_fd(int fd) { return mx_int80(6, fd, 0, 0, 0, 0, 0); }
++  static int ioc(int fd, unsigned long long req, void* arg) {
++    for (;;) {
++      const int r = mx_int80(54 /*ioctl*/, fd, int(unsigned(req)), int(arg), 0, 0, 0);
++      if (r == -4 /*EINTR*/ || r == -11 /*EAGAIN*/) continue;
++      return r < 0 ? -1 : r;
++    }
++  }
++  static void* map(int fd, uint64_t off, size_t n) {
++    const int r = mx_int80(192 /*mmap2: el sitio va en páginas*/, 0, int(n), 3 /*RW*/, 1 /*MAP_SHARED*/, fd, int(unsigned(off >> 12)));
++    return (r < 0 && r > -4096) ? nullptr : reinterpret_cast<void*>(r);
++  }
++  static int wait_fd(int fd) {
++    struct { int fd; short events, revents; } p{fd, 1 /*POLLIN*/, 0};
++    for (;;) {
++      const int r = mx_int80(168 /*poll*/, int(&p), 1, -1, 0, 0, 0);
++      if (r == -4) continue;
++      return r;
++    }
++  }
++};
++}  // namespace mxdx
++#else
+ namespace mxdx {
+ // En Windows long es de 32 bits: los registros van en long long.
+ typedef long long sl;
+@@ -78,3 +118,4 @@ struct MxSys {
+   }
+ };
+ }  // namespace mxdx
++#endif
+diff --git a/src/puente/mundox_dx/mxdx/mx_dx_tabla.hpp b/src/puente/mundox_dx/mxdx/mx_dx_tabla.hpp
+index ed4c7f5..d1a6f2a 100644
+--- a/src/puente/mundox_dx/mxdx/mx_dx_tabla.hpp
++++ b/src/puente/mundox_dx/mxdx/mx_dx_tabla.hpp
+@@ -18,10 +18,16 @@ namespace mxdx {
+ struct Guid16 { uint8_t b[16]; };
+ inline bool operator==(const Guid16& a, const Guid16& b) { return !std::memcmp(a.b, b.b, 16); }
+ 
++// En Windows de 32 bits las funciones COM recogen ellas mismas la pila (stdcall): quien llama tiene que saberlo.
++#if defined(_WIN32) && defined(__i386__)
++#define MX_COM __stdcall
++#else
++#define MX_COM
++#endif
+ struct UnkVtbl {
+-  int32_t (*query)(void*, const void* iid, void** out);
+-  uint32_t (*add_ref)(void*);
+-  uint32_t (*release)(void*);
++  int32_t (MX_COM *query)(void*, const void* iid, void** out);
++  uint32_t (MX_COM *add_ref)(void*);
++  uint32_t (MX_COM *release)(void*);
+ };
+ inline const UnkVtbl* vt(void* p) { return *reinterpret_cast<UnkVtbl* const*>(p); }
+ inline int32_t com_query(void* p, const void* iid, void** out) { return vt(p)->query(p, iid, out); }
+diff --git a/src/puente/mundox_dx/pruebas/datos.cpp b/src/puente/mundox_dx/pruebas/datos.cpp
+new file mode 100644
+index 0000000..a584ab6
+--- /dev/null
++++ b/src/puente/mundox_dx/pruebas/datos.cpp
+@@ -0,0 +1,31 @@
++// Lo que cambia de tamaño entre 32 y 64: se pide todo a la tarjeta y se imprime. La salida de los dos tiene que ser igual.
++#include <windows.h>
++#include <d3d9.h>
++#include <d3d11.h>
++#include <dxgi1_2.h>
++#include <cstdio>
++static unsigned long suma(const void* p, size_t n) { unsigned long h = 2166136261u; for (size_t i = 0; i < n; ++i) h = (h ^ ((const unsigned char*)p)[i]) * 16777619u; return h; }
++int main() {
++  setvbuf(stdout, 0, _IONBF, 0);
++  HWND w = CreateWindowA("STATIC", "x", WS_OVERLAPPEDWINDOW, 0, 0, 320, 240, 0, 0, 0, 0);
++  std::fprintf(stderr, "ventana %p\n", (void*)w);
++  IDXGIFactory1* f = 0; HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f); printf("fabrica %08lx\n", hr); if (FAILED(hr)) return 1;
++  IDXGIAdapter1* a = 0; hr = f->EnumAdapters1(0, &a); DXGI_ADAPTER_DESC1 d{}; hr = a->GetDesc1(&d);
++  printf("adaptador %08lx %ls %04x:%04x mem=%s sis=%u luid=%lx:%lx flags=%u\n", hr, d.Description, d.VendorId, d.DeviceId, d.DedicatedVideoMemory ? "si" : "no", (unsigned)(d.DedicatedSystemMemory >> 20), d.AdapterLuid.HighPart, d.AdapterLuid.LowPart, d.Flags);
++  std::fprintf(stderr, "memoria %llu compartida %llu\n", (unsigned long long)d.DedicatedVideoMemory, (unsigned long long)d.SharedSystemMemory);
++  DXGI_SWAP_CHAIN_DESC s{}; s.BufferDesc.Width = 320; s.BufferDesc.Height = 200; s.BufferDesc.RefreshRate = {60, 1}; s.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; s.SampleDesc.Count = 1; s.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; s.BufferCount = 2; s.OutputWindow = w; s.Windowed = TRUE; s.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; s.Flags = 2;
++  ID3D11Device* dev = 0; ID3D11DeviceContext* c = 0; IDXGISwapChain* sc = 0; D3D_FEATURE_LEVEL fl{};
++  hr = D3D11CreateDeviceAndSwapChain(0, D3D_DRIVER_TYPE_HARDWARE, 0, 0, 0, 0, D3D11_SDK_VERSION, &s, &sc, &dev, &fl, &c); printf("cadena %08lx nivel %x\n", hr, fl);
++  if (sc) { DXGI_SWAP_CHAIN_DESC g{}; hr = sc->GetDesc(&g); printf("cadena desc %08lx %ux%u %u/%u fmt=%d n=%u uso=%x ventana=%d en=%d efecto=%d flags=%x\n", hr, g.BufferDesc.Width, g.BufferDesc.Height, g.BufferDesc.RefreshRate.Numerator, g.BufferDesc.RefreshRate.Denominator, g.BufferDesc.Format, g.BufferCount, g.BufferUsage, g.OutputWindow == w, g.Windowed, g.SwapEffect, g.Flags);
++    IDXGISwapChain1* s1 = 0; if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain1), (void**)&s1))) { HWND q = 0; hr = s1->GetHwnd(&q); printf("GetHwnd %08lx %d\n", hr, q == w); } printf("Present %08lx\n", sc->Present(0, 0)); }
++  IDirect3D9Ex* e = 0; hr = Direct3DCreate9Ex(D3D_SDK_VERSION, &e); printf("d3d9ex %08lx\n", hr); if (FAILED(hr)) return 2;
++  D3DADAPTER_IDENTIFIER9 id{}; hr = e->GetAdapterIdentifier(0, 0, &id); printf("id9 %08lx %s | %s | %s ver=%lx:%lx %04lx:%04lx sub=%lx rev=%lx guid=%08lx whql=%lu\n", hr, id.Driver, id.Description, id.DeviceName, id.DriverVersion.HighPart, id.DriverVersion.LowPart, id.VendorId, id.DeviceId, id.SubSysId, id.Revision, suma(&id.DeviceIdentifier, 16), id.WHQLLevel);
++  D3DPRESENT_PARAMETERS p{}; p.BackBufferCount = 1; p.SwapEffect = D3DSWAPEFFECT_DISCARD; p.hDeviceWindow = w; p.Windowed = TRUE; p.BackBufferWidth = 320; p.BackBufferHeight = 200; p.EnableAutoDepthStencil = TRUE; p.AutoDepthStencilFormat = D3DFMT_D24S8; p.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
++  IDirect3DDevice9Ex* g = 0; hr = e->CreateDeviceEx(0, D3DDEVTYPE_HAL, w, D3DCREATE_HARDWARE_VERTEXPROCESSING, &p, 0, &g); printf("dispositivo9 %08lx fmt=%d %ux%u n=%u ventana=%d z=%d\n", hr, p.BackBufferFormat, p.BackBufferWidth, p.BackBufferHeight, p.BackBufferCount, p.hDeviceWindow == w, p.AutoDepthStencilFormat);
++  if (g) { D3DDEVICE_CREATION_PARAMETERS q{}; hr = g->GetCreationParameters(&q); printf("creacion9 %08lx ad=%u tipo=%d ventana=%d banderas=%lx\n", hr, q.AdapterOrdinal, q.DeviceType, q.hFocusWindow == w, q.BehaviorFlags);
++    IDirect3DSwapChain9* z = 0; hr = g->GetSwapChain(0, &z); D3DPRESENT_PARAMETERS r{}; if (z) { hr = z->GetPresentParameters(&r); printf("cadena9 %08lx %ux%u ventana=%d en=%d z=%d/%d int=%x\n", hr, r.BackBufferWidth, r.BackBufferHeight, r.hDeviceWindow == w, r.Windowed, r.EnableAutoDepthStencil, r.AutoDepthStencilFormat, r.PresentationInterval); }
++    printf("CheckDeviceState %08lx PresentEx %08lx Present %08lx\n", g->CheckDeviceState(w), g->PresentEx(0, 0, w, 0, 0), g->Present(0, 0, w, 0));
++    p.BackBufferWidth = 256; hr = g->Reset(&p); printf("Reset %08lx %ux%u ventana=%d\n", hr, p.BackBufferWidth, p.BackBufferHeight, p.hDeviceWindow == w);
++    D3DCAPS9 k{}; hr = g->GetDeviceCaps(&k); printf("caps9 %08lx %08lx\n", hr, suma(&k, sizeof k)); }
++  printf("DATOS FIN\n"); return 0;
++}
+diff --git a/src/puente/mundox_dx/wine/construir-32.sh b/src/puente/mundox_dx/wine/construir-32.sh
+new file mode 100644
+index 0000000..9c37fd5
+--- /dev/null
++++ b/src/puente/mundox_dx/wine/construir-32.sh
+@@ -0,0 +1,11 @@
++#!/bin/bash
++# Las DLL de Wine para juegos de 32 bits (Direct3D 9, 10/11 y DXGI). Los juegos de Direct3D 12 son de 64: esa pieza no va.
++# --kill-at: los nombres salen sin el "@n" de stdcall, como en Windows.
++set -euo pipefail
++cd "$(dirname "$0")/.."; o=wine/32; mkdir -p $o
++CXX=i686-w64-mingw32-g++-posix; L="-static -static-libgcc -static-libstdc++ -Wl,--kill-at"; O="-std=c++17 -O2 -msse2 -mfpmath=sse -mstackrealign -Imxdx"
++$CXX $O -c wine/dxgi_mx.cpp -o $o/dxgi_mx.o
++$CXX -shared $L $o/dxgi_mx.o -o $o/dxgi.dll -luuid -ldxguid -lgdi32
++$CXX $O -shared $L wine/d3d11_mx.cpp -o $o/d3d11.dll
++$CXX $O -shared $L wine/d3d9_mx.cpp -o $o/d3d9.dll
++i686-w64-mingw32-strip $o/*.dll; rm -f $o/*.o
