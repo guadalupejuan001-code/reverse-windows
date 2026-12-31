@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   medir:
-    name: Donde se va el tiempo con Linux arrancado (bus, esperas, paso exacto), ARM real
+    name: Linux arrancado con turnos de 512 y de 4096 pasos, ARM real
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -22,24 +22,26 @@ jobs:
         sudo apt-get update -qq
         sudo apt-get install -y cmake ninja-build zlib1g-dev autoconf automake libtool perl pkg-config unzip zip libegl-dev libgles-dev libegl1 libgles2 mesa-vulkan-drivers
         bash "$RL/restaurar-q3.sh"
-    - name: Compilar
+    - name: Compilar con turnos de 512 y de 4096 pasos
       shell: bash
       run: |
         set -euo pipefail
         PRIME="${PRIME:-$RUNNER_TEMP/q3/laplace/salto-1/Q3-Salto-1/Prime}"
-        cmake -S "$PRIME" -B "$RUNNER_TEMP/con" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
-        cmake --build "$RUNNER_TEMP/con" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu 2>&1 | tail -3
-    - name: Linux arrancado, las cuentas enteras
+        for k in 512 4096; do
+          export CXXFLAGS="-DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=${k}U"
+          cmake -S "$PRIME" -B "$RUNNER_TEMP/t$k" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
+          cmake --build "$RUNNER_TEMP/t$k" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu 2>&1 | tail -2
+        done
+    - name: Linux arrancado con cada turno, reloj real
       shell: bash
       run: |
         set -uo pipefail
         lscpu | grep -i "model name" || true
-        p=$(find "$RUNNER_TEMP/con" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
-        for n in 1 8; do
-          d="$RUNNER_TEMP/t$n"; rm -rf "$d"
+        for v in 1 2 3; do for n in 1 8; do for k in $([ $((v % 2)) = 1 ] && echo 512 4096 || echo 4096 512); do
+          p=$(find "$RUNNER_TEMP/t$k" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
+          d="$RUNNER_TEMP/d$k$n"; rm -rf "$d"
           s=$(date +%s.%N)
-          PROBE_CORES=$n PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether timeout 900 "$p" "$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso" "$d" 200000000000 'root@mundo-x' 'for k in 1 2 3; do i=0; while [ $i -lt 300 ]; do /bin/busybox true; i=$((i+1)); done; i=0; while [ $i -lt 500 ]; do (true); i=$((i+1)); done; done; echo LIS""TO|' 'LISTO' > "$RUNNER_TEMP/t$n.txt" 2>&1
+          PROBE_CORES=$n PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether timeout 600 "$p" "$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso" "$d" 200000000000 'root@mundo-x' 'dd if=/dev/urandom of=/tmp/r bs=1M count=1 2>/dev/null; md5sum /tmp/r | cut -c1-8; for k in 1 2 3; do i=0; while [ $i -lt 300 ]; do /bin/busybox true; i=$((i+1)); done; i=0; while [ $i -lt 500 ]; do (true); i=$((i+1)); done; done; cp /tmp/r /tmp/c; cmp /tmp/r /tmp/c && echo IGUA""LES; echo LIS""TO|' 'LISTO' > "$RUNNER_TEMP/o.txt" 2>&1
           e=$(date +%s.%N)
-          echo "=== PROCESADORES $((2*n)) pared $(echo "$e - $s" | bc) s; arranque $(grep -a encontrado "$RUNNER_TEMP/t$n.txt" | grep -o '[0-9.]* s$' | head -1)"
-          grep -a "^\[bus\]\|^\[espera\]\|^\[causa\]\|^\[escalar\]\|^\[turno\]\|^\[choque\]\|^\[escribe\]\|^\[qram\]\|^\[limite\]\|^\[hlt\]\|^\[pt\]\|^\[carril\]\|formas que corren escalar\|^\[probe\] Mundo X: pasos\|^\[mx\] nucleo\|^\[mx\] nativo\|^\[mx\] vueltas a C\|^\[mx\] paginas directas\|^\[mx\] generales por tipo\|^\[probe\] pasos" "$RUNNER_TEMP/t$n.txt" | cut -c1-1400 | sed "s/^/=== $((2*n)) /"
-        done
+          echo "=== TURNO $k procesadores $((2*n)) vuelta $v: pared $(echo "$e - $s" | bc) s; arranque $(grep -a encontrado "$RUNNER_TEMP/o.txt" | grep -o '[0-9.]* s$' | head -1); iguales $(grep -ac '^IGUALES' "$RUNNER_TEMP/o.txt"); $(grep -a -o 'sueltas por presupuesto [0-9]*' "$RUNNER_TEMP/o.txt"); $(grep -a '^\[bus\] tramo' "$RUNNER_TEMP/o.txt" | cut -c1-70); $(grep -a -o 'pasos [0-9]* LINUX' "$RUNNER_TEMP/o.txt")"
+        done; done; done
