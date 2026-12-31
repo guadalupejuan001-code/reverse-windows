@@ -1,5 +1,5 @@
 diff --git a/src/virtio_sound.hpp b/src/virtio_sound.hpp
-index 3c09379..1a4b41f 100644
+index 3c09379..aee130e 100644
 --- a/src/virtio_sound.hpp
 +++ b/src/virtio_sound.hpp
 @@ -7,8 +7,8 @@
@@ -13,7 +13,15 @@ index 3c09379..1a4b41f 100644
  // quien reproduce de verdad (AudioTrack en Android, a ritmo real), así que el
  // ritmo del invitado lo marca el reloj de audio del teléfono.
  
-@@ -135,7 +135,7 @@ class VirtioSound final {
+@@ -18,6 +18,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <array>
++#include <atomic>
+ #include <cstdint>
+ #include <cstring>
+ #include <cstdio>
+@@ -135,7 +136,7 @@ class VirtioSound final {
  
    struct Evidence {
      std::uint64_t control = 0, periods = 0, bytes = 0, interrupts = 0, notifies = 0, bad_descriptors = 0;
@@ -22,7 +30,7 @@ index 3c09379..1a4b41f 100644
      std::uint8_t status = 0;
    };
  
-@@ -248,7 +248,7 @@ class VirtioSound final {
+@@ -248,7 +249,7 @@ class VirtioSound final {
          << ",\"control\":" << evidence_.control << ",\"periods\":" << evidence_.periods
          << ",\"bytes\":" << evidence_.bytes << ",\"played\":" << ring_->taken()
          << ",\"starts\":" << evidence_.starts << ",\"stops\":" << evidence_.stops
@@ -31,18 +39,19 @@ index 3c09379..1a4b41f 100644
          << ",\"notifies\":" << evidence_.notifies << ",\"bad_descriptors\":" << evidence_.bad_descriptors << '}';
    }
  
-@@ -291,6 +291,10 @@ class VirtioSound final {
+@@ -291,6 +292,11 @@ class VirtioSound final {
    unsigned rate_ = 48000, channels_ = 2, bits_ = 16;
    std::uint32_t period_bytes_ = 0;
    std::deque<Chain> periods_;
 +  using Clock = std::chrono::steady_clock;
 +  std::size_t placed_ = 0;             // cuántos de los primeros ya están en el anillo
 +  Clock::time_point due_{};            // cuándo termina de sonar el primero
++  Clock::time_point returned_{};       // cuándo volvió el último
 +  bool clocked_ = false, late_ = false;
    std::vector<std::uint8_t> scratch_;
  
    static constexpr std::uint64_t kFeatures = 1ULL << 32;  // VIRTIO_F_VERSION_1
-@@ -340,6 +344,8 @@ class VirtioSound final {
+@@ -340,6 +346,8 @@ class VirtioSound final {
      isr_ = 0;
      for (auto& q : queue_) q = Queue{};
      periods_.clear();
@@ -51,7 +60,15 @@ index 3c09379..1a4b41f 100644
      state_ = State::Idle;
    }
  
-@@ -574,6 +580,7 @@ class VirtioSound final {
+@@ -500,6 +508,7 @@ class VirtioSound final {
+     write_(q.device + 4 + 8ULL * (q.used_idx % q.ring()), element, 8);
+     ++q.used_idx;
+     put_ram16(q.device + 2, q.used_idx);
++    std::atomic_thread_fence(std::memory_order_seq_cst);   // primero se ve lo devuelto, después se mira si quiere aviso
+     if (!(ram16(q.driver) & 1)) raise(index);
+   }
+ 
+@@ -574,6 +583,7 @@ class VirtioSound final {
            return kOk;
          case 0x0104:  // START
            state_ = State::Running;
@@ -59,7 +76,7 @@ index 3c09379..1a4b41f 100644
            ++evidence_.starts;
            pump();
            return kOk;
-@@ -587,6 +594,8 @@ class VirtioSound final {
+@@ -587,6 +597,8 @@ class VirtioSound final {
              finish(periods_.front(), kOk);
              periods_.pop_front();
            }
@@ -68,11 +85,16 @@ index 3c09379..1a4b41f 100644
            return kOk;
        }
      }
-@@ -635,22 +644,41 @@ class VirtioSound final {
+@@ -635,22 +647,51 @@ class VirtioSound final {
      used(index, chain.head, scatter(chain, reply, sizeof reply));
    }
  
 -  // While running, each period that fits in the ring goes in and back.
++  // El último periodo que queda se guarda hasta que el invitado mande otro. Si Linux tarda en atender y le vuelven todos, la posición
++  // da la vuelta entera, la ve donde estaba y se queda esperando para siempre (con dos periodos, como en los juegos, basta un atraso
++  // de 23 ms). Sonar ya sonó: guardarlo no se oye. Si no llega otro en dos segundos es que el sonido se acabó, y vuelve.
++  bool hold_last(Clock::time_point now) const { return periods_.size() == 1 && now < returned_ + std::chrono::seconds(2); }
++
 +  // Como una tarjeta de verdad: lo que el invitado manda pasa al altavoz en cuanto cabe, pero cada periodo vuelve cuando
 +  // habría terminado de sonar, uno tras otro. Devolverlos todos de golpe daba la vuelta entera a su búfer: Linux veía la
 +  // posición en el mismo sitio, creía que nada avanzaba y a los 100 ms cerraba el sonido ("Input/output error") para siempre.
@@ -88,8 +110,6 @@ index 3c09379..1a4b41f 100644
 -        evidence_.bytes += bytes;
 -        ++evidence_.periods;
 -        finish(chain, kOk);
--      } else {
--        finish(chain, kIoErr);
 +    while (state_ == State::Running) {
 +      while (placed_ < periods_.size()) {
 +        auto& chain = periods_[placed_];
@@ -101,7 +121,7 @@ index 3c09379..1a4b41f 100644
 +          evidence_.bytes += bytes;
 +        } else chain.ok = false;
 +        ++placed_;
-       }
++      }
 +      if (periods_.empty()) { clocked_ = false; return; }
 +      const auto now = Clock::now();
 +      const auto& front = periods_.front();
@@ -109,10 +129,16 @@ index 3c09379..1a4b41f 100644
 +      if (!clocked_) { clocked_ = true; due_ = now + lasts; }
 +      if (now < due_) return;
 +      if (!placed_) {
++        if (hold_last(now)) return;
 +        if (now < due_ + (late_ ? std::chrono::microseconds(0) : std::chrono::microseconds(40000))) return;
 +        late_ = true;
 +        ++evidence_.lost;
-+      } else { --placed_; late_ = false; ++evidence_.periods; }
+       } else {
+-        finish(chain, kIoErr);
++        if (hold_last(now)) return;
++        --placed_; late_ = false; ++evidence_.periods;
+       }
++      returned_ = now;
 +      finish(front, front.ok ? kOk : kIoErr);
        periods_.pop_front();
 +      // El reloj del altavoz no es éste: si se queda sin nada, un poco más deprisa; si se le acumula, un poco más despacio. Y un
