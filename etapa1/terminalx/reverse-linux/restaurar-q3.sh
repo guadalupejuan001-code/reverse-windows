@@ -23,6 +23,8 @@ test "$(git -C "$prime/deps/mundo-X" rev-parse HEAD)" = 680de8f5e7bbe72b09bd986f
 git -C "$prime" apply --index --binary "$r/q3-prime.patch"
 git -C "$prime" -c commit.gpgsign=false commit -qm "franky sobre Q3 + Salto: Reverse D Linux, Laplace completo, IA encima y máquina debajo"
 # bits32.patch: los programas de 32 bits también van por el traductor. Cada instrucción se lee como su gemela de 64 bits y usa sus piezas ARM.
+# Trae además dos arreglos que valen también en 64 bits: el segundo guardado sobre código propio en un mismo tramo, y el carril que
+# volvía a una página cambiada y entraba al código traducido de la página anterior (PRUEBA_COLA).
 antes="$(git -C "$prime/deps/mundo-X" rev-parse HEAD)"
 git -C "$prime/deps/mundo-X" apply --index --binary "$r/bits32.patch"
 git -C "$prime/deps/mundo-X" -c commit.gpgsign=false commit -qm "Mundo X: programas de 32 bits por el traductor"
