@@ -1,0 +1,82 @@
+name: Maquina - instrucciones de sistema (64, 67 a 70, 72, 73) y SMAP (45), en ARM64 real
+'on':
+  push:
+    branches: [cpu/nucleo-8]
+    paths: [.github/workflows/maquina-nucleo-8.yml]
+permissions:
+  contents: read
+jobs:
+  medir:
+    strategy:
+      fail-fast: false
+      matrix:
+        parte: [exactitud, fuzz, linux]
+    name: ${{ matrix.parte }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      RL: ${{ github.workspace }}/etapa1/terminalx/reverse-linux
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Fuentes
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y cmake ninja-build zlib1g-dev autoconf automake libtool perl pkg-config unzip zip libegl-dev libgles-dev libegl1 libgles2 mesa-vulkan-drivers
+        bash "$RL/restaurar-q3.sh"
+    - name: Compilar
+      shell: bash
+      run: |
+        set -euo pipefail
+        PRIME="${PRIME:-$RUNNER_TEMP/q3/laplace/salto-1/Q3-Salto-1/Prime}"
+        for k in con sin ; do
+          [ $k = ssmap ] && [ ${{ matrix.parte }} != linux ] && continue
+          [ $k = sin ] && [ ${{ matrix.parte }} = fuzz ] && continue
+          export CXXFLAGS=""; [ $k = sin ] && export CXXFLAGS="-DMUNDO_X_MEDIR_SIN_SISTEMA=1"; [ $k = ssmap ] && export CXXFLAGS="-DMUNDO_X_MEDIR_SIN_SMAP=1"
+          cmake -S "$PRIME" -B "$RUNNER_TEMP/$k" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
+          t=reverse_windows_x86_ether_fuzz_test; [ ${{ matrix.parte }} = linux ] && t=reverse_windows_linux_boot_probe_ubuntu
+          cmake --build "$RUNNER_TEMP/$k" --parallel 4 --target $t 2>&1 | tail -3
+        done
+    - name: Velocidad y exactitud
+      if: matrix.parte == 'exactitud'
+      shell: bash
+      run: |
+        set -uo pipefail
+        c=$(find "$RUNNER_TEMP/con" -name reverse_windows_x86_ether_fuzz_test -type f | head -1); s=$(find "$RUNNER_TEMP/sin" -name reverse_windows_x86_ether_fuzz_test -type f | head -1)
+        for v in 1 2 3; do BANCO_SISTEMA=1 "$s" --bench 200000 | sed "s/^/=== sin $v /"; BANCO_SISTEMA=1 "$c" --bench 200000 | sed "s/^/=== con $v /"; done
+        for v in 1 2 3; do for q in NUCLEO ESTADO LLAMADAS PERMISO; do env BANCO_$q=1 "$s" --bench 100000 | sed "s/^/=== vecinas $q sin $v /"; env BANCO_$q=1 "$c" --bench 100000 | sed "s/^/=== vecinas $q con $v /"; done; done
+        export c
+        uno() { r=$(env $1 timeout 2400 "$c" --seed $2 2>&1 | tail -4 | cut -c1-900); echo "=== PRUEBA $1 $2: $r"; }
+        export -f uno
+        { for n in 1 2 3 4 5 6 7 8; do echo "PRUEBA_SISTEMA=1 $n"; done; for n in 11 12 13 14; do echo "PRUEBA_SISTEMA=1,PAGINA_CIFRADA=1 $n"; done
+          for q in NUCLEO ESTADO ESTR MASCARAS XLAT BANDERAS PISA FIJAS ADX CADENAS PARTIDAS RESTO SSE LOCK CUENTAS DESPLAZA REP LLAMADAS PERMISO TEXTOS SALTEA BLOQUES PREGUNTA MUEVE CRUZADAS MODO REDONDEA MEDIAS CONVIERTE COMPARA PAGINAS; do for n in 1 2; do echo "PRUEBA_$q=1 $n"; done; done; echo "PRUEBA_X87=1,X87_VUELTAS=120 1"; } |
+          xargs -P 4 -L 1 bash -c 'uno "${0//,/ }" $1'
+    - name: Es la forma o su sitio
+      if: matrix.parte == 'rota'
+      shell: bash
+      run: |
+        for v in 1 2; do for r in 0 1 3 7; do for k in sin con; do
+          x=$(find "$RUNNER_TEMP/$k" -name reverse_windows_x86_ether_fuzz_test -type f | head -1)
+          ROTA=$r BANCO_ESTADO=1 "$x" --bench 200000 | grep -nE "forma (cpuid 0|xsave64|xgetbv)" | sed "s/^/=== $k rota $r /"
+        done; done; done
+    - name: Fuzz
+      if: matrix.parte == 'fuzz'
+      shell: bash
+      run: |
+        set -uo pipefail
+        b=$(find "$RUNNER_TEMP/con" -name reverse_windows_x86_ether_fuzz_test -type f | head -1); export b
+        uno() { n=$2; f=f$n.txt; env FUZZ_$1=1 timeout 900 "$b" --programs 300 --seed $n --show 3 > $f 2>&1 || true
+          echo "=== FUZZ $1 $n $(grep -o 'programs=[0-9]* comparisons=[0-9]* mismatches=[0-9]*' $f) $(grep -q 'mismatches=' $f || echo "NO-TERMINO $(grep -m1 'did not' $f | cut -c1-160)")"; grep -m2 -A2 "MISMATCH\|did not" $f | cut -c1-900 || true; }
+        export -f uno; n=6200
+        for k in NADA NADA NADA NADA ESTADO ESTADO ESTR MASCARAS XLAT BANDERAS FIJAS ADX CADENAS X87 PARTIDAS LOCK DESPLAZA ARITMETICA PAREJA TEXTOS BLOQUES SALTEA PREGUNTA DUPLICA AMPLIA CRUZADAS MODO REDONDEA MEDIAS CONVIERTE COMPARA MINMAX FMA MEZCLA DIFUNDE PARTES PERMUTA VARIOS PUNTO VECTORES; do n=$((n+1)); echo "$k $n"; done | xargs -P 4 -L 1 bash -c 'uno $0 $1'
+    - name: Linux arrancado con 2 y 16 procesadores
+      if: matrix.parte == 'linux'
+      shell: bash
+      run: |
+        set -uo pipefail
+        for v in 1 2; do for n in 1 8; do for k in $([ $((v % 2)) = 1 ] && echo con sin || echo sin con); do
+          p=$(find "$RUNNER_TEMP/$k" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
+          echo "=== LINUX $k $v procesadores $((2*n))"
+          PROBE_CORES=$n bash "$RL/prueba-copias.sh" "$p" "$RUNNER_TEMP/l$k$v$n" "$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso" 10 | sed 's/^/=== /'
+        done; done; done
