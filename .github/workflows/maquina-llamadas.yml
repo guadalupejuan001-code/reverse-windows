@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   medir:
-    name: Linux arrancado con turnos de 512 y de 4096 pasos, ARM real (2)
+    name: Linux arrancado con turnos de 512 y de 4096 pasos, ARM real (3): 4096, 16384 y 65536
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -22,12 +22,16 @@ jobs:
         sudo apt-get update -qq
         sudo apt-get install -y cmake ninja-build zlib1g-dev autoconf automake libtool perl pkg-config unzip zip libegl-dev libgles-dev libegl1 libgles2 mesa-vulkan-drivers
         bash "$RL/restaurar-q3.sh"
-    - name: Compilar con turnos de 512 y de 4096 pasos
+    - name: Compilar con turnos de 4096, 16384 y 65536 pasos
       shell: bash
       run: |
         set -euo pipefail
         PRIME="${PRIME:-$RUNNER_TEMP/q3/laplace/salto-1/Q3-Salto-1/Prime}"
-        for k in 512 4096; do
+        # Sólo para esta medida: el tope del turno, más alto.
+        sed -i 's/steps > kExtendedSmpQuantum)/steps > 65536U)/' "$PRIME/src/c06_motherboard.hpp"
+        sed -i 's/kPrimeWorkClockTurnSteps <= 4096U/kPrimeWorkClockTurnSteps <= 65536U/' "$PRIME/src/android_boot_session.hpp"
+        grep -n "65536U" "$PRIME/src/c06_motherboard.hpp" "$PRIME/src/android_boot_session.hpp" | cut -c1-160
+        for k in 4096 16384 65536; do
           export CXXFLAGS="-DREVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS=${k}U"
           cmake -S "$PRIME" -B "$RUNNER_TEMP/t$k" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
           cmake --build "$RUNNER_TEMP/t$k" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu 2>&1 | tail -2
@@ -37,11 +41,11 @@ jobs:
       run: |
         set -uo pipefail
         lscpu | grep -i "model name" || true
-        for v in 1 2 3; do for n in 1 8; do for k in $([ $((v % 2)) = 1 ] && echo 512 4096 || echo 4096 512); do
+        for v in 1 2 3; do for n in 1 8; do for k in $([ $((v % 2)) = 1 ] && echo 4096 16384 65536 || echo 65536 16384 4096); do
           p=$(find "$RUNNER_TEMP/t$k" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
           d="$RUNNER_TEMP/d$k$n"; rm -rf "$d"
           s=$(date +%s.%N)
           PROBE_CORES=$n PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether timeout 200 "$p" "$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso" "$d" 200000000000 'root@mundo-x' 'for k in 1 2 3; do i=0; while [ $i -lt 300 ]; do /bin/busybox true; i=$((i+1)); done; i=0; while [ $i -lt 500 ]; do (true); i=$((i+1)); done; done; echo LIS""TO|' 'LISTO' > "$RUNNER_TEMP/o.txt" 2>&1 || { echo "=== NO ACABO turno $k"; tail -c 600 "$RUNNER_TEMP/o.txt" | tr '\r' '\n' | tail -8 | cut -c1-200 | sed 's/^/=== cola /'; }
           e=$(date +%s.%N)
-          echo "=== TURNO $k procesadores $((2*n)) vuelta $v (b): pared $(echo "$e - $s" | bc) s; arranque $(grep -a encontrado "$RUNNER_TEMP/o.txt" | grep -o '[0-9.]* s$' | head -1); iguales $(grep -ac '^IGUALES' "$RUNNER_TEMP/o.txt"); $(grep -a -o 'sueltas por presupuesto [0-9]*' "$RUNNER_TEMP/o.txt"); $(grep -a '^\[bus\] tramo' "$RUNNER_TEMP/o.txt" | cut -c1-70); $(grep -a -o 'pasos [0-9]* LINUX' "$RUNNER_TEMP/o.txt")"
+          echo "=== TURNO $k procesadores $((2*n)) vuelta $v (c): pared $(echo "$e - $s" | bc) s; arranque $(grep -a encontrado "$RUNNER_TEMP/o.txt" | grep -o '[0-9.]* s$' | head -1); iguales $(grep -ac '^IGUALES' "$RUNNER_TEMP/o.txt"); $(grep -a -o 'sueltas por presupuesto [0-9]*' "$RUNNER_TEMP/o.txt"); $(grep -a '^\[bus\] tramo' "$RUNNER_TEMP/o.txt" | cut -c1-70); $(grep -a -o 'pasos [0-9]* LINUX' "$RUNNER_TEMP/o.txt")"
         done; done; done
