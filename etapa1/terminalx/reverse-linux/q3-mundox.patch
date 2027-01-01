@@ -891,7 +891,7 @@ index 1d426f1..6e794f7 100644
    std::mutex mutex_;
    std::atomic<bool> held_{false};
 diff --git a/pc-android/native/memory_fabric.hpp b/pc-android/native/memory_fabric.hpp
-index f62496e..b1ce70f 100644
+index f62496e..38366d3 100644
 --- a/pc-android/native/memory_fabric.hpp
 +++ b/pc-android/native/memory_fabric.hpp
 @@ -12,6 +12,7 @@
@@ -912,7 +912,7 @@ index f62496e..b1ce70f 100644
  
  namespace cosmic_pc {
  
-@@ -28,6 +32,21 @@ namespace cosmic_pc {
+@@ -28,6 +32,22 @@ namespace cosmic_pc {
  // authority. State-RAM builds own EtherStateRam; no SparseRam object exists in
  // that profile. A separate reserved device window remains available for the
  // board's legacy command device and is not the general RAM authority.
@@ -922,6 +922,7 @@ index f62496e..b1ce70f 100644
 +// Measurement only: what drops the cached translations.
 +struct PtStats {
 +  std::uint64_t drops = 0, by_write = 0, false_hits = 0, new_entry = 0, changed = 0, same_frame = 0, other = 0, watched_at_drop = 0;
++  std::uint64_t by_cr3 = 0, by_invlpg = 0, by_invpcid = 0;
 +};
 +inline PtStats pt_stats{};
 +// Counts every time a watched page lost its version: it was written, or its slot went to another
@@ -934,7 +935,7 @@ index f62496e..b1ce70f 100644
  class MemoryFabric {
   public:
  #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
-@@ -92,6 +111,7 @@ class MemoryFabric {
+@@ -92,6 +112,7 @@ class MemoryFabric {
        full_ = true;
      }
      void range(std::uint64_t base, std::size_t bytes) noexcept {
@@ -942,7 +943,7 @@ index f62496e..b1ce70f 100644
        base_ = base;
        end_ = base + bytes;
        invalidate();
-@@ -174,6 +194,7 @@ class MemoryFabric {
+@@ -174,6 +195,7 @@ class MemoryFabric {
        throw std::invalid_argument("Ether memory window overlaps a physical write watch");
      invalidate_page_tables();
      if (code_page_versions_) code_page_versions_->clear();
@@ -950,7 +951,7 @@ index f62496e..b1ce70f 100644
      base_ = base;
      bytes_ = bytes;
      read_ = std::move(read);
-@@ -467,6 +488,17 @@ class MemoryFabric {
+@@ -467,6 +489,17 @@ class MemoryFabric {
      if (code_page_versions_) code_page_versions_->clear();
    }
    [[nodiscard]] RamAuthority::WritePins pin_writes() noexcept { return ram_.pin_writes(); }
@@ -968,7 +969,7 @@ index f62496e..b1ce70f 100644
    void commit_write_scope() noexcept {
  #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
      ram_.commit_write_scope();
-@@ -544,15 +576,37 @@ class MemoryFabric {
+@@ -544,15 +577,37 @@ class MemoryFabric {
      note_write(offset,count);
    }
  
@@ -1007,7 +1008,7 @@ index f62496e..b1ce70f 100644
    std::uint64_t watch_code_page(std::uint64_t offset) noexcept {
      // A lane only reads an existing watch. 0 keeps the code on the exact
      // byte-comparison path, as when the versions are exhausted.
-@@ -567,7 +621,7 @@ class MemoryFabric {
+@@ -567,7 +622,7 @@ class MemoryFabric {
    // True when a write to this page already invalidates cached translations.
    bool page_table_watched(std::uint64_t offset) const noexcept {
      return page_table_epoch_ && observed_quantum_revision_ == quantum_revision() &&
@@ -1016,7 +1017,7 @@ index f62496e..b1ce70f 100644
    }
    void watch_page_table(std::uint64_t offset) noexcept {
      if (tls_ram_lane) {
-@@ -577,7 +631,22 @@ class MemoryFabric {
+@@ -577,7 +632,22 @@ class MemoryFabric {
      if (observed_quantum_revision_ != quantum_revision()) notify_quantum_state_changed();
      if (!page_table_epoch_)
        page_table_epoch_ = next_page_table_epoch_.fetch_add(1, std::memory_order_relaxed);
@@ -1040,7 +1041,7 @@ index f62496e..b1ce70f 100644
    }
    void invalidate_page_tables() noexcept {
      if (!page_table_epoch_) return;
-@@ -586,15 +655,21 @@ class MemoryFabric {
+@@ -586,15 +656,21 @@ class MemoryFabric {
        tls_lane_violation = true;
        return;
      }
@@ -1064,7 +1065,7 @@ index f62496e..b1ce70f 100644
      return false;
    }
  
-@@ -775,7 +850,7 @@ class MemoryFabric {
+@@ -775,7 +851,7 @@ class MemoryFabric {
                                          std::uint8_t value) const {
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::Ram);
      check_range(offset, count);
@@ -1073,7 +1074,7 @@ index f62496e..b1ce70f 100644
      if (overlaps_window(offset, count)) throw std::invalid_argument("Byte scan requires ordinary RAM");
      return ram_.scan_until_byte(offset, count, value);
    }
-@@ -848,7 +923,7 @@ class MemoryFabric {
+@@ -848,7 +924,7 @@ class MemoryFabric {
      const auto count = rule.length();
      check_range(offset, static_cast<std::size_t>(count));
      if (!count) return true;
@@ -1082,7 +1083,7 @@ index f62496e..b1ce70f 100644
  #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
      if (overlaps_window(offset, static_cast<std::size_t>(count)) || !ram_.can_assign(offset, count)) return false;
      note_write(offset, static_cast<std::size_t>(count));
-@@ -873,7 +948,7 @@ class MemoryFabric {
+@@ -873,7 +949,7 @@ class MemoryFabric {
    }
  
    void fill(std::uint64_t offset, std::uint8_t value, std::size_t count) {
@@ -1091,7 +1092,7 @@ index f62496e..b1ce70f 100644
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::Ram);
      check_range(offset, count);
      if (!count) return;
-@@ -956,7 +1031,7 @@ class MemoryFabric {
+@@ -956,7 +1032,7 @@ class MemoryFabric {
      if (!count) return;
      if (tls_ram_lane) {
        // Nothing to materialize on a lane: every target must already be lane-writable.
@@ -1100,7 +1101,7 @@ index f62496e..b1ce70f 100644
        return;
      }
      if (!overlaps_window(offset, count)) {
-@@ -998,10 +1073,128 @@ class MemoryFabric {
+@@ -998,10 +1074,128 @@ class MemoryFabric {
  
    // RAM lane, under the bus: turn the page of offset into a dense, owned,
    // dirty page so lane writes to it need no bus. False when it cannot be.
@@ -1230,7 +1231,7 @@ index f62496e..b1ce70f 100644
  #else
      (void)offset;
      return false;
-@@ -1071,37 +1264,75 @@ class MemoryFabric {
+@@ -1071,37 +1265,75 @@ class MemoryFabric {
    // Tokens are unique across slot collisions, RAM replacement and reset.
    class CodePageVersions {
     public:
@@ -1325,7 +1326,7 @@ index f62496e..b1ce70f 100644
      static std::uint64_t next_version() noexcept {
        auto next = next_.load(std::memory_order_relaxed);
        // Exhaustion leaves code on the exact byte-comparison path.
-@@ -1115,26 +1346,63 @@ class MemoryFabric {
+@@ -1115,26 +1347,63 @@ class MemoryFabric {
  
    BootScalarTiming* boot_scalar_timing_ = nullptr;
    bool exclusive_ram_reads_ = false;
@@ -1393,7 +1394,7 @@ index f62496e..b1ce70f 100644
    bool lane_writable(std::uint64_t offset, std::size_t count) const noexcept {
  #if defined(MUNDO_X_PC_STATE_RAM) && MUNDO_X_PC_STATE_RAM
      if (!lane_write_permitted(offset, count)) return false;
-@@ -1149,20 +1417,84 @@ class MemoryFabric {
+@@ -1149,20 +1418,84 @@ class MemoryFabric {
      (void)offset;
      (void)count;
      return false;
@@ -1480,7 +1481,7 @@ index f62496e..b1ce70f 100644
        offset += chunk;
        source += chunk;
        if (previous) previous += chunk;
-@@ -1173,15 +1505,23 @@ class MemoryFabric {
+@@ -1173,15 +1506,23 @@ class MemoryFabric {
      (void)source;
      (void)count;
      (void)previous;
@@ -1507,7 +1508,7 @@ index f62496e..b1ce70f 100644
        offset += chunk;
        destination += chunk;
        count -= chunk;
-@@ -1190,12 +1530,28 @@ class MemoryFabric {
+@@ -1190,12 +1531,28 @@ class MemoryFabric {
      (void)offset;
      (void)destination;
      (void)count;
@@ -1538,7 +1539,7 @@ index f62496e..b1ce70f 100644
      if (code_page_versions_ && count) code_page_versions_->note(offset, count);
    }
    RamAuthority ram_;
-@@ -1205,7 +1561,9 @@ class MemoryFabric {
+@@ -1205,7 +1562,9 @@ class MemoryFabric {
    bool quantum_attached_ = false;
  #endif
    std::uint64_t observed_quantum_revision_ = 0;
@@ -8556,7 +8557,7 @@ index b001edb..9777458 100644
      const auto rhs = get_reg(EDX, bytes);
      const auto product = resolve_wide_product(value, rhs);
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index 96f4171..070c6ee 100644
+index 96f4171..8f1f2c8 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -9,6 +9,9 @@
@@ -10499,7 +10500,7 @@ index 96f4171..070c6ee 100644
    cr3 = value;
    ++declared_use_.address_space_loads;
 -  memory.invalidate_page_tables();
-+  if (!keep) memory.invalidate_page_tables();
++  if (!keep) { if (memory.page_table_epoch()) ++pt_stats.by_cr3; memory.invalidate_page_tables(); }
  }
  
  inline void Cpu::write_cr4(std::uint64_t value) {
@@ -10598,7 +10599,7 @@ index 96f4171..070c6ee 100644
    const auto bytes = width();
    if (lock_prefix_) {
      switch (op) {
-@@ -8189,6 +9631,21 @@ inline void Cpu::extended() {
+@@ -8189,6 +9631,22 @@ inline void Cpu::extended() {
    switch (op) {
      case 0x38: {
        const auto subopcode = fetch8();
@@ -10614,13 +10615,14 @@ index 96f4171..070c6ee 100644
 +        if (space >> 12) fail("INVPCID: reserved descriptor bits", FaultCode::ProtectionFault);
 +        if (type < 2 && space && !(cr4 & (1U << 17))) fail("INVPCID: a PCID without CR4.PCIDE", FaultCode::ProtectionFault);
 +        if (type == 0 && !canonical(target)) fail("INVPCID: noncanonical address", FaultCode::ProtectionFault);
++        if (memory.page_table_epoch()) ++pt_stats.by_invpcid;
 +        memory.invalidate_page_tables();
 +        return;
 +      }
        if (try_adx(subopcode)) return;
        if (subopcode >= 0xc8 && subopcode <= 0xcd) {
          sha_extension(op, subopcode);
-@@ -8523,6 +9980,21 @@ inline void Cpu::extended() {
+@@ -8523,6 +9981,21 @@ inline void Cpu::extended() {
        return;
      }
      case 0xae: { // FX state, MXCSR, fences and CLFLUSH
@@ -10642,7 +10644,7 @@ index 96f4171..070c6ee 100644
        if(operand_override_||repeat_)
          fail("unsupported 0F AE mandatory prefix",FaultCode::InvalidInstruction);
        const auto m=modrm();
-@@ -8536,6 +10008,7 @@ inline void Cpu::extended() {
+@@ -8536,6 +10009,7 @@ inline void Cpu::extended() {
        }
        require_memory(m.rm);
        if(m.group==0||m.group==1){fxstate(m.rm,m.group==1);return;}
@@ -10650,7 +10652,7 @@ index 96f4171..070c6ee 100644
        if(m.group!=2&&m.group!=3)
          fail("0F AE operation not implemented",FaultCode::UnsupportedOpcode);
        require_sse_state();
-@@ -8606,10 +10079,18 @@ inline void Cpu::extended() {
+@@ -8606,10 +10080,18 @@ inline void Cpu::extended() {
        set_flag(ZF, source == 0);
        return;
      }
@@ -10671,7 +10673,7 @@ index 96f4171..070c6ee 100644
        set_flag(ZF, source == 0);
        // The architecture leaves the zero-input destination undefined.
        if (source == 0) return;
-@@ -8671,8 +10152,34 @@ inline void Cpu::extended() {
+@@ -8671,8 +10153,34 @@ inline void Cpu::extended() {
        if(large && (address&15U))
          fail("CMPXCHG16B requires 16-byte aligned address",
               FaultCode::ProtectionFault);
@@ -10707,7 +10709,7 @@ index 96f4171..070c6ee 100644
        const auto low=read_atomic_ram(indices,0,half);
        const auto high=read_atomic_ram(indices,half,half);
        const auto rax=get_reg(EAX,half);
-@@ -8880,6 +10387,23 @@ inline void Cpu::extended() {
+@@ -8880,6 +10388,23 @@ inline void Cpu::extended() {
      }
      case 0x01: {
        const auto m = modrm();
@@ -10731,7 +10733,19 @@ index 96f4171..070c6ee 100644
        if (m.group == 7) { // INVLPG m, SWAPGS, RDTSCP
          if (m.rm.is_register && (m.rm.index & 7U) == EAX) { // SWAPGS
            if (!is_long_mode()) fail("SWAPGS requires 64-bit mode", FaultCode::InvalidInstruction);
-@@ -8939,8 +10463,11 @@ inline void Cpu::extended() {
+@@ -8903,8 +10428,10 @@ inline void Cpu::extended() {
+         // Drop cached translations conservatively. INVLPG never reads the
+         // operand's memory, and a noncanonical 64-bit operand is a no-op.
+         const auto base = m.rm.segment == FS ? fs_base : m.rm.segment == GS ? gs_base : 0;
+-        if (!is_long_mode() || canonical(base + operand_offset(m.rm)))
++        if (!is_long_mode() || canonical(base + operand_offset(m.rm))) {
++          if (memory.page_table_epoch()) ++pt_stats.by_invlpg;
+           memory.invalidate_page_tables();
++        }
+         return;
+       }
+       if (m.group == 4) { put(m.rm, m.rm.is_register ? bytes : 2, cr0); return; }
+@@ -8939,8 +10466,11 @@ inline void Cpu::extended() {
      case 0x06:
        if (cpl() != 0) fail("CLTS requires CPL0", FaultCode::ProtectionFault);
        cr0 &= ~8U; return;  // no floating-point execution is claimed.
@@ -10744,7 +10758,7 @@ index 96f4171..070c6ee 100644
        // Guest stores reach shared RAM at each retired instruction. This
        // serializing instruction completes on the coherent emulated bus.
        ++wbinvd_retired;
-@@ -9007,6 +10534,32 @@ inline void Cpu::extended() {
+@@ -9007,6 +10537,32 @@ inline void Cpu::extended() {
        if (cpl() != 0) fail("WRMSR requires CPL0", FaultCode::ProtectionFault);
        write_msr(std::uint32_t(regs[ECX]), (std::uint64_t(std::uint32_t(regs[EDX])) << 32) | std::uint32_t(regs[EAX])); return;
      case 0x05: case 0x07: system_call(op == 0x07); return;
@@ -10777,7 +10791,7 @@ index 96f4171..070c6ee 100644
      case 0x32: {
        if (cpl() != 0) fail("RDMSR requires CPL0", FaultCode::ProtectionFault);
        const auto value = read_msr(std::uint32_t(regs[ECX]));
-@@ -9042,7 +10595,7 @@ inline void Cpu::extended() {
+@@ -9042,7 +10598,7 @@ inline void Cpu::extended() {
        };
        if (requested_leaf==0x4c505831U && laplace_request && laplace_mode_==LaplaceCycleMode::Act &&
            cpl()==3 && is_long_mode() && !supervisor_internal_ && (cr0 & 0x80000000U)) {
@@ -10786,7 +10800,7 @@ index 96f4171..070c6ee 100644
          ++device_touches_;
          auto reply=laplace_request(*this,subleaf);
          eax=reply[0]; ebx=reply[1]; ecx=reply[2]; edx=reply[3];
-@@ -9064,12 +10617,15 @@ inline void Cpu::extended() {
+@@ -9064,12 +10620,15 @@ inline void Cpu::extended() {
          if (local_apic_present() && apic_global_enabled()) edx |= 1U << 9;
          if (logical > 1) edx |= 1U << 28; // Logical processors share the package.
          ecx=(1U<<13); // CMPXCHG16B guest primitive
@@ -10802,7 +10816,7 @@ index 96f4171..070c6ee 100644
          }
  
        }else if(windows_x64_profile_ && leaf==2) {
-@@ -9097,12 +10653,30 @@ inline void Cpu::extended() {
+@@ -9097,12 +10656,30 @@ inline void Cpu::extended() {
        }else if(windows_x64_profile_ && leaf==6){
          ++declared_use_.power_leaf_queries;
          if (declared_.apic_timer_always_running) eax = 1U << 2; // ARAT.
@@ -10833,7 +10847,7 @@ index 96f4171..070c6ee 100644
        }else if(leaf==0x80000000U){
          eax=max_extended;
        }else if(leaf==0x80000001U){
-@@ -9112,6 +10686,7 @@ inline void Cpu::extended() {
+@@ -9112,6 +10689,7 @@ inline void Cpu::extended() {
            if (platform_msrs_.misc_enable & kMiscXdDisable) edx &= ~(1U<<20);
          }
          ecx=(1U<<0)|(1U<<8); // tested LAHF/SAHF and non-faulting PREFETCHW
@@ -10841,7 +10855,7 @@ index 96f4171..070c6ee 100644
        }else if(windows_x64_profile_ && leaf>=0x80000002U && leaf<=0x80000004U){
          static constexpr char brand[48]="Mundo X Virtual x86-64";
          const auto* part=brand+16*(leaf-0x80000002U);
-@@ -9127,6 +10702,7 @@ inline void Cpu::extended() {
+@@ -9127,6 +10705,7 @@ inline void Cpu::extended() {
        }
        put_reg(EAX, 4, eax);put_reg(EBX, 4, ebx);
        put_reg(ECX, 4, ecx);put_reg(EDX, 4, edx);
@@ -10849,7 +10863,7 @@ index 96f4171..070c6ee 100644
        if (cpuid_trace_hook) {
          try {
            cpuid_trace_hook({apic_id_,cpl(),start_cs_,start_ip_,instructions + 1,
-@@ -9171,6 +10747,7 @@ inline void Cpu::extended() {
+@@ -9171,6 +10750,7 @@ inline void Cpu::extended() {
  }
  
  #include "x86_bmi2.inc"
@@ -10857,7 +10871,7 @@ index 96f4171..070c6ee 100644
  
  inline void Cpu::execute(std::uint8_t op) {
    if (lock_prefix_ && !(op <= 0x31 && (op & 7U) <= 1)) {
-@@ -9372,7 +10949,7 @@ inline void Cpu::execute(std::uint8_t op) {
+@@ -9372,7 +10952,7 @@ inline void Cpu::execute(std::uint8_t op) {
        // Outside 64-bit mode VEX is distinguished from LES/LDS by the
        // apparent ModRM register form, which those legacy opcodes forbid.
        if (is_long_mode() || (second & 0xc0U) == 0xc0U) {
@@ -10866,7 +10880,7 @@ index 96f4171..070c6ee 100644
          return;
        }
        const auto m = modrm(second); require_memory(m.rm);
-@@ -9432,7 +11009,8 @@ inline void Cpu::execute(std::uint8_t op) {
+@@ -9432,7 +11012,8 @@ inline void Cpu::execute(std::uint8_t op) {
          fail("IRET code selector DPL/RPL/type mismatch", FaultCode::ProtectionFault, selector_error);
        check_transfer_descriptor_present(code_desc);
        const bool outer = target_cpl > original_cpl;
@@ -10876,7 +10890,7 @@ index 96f4171..070c6ee 100644
        std::uint16_t saved_ss = 0;
        SegmentCache saved_stack{};
        if (long_return || outer) {
-@@ -9449,6 +11027,7 @@ inline void Cpu::execute(std::uint8_t op) {
+@@ -9449,6 +11030,7 @@ inline void Cpu::execute(std::uint8_t op) {
              fail("IRET stack selector DPL/type mismatch", FaultCode::ProtectionFault, saved_ss & 0xfffcU);
            check_transfer_descriptor_present(stack_desc);
            commit_transfer_descriptor(stack_desc);
@@ -10884,7 +10898,7 @@ index 96f4171..070c6ee 100644
          }
        }
        // The IRET instruction is still executing at its originating CPL.
-@@ -9468,6 +11047,7 @@ inline void Cpu::execute(std::uint8_t op) {
+@@ -9468,6 +11050,7 @@ inline void Cpu::execute(std::uint8_t op) {
        }
        if (outer) invalidate_outer_data_segments(target_cpl);
        jump(target, n);
@@ -17260,7 +17274,7 @@ index 0000000..63b5ba6
 +#endif
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
 new file mode 100644
-index 0000000..bc1476e
+index 0000000..6740640
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
 @@ -0,0 +1,3536 @@
@@ -20402,7 +20416,7 @@ index 0000000..bc1476e
 +            case SysInvlpg: {
 +              if (cpl() != 0) goto stop;
 +              const auto offset = mx_address(op, next) + (op.seg == FS ? fs_base : op.seg == GS ? gs_base : 0);
-+              if (canonical(offset)) memory.invalidate_page_tables();
++              if (canonical(offset)) { if (memory.page_table_epoch()) ++pt_stats.by_invlpg; memory.invalidate_page_tables(); }
 +              eip = next;
 +              break;
 +            }
