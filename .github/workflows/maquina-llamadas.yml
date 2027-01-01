@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   medir:
-    name: Perfil por dentro del codigo traducido, ARM real (24)
+    name: Aviso anticipado de la casilla de destino (ahora) contra sin aviso (antes), ARM real (25)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -22,80 +22,27 @@ jobs:
         sudo apt-get update -qq
         sudo apt-get install -y cmake ninja-build zlib1g-dev autoconf automake libtool perl pkg-config unzip zip libegl-dev libgles-dev libegl1 libgles2 mesa-vulkan-drivers
         bash "$RL/restaurar-q3.sh"
-    - name: Compilar con el perfil por dentro
+    - name: Compilar las tres
       shell: bash
       run: |
         set -euo pipefail
         PRIME="${PRIME:-$RUNNER_TEMP/q3/laplace/salto-1/Q3-Salto-1/Prime}"
-        export CXXFLAGS="-g1 -DMUNDO_X_PERFIL_NATIVO"
-        cmake -S "$PRIME" -B "$RUNNER_TEMP/t" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
-        cmake --build "$RUNNER_TEMP/t" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu 2>&1 | tail -1
-        sudo apt-get install -y -qq linux-tools-common linux-tools-generic "linux-tools-$(uname -r)" > /dev/null 2>&1 || sudo apt-get install -y -qq linux-tools-common linux-tools-generic > /dev/null 2>&1 || true
-        sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 || true
-    - name: Linux arrancado, perfil por dentro
+        for k in ahora antes; do
+          export CXXFLAGS="-DMUNDO_X_CONTAR_ENLACES $([ $k = antes ] && echo -DMUNDO_X_MEDIR_SIN_AVISO)"
+          cmake -S "$PRIME" -B "$RUNNER_TEMP/t$k" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
+          cmake --build "$RUNNER_TEMP/t$k" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu 2>&1 | tail -1
+        done
+    - name: Linux arrancado, las tres
       shell: bash
       run: |
         set +e +o pipefail
-        PERF=$(which perf || ls /usr/lib/linux-tools*/perf 2>/dev/null | head -1)
-        n=1; k=perfil; v=1
-        p=$(find "$RUNNER_TEMP/t" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
-        d="$RUNNER_TEMP/d$n"; rm -rf "$d"
-        PROBE_CORES=$n PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether PROBE_JITMAP="$RUNNER_TEMP/jit.txt" timeout 300 sudo -E perf record -e cpu-clock -F 1999 -o "$RUNNER_TEMP/perf.data" -- "$p" "$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso" "$d" 200000000000 'root@mundo-x' 'for k in 1 2 3; do i=0; while [ $i -lt 300 ]; do /bin/busybox true; i=$((i+1)); done; i=0; while [ $i -lt 500 ]; do (true); i=$((i+1)); done; done; echo LIS""TO|' 'LISTO' > "$RUNNER_TEMP/o.txt" 2>&1
-        sudo chmod a+r "$RUNNER_TEMP/perf.data" "$RUNNER_TEMP/jit.txt"; wc -l "$RUNNER_TEMP/jit.txt"
-        sudo "$PERF" script --no-inline -i "$RUNNER_TEMP/perf.data" -F ip,dso 2>/dev/null > "$RUNNER_TEMP/ips.txt"; wc -l "$RUNNER_TEMP/ips.txt"
-        python3 - "$RUNNER_TEMP/jit.txt" "$RUNNER_TEMP/ips.txt" <<'PY'
-        import sys, bisect, collections
-        pieces=[]; inner=[]; tramos=[]
-        code={}
-        for l in open(sys.argv[1]):
-            if l.startswith('C '):
-                f=l.split(); code[int(f[1],16)]=f[2:]; continue
-            a,b,t=l.split(); a=int(a,16); b=int(b,16); t=int(t)
-            (tramos if t==300 else pieces if t>=200 else inner).append((a,b,t))
-        def index(v):
-            v.sort(); return [x[0] for x in v]
-        pk=index(pieces); ik=index(inner); tk=index(tramos)
-        def find(v,keys,ip,span):
-            i=bisect.bisect_right(keys,ip)-1; best=None
-            while i>=0 and ip-v[i][0] < span:
-                if v[i][0]<=ip<v[i][1]: best=v[i]; break
-                i-=1
-            return best
-        hot=collections.Counter(); hotat=collections.Counter(); trh=collections.Counter(); trat=collections.Counter()
-        total=0; jit=0; by=collections.Counter(); part=collections.Counter(); kp=collections.Counter(); dso=collections.Counter()
-        for l in open(sys.argv[2]):
-            f=l.split()
-            if not f: continue
-            total+=1
-            try: ip=int(f[0],16)
-            except ValueError: continue
-            d=f[1] if len(f)>1 else '?'
-            pc=find(pieces,pk,ip,4096)
-            if pc:
-                jit+=1; kind=pc[2]-200; by[kind]+=1
-                hot[pc[0]]+=1; hotat[(pc[0],(ip-pc[0])//4)]+=1
-                inn=find(inner,ik,ip,2048)
-                tag=inn[2] if inn else 0
-                part[tag]+=1; kp[(kind,tag)]+=1
-            else:
-                tr=find(tramos,tk,ip,8192)
-                if tr: jit+=1; by['tramo']+=1; part['tramo']+=1; trh[tr[0]]+=1; trat[(tr[0],(ip-tr[0])//4)]+=1
-                else: dso[d]+=1
-        print("=== J muestras", total, "en codigo traducido", jit, "%.1f%%"%(100.0*jit/max(total,1)))
-        names={0:'resto de la pieza',100:'buscar la pagina',101:'leer',102:'guardar',103:'direccion','tramo':'el tramo (llamadas a piezas, saltos, enlaces)'}
-        for t,c in part.most_common(): print("=== J parte %-45s %6.2f%% del total"%(names.get(t,t),100.0*c/total))
-        for kd,c in by.most_common(28): print("=== J tipo %-8s %6.2f%% del total"%(kd,100.0*c/total))
-        for (kd,t),c in kp.most_common(40): print("=== J tipo %-4s parte %-20s %6.2f%%"%(kd,names.get(t,t),100.0*c/total))
-        for d,c in dso.most_common(8): print("=== J fuera %-60s %6.2f%%"%(d[:60],100.0*c/total))
-        kinds={p[0]:p[2]-200 for p in pieces}
-        for at,c in hot.most_common(14):
-            w=code.get(at,[])
-            print("=== P pieza tipo %d muestras %d (%.2f%%) palabras %d"%(kinds.get(at,-1),c,100.0*c/total,len(w)))
-            print("=== P codigo "+" ".join(w[:90]))
-            print("=== P calor "+" ".join("%d:%d"%(o,hotat[(at,o)]) for o in range(min(len(w),90)) if hotat[(at,o)]))
-        for at,c in trh.most_common(4):
-            w=code.get(at,[])
-            print("=== P tramo muestras %d (%.2f%%) palabras %d"%(c,100.0*c/total,len(w)))
-            print("=== P codigo "+" ".join(w[:120]))
-            print("=== P calor "+" ".join("%d:%d"%(o,trat[(at,o)]) for o in range(min(len(w),120)) if trat[(at,o)]))
-        PY
+        lscpu | grep -i "model name" || true
+        for v in 1 2 3; do for n in 1 8; do for k in $([ $((v % 2)) = 1 ] && echo ahora antes || echo antes ahora); do
+          p=$(find "$RUNNER_TEMP/t$k" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
+          d="$RUNNER_TEMP/d$n"; rm -rf "$d"
+          s=$(date +%s.%N)
+          PROBE_CORES=$n PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether timeout 200 "$p" "$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso" "$d" 200000000000 'root@mundo-x' 'for k in 1 2 3; do i=0; while [ $i -lt 300 ]; do /bin/busybox true; i=$((i+1)); done; i=0; while [ $i -lt 500 ]; do (true); i=$((i+1)); done; done; echo LIS""TO|' 'LISTO' > "$RUNNER_TEMP/o.txt" 2>&1 || { echo "=== NO ACABO turno $k"; tail -c 600 "$RUNNER_TEMP/o.txt" | tr '\r' '\n' | tail -8 | cut -c1-200 | sed 's/^/=== cola /'; }
+          e=$(date +%s.%N)
+          echo "=== ENLACES $k procesadores $((2*n)) vuelta $v: pared $(echo "$e - $s" | bc) s"
+          grep -a "^\[mx\] enlaces que\|^\[mx\] contextos\|^\[mx\] vueltas a C\|^\[mx\] nativo\|^\[mx\] nucleo\|^\[pt\]\|^\[probe\] Mundo X: pasos\|^\[probe\] pasos\|Segmentation\|segfault" "$RUNNER_TEMP/o.txt" | cut -c1-900 | sed "s/^/=== $k $((2*n)) /"
+        done; done; done
