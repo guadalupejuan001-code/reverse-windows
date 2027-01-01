@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   medir:
-    name: Enlaces entre tramos, por que no siguen, ARM real (7)
+    name: Enlaces entre tramos, por que no siguen, ARM real (8), contexto conservado contra antes
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -27,21 +27,22 @@ jobs:
       run: |
         set -euo pipefail
         PRIME="${PRIME:-$RUNNER_TEMP/q3/laplace/salto-1/Q3-Salto-1/Prime}"
-        export CXXFLAGS="-DMUNDO_X_CONTAR_ENLACES"
-        cmake -S "$PRIME" -B "$RUNNER_TEMP/t" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
-        cmake --build "$RUNNER_TEMP/t" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu 2>&1 | tail -2
+        for k in ahora antes; do
+          export CXXFLAGS="-DMUNDO_X_CONTAR_ENLACES $([ $k = antes ] && echo -DMUNDO_X_MEDIR_SIN_CONSERVAR)"
+          cmake -S "$PRIME" -B "$RUNNER_TEMP/t$k" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
+          cmake --build "$RUNNER_TEMP/t$k" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu 2>&1 | tail -2
+        done
     - name: Linux arrancado, cuenta de enlaces
       shell: bash
       run: |
         set -uo pipefail
         lscpu | grep -i "model name" || true
-        k=e
-        for v in 1 2; do for n in 1 8; do
-          p=$(find "$RUNNER_TEMP/t" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
+        for v in 1 2 3; do for n in 1 8; do for k in $([ $((v % 2)) = 1 ] && echo ahora antes || echo antes ahora); do
+          p=$(find "$RUNNER_TEMP/t$k" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
           d="$RUNNER_TEMP/d$n"; rm -rf "$d"
           s=$(date +%s.%N)
           PROBE_CORES=$n PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether timeout 200 "$p" "$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso" "$d" 200000000000 'root@mundo-x' 'for k in 1 2 3; do i=0; while [ $i -lt 300 ]; do /bin/busybox true; i=$((i+1)); done; i=0; while [ $i -lt 500 ]; do (true); i=$((i+1)); done; done; echo LIS""TO|' 'LISTO' > "$RUNNER_TEMP/o.txt" 2>&1 || { echo "=== NO ACABO turno $k"; tail -c 600 "$RUNNER_TEMP/o.txt" | tr '\r' '\n' | tail -8 | cut -c1-200 | sed 's/^/=== cola /'; }
           e=$(date +%s.%N)
-          echo "=== ENLACES procesadores $((2*n)) vuelta $v: pared $(echo "$e - $s" | bc) s; iguales $(grep -ac '^IGUALES' "$RUNNER_TEMP/o.txt")"
-          grep -a "^\[mx\] entre paginas\|^\[mx\] enlaces que\|^\[mx\] vueltas a C\|^\[mx\] paginas nativas\|^\[mx\] nativo\|^\[mx\] nucleo\|^\[mx\] paginas directas\|^\[mx\] de tramo a tramo\|^\[pt\]\|^\[probe\] Mundo X: pasos" "$RUNNER_TEMP/o.txt" | cut -c1-900 | sed "s/^/=== $((2*n)) /"
-        done; done
+          echo "=== ENLACES $k procesadores $((2*n)) vuelta $v: pared $(echo "$e - $s" | bc) s; iguales $(grep -ac '^IGUALES' "$RUNNER_TEMP/o.txt")"
+          grep -a "^\[mx\] entre paginas\|^\[mx\] enlaces que\|^\[mx\] vueltas a C\|^\[mx\] paginas nativas\|^\[mx\] nativo\|^\[mx\] contextos\|^\[mx\] nucleo\|^\[mx\] paginas directas\|^\[mx\] de tramo a tramo\|^\[pt\]\|^\[probe\] Mundo X: pasos" "$RUNNER_TEMP/o.txt" | cut -c1-900 | sed "s/^/=== $k $((2*n)) /"
+        done; done; done
