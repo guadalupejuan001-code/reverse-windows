@@ -176598,10 +176598,10 @@ index 0000000..f1dec56
 +}  // namespace lab
 diff --git a/android/app/src/main/cpp/terminal_native.cpp b/android/app/src/main/cpp/terminal_native.cpp
 new file mode 100644
-index 0000000..7ae37cf
+index 0000000..974d7d9
 --- /dev/null
 +++ b/android/app/src/main/cpp/terminal_native.cpp
-@@ -0,0 +1,427 @@
+@@ -0,0 +1,435 @@
 +// JNI de Terminal-X. Arranca la ISO de Linux incluida en la APK sobre la placa
 +// completa de Prime (UEFI propio, APIC, HPET, PCI, NVMe) con COM1 encendido, y
 +// mueve bytes entre la terminal de Android y el puerto serie del invitado.
@@ -176738,7 +176738,7 @@ index 0000000..7ae37cf
 +    machine->enable_pc_details();  // no ACPI or keylock warnings at boot
 +    machine->enable_laplace_stream();  // with worker lanes too: the stream service has its own lock
 +    // Direct EFI entry. Keep the longest command line within the firmware's 111 UTF-16 units
-+    // (88 with the longest of each part below).
++    // (104 with the longest of each part below).
 +    // The 16 processors run on worker lanes (on one host thread the kernel's stop_machine
 +    // waits never finished: soft lockups). COM1 is emulated: no baud rate.
 +    // tsc=reliable: this machine's counter is one clock shared by every processor. Linux
@@ -176747,7 +176747,11 @@ index 0000000..7ae37cf
 +    // 4 of 10 boots with two processors on the probe): from then on every clock read of the
 +    // guest is a device access that stops every lane, and programs lose the clock without
 +    // system calls. With it the counter stays, and a lane reads it without the bus.
-+    std::string options = "initrd=\\initrd quiet console=ttyS0 tsc=reliable";
++    // mitigations=off: el núcleo se protege de ataques por ejecución especulativa del procesador físico (llamadas
++    // indirectas por un rodeo con RET, rellenar la pila de retornos en cada cambio de tarea, barreras al entrar). Este
++    // procesador no especula: ahí no hay nada que proteger, y el rodeo era justo lo que peor encadena el traductor.
++    // Medido con Reverse D Linux v17: 13 % menos instrucciones hasta el escritorio. Con el resto de opciones: 104 de 111.
++    std::string options = "initrd=\\initrd quiet console=ttyS0 tsc=reliable mitigations=off";
 +    if (boot_options) options += " " + utf8(env, boot_options);
 +    // A brand-new QSSD can be left at its pristine header if Android stopped
 +    // the VM before Linux started. Never infer freshness from a mount error.
@@ -176760,6 +176764,10 @@ index 0000000..7ae37cf
 +    const unsigned lanes = std::min(reverse_windows::AndroidBootSession::kPrimeHostWorkers,
 +                                    std::max(1U, std::thread::hardware_concurrency()));
 +    options += " nr_cpus=" + std::to_string(lanes);
++    // init_on_alloc=0: el núcleo de Ubuntu pone a cero cada trozo de memoria que reparte, otra defensa que aquí no
++    // protege de nada. Medido: otro 7 % menos de instrucciones hasta el escritorio. Sólo va si la línea cabe en las
++    // 111 unidades del firmware (en el primer arranque, con "txfresh", no cabe y se queda fuera).
++    if (options.size() + 16 <= 111) options += " init_on_alloc=0";
 +    machine->set_boot_options(options);
 +    // The phone's own resolvers first (IPv4, host order), then public ones.
 +    reverse_windows::UserNet::Options net;
@@ -182901,7 +182909,7 @@ index e4083be..6951a4a 100644
  if(NOT REVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS MATCHES "^[0-9]+$" OR
     REVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS LESS 32 OR REVERSE_WINDOWS_WORK_CLOCK_TURN_STEPS GREATER 4096)
 diff --git a/config/dependencies.lock.json b/config/dependencies.lock.json
-index 2f4be28..dee055a 100644
+index 2f4be28..3642487 100644
 --- a/config/dependencies.lock.json
 +++ b/config/dependencies.lock.json
 @@ -6,7 +6,7 @@
@@ -182909,7 +182917,7 @@ index 2f4be28..dee055a 100644
        "key": "mundo_x",
        "repository": "guadalupejuan001-code/mundo-X",
 -      "commit": "02692f62ba16732fba5cd92fca43cb33e5b9a2d4",
-+      "commit": "ee41f86381424b835bb354bca964e5f4b58fce6d",
++      "commit": "b259db842b7fa1b0d0490987ffabd96bdab29822",
        "checkout": "deps/mundo-X",
        "role": "canonical-Mundo-X-Ether-boot-and-state-RAM",
        "status": "candidate-local-132.15-q3-salto-1",
