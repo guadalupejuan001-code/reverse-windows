@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   medir:
-    name: Perfil por dentro del codigo traducido, ARM real (23)
+    name: Perfil por dentro del codigo traducido, ARM real (24)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -46,7 +46,10 @@ jobs:
         python3 - "$RUNNER_TEMP/jit.txt" "$RUNNER_TEMP/ips.txt" <<'PY'
         import sys, bisect, collections
         pieces=[]; inner=[]; tramos=[]
+        code={}
         for l in open(sys.argv[1]):
+            if l.startswith('C '):
+                f=l.split(); code[int(f[1],16)]=f[2:]; continue
             a,b,t=l.split(); a=int(a,16); b=int(b,16); t=int(t)
             (tramos if t==300 else pieces if t>=200 else inner).append((a,b,t))
         def index(v):
@@ -58,6 +61,7 @@ jobs:
                 if v[i][0]<=ip<v[i][1]: best=v[i]; break
                 i-=1
             return best
+        hot=collections.Counter(); hotat=collections.Counter(); trh=collections.Counter(); trat=collections.Counter()
         total=0; jit=0; by=collections.Counter(); part=collections.Counter(); kp=collections.Counter(); dso=collections.Counter()
         for l in open(sys.argv[2]):
             f=l.split()
@@ -69,12 +73,13 @@ jobs:
             pc=find(pieces,pk,ip,4096)
             if pc:
                 jit+=1; kind=pc[2]-200; by[kind]+=1
+                hot[pc[0]]+=1; hotat[(pc[0],(ip-pc[0])//4)]+=1
                 inn=find(inner,ik,ip,2048)
                 tag=inn[2] if inn else 0
                 part[tag]+=1; kp[(kind,tag)]+=1
             else:
                 tr=find(tramos,tk,ip,8192)
-                if tr: jit+=1; by['tramo']+=1; part['tramo']+=1
+                if tr: jit+=1; by['tramo']+=1; part['tramo']+=1; trh[tr[0]]+=1; trat[(tr[0],(ip-tr[0])//4)]+=1
                 else: dso[d]+=1
         print("=== J muestras", total, "en codigo traducido", jit, "%.1f%%"%(100.0*jit/max(total,1)))
         names={0:'resto de la pieza',100:'buscar la pagina',101:'leer',102:'guardar',103:'direccion','tramo':'el tramo (llamadas a piezas, saltos, enlaces)'}
@@ -82,4 +87,15 @@ jobs:
         for kd,c in by.most_common(28): print("=== J tipo %-8s %6.2f%% del total"%(kd,100.0*c/total))
         for (kd,t),c in kp.most_common(40): print("=== J tipo %-4s parte %-20s %6.2f%%"%(kd,names.get(t,t),100.0*c/total))
         for d,c in dso.most_common(8): print("=== J fuera %-60s %6.2f%%"%(d[:60],100.0*c/total))
+        kinds={p[0]:p[2]-200 for p in pieces}
+        for at,c in hot.most_common(14):
+            w=code.get(at,[])
+            print("=== P pieza tipo %d muestras %d (%.2f%%) palabras %d"%(kinds.get(at,-1),c,100.0*c/total,len(w)))
+            print("=== P codigo "+" ".join(w[:90]))
+            print("=== P calor "+" ".join("%d:%d"%(o,hotat[(at,o)]) for o in range(min(len(w),90)) if hotat[(at,o)]))
+        for at,c in trh.most_common(4):
+            w=code.get(at,[])
+            print("=== P tramo muestras %d (%.2f%%) palabras %d"%(c,100.0*c/total,len(w)))
+            print("=== P codigo "+" ".join(w[:120]))
+            print("=== P calor "+" ".join("%d:%d"%(o,trat[(at,o)]) for o in range(min(len(w),120)) if trat[(at,o)]))
         PY
