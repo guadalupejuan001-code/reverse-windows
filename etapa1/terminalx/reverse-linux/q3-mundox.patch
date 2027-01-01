@@ -8557,7 +8557,7 @@ index b001edb..9777458 100644
      const auto rhs = get_reg(EDX, bytes);
      const auto product = resolve_wide_product(value, rhs);
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index 96f4171..0567fb6 100644
+index 96f4171..b5ac9b4 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -9,6 +9,9 @@
@@ -9132,7 +9132,7 @@ index 96f4171..0567fb6 100644
    struct Snapshot {
      std::array<std::uint64_t, 16> regs;
      std::array<std::uint16_t, 6> segments;
-@@ -2909,6 +3165,1004 @@ class Cpu {
+@@ -2909,6 +3165,1012 @@ class Cpu {
    std::uint8_t apic_task_priority_ = 0;
    static constexpr std::uint64_t kApicBsp = 1U << 8, kApicEnable = 1U << 11;
    enum class Access { Read, Write, Execute };
@@ -9699,7 +9699,7 @@ index 96f4171..0567fb6 100644
 +  struct MxjCtxPage { std::uint64_t vpage = 0, physical = 0, version = 0; };
 +  struct MxjFamily {
 +    std::uint64_t id = 0;
-+    std::uint64_t stamp = 0, epoch = 0, code = 0, window_base = 0, window_bytes = 0;   // con qué se comprobó por última vez
++    std::uint64_t stamp = 0, epoch = 0, code = 0, window_base = 0, window_bytes = 0, cr3 = 0;   // con qué se comprobó por última vez
 +    std::uint64_t last = ~std::uint64_t{0};
 +    std::uint32_t count = 0;
 +    bool overflow = false;
@@ -9711,13 +9711,13 @@ index 96f4171..0567fb6 100644
 +  bool mxj_family_holds(MxjFamily& f) {
 +    auto& why = mx_stats_.native_ctx_why;
 +    if (f.overflow) { ++why[0]; return false; }
-+    if (ram_lane_ || !can_cache_translations()) { ++why[1]; return false; }   // en un carril no se pueden vigilar tablas nuevas
++    if (!can_cache_translations()) { ++why[2]; return false; }
 +    const auto epoch = memory.page_table_epoch();
 +    if (!epoch) { ++why[2]; return false; }
 +    const bool same_code = f.code == code_revision.load(std::memory_order_relaxed) &&
 +                           f.window_base == memory.window_base() && f.window_bytes == memory.window_bytes();
 +    struct Leaf { std::uint64_t first, last, physical; };
-+    std::array<Leaf, 24> leaves;
++    std::array<Leaf, 64> leaves;
 +    unsigned known = 0;
 +    for (std::uint32_t k = 0; k < f.count; ++k) {
 +      const auto& page = f.pages[k];
@@ -9728,9 +9728,12 @@ index 96f4171..0567fb6 100644
 +        bool ordinary = false;
 +        unsigned left = 0;
 +        std::uint64_t physical = 0;
++        walk_watched_ = false;
 +        try { physical = translate(linear, Access::Execute, &ordinary, false, &left); } catch (...) { ++why[3]; return false; }
 +        ++mx_stats_.native_ctx_walks;
 +        if (!ordinary || physical != page.physical) { ++why[3]; return false; }
++        // En un carril no se pueden vigilar tablas nuevas: sólo vale el recorrido cuyas tablas ya vigila alguien.
++        if (!walk_watched_) { ++why[1]; return false; }
 +        // La hoja de las tablas que la da (4 KiB, 2 MiB o 1 GiB): las demás páginas de la misma hoja no piden otro recorrido.
 +        std::uint64_t size = 0;
 +        for (const std::uint64_t s : {std::uint64_t{1} << 12, std::uint64_t{1} << 21, std::uint64_t{1} << 30})
@@ -9741,6 +9744,7 @@ index 96f4171..0567fb6 100644
 +        leaf = &leaves[known++];
 +      }
 +      if (leaf->physical + (linear - leaf->first) != page.physical) { ++why[3]; return false; }
++      // (en un carril la versión sólo se lee: watch_code_page no pone vigilancias desde ahí)
 +      if (!same_code && (!bulk_memory_range(page.physical, 1, false) || !page.version || memory.watch_code_page(page.physical) != page.version)) { ++why[5]; return false; }
 +    }
 +    // Vigilar una página de código puede quitarle la versión a otra: se miran todas otra vez, ya sin tocar nada.
@@ -9749,26 +9753,30 @@ index 96f4171..0567fb6 100644
 +        if (memory.code_page_version(f.pages[k].physical) != f.pages[k].version) { ++why[5]; return false; }
 +    if (memory.page_table_epoch() != epoch) { ++why[6]; return false; }   // un recorrido soltó las tablas (tuvo que marcar una entrada)
 +    // Los recorridos pueden haber puesto a vigilar páginas: las que se tenían a mano para guardar se repasan, como tras cualquier búsqueda.
-+    mxn_recheck();
++    if (!ram_lane_) mxn_recheck();
 +    if (memory.page_table_epoch() != epoch) { ++why[6]; return false; }
 +    return true;
 +  }
 +  void mxj_family_seen(MxjFamily& f) noexcept {
-+    f.stamp = mx_stamp_; f.epoch = memory.page_table_epoch(); f.code = code_revision.load(std::memory_order_relaxed);
++    f.stamp = mx_stamp_; f.cr3 = cr3; f.epoch = memory.page_table_epoch(); f.code = code_revision.load(std::memory_order_relaxed);
 +    f.window_base = memory.window_base(); f.window_bytes = memory.window_bytes();
 +  }
 +  void mxj_ctx_now() {
 +    std::array<std::uint64_t, 5> key{mx_stamp_, cr3, std::uint64_t(mx_xpolicy_), mxj_epoch_, mxj_codec_key_};
 +    if (key == mxj_ctx_key_ && mxj_ctx_) return;
 +    if (mxj_families_.size() > kMxjFamilies) { mxj_families_.clear(); mxj_family_ = nullptr; }
-+    auto& place = mxj_families_[{cr3, std::uint64_t(mx_xpolicy_), mxj_epoch_, mxj_codec_key_}];
++    // El código del núcleo es el mismo en todos los programas: su contexto no lleva el programa (CR3) en el nombre. Al
++    // cambiar de programa se comprueba, como todo lo demás, recorriendo las tablas del programa nuevo.
++    const bool kernel = kMxjKeepCtx && !(mx_xpolicy_ & 4U);
++    auto& place = mxj_families_[{kernel ? ~std::uint64_t{0} : cr3, std::uint64_t(mx_xpolicy_), mxj_epoch_, mxj_codec_key_}];
 +    if (!place) place = std::make_unique<MxjFamily>();
 +    auto& f = *place;
 +    mxj_family_ = &f;
 +    const auto epoch = memory.page_table_epoch();
 +    // El mismo sello: el contexto de siempre. O nada cambió de verdad desde que se comprobó (mismas tablas vigiladas,
 +    // mismo código, misma ventana): también.
-+    if (f.id && (f.stamp == mx_stamp_ ||
++    if (f.id && f.cr3 == cr3 &&
++                (f.stamp == mx_stamp_ ||
 +                 (kMxjKeepCtx && epoch && f.epoch == epoch && f.code == code_revision.load(std::memory_order_relaxed) &&
 +                  f.window_base == memory.window_base() && f.window_bytes == memory.window_bytes()))) {
 +      f.stamp = mx_stamp_;
@@ -10137,7 +10145,15 @@ index 96f4171..0567fb6 100644
  #include "x86_laplace_wim.inc"
    std::optional<std::uint64_t> counted_loop_ram_address(unsigned segment, std::uint64_t offset,
                                                          unsigned bytes, Access access,
-@@ -3108,6 +4362,8 @@ class Cpu {
+@@ -3075,6 +4337,7 @@ class Cpu {
+     unsigned recent = 0;
+   };
+   std::array<TranslationSet, 128> page_translations_{};
++  bool walk_watched_ = false;               // el último recorrido de tablas quedó con todos sus niveles vigilados
+   bool page_translation_cache_enabled_ = false;
+   mutable EtherArm64Stats ether_arm64_stats_{};
+   mutable ether_arm64::LazyFlags ether_lazy_flags_;
+@@ -3108,6 +4371,8 @@ class Cpu {
    std::uint64_t open_bus_reads_ = 0, open_bus_writes_ = 0;
    // Every MMIO or port access the processor made (see the Laplace director).
    mutable std::uint64_t device_touches_ = 0;
@@ -10146,7 +10162,7 @@ index 96f4171..0567fb6 100644
    // Steps the Laplace director ran on the interpreter in the last translated dispatch.
    unsigned last_director_steps_ = 0;
    std::uint16_t last_open_bus_port_ = 0;
-@@ -3768,16 +5024,30 @@ class Cpu {
+@@ -3768,16 +5033,30 @@ class Cpu {
          !irq_trace_hook && (!mmio_claim_hook || mmio_range_claim_hook);
    }
    unsigned paging_policy(Access access) const noexcept {
@@ -10179,7 +10195,7 @@ index 96f4171..0567fb6 100644
        before_timestamp_read_hook();
      }
      return sampled_tsc();
-@@ -3851,7 +5121,7 @@ class Cpu {
+@@ -3851,7 +5130,7 @@ class Cpu {
      ldtr = s.ldtr; tr = s.tr;
      if (s.floating) {
        const auto& floating = *s.floating;
@@ -10188,7 +10204,7 @@ index 96f4171..0567fb6 100644
        fpu_control = floating.control; fpu_status = floating.status; fpu_tags = floating.tags;
        fpu_opcode = floating.opcode; fpu_cs = floating.cs; fpu_ds = floating.ds;
        fpu_ip = floating.ip; fpu_dp = floating.dp;
-@@ -3993,7 +5263,18 @@ class Cpu {
+@@ -3993,7 +5272,18 @@ class Cpu {
    std::optional<Word> read_mmio(std::uint64_t address,
        const std::function<std::optional<Word>(std::uint64_t)>& hook) const {
      if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return std::nullopt;
@@ -10208,7 +10224,7 @@ index 96f4171..0567fb6 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      return hook(bus_address(address));
-@@ -4002,7 +5283,18 @@ class Cpu {
+@@ -4002,7 +5292,18 @@ class Cpu {
    bool write_mmio(std::uint64_t address, Word value,
                    const std::function<std::optional<bool>(std::uint64_t, Word)>& hook) {
      if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return false;
@@ -10228,7 +10244,7 @@ index 96f4171..0567fb6 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto written = hook(bus_address(address), value);
-@@ -4360,7 +5652,7 @@ class Cpu {
+@@ -4360,7 +5661,7 @@ class Cpu {
      const auto encoded = prefetched < 0 ? fetch8() : unsigned(prefetched);
      const unsigned mod = encoded >> 6, group = (encoded >> 3) & 7, rm = encoded & 7;
      const unsigned reg = group + ((rex_ & 4) ? 8 : 0), rm_reg = rm + ((rex_ & 1) ? 8 : 0);
@@ -10237,7 +10253,7 @@ index 96f4171..0567fb6 100644
      std::uint64_t offset = 0;
      unsigned default_segment = DS;
      bool uses_esp = false, rip_relative = false;
-@@ -4403,7 +5695,7 @@ class Cpu {
+@@ -4403,7 +5704,7 @@ class Cpu {
      return {reg, Operand{false, 0, data_segment(default_segment), offset, uses_esp, rip_relative}, group};
    }
    std::uint64_t operand_offset(const Operand& operand) const {
@@ -10246,7 +10262,7 @@ index 96f4171..0567fb6 100644
    }
    std::uint64_t get(const Operand& operand, unsigned bytes) {
      return operand.is_register ? get_reg(operand.index, bytes)
-@@ -4417,7 +5709,145 @@ class Cpu {
+@@ -4417,7 +5718,145 @@ class Cpu {
      if (lock_prefix_ && (operand.is_register || !modifies_memory))
        fail("LOCK requires a writable memory destination", FaultCode::InvalidInstruction);
    }
@@ -10392,7 +10408,7 @@ index 96f4171..0567fb6 100644
      AtomicRam indices{};
      // The single-vCPU board ticks between instructions. Resolve all page and
      // bus addresses before reading the operand, using write-sense access for RMW.
-@@ -4460,6 +5890,10 @@ class Cpu {
+@@ -4460,6 +5899,10 @@ class Cpu {
                        bool implicit_atomic = false) {
      if (!operand.is_register && (lock_prefix_ || implicit_atomic)) {
        const auto address = segment_linear(operand.segment, operand_offset(operand), bytes, Access::Write);
@@ -10403,7 +10419,7 @@ index 96f4171..0567fb6 100644
        const auto indices = atomic_ram(address, bytes);
        write_atomic_ram(indices, 0, bytes, update(read_atomic_ram(indices, 0, bytes)));
      } else {
-@@ -4718,6 +6152,68 @@ class Cpu {
+@@ -4718,6 +6161,68 @@ class Cpu {
      }
    }
    unsigned xmm_count() const {return is_long_mode()?16U:8U;}
@@ -10472,7 +10488,7 @@ index 96f4171..0567fb6 100644
    void require_xmm(unsigned index) const {
      if(index>=xmm_count())fail("XMM register index unavailable",FaultCode::InvalidInstruction);
    }
-@@ -4757,7 +6253,7 @@ class Cpu {
+@@ -4757,7 +6262,7 @@ class Cpu {
    std::array<std::uint8_t,16> read_xmm_operand(const Operand& m,bool aligned) {
      if(m.is_register){require_xmm(m.index);return xmm[m.index];}
      const auto address=segment_linear(m.segment,operand_offset(m),16,Access::Read);
@@ -10481,7 +10497,7 @@ index 96f4171..0567fb6 100644
      std::array<std::uint8_t,16> result{};
      if (result.size() <= MemoryFabric::kPageSize - (address % MemoryFabric::kPageSize)) {
        const auto physical = translate(address, Access::Read);
-@@ -4772,7 +6268,7 @@ class Cpu {
+@@ -4772,7 +6277,7 @@ class Cpu {
    void write_xmm_operand(const Operand& m,const std::array<std::uint8_t,16>& value,bool aligned) {
      if(m.is_register){require_xmm(m.index);xmm[m.index]=value;return;}
      const auto address=segment_linear(m.segment,operand_offset(m),16,Access::Write);
@@ -10490,7 +10506,7 @@ index 96f4171..0567fb6 100644
      if (value.size() <= MemoryFabric::kPageSize - (address % MemoryFabric::kPageSize) &&
          (!(cr0 & 0x80000000U) || can_cache_translations())) {
        const auto physical = translate(address, Access::Write);
-@@ -5405,15 +6901,16 @@ class Cpu {
+@@ -5405,15 +6910,16 @@ class Cpu {
      const auto m=modrm();
      require_xmm(m.reg);
      // Decode imm8 first: RIP-relative address is based on the next IP.
@@ -10510,7 +10526,7 @@ index 96f4171..0567fb6 100644
      for(unsigned off=0;off<(scalar?n:16U);off+=n){
        bool unordered,snan,denormal;
        std::uint64_t a,b;
-@@ -5435,7 +6932,15 @@ class Cpu {
+@@ -5435,7 +6941,15 @@ class Cpu {
        if(!unordered&&denormal)status|=2U;
        if((unordered&&signaling)||snan)status|=1U;
        bool matching=false;
@@ -10527,7 +10543,7 @@ index 96f4171..0567fb6 100644
          case 0:matching=!unordered&&a==b;break;          // EQ
          case 1:matching=!unordered&&a<b;break;           // LT
          case 2:matching=!unordered&&a<=b;break;          // LE
-@@ -5689,6 +7194,20 @@ class Cpu {
+@@ -5689,6 +7203,20 @@ class Cpu {
      set_flag(PF, (parity & 1U) == 0);
    }
    // Group 1: ADD, OR, ADC, SBB, AND, SUB, XOR, CMP.
@@ -10548,7 +10564,7 @@ index 96f4171..0567fb6 100644
    std::uint64_t alu(unsigned operation, std::uint64_t a, std::uint64_t b, unsigned bytes) {
      const auto m = mask(bytes), sign = sign_bit(bytes);
      a &= m; b &= m;
-@@ -5829,7 +7348,7 @@ class Cpu {
+@@ -5829,7 +7357,7 @@ class Cpu {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for IN (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
      if (!in_hook) fail("IN has no port backend", FaultCode::UnsupportedPort);
@@ -10557,7 +10573,7 @@ index 96f4171..0567fb6 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto value = in_hook(port, bytes);
-@@ -5846,7 +7365,7 @@ class Cpu {
+@@ -5846,7 +7374,7 @@ class Cpu {
    void port_out(std::uint16_t port, unsigned bytes, std::uint32_t value) {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for OUT (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
@@ -10566,7 +10582,7 @@ index 96f4171..0567fb6 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto payload = std::uint32_t(value & mask(bytes));
-@@ -5888,7 +7407,7 @@ class Cpu {
+@@ -5888,7 +7416,7 @@ class Cpu {
      }
      eip = cursor_ & code_mask(); ip_written_ = true;
      if (interrupt_hook) {
@@ -10575,7 +10591,7 @@ index 96f4171..0567fb6 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (interrupt_hook(*this, vector)) return;
-@@ -6105,6 +7624,7 @@ class Cpu {
+@@ -6105,6 +7633,7 @@ class Cpu {
      std::uint64_t address;
      unsigned access;
      bool stack;
@@ -10583,7 +10599,7 @@ index 96f4171..0567fb6 100644
    };
    static SegmentCache decode_descriptor(std::uint16_t selector, std::uint64_t raw) noexcept;
    TransferDescriptor descriptor_for_transfer(std::uint16_t selector, bool stack = false,
-@@ -6198,7 +7718,7 @@ inline Cpu::TransferDescriptor Cpu::descriptor_for_transfer(std::uint16_t select
+@@ -6198,7 +7727,7 @@ inline Cpu::TransferDescriptor Cpu::descriptor_for_transfer(std::uint16_t select
    const auto segment = decode_descriptor(selector, raw);
    if (segment.long_code && segment.big)
      fail("invalid far code descriptor L/D attributes", FaultCode::ProtectionFault, error);
@@ -10592,7 +10608,7 @@ index 96f4171..0567fb6 100644
  }
  
  inline void Cpu::check_transfer_descriptor_present(const TransferDescriptor& descriptor) const {
-@@ -6427,14 +7947,18 @@ inline void Cpu::write_cr3(std::uint64_t value) {
+@@ -6427,14 +7956,18 @@ inline void Cpu::write_cr3(std::uint64_t value) {
    // Legacy Windows paging ignores unused CR3 address bits in its 32-bit
    // operand. Bits 11:5 can become significant when switching to PAE.
    const bool legacy_windows = windows_x64_profile_ && !(efer & 0x100U);
@@ -10613,7 +10629,7 @@ index 96f4171..0567fb6 100644
  }
  
  inline void Cpu::write_cr4(std::uint64_t value) {
-@@ -6443,7 +7967,9 @@ inline void Cpu::write_cr4(std::uint64_t value) {
+@@ -6443,7 +7976,9 @@ inline void Cpu::write_cr4(std::uint64_t value) {
    if (!windows_x64_profile_ && !(efer & 0x400) && (cr0 & 0x80000000U) && (value & 0x20))
      fail("legacy PAE paging is not implemented", FaultCode::UnsupportedState);
    // PSE, PAE and PGE. Discard software translations on changes.
@@ -10624,7 +10640,7 @@ index 96f4171..0567fb6 100644
        (windows_x64_profile_ ? 1U << 6 : 0); // CR4.MCE in the Windows profile.
    if (value & ~std::uint64_t(supported))
      fail("CR4 requests an unimplemented feature (e.g. SIMD, PCID, LA57, SMEP or SMAP)", FaultCode::UnsupportedState);
-@@ -6455,7 +7981,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
+@@ -6455,7 +7990,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
  }
  
  inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
@@ -10633,7 +10649,7 @@ index 96f4171..0567fb6 100644
    if (number == kTscMsr) return timestamp_counter();
    if (number == kTscDeadlineMsr) {
      if (!tsc_deadline_available()) fail("IA32_TSC_DEADLINE is unavailable", FaultCode::ProtectionFault);
-@@ -6486,7 +8012,23 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
+@@ -6486,7 +8021,23 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
  }
  
  inline void Cpu::write_msr(std::uint32_t number, std::uint64_t value) {
@@ -10658,7 +10674,15 @@ index 96f4171..0567fb6 100644
    if (number == kTscMsr) {
      tsc_offset_ += value - timestamp_counter();
      if (after_timestamp_write_hook) after_timestamp_write_hook();
-@@ -6705,6 +8247,13 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -6649,6 +8200,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+       if (!same_translation(entry, linear_page, policy, epoch)) continue;
+       set->recent = way;
+       const auto physical = entry.physical_page;
++      if constexpr (!ParallelRead) walk_watched_ = true;
+       if (ordinary_page) *ordinary_page = bulk_ram_range(physical, 4096);
+       if (mapping_bytes_left)
+         *mapping_bytes_left = entry.page_offset_mask + 1 - unsigned(address & entry.page_offset_mask);
+@@ -6705,6 +8257,13 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
          page_fault(address, access, true, false, "page is read-only for this privilege");
        if (access == Access::Execute && !executable)
          page_fault(address, access, true, false, "instruction fetch denied by NX page permissions");
@@ -10672,7 +10696,7 @@ index 96f4171..0567fb6 100644
      }
      const auto marked = entry | 0x20U | (leaf && access == Access::Write ? 0x40U : 0U);
      if constexpr (!Inspect) {
-@@ -6715,7 +8264,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -6715,7 +8274,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
        if constexpr (!ParallelRead)
          if (marked != entry) {
            // A/D updates are atomic on a real walker: the control bus does them.
@@ -10681,7 +10705,23 @@ index 96f4171..0567fb6 100644
            write64(entry_address, marked);
          }
      }
-@@ -6859,7 +8408,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+@@ -6725,6 +8284,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+           bulk_memory_range(physical & ~std::uint64_t{0xfff}, 4096, false, why);
+       if (ordinary_page) *ordinary_page = reusable;
+       if ((speculative || ParallelRead) && !reusable) return UINT64_MAX;
++      if constexpr (!ParallelRead && !Inspect) walk_watched_ = false;
+       if (!ParallelRead && set && reusable) {
+         // Register every level after A/D-bit updates. All subsequent stores
+         // through the MemoryFabric can then invalidate the cached result.
+@@ -6735,6 +8295,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+           else memory.watch_page_table(table_entries[i]);
+         }
+         if (watched) {
++          walk_watched_ = true;
+           set->recent ^= 1U;
+           set->ways[set->recent] = {linear_page, physical & ~std::uint64_t{0xfff}, cr3,
+                                     memory.page_table_epoch(), policy, offset_mask};
+@@ -6859,7 +8420,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
        elements = LaplaceDispatch::lane_elements(elements, width_bytes, memory.lane_write_limit());
      const auto port=reg16(EDX);
      if (pio) {
@@ -10690,7 +10730,7 @@ index 96f4171..0567fb6 100644
        if (io_breakpoint_mask(port, width_bytes)) return refuse(RepRefusal::PortIo);
        elements = std::min(elements, pio_batch_limit_hook(port, width_bytes, input, elements));
      }
-@@ -6997,6 +8546,8 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+@@ -6997,6 +8558,8 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
  }
  
  #include "x86_ether_arm64.inc"
@@ -10699,7 +10739,7 @@ index 96f4171..0567fb6 100644
  #include "x86_shift_loop.inc"
  #include "x86_counted_call_loop.inc"
  #include "x86_sse_copy_loop.inc"
-@@ -8125,7 +9676,7 @@ inline bool Cpu::try_adx(unsigned subopcode) {
+@@ -8125,7 +9688,7 @@ inline bool Cpu::try_adx(unsigned subopcode) {
  #include "x86_aes.inc"
  
  inline void Cpu::extended() {
@@ -10708,7 +10748,7 @@ index 96f4171..0567fb6 100644
    const auto bytes = width();
    if (lock_prefix_) {
      switch (op) {
-@@ -8189,6 +9740,22 @@ inline void Cpu::extended() {
+@@ -8189,6 +9752,22 @@ inline void Cpu::extended() {
    switch (op) {
      case 0x38: {
        const auto subopcode = fetch8();
@@ -10731,7 +10771,7 @@ index 96f4171..0567fb6 100644
        if (try_adx(subopcode)) return;
        if (subopcode >= 0xc8 && subopcode <= 0xcd) {
          sha_extension(op, subopcode);
-@@ -8523,6 +10090,21 @@ inline void Cpu::extended() {
+@@ -8523,6 +10102,21 @@ inline void Cpu::extended() {
        return;
      }
      case 0xae: { // FX state, MXCSR, fences and CLFLUSH
@@ -10753,7 +10793,7 @@ index 96f4171..0567fb6 100644
        if(operand_override_||repeat_)
          fail("unsupported 0F AE mandatory prefix",FaultCode::InvalidInstruction);
        const auto m=modrm();
-@@ -8536,6 +10118,7 @@ inline void Cpu::extended() {
+@@ -8536,6 +10130,7 @@ inline void Cpu::extended() {
        }
        require_memory(m.rm);
        if(m.group==0||m.group==1){fxstate(m.rm,m.group==1);return;}
@@ -10761,7 +10801,7 @@ index 96f4171..0567fb6 100644
        if(m.group!=2&&m.group!=3)
          fail("0F AE operation not implemented",FaultCode::UnsupportedOpcode);
        require_sse_state();
-@@ -8606,10 +10189,18 @@ inline void Cpu::extended() {
+@@ -8606,10 +10201,18 @@ inline void Cpu::extended() {
        set_flag(ZF, source == 0);
        return;
      }
@@ -10782,7 +10822,7 @@ index 96f4171..0567fb6 100644
        set_flag(ZF, source == 0);
        // The architecture leaves the zero-input destination undefined.
        if (source == 0) return;
-@@ -8671,8 +10262,34 @@ inline void Cpu::extended() {
+@@ -8671,8 +10274,34 @@ inline void Cpu::extended() {
        if(large && (address&15U))
          fail("CMPXCHG16B requires 16-byte aligned address",
               FaultCode::ProtectionFault);
@@ -10818,7 +10858,7 @@ index 96f4171..0567fb6 100644
        const auto low=read_atomic_ram(indices,0,half);
        const auto high=read_atomic_ram(indices,half,half);
        const auto rax=get_reg(EAX,half);
-@@ -8880,6 +10497,23 @@ inline void Cpu::extended() {
+@@ -8880,6 +10509,23 @@ inline void Cpu::extended() {
      }
      case 0x01: {
        const auto m = modrm();
@@ -10842,7 +10882,7 @@ index 96f4171..0567fb6 100644
        if (m.group == 7) { // INVLPG m, SWAPGS, RDTSCP
          if (m.rm.is_register && (m.rm.index & 7U) == EAX) { // SWAPGS
            if (!is_long_mode()) fail("SWAPGS requires 64-bit mode", FaultCode::InvalidInstruction);
-@@ -8903,8 +10537,10 @@ inline void Cpu::extended() {
+@@ -8903,8 +10549,10 @@ inline void Cpu::extended() {
          // Drop cached translations conservatively. INVLPG never reads the
          // operand's memory, and a noncanonical 64-bit operand is a no-op.
          const auto base = m.rm.segment == FS ? fs_base : m.rm.segment == GS ? gs_base : 0;
@@ -10854,7 +10894,7 @@ index 96f4171..0567fb6 100644
          return;
        }
        if (m.group == 4) { put(m.rm, m.rm.is_register ? bytes : 2, cr0); return; }
-@@ -8939,8 +10575,11 @@ inline void Cpu::extended() {
+@@ -8939,8 +10587,11 @@ inline void Cpu::extended() {
      case 0x06:
        if (cpl() != 0) fail("CLTS requires CPL0", FaultCode::ProtectionFault);
        cr0 &= ~8U; return;  // no floating-point execution is claimed.
@@ -10867,7 +10907,7 @@ index 96f4171..0567fb6 100644
        // Guest stores reach shared RAM at each retired instruction. This
        // serializing instruction completes on the coherent emulated bus.
        ++wbinvd_retired;
-@@ -9007,6 +10646,32 @@ inline void Cpu::extended() {
+@@ -9007,6 +10658,32 @@ inline void Cpu::extended() {
        if (cpl() != 0) fail("WRMSR requires CPL0", FaultCode::ProtectionFault);
        write_msr(std::uint32_t(regs[ECX]), (std::uint64_t(std::uint32_t(regs[EDX])) << 32) | std::uint32_t(regs[EAX])); return;
      case 0x05: case 0x07: system_call(op == 0x07); return;
@@ -10900,7 +10940,7 @@ index 96f4171..0567fb6 100644
      case 0x32: {
        if (cpl() != 0) fail("RDMSR requires CPL0", FaultCode::ProtectionFault);
        const auto value = read_msr(std::uint32_t(regs[ECX]));
-@@ -9042,7 +10707,7 @@ inline void Cpu::extended() {
+@@ -9042,7 +10719,7 @@ inline void Cpu::extended() {
        };
        if (requested_leaf==0x4c505831U && laplace_request && laplace_mode_==LaplaceCycleMode::Act &&
            cpl()==3 && is_long_mode() && !supervisor_internal_ && (cr0 & 0x80000000U)) {
@@ -10909,7 +10949,7 @@ index 96f4171..0567fb6 100644
          ++device_touches_;
          auto reply=laplace_request(*this,subleaf);
          eax=reply[0]; ebx=reply[1]; ecx=reply[2]; edx=reply[3];
-@@ -9064,12 +10729,15 @@ inline void Cpu::extended() {
+@@ -9064,12 +10741,15 @@ inline void Cpu::extended() {
          if (local_apic_present() && apic_global_enabled()) edx |= 1U << 9;
          if (logical > 1) edx |= 1U << 28; // Logical processors share the package.
          ecx=(1U<<13); // CMPXCHG16B guest primitive
@@ -10925,7 +10965,7 @@ index 96f4171..0567fb6 100644
          }
  
        }else if(windows_x64_profile_ && leaf==2) {
-@@ -9097,12 +10765,30 @@ inline void Cpu::extended() {
+@@ -9097,12 +10777,30 @@ inline void Cpu::extended() {
        }else if(windows_x64_profile_ && leaf==6){
          ++declared_use_.power_leaf_queries;
          if (declared_.apic_timer_always_running) eax = 1U << 2; // ARAT.
@@ -10956,7 +10996,7 @@ index 96f4171..0567fb6 100644
        }else if(leaf==0x80000000U){
          eax=max_extended;
        }else if(leaf==0x80000001U){
-@@ -9112,6 +10798,7 @@ inline void Cpu::extended() {
+@@ -9112,6 +10810,7 @@ inline void Cpu::extended() {
            if (platform_msrs_.misc_enable & kMiscXdDisable) edx &= ~(1U<<20);
          }
          ecx=(1U<<0)|(1U<<8); // tested LAHF/SAHF and non-faulting PREFETCHW
@@ -10964,7 +11004,7 @@ index 96f4171..0567fb6 100644
        }else if(windows_x64_profile_ && leaf>=0x80000002U && leaf<=0x80000004U){
          static constexpr char brand[48]="Mundo X Virtual x86-64";
          const auto* part=brand+16*(leaf-0x80000002U);
-@@ -9127,6 +10814,7 @@ inline void Cpu::extended() {
+@@ -9127,6 +10826,7 @@ inline void Cpu::extended() {
        }
        put_reg(EAX, 4, eax);put_reg(EBX, 4, ebx);
        put_reg(ECX, 4, ecx);put_reg(EDX, 4, edx);
@@ -10972,7 +11012,7 @@ index 96f4171..0567fb6 100644
        if (cpuid_trace_hook) {
          try {
            cpuid_trace_hook({apic_id_,cpl(),start_cs_,start_ip_,instructions + 1,
-@@ -9171,6 +10859,7 @@ inline void Cpu::extended() {
+@@ -9171,6 +10871,7 @@ inline void Cpu::extended() {
  }
  
  #include "x86_bmi2.inc"
@@ -10980,7 +11020,7 @@ index 96f4171..0567fb6 100644
  
  inline void Cpu::execute(std::uint8_t op) {
    if (lock_prefix_ && !(op <= 0x31 && (op & 7U) <= 1)) {
-@@ -9372,7 +11061,7 @@ inline void Cpu::execute(std::uint8_t op) {
+@@ -9372,7 +11073,7 @@ inline void Cpu::execute(std::uint8_t op) {
        // Outside 64-bit mode VEX is distinguished from LES/LDS by the
        // apparent ModRM register form, which those legacy opcodes forbid.
        if (is_long_mode() || (second & 0xc0U) == 0xc0U) {
@@ -10989,7 +11029,7 @@ index 96f4171..0567fb6 100644
          return;
        }
        const auto m = modrm(second); require_memory(m.rm);
-@@ -9432,7 +11121,8 @@ inline void Cpu::execute(std::uint8_t op) {
+@@ -9432,7 +11133,8 @@ inline void Cpu::execute(std::uint8_t op) {
          fail("IRET code selector DPL/RPL/type mismatch", FaultCode::ProtectionFault, selector_error);
        check_transfer_descriptor_present(code_desc);
        const bool outer = target_cpl > original_cpl;
@@ -10999,7 +11039,7 @@ index 96f4171..0567fb6 100644
        std::uint16_t saved_ss = 0;
        SegmentCache saved_stack{};
        if (long_return || outer) {
-@@ -9449,6 +11139,7 @@ inline void Cpu::execute(std::uint8_t op) {
+@@ -9449,6 +11151,7 @@ inline void Cpu::execute(std::uint8_t op) {
              fail("IRET stack selector DPL/type mismatch", FaultCode::ProtectionFault, saved_ss & 0xfffcU);
            check_transfer_descriptor_present(stack_desc);
            commit_transfer_descriptor(stack_desc);
@@ -11007,7 +11047,7 @@ index 96f4171..0567fb6 100644
          }
        }
        // The IRET instruction is still executing at its originating CPL.
-@@ -9468,6 +11159,7 @@ inline void Cpu::execute(std::uint8_t op) {
+@@ -9468,6 +11171,7 @@ inline void Cpu::execute(std::uint8_t op) {
        }
        if (outer) invalidate_outer_data_segments(target_cpl);
        jump(target, n);
