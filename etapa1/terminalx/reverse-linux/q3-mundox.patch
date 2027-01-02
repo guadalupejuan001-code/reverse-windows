@@ -8565,7 +8565,7 @@ index b001edb..9777458 100644
      const auto rhs = get_reg(EDX, bytes);
      const auto product = resolve_wide_product(value, rhs);
 diff --git a/pc-android/native/x86_cpu.hpp b/pc-android/native/x86_cpu.hpp
-index 96f4171..cdbb939 100644
+index 96f4171..dd302bf 100644
 --- a/pc-android/native/x86_cpu.hpp
 +++ b/pc-android/native/x86_cpu.hpp
 @@ -9,7 +9,11 @@
@@ -8588,7 +8588,7 @@ index 96f4171..cdbb939 100644
  #include <functional>
  #include <iomanip>
  #include <limits>
-@@ -165,6 +170,20 @@ struct CpuTopology {
+@@ -165,6 +170,21 @@ struct CpuTopology {
    }
  };
  
@@ -8596,6 +8596,7 @@ index 96f4171..cdbb939 100644
 +// (medida) las instrucciones que más veces dejan el código traducido a medias: RIP -> {veces, tipo, bytes}
 +inline std::mutex mxj_hot_lock;
 +inline std::unordered_map<std::uint64_t, std::array<std::uint64_t, 4>> mxj_hot;
++inline std::array<std::atomic<std::uint64_t>, 10> mxj_rep_why{};   // por qué un REP salió: 0 atrás 1 >=4096 2 >=1024 sin carril 3 origen cruza 4 destino cruza 5 encimado 6 otro; 7-9 tamaño <16, <128, más (de los 'otro')
 +#endif
 +#define MUNDO_X_HOJAS 1   // páginas nativas en hojas: lo preguntan las medidas
 +namespace mxj { struct Asm; }
@@ -8609,7 +8610,7 @@ index 96f4171..cdbb939 100644
  class Cpu {
    friend struct IsolatedPowerTransition;
  #ifdef MUNDO_X_LAPLACE_HOST_TEST
-@@ -211,6 +230,9 @@ class Cpu {
+@@ -211,6 +231,9 @@ class Cpu {
    // Architectural XMM/MXCSR owned by the original guest CPU.
    std::array<std::array<std::uint8_t,16>,16> xmm{};
    std::uint32_t mxcsr=0x1f80;
@@ -8619,7 +8620,7 @@ index 96f4171..cdbb939 100644
    static constexpr std::uint32_t kMxcsrMask=0x0000ffffU; // DAZ bit6, FTZ bit15, all status/masks
  #if defined(MUNDO_X_PC_ETHER_NEXT)
    struct EtherNextStats {
-@@ -296,7 +318,11 @@ class Cpu {
+@@ -296,7 +319,11 @@ class Cpu {
      return false;
  #endif
    }
@@ -8631,7 +8632,7 @@ index 96f4171..cdbb939 100644
  #if defined(MUNDO_X_ETHER_ARM64_BLOCKS)
      if (enabled && !ether_arm64_cache_) {
        constexpr auto extent = ether_arm64::Cache::kLogicalBytes;
-@@ -401,6 +427,89 @@ class Cpu {
+@@ -401,6 +428,89 @@ class Cpu {
    bool ether_arm64_known_decline(bool learned=false) noexcept;
    // yield_turn: the caller can hand this processor's turn to another one. See
    // LaplaceCycleMode::Act for when it is set.
@@ -8721,7 +8722,7 @@ index 96f4171..cdbb939 100644
    unsigned try_ether_arm64_block(unsigned budget, std::unique_lock<BusMutex>* bus = nullptr,
        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
        bool* yield_turn = nullptr) {
-@@ -450,6 +559,7 @@ class Cpu {
+@@ -450,6 +560,7 @@ class Cpu {
    void set_laplace_cycle_mode(LaplaceCycleMode mode) noexcept {
      if (laplace_mode_ != mode) { dispatch_.clear_hints(); forget_series(); clear_wim(); }
      laplace_mode_ = mode;
@@ -8729,7 +8730,7 @@ index 96f4171..cdbb939 100644
      laplace_stage_ = LaplaceStage::None;
      laplace_skip_ = laplace_progress_ = 0;
    }
-@@ -527,7 +637,7 @@ class Cpu {
+@@ -527,7 +638,7 @@ class Cpu {
    void set_open_bus(bool enabled) noexcept { open_bus_ = enabled; }
    // SSE4.1 instructions always execute; CPUID leaf 1 declares them only when
    // asked, so the Windows profile keeps the processor it was measured with.
@@ -8738,7 +8739,7 @@ index 96f4171..cdbb939 100644
    bool sse41_declared() const noexcept { return sse41_declared_; }
    bool open_bus() const noexcept { return open_bus_; }
    std::uint64_t open_bus_reads() const noexcept { return open_bus_reads_; }
-@@ -811,11 +921,10 @@ class Cpu {
+@@ -811,11 +922,10 @@ class Cpu {
        if (!ordinary || !bulk_ram_range(physical,4096)) return refuse(3);
        if (memory.intersects_quantum_bytes(physical,4096)) return refuse(4);
        if (write && memory.may_touch_page_tables(physical,4096)) {
@@ -8754,7 +8755,7 @@ index 96f4171..cdbb939 100644
          if (!set_bits || tls_ram_lane) return refuse(5);
          memory.invalidate_page_tables();
        }
-@@ -916,6 +1025,7 @@ class Cpu {
+@@ -916,6 +1026,7 @@ class Cpu {
        throw std::invalid_argument("Invalid x86 CPU topology or APIC ID");
      topology_ = topology;
      apic_id_ = apic_id;
@@ -8762,7 +8763,7 @@ index 96f4171..cdbb939 100644
      apic_base_ = (apic_base_ & ~kApicBsp) | (apic_id_ == 0 ? kApicBsp : 0);
    }
    CpuTopology topology() const noexcept { return topology_; }
-@@ -923,6 +1033,7 @@ class Cpu {
+@@ -923,6 +1034,7 @@ class Cpu {
    void use_windows_x64_profile(bool enabled = true) noexcept {
      if (windows_x64_profile_ != enabled) memory.invalidate_page_tables();
      windows_x64_profile_ = enabled;
@@ -8770,7 +8771,7 @@ index 96f4171..cdbb939 100644
    }
    bool windows_x64_profile() const noexcept { return windows_x64_profile_; }
    // What the Intel-compatible profile declares about this processor beyond
-@@ -947,7 +1058,7 @@ class Cpu {
+@@ -947,7 +1059,7 @@ class Cpu {
    // RDCL_NO, SSB_NO, MDS_NO, IF_PSCHANGE_MC_NO and TAA_NO.
    static constexpr std::uint64_t kArchCapabilities = 0x171U;
    static constexpr std::uint32_t kArchCapabilitiesMsr = 0x10aU;
@@ -8779,7 +8780,7 @@ index 96f4171..cdbb939 100644
    const Declared& declared() const noexcept { return declared_; }
    // How often the guest used what the profile declares: evidence of which
    // promises it took up, for a device report. Never read by the guest.
-@@ -962,6 +1073,9 @@ class Cpu {
+@@ -962,6 +1074,9 @@ class Cpu {
    const char* cpuid_vendor() const noexcept {
      return windows_x64_profile_ ? "GenuineIntel" : "MUNDOX PC   ";
    }
@@ -8789,7 +8790,7 @@ index 96f4171..cdbb939 100644
    const std::uint64_t* set_shared_clock(const std::uint64_t* cycles) noexcept {
      return std::exchange(shared_clock_, cycles);
    }
-@@ -972,6 +1086,28 @@ class Cpu {
+@@ -972,6 +1087,28 @@ class Cpu {
    // The local APIC owns the deadline and its delivery state.
    std::function<std::uint64_t()> tsc_deadline_read_hook;
    std::function<void(std::uint64_t)> tsc_deadline_write_hook;
@@ -8818,7 +8819,7 @@ index 96f4171..cdbb939 100644
  
    // Read the latched guest counter without asking the board to refresh it.
    std::uint64_t sampled_tsc() const noexcept {
-@@ -992,7 +1128,8 @@ class Cpu {
+@@ -992,7 +1129,8 @@ class Cpu {
      codec_gate_count_ = codec_learning_ = codec_miss_next_ = 0;
      codec_countdown_ = codec_sample_every_ = codec_sample_base_;
      ether_flag_scope_depth_ = 0;
@@ -8828,7 +8829,7 @@ index 96f4171..cdbb939 100644
      x87={};fpu_control=0x037f;fpu_status=0;fpu_tags=0xffff;
      fpu_opcode=fpu_cs=fpu_ds=0;fpu_ip=fpu_dp=0;
      segments.fill(0); segments[CS] = cs;
-@@ -1101,7 +1238,7 @@ class Cpu {
+@@ -1101,7 +1239,7 @@ class Cpu {
    // Read-only diagnostics must not materialize flags or advance the board clock.
    std::uint64_t sampled_apic_base() const noexcept { return apic_base_; }
    bool local_apic_present() const noexcept { return local_apic_present_; }
@@ -8837,7 +8838,7 @@ index 96f4171..cdbb939 100644
    // A live motherboard spends a cycle even while waiting for an interrupt.
    void advance_idle_clock(unsigned cycles=1) noexcept { idle_clock_steps_+=cycles; }
    std::uint64_t clock_cycles() const noexcept { return instructions + idle_clock_steps_; }
-@@ -1307,6 +1444,25 @@ class Cpu {
+@@ -1307,6 +1445,25 @@ class Cpu {
        if (codec_gates_[i].target == rip) return true;
      return false;
    }
@@ -8863,7 +8864,7 @@ index 96f4171..cdbb939 100644
    // A small compressed buffer and a disjoint, power-of-two chunk in the
    // four Win64 argument slots deserve observation even between samples.
    // This checks registers only. No guest IP or decoder is assumed.
-@@ -1319,6 +1475,14 @@ class Cpu {
+@@ -1319,6 +1476,14 @@ class Cpu {
      return p >= 0x10000 && q >= 0x10000 && p <= (1ULL << 47) - a && q <= (1ULL << 47) - b &&
             (p + a <= q || q + b <= p);
    }
@@ -8878,7 +8879,7 @@ index 96f4171..cdbb939 100644
    void laplace_codec_call(std::uint64_t target, std::uint64_t return_ip) {
      if (codec_watch_.active && instructions - codec_watch_.start <= 400'000'000ULL) return;
      const bool due = --codec_countdown_ == 0;
-@@ -1901,10 +2065,17 @@ class Cpu {
+@@ -1901,10 +2066,17 @@ class Cpu {
    }
    [[noreturn]] void fail(const std::string& reason,
                           FaultCode code = FaultCode::HostError, std::uint32_t error = 0) const {
@@ -8896,7 +8897,7 @@ index 96f4171..cdbb939 100644
  
    // Physical BUS accesses: A20 masking applies. Direct memory[] access is for
    // host image loading and bypasses CPU bus semantics and the write journal.
-@@ -2038,10 +2209,14 @@ class Cpu {
+@@ -2038,10 +2210,14 @@ class Cpu {
    bool on_ram_lane() const noexcept { return ram_lane_; }
    bool ram_lane_capable() const noexcept {
      return !fault && !halted && !oracle_before_step && !oracle_after_step && !step_trace_hook &&
@@ -8914,7 +8915,7 @@ index 96f4171..cdbb939 100644
    }
    static bool director_plain_form(const std::uint8_t* b, unsigned n, bool long_mode) noexcept {
      unsigned i = 0;
-@@ -2141,9 +2316,18 @@ class Cpu {
+@@ -2141,9 +2317,18 @@ class Cpu {
      if (last_user_probe_cr3_ == cr3 && instructions - last_user_probe_step_ < 4096) return;
      prepare_user_execution_probe();
    }
@@ -8934,7 +8935,7 @@ index 96f4171..cdbb939 100644
      probe_user_retirement_ = eligible && user_probe_enabled_->load(std::memory_order_acquire);
      await_user_probe_gate_ = eligible && !probe_user_retirement_;
    }
-@@ -2194,7 +2378,7 @@ class Cpu {
+@@ -2194,7 +2379,7 @@ class Cpu {
    std::uint8_t read8(std::uint64_t address) const {
      const auto bus=bus_address(address);
      if (mmio_claim_hook && may_decode_device(bus) && mmio_claim_hook(bus)) {
@@ -8943,7 +8944,7 @@ index 96f4171..cdbb939 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (mmio_read_hook) {
-@@ -2211,7 +2395,7 @@ class Cpu {
+@@ -2211,7 +2396,7 @@ class Cpu {
    void write8(std::uint64_t address, std::uint8_t value) {
      const auto bus=bus_address(address);
      if (mmio_claim_hook && may_decode_device(bus) && mmio_claim_hook(bus)) {
@@ -8952,7 +8953,7 @@ index 96f4171..cdbb939 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (!mmio_write_hook || !mmio_write_hook(bus,value))
-@@ -2356,10 +2540,11 @@ class Cpu {
+@@ -2356,10 +2541,11 @@ class Cpu {
        if (!preserves_floating_state(op)) before.floating.emplace(snapshot_floating());
        const auto op_index = decoded_.size()-1;
        const bool source_long_mode = is_long_mode();
@@ -8967,7 +8968,7 @@ index 96f4171..cdbb939 100644
        if (fault) fail(fault->reason, fault->code);
        if ((before.eflags | eflags) & TF) {
          const bool software_interrupt = opcode_ == 0xcc || opcode_ == 0xcd ||
-@@ -2459,11 +2644,25 @@ class Cpu {
+@@ -2459,11 +2645,25 @@ class Cpu {
        waiting_for_x87=true;
        return StepResult::WaitingForX87;
      } catch (const Trap& t) {
@@ -8996,7 +8997,7 @@ index 96f4171..cdbb939 100644
        // Debug traps preserve the retired instruction and any device effects
        // even if delivery of #DB faults.
        const auto retired = t.after_instruction ? std::optional<Snapshot>{snapshot()} : std::nullopt;
-@@ -2528,6 +2727,8 @@ class Cpu {
+@@ -2528,6 +2728,8 @@ class Cpu {
              transaction_ = true;
              const bool with_error = vector == 8 || (vector >= 11 && vector <= 14);
              dispatch_idt(std::uint8_t(vector), resume_ip, IdtSource::CpuException, with_error, error);
@@ -9005,7 +9006,7 @@ index 96f4171..cdbb939 100644
              transaction_ = false; clear_write_journal();
              if (!retired) {
                ++instructions; // One bounded step delivered a fault without retiring its opcode.
-@@ -2541,7 +2742,14 @@ class Cpu {
+@@ -2541,7 +2743,14 @@ class Cpu {
              delivered_linear = address;
              fault.reset();
              return StepResult::Executed;
@@ -9020,7 +9021,7 @@ index 96f4171..cdbb939 100644
              restore();
              if (nested.code == FaultCode::PageFault) cr2 = nested.address;
              const auto next = exception_vector(nested.code);
-@@ -2569,11 +2777,11 @@ class Cpu {
+@@ -2569,11 +2778,11 @@ class Cpu {
        }
      } catch (const MemoryFabric::BudgetExceeded& e) {
        rollback(before);
@@ -9034,7 +9035,7 @@ index 96f4171..cdbb939 100644
        fault = Fault{FaultCode::HostError, start_cs_, start_ip_, opcode_, decoded_, e.what()};
      }
      attach_idt_attempts();
-@@ -2595,6 +2803,32 @@ class Cpu {
+@@ -2595,6 +2804,32 @@ class Cpu {
      return step();
    }
  
@@ -9067,7 +9068,7 @@ index 96f4171..cdbb939 100644
    // External hardware IRQ is not a software INT: it ignores gate DPL,
    // uses the next instruction's IP and obeys IF and the interrupt shadow.
    // Pending IRQs remain with the originating device/controller.
-@@ -2603,6 +2837,33 @@ class Cpu {
+@@ -2603,6 +2838,33 @@ class Cpu {
      return raise_hardware_interrupt(vector);
    }
  
@@ -9101,7 +9102,7 @@ index 96f4171..cdbb939 100644
    bool accepts_nmi() const noexcept {
      return !nmi_blocked_ && !stack_segment_shadow_ && !fault;
    }
-@@ -2705,6 +2966,7 @@ class Cpu {
+@@ -2705,6 +2967,7 @@ class Cpu {
    std::optional<IdtLoad> last_idt_load_;
    std::array<NearCall, InterruptFaultOrigin::kRecentCalls> recent_near_calls_{};
    std::uint64_t last_relative_call_return_ip_ = 0;
@@ -9109,7 +9110,7 @@ index 96f4171..cdbb939 100644
    std::uint64_t last_xmm_copy_end_ip_ = 0;
    std::uint64_t last_immediate_rotate_ip_ = UINT64_MAX;
    std::uint64_t last_variable_rotate_ip_ = UINT64_MAX;
-@@ -2745,18 +3007,22 @@ class Cpu {
+@@ -2745,18 +3008,22 @@ class Cpu {
    // RAM lane (lane_bus.hpp): this processor runs without the control bus.
    bool ram_lane_ = false;
    std::uint64_t last_user_probe_cr3_ = UINT64_MAX, last_user_probe_step_ = 0;
@@ -9132,7 +9133,7 @@ index 96f4171..cdbb939 100644
    }
  
    // Batched instructions cannot switch CPL or CR3. A CPU awaiting an
-@@ -2788,10 +3054,11 @@ class Cpu {
+@@ -2788,10 +3055,11 @@ class Cpu {
      std::array<Extended80,8> x87;
      std::uint16_t control, status, tags, opcode, cs, ds;
      std::uint64_t ip, dp;
@@ -9145,7 +9146,7 @@ index 96f4171..cdbb939 100644
    }
    static bool preserves_floating_state(std::uint8_t op) noexcept {
      // Primary integer ALU, Jcc, TEST, XCHG and MOV leave x87, XMM and MXCSR intact.
-@@ -2799,6 +3066,11 @@ class Cpu {
+@@ -2799,6 +3067,11 @@ class Cpu {
      return (op <= 0x3d && (op & 7U) <= 5U) || (op >= 0x70 && op <= 0x8b) ||
          (op >= 0xb0 && op <= 0xbf);
    }
@@ -9157,7 +9158,7 @@ index 96f4171..cdbb939 100644
    struct Snapshot {
      std::array<std::uint64_t, 16> regs;
      std::array<std::uint16_t, 6> segments;
-@@ -2909,6 +3181,1065 @@ class Cpu {
+@@ -2909,6 +3182,1065 @@ class Cpu {
    std::uint8_t apic_task_priority_ = 0;
    static constexpr std::uint64_t kApicBsp = 1U << 8, kApicEnable = 1U << 11;
    enum class Access { Read, Write, Execute };
@@ -10223,7 +10224,7 @@ index 96f4171..cdbb939 100644
  #include "x86_laplace_wim.inc"
    std::optional<std::uint64_t> counted_loop_ram_address(unsigned segment, std::uint64_t offset,
                                                          unsigned bytes, Access access,
-@@ -3075,6 +4406,7 @@ class Cpu {
+@@ -3075,6 +4407,7 @@ class Cpu {
      unsigned recent = 0;
    };
    std::array<TranslationSet, 128> page_translations_{};
@@ -10231,7 +10232,7 @@ index 96f4171..cdbb939 100644
    bool page_translation_cache_enabled_ = false;
    mutable EtherArm64Stats ether_arm64_stats_{};
    mutable ether_arm64::LazyFlags ether_lazy_flags_;
-@@ -3108,6 +4440,8 @@ class Cpu {
+@@ -3108,6 +4441,8 @@ class Cpu {
    std::uint64_t open_bus_reads_ = 0, open_bus_writes_ = 0;
    // Every MMIO or port access the processor made (see the Laplace director).
    mutable std::uint64_t device_touches_ = 0;
@@ -10240,7 +10241,7 @@ index 96f4171..cdbb939 100644
    // Steps the Laplace director ran on the interpreter in the last translated dispatch.
    unsigned last_director_steps_ = 0;
    std::uint16_t last_open_bus_port_ = 0;
-@@ -3763,21 +5097,80 @@ class Cpu {
+@@ -3763,21 +5098,80 @@ class Cpu {
      return epoch && entry.memory_epoch == epoch &&
          entry.linear_page == page && entry.cr3 == cr3 && entry.policy == policy;
    }
@@ -10323,7 +10324,7 @@ index 96f4171..cdbb939 100644
        before_timestamp_read_hook();
      }
      return sampled_tsc();
-@@ -3851,7 +5244,7 @@ class Cpu {
+@@ -3851,7 +5245,7 @@ class Cpu {
      ldtr = s.ldtr; tr = s.tr;
      if (s.floating) {
        const auto& floating = *s.floating;
@@ -10332,7 +10333,7 @@ index 96f4171..cdbb939 100644
        fpu_control = floating.control; fpu_status = floating.status; fpu_tags = floating.tags;
        fpu_opcode = floating.opcode; fpu_cs = floating.cs; fpu_ds = floating.ds;
        fpu_ip = floating.ip; fpu_dp = floating.dp;
-@@ -3993,7 +5386,18 @@ class Cpu {
+@@ -3993,7 +5387,18 @@ class Cpu {
    std::optional<Word> read_mmio(std::uint64_t address,
        const std::function<std::optional<Word>(std::uint64_t)>& hook) const {
      if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return std::nullopt;
@@ -10352,7 +10353,7 @@ index 96f4171..cdbb939 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      return hook(bus_address(address));
-@@ -4002,7 +5406,18 @@ class Cpu {
+@@ -4002,7 +5407,18 @@ class Cpu {
    bool write_mmio(std::uint64_t address, Word value,
                    const std::function<std::optional<bool>(std::uint64_t, Word)>& hook) {
      if (!hook || (address & (sizeof(Word) - 1U)) || !mmio_at(address)) return false;
@@ -10372,7 +10373,7 @@ index 96f4171..cdbb939 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto written = hook(bus_address(address), value);
-@@ -4360,7 +5775,7 @@ class Cpu {
+@@ -4360,7 +5776,7 @@ class Cpu {
      const auto encoded = prefetched < 0 ? fetch8() : unsigned(prefetched);
      const unsigned mod = encoded >> 6, group = (encoded >> 3) & 7, rm = encoded & 7;
      const unsigned reg = group + ((rex_ & 4) ? 8 : 0), rm_reg = rm + ((rex_ & 1) ? 8 : 0);
@@ -10381,7 +10382,7 @@ index 96f4171..cdbb939 100644
      std::uint64_t offset = 0;
      unsigned default_segment = DS;
      bool uses_esp = false, rip_relative = false;
-@@ -4403,7 +5818,7 @@ class Cpu {
+@@ -4403,7 +5819,7 @@ class Cpu {
      return {reg, Operand{false, 0, data_segment(default_segment), offset, uses_esp, rip_relative}, group};
    }
    std::uint64_t operand_offset(const Operand& operand) const {
@@ -10390,7 +10391,7 @@ index 96f4171..cdbb939 100644
    }
    std::uint64_t get(const Operand& operand, unsigned bytes) {
      return operand.is_register ? get_reg(operand.index, bytes)
-@@ -4417,7 +5832,145 @@ class Cpu {
+@@ -4417,7 +5833,145 @@ class Cpu {
      if (lock_prefix_ && (operand.is_register || !modifies_memory))
        fail("LOCK requires a writable memory destination", FaultCode::InvalidInstruction);
    }
@@ -10536,7 +10537,7 @@ index 96f4171..cdbb939 100644
      AtomicRam indices{};
      // The single-vCPU board ticks between instructions. Resolve all page and
      // bus addresses before reading the operand, using write-sense access for RMW.
-@@ -4460,6 +6013,10 @@ class Cpu {
+@@ -4460,6 +6014,10 @@ class Cpu {
                        bool implicit_atomic = false) {
      if (!operand.is_register && (lock_prefix_ || implicit_atomic)) {
        const auto address = segment_linear(operand.segment, operand_offset(operand), bytes, Access::Write);
@@ -10547,7 +10548,7 @@ index 96f4171..cdbb939 100644
        const auto indices = atomic_ram(address, bytes);
        write_atomic_ram(indices, 0, bytes, update(read_atomic_ram(indices, 0, bytes)));
      } else {
-@@ -4718,6 +6275,68 @@ class Cpu {
+@@ -4718,6 +6276,68 @@ class Cpu {
      }
    }
    unsigned xmm_count() const {return is_long_mode()?16U:8U;}
@@ -10616,7 +10617,7 @@ index 96f4171..cdbb939 100644
    void require_xmm(unsigned index) const {
      if(index>=xmm_count())fail("XMM register index unavailable",FaultCode::InvalidInstruction);
    }
-@@ -4757,7 +6376,7 @@ class Cpu {
+@@ -4757,7 +6377,7 @@ class Cpu {
    std::array<std::uint8_t,16> read_xmm_operand(const Operand& m,bool aligned) {
      if(m.is_register){require_xmm(m.index);return xmm[m.index];}
      const auto address=segment_linear(m.segment,operand_offset(m),16,Access::Read);
@@ -10625,7 +10626,7 @@ index 96f4171..cdbb939 100644
      std::array<std::uint8_t,16> result{};
      if (result.size() <= MemoryFabric::kPageSize - (address % MemoryFabric::kPageSize)) {
        const auto physical = translate(address, Access::Read);
-@@ -4772,7 +6391,7 @@ class Cpu {
+@@ -4772,7 +6392,7 @@ class Cpu {
    void write_xmm_operand(const Operand& m,const std::array<std::uint8_t,16>& value,bool aligned) {
      if(m.is_register){require_xmm(m.index);xmm[m.index]=value;return;}
      const auto address=segment_linear(m.segment,operand_offset(m),16,Access::Write);
@@ -10634,7 +10635,7 @@ index 96f4171..cdbb939 100644
      if (value.size() <= MemoryFabric::kPageSize - (address % MemoryFabric::kPageSize) &&
          (!(cr0 & 0x80000000U) || can_cache_translations())) {
        const auto physical = translate(address, Access::Write);
-@@ -5405,15 +7024,16 @@ class Cpu {
+@@ -5405,15 +7025,16 @@ class Cpu {
      const auto m=modrm();
      require_xmm(m.reg);
      // Decode imm8 first: RIP-relative address is based on the next IP.
@@ -10654,7 +10655,7 @@ index 96f4171..cdbb939 100644
      for(unsigned off=0;off<(scalar?n:16U);off+=n){
        bool unordered,snan,denormal;
        std::uint64_t a,b;
-@@ -5435,7 +7055,15 @@ class Cpu {
+@@ -5435,7 +7056,15 @@ class Cpu {
        if(!unordered&&denormal)status|=2U;
        if((unordered&&signaling)||snan)status|=1U;
        bool matching=false;
@@ -10671,7 +10672,7 @@ index 96f4171..cdbb939 100644
          case 0:matching=!unordered&&a==b;break;          // EQ
          case 1:matching=!unordered&&a<b;break;           // LT
          case 2:matching=!unordered&&a<=b;break;          // LE
-@@ -5689,6 +7317,20 @@ class Cpu {
+@@ -5689,6 +7318,20 @@ class Cpu {
      set_flag(PF, (parity & 1U) == 0);
    }
    // Group 1: ADD, OR, ADC, SBB, AND, SUB, XOR, CMP.
@@ -10692,7 +10693,7 @@ index 96f4171..cdbb939 100644
    std::uint64_t alu(unsigned operation, std::uint64_t a, std::uint64_t b, unsigned bytes) {
      const auto m = mask(bytes), sign = sign_bit(bytes);
      a &= m; b &= m;
-@@ -5829,7 +7471,7 @@ class Cpu {
+@@ -5829,7 +7472,7 @@ class Cpu {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for IN (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
      if (!in_hook) fail("IN has no port backend", FaultCode::UnsupportedPort);
@@ -10701,7 +10702,7 @@ index 96f4171..cdbb939 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto value = in_hook(port, bytes);
-@@ -5846,7 +7488,7 @@ class Cpu {
+@@ -5846,7 +7489,7 @@ class Cpu {
    void port_out(std::uint16_t port, unsigned bytes, std::uint32_t value) {
      if (cpl() > ((eflags >> 12) & 3U))
        fail("CPL exceeds IOPL for OUT (TSS I/O bitmap not modeled)", FaultCode::ProtectionFault);
@@ -10710,7 +10711,7 @@ index 96f4171..cdbb939 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
      const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
      const auto payload = std::uint32_t(value & mask(bytes));
-@@ -5888,7 +7530,7 @@ class Cpu {
+@@ -5888,7 +7531,7 @@ class Cpu {
      }
      eip = cursor_ & code_mask(); ip_written_ = true;
      if (interrupt_hook) {
@@ -10719,7 +10720,7 @@ index 96f4171..cdbb939 100644
        ++device_touches_;  // the Laplace director ends its run after any device access
        const BootScalarTiming::Scope sample(boot_scalar_timing_, BootTimePart::GuestIo);
        if (interrupt_hook(*this, vector)) return;
-@@ -6105,6 +7747,7 @@ class Cpu {
+@@ -6105,6 +7748,7 @@ class Cpu {
      std::uint64_t address;
      unsigned access;
      bool stack;
@@ -10727,7 +10728,7 @@ index 96f4171..cdbb939 100644
    };
    static SegmentCache decode_descriptor(std::uint16_t selector, std::uint64_t raw) noexcept;
    TransferDescriptor descriptor_for_transfer(std::uint16_t selector, bool stack = false,
-@@ -6198,7 +7841,7 @@ inline Cpu::TransferDescriptor Cpu::descriptor_for_transfer(std::uint16_t select
+@@ -6198,7 +7842,7 @@ inline Cpu::TransferDescriptor Cpu::descriptor_for_transfer(std::uint16_t select
    const auto segment = decode_descriptor(selector, raw);
    if (segment.long_code && segment.big)
      fail("invalid far code descriptor L/D attributes", FaultCode::ProtectionFault, error);
@@ -10736,7 +10737,7 @@ index 96f4171..cdbb939 100644
  }
  
  inline void Cpu::check_transfer_descriptor_present(const TransferDescriptor& descriptor) const {
-@@ -6427,14 +8070,18 @@ inline void Cpu::write_cr3(std::uint64_t value) {
+@@ -6427,14 +8071,18 @@ inline void Cpu::write_cr3(std::uint64_t value) {
    // Legacy Windows paging ignores unused CR3 address bits in its 32-bit
    // operand. Bits 11:5 can become significant when switching to PAE.
    const bool legacy_windows = windows_x64_profile_ && !(efer & 0x100U);
@@ -10757,7 +10758,7 @@ index 96f4171..cdbb939 100644
  }
  
  inline void Cpu::write_cr4(std::uint64_t value) {
-@@ -6443,7 +8090,9 @@ inline void Cpu::write_cr4(std::uint64_t value) {
+@@ -6443,7 +8091,9 @@ inline void Cpu::write_cr4(std::uint64_t value) {
    if (!windows_x64_profile_ && !(efer & 0x400) && (cr0 & 0x80000000U) && (value & 0x20))
      fail("legacy PAE paging is not implemented", FaultCode::UnsupportedState);
    // PSE, PAE and PGE. Discard software translations on changes.
@@ -10768,7 +10769,7 @@ index 96f4171..cdbb939 100644
        (windows_x64_profile_ ? 1U << 6 : 0); // CR4.MCE in the Windows profile.
    if (value & ~std::uint64_t(supported))
      fail("CR4 requests an unimplemented feature (e.g. SIMD, PCID, LA57, SMEP or SMAP)", FaultCode::UnsupportedState);
-@@ -6455,7 +8104,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
+@@ -6455,7 +8105,7 @@ inline void Cpu::write_cr4(std::uint64_t value) {
  }
  
  inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
@@ -10777,7 +10778,7 @@ index 96f4171..cdbb939 100644
    if (number == kTscMsr) return timestamp_counter();
    if (number == kTscDeadlineMsr) {
      if (!tsc_deadline_available()) fail("IA32_TSC_DEADLINE is unavailable", FaultCode::ProtectionFault);
-@@ -6486,7 +8135,23 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
+@@ -6486,7 +8136,23 @@ inline std::uint64_t Cpu::read_msr(std::uint32_t number) {
  }
  
  inline void Cpu::write_msr(std::uint32_t number, std::uint64_t value) {
@@ -10802,7 +10803,7 @@ index 96f4171..cdbb939 100644
    if (number == kTscMsr) {
      tsc_offset_ += value - timestamp_counter();
      if (after_timestamp_write_hook) after_timestamp_write_hook();
-@@ -6649,6 +8314,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -6649,6 +8315,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
        if (!same_translation(entry, linear_page, policy, epoch)) continue;
        set->recent = way;
        const auto physical = entry.physical_page;
@@ -10810,7 +10811,7 @@ index 96f4171..cdbb939 100644
        if (ordinary_page) *ordinary_page = bulk_ram_range(physical, 4096);
        if (mapping_bytes_left)
          *mapping_bytes_left = entry.page_offset_mask + 1 - unsigned(address & entry.page_offset_mask);
-@@ -6705,6 +8371,13 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -6705,6 +8372,13 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
          page_fault(address, access, true, false, "page is read-only for this privilege");
        if (access == Access::Execute && !executable)
          page_fault(address, access, true, false, "instruction fetch denied by NX page permissions");
@@ -10824,7 +10825,7 @@ index 96f4171..cdbb939 100644
      }
      const auto marked = entry | 0x20U | (leaf && access == Access::Write ? 0x40U : 0U);
      if constexpr (!Inspect) {
-@@ -6715,7 +8388,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -6715,7 +8389,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
        if constexpr (!ParallelRead)
          if (marked != entry) {
            // A/D updates are atomic on a real walker: the control bus does them.
@@ -10833,7 +10834,7 @@ index 96f4171..cdbb939 100644
            write64(entry_address, marked);
          }
      }
-@@ -6725,6 +8398,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -6725,6 +8399,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
            bulk_memory_range(physical & ~std::uint64_t{0xfff}, 4096, false, why);
        if (ordinary_page) *ordinary_page = reusable;
        if ((speculative || ParallelRead) && !reusable) return UINT64_MAX;
@@ -10841,7 +10842,7 @@ index 96f4171..cdbb939 100644
        if (!ParallelRead && set && reusable) {
          // Register every level after A/D-bit updates. All subsequent stores
          // through the MemoryFabric can then invalidate the cached result.
-@@ -6735,6 +8409,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
+@@ -6735,6 +8410,7 @@ inline std::uint64_t Cpu::translate(std::uint64_t address, Access access, bool*
            else memory.watch_page_table(table_entries[i]);
          }
          if (watched) {
@@ -10849,7 +10850,7 @@ index 96f4171..cdbb939 100644
            set->recent ^= 1U;
            set->ways[set->recent] = {linear_page, physical & ~std::uint64_t{0xfff}, cr3,
                                      memory.page_table_epoch(), policy, offset_mask};
-@@ -6859,7 +8534,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+@@ -6859,7 +8535,7 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
        elements = LaplaceDispatch::lane_elements(elements, width_bytes, memory.lane_write_limit());
      const auto port=reg16(EDX);
      if (pio) {
@@ -10858,7 +10859,7 @@ index 96f4171..cdbb939 100644
        if (io_breakpoint_mask(port, width_bytes)) return refuse(RepRefusal::PortIo);
        elements = std::min(elements, pio_batch_limit_hook(port, width_bytes, input, elements));
      }
-@@ -6997,6 +8672,8 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
+@@ -6997,6 +8673,8 @@ inline unsigned Cpu::execute_rep_batch(unsigned budget) {
  }
  
  #include "x86_ether_arm64.inc"
@@ -10867,7 +10868,7 @@ index 96f4171..cdbb939 100644
  #include "x86_shift_loop.inc"
  #include "x86_counted_call_loop.inc"
  #include "x86_sse_copy_loop.inc"
-@@ -8125,7 +9802,7 @@ inline bool Cpu::try_adx(unsigned subopcode) {
+@@ -8125,7 +9803,7 @@ inline bool Cpu::try_adx(unsigned subopcode) {
  #include "x86_aes.inc"
  
  inline void Cpu::extended() {
@@ -10876,7 +10877,7 @@ index 96f4171..cdbb939 100644
    const auto bytes = width();
    if (lock_prefix_) {
      switch (op) {
-@@ -8189,6 +9866,22 @@ inline void Cpu::extended() {
+@@ -8189,6 +9867,22 @@ inline void Cpu::extended() {
    switch (op) {
      case 0x38: {
        const auto subopcode = fetch8();
@@ -10899,7 +10900,7 @@ index 96f4171..cdbb939 100644
        if (try_adx(subopcode)) return;
        if (subopcode >= 0xc8 && subopcode <= 0xcd) {
          sha_extension(op, subopcode);
-@@ -8523,6 +10216,21 @@ inline void Cpu::extended() {
+@@ -8523,6 +10217,21 @@ inline void Cpu::extended() {
        return;
      }
      case 0xae: { // FX state, MXCSR, fences and CLFLUSH
@@ -10921,7 +10922,7 @@ index 96f4171..cdbb939 100644
        if(operand_override_||repeat_)
          fail("unsupported 0F AE mandatory prefix",FaultCode::InvalidInstruction);
        const auto m=modrm();
-@@ -8536,6 +10244,7 @@ inline void Cpu::extended() {
+@@ -8536,6 +10245,7 @@ inline void Cpu::extended() {
        }
        require_memory(m.rm);
        if(m.group==0||m.group==1){fxstate(m.rm,m.group==1);return;}
@@ -10929,7 +10930,7 @@ index 96f4171..cdbb939 100644
        if(m.group!=2&&m.group!=3)
          fail("0F AE operation not implemented",FaultCode::UnsupportedOpcode);
        require_sse_state();
-@@ -8606,10 +10315,18 @@ inline void Cpu::extended() {
+@@ -8606,10 +10316,18 @@ inline void Cpu::extended() {
        set_flag(ZF, source == 0);
        return;
      }
@@ -10950,7 +10951,7 @@ index 96f4171..cdbb939 100644
        set_flag(ZF, source == 0);
        // The architecture leaves the zero-input destination undefined.
        if (source == 0) return;
-@@ -8671,8 +10388,34 @@ inline void Cpu::extended() {
+@@ -8671,8 +10389,34 @@ inline void Cpu::extended() {
        if(large && (address&15U))
          fail("CMPXCHG16B requires 16-byte aligned address",
               FaultCode::ProtectionFault);
@@ -10986,7 +10987,7 @@ index 96f4171..cdbb939 100644
        const auto low=read_atomic_ram(indices,0,half);
        const auto high=read_atomic_ram(indices,half,half);
        const auto rax=get_reg(EAX,half);
-@@ -8880,6 +10623,23 @@ inline void Cpu::extended() {
+@@ -8880,6 +10624,23 @@ inline void Cpu::extended() {
      }
      case 0x01: {
        const auto m = modrm();
@@ -11010,7 +11011,7 @@ index 96f4171..cdbb939 100644
        if (m.group == 7) { // INVLPG m, SWAPGS, RDTSCP
          if (m.rm.is_register && (m.rm.index & 7U) == EAX) { // SWAPGS
            if (!is_long_mode()) fail("SWAPGS requires 64-bit mode", FaultCode::InvalidInstruction);
-@@ -8903,8 +10663,7 @@ inline void Cpu::extended() {
+@@ -8903,8 +10664,7 @@ inline void Cpu::extended() {
          // Drop cached translations conservatively. INVLPG never reads the
          // operand's memory, and a noncanonical 64-bit operand is a no-op.
          const auto base = m.rm.segment == FS ? fs_base : m.rm.segment == GS ? gs_base : 0;
@@ -11020,7 +11021,7 @@ index 96f4171..cdbb939 100644
          return;
        }
        if (m.group == 4) { put(m.rm, m.rm.is_register ? bytes : 2, cr0); return; }
-@@ -8939,8 +10698,11 @@ inline void Cpu::extended() {
+@@ -8939,8 +10699,11 @@ inline void Cpu::extended() {
      case 0x06:
        if (cpl() != 0) fail("CLTS requires CPL0", FaultCode::ProtectionFault);
        cr0 &= ~8U; return;  // no floating-point execution is claimed.
@@ -11033,7 +11034,7 @@ index 96f4171..cdbb939 100644
        // Guest stores reach shared RAM at each retired instruction. This
        // serializing instruction completes on the coherent emulated bus.
        ++wbinvd_retired;
-@@ -9007,6 +10769,32 @@ inline void Cpu::extended() {
+@@ -9007,6 +10770,32 @@ inline void Cpu::extended() {
        if (cpl() != 0) fail("WRMSR requires CPL0", FaultCode::ProtectionFault);
        write_msr(std::uint32_t(regs[ECX]), (std::uint64_t(std::uint32_t(regs[EDX])) << 32) | std::uint32_t(regs[EAX])); return;
      case 0x05: case 0x07: system_call(op == 0x07); return;
@@ -11066,7 +11067,7 @@ index 96f4171..cdbb939 100644
      case 0x32: {
        if (cpl() != 0) fail("RDMSR requires CPL0", FaultCode::ProtectionFault);
        const auto value = read_msr(std::uint32_t(regs[ECX]));
-@@ -9042,7 +10830,7 @@ inline void Cpu::extended() {
+@@ -9042,7 +10831,7 @@ inline void Cpu::extended() {
        };
        if (requested_leaf==0x4c505831U && laplace_request && laplace_mode_==LaplaceCycleMode::Act &&
            cpl()==3 && is_long_mode() && !supervisor_internal_ && (cr0 & 0x80000000U)) {
@@ -11075,7 +11076,7 @@ index 96f4171..cdbb939 100644
          ++device_touches_;
          auto reply=laplace_request(*this,subleaf);
          eax=reply[0]; ebx=reply[1]; ecx=reply[2]; edx=reply[3];
-@@ -9064,12 +10852,15 @@ inline void Cpu::extended() {
+@@ -9064,12 +10853,15 @@ inline void Cpu::extended() {
          if (local_apic_present() && apic_global_enabled()) edx |= 1U << 9;
          if (logical > 1) edx |= 1U << 28; // Logical processors share the package.
          ecx=(1U<<13); // CMPXCHG16B guest primitive
@@ -11091,7 +11092,7 @@ index 96f4171..cdbb939 100644
          }
  
        }else if(windows_x64_profile_ && leaf==2) {
-@@ -9097,12 +10888,30 @@ inline void Cpu::extended() {
+@@ -9097,12 +10889,30 @@ inline void Cpu::extended() {
        }else if(windows_x64_profile_ && leaf==6){
          ++declared_use_.power_leaf_queries;
          if (declared_.apic_timer_always_running) eax = 1U << 2; // ARAT.
@@ -11122,7 +11123,7 @@ index 96f4171..cdbb939 100644
        }else if(leaf==0x80000000U){
          eax=max_extended;
        }else if(leaf==0x80000001U){
-@@ -9112,6 +10921,7 @@ inline void Cpu::extended() {
+@@ -9112,6 +10922,7 @@ inline void Cpu::extended() {
            if (platform_msrs_.misc_enable & kMiscXdDisable) edx &= ~(1U<<20);
          }
          ecx=(1U<<0)|(1U<<8); // tested LAHF/SAHF and non-faulting PREFETCHW
@@ -11130,7 +11131,7 @@ index 96f4171..cdbb939 100644
        }else if(windows_x64_profile_ && leaf>=0x80000002U && leaf<=0x80000004U){
          static constexpr char brand[48]="Mundo X Virtual x86-64";
          const auto* part=brand+16*(leaf-0x80000002U);
-@@ -9127,6 +10937,7 @@ inline void Cpu::extended() {
+@@ -9127,6 +10938,7 @@ inline void Cpu::extended() {
        }
        put_reg(EAX, 4, eax);put_reg(EBX, 4, ebx);
        put_reg(ECX, 4, ecx);put_reg(EDX, 4, edx);
@@ -11138,7 +11139,7 @@ index 96f4171..cdbb939 100644
        if (cpuid_trace_hook) {
          try {
            cpuid_trace_hook({apic_id_,cpl(),start_cs_,start_ip_,instructions + 1,
-@@ -9171,6 +10982,7 @@ inline void Cpu::extended() {
+@@ -9171,6 +10983,7 @@ inline void Cpu::extended() {
  }
  
  #include "x86_bmi2.inc"
@@ -11146,7 +11147,7 @@ index 96f4171..cdbb939 100644
  
  inline void Cpu::execute(std::uint8_t op) {
    if (lock_prefix_ && !(op <= 0x31 && (op & 7U) <= 1)) {
-@@ -9372,7 +11184,7 @@ inline void Cpu::execute(std::uint8_t op) {
+@@ -9372,7 +11185,7 @@ inline void Cpu::execute(std::uint8_t op) {
        // Outside 64-bit mode VEX is distinguished from LES/LDS by the
        // apparent ModRM register form, which those legacy opcodes forbid.
        if (is_long_mode() || (second & 0xc0U) == 0xc0U) {
@@ -11155,7 +11156,7 @@ index 96f4171..cdbb939 100644
          return;
        }
        const auto m = modrm(second); require_memory(m.rm);
-@@ -9432,7 +11244,8 @@ inline void Cpu::execute(std::uint8_t op) {
+@@ -9432,7 +11245,8 @@ inline void Cpu::execute(std::uint8_t op) {
          fail("IRET code selector DPL/RPL/type mismatch", FaultCode::ProtectionFault, selector_error);
        check_transfer_descriptor_present(code_desc);
        const bool outer = target_cpl > original_cpl;
@@ -11165,7 +11166,7 @@ index 96f4171..cdbb939 100644
        std::uint16_t saved_ss = 0;
        SegmentCache saved_stack{};
        if (long_return || outer) {
-@@ -9449,6 +11262,7 @@ inline void Cpu::execute(std::uint8_t op) {
+@@ -9449,6 +11263,7 @@ inline void Cpu::execute(std::uint8_t op) {
              fail("IRET stack selector DPL/type mismatch", FaultCode::ProtectionFault, saved_ss & 0xfffcU);
            check_transfer_descriptor_present(stack_desc);
            commit_transfer_descriptor(stack_desc);
@@ -11173,7 +11174,7 @@ index 96f4171..cdbb939 100644
          }
        }
        // The IRET instruction is still executing at its originating CPL.
-@@ -9468,6 +11282,7 @@ inline void Cpu::execute(std::uint8_t op) {
+@@ -9468,6 +11283,7 @@ inline void Cpu::execute(std::uint8_t op) {
        }
        if (outer) invalidate_outer_data_segments(target_cpl);
        jump(target, n);
@@ -17603,10 +17604,10 @@ index 0000000..80015c2
 +#endif
 diff --git a/pc-android/native/x86_mundo_x_interpreter.inc b/pc-android/native/x86_mundo_x_interpreter.inc
 new file mode 100644
-index 0000000..ef966b0
+index 0000000..1fd8f9e
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_interpreter.inc
-@@ -0,0 +1,3556 @@
+@@ -0,0 +1,3568 @@
 +// Intérprete Mundo X: lee cada tramo de código una vez, lo guarda como plan y lo
 +// ejecuta sin volver a leer ni descifrar sus bytes y sin el armazón por paso del
 +// intérprete escalar (copia completa de la CPU, oráculos, trazas, clasificación).
@@ -19188,6 +19189,18 @@ index 0000000..ef966b0
 +          const std::lock_guard<std::mutex> hold(mxj_hot_lock);
 +          auto& h = mxj_hot[at];
 +          ++h[0]; h[1] = why; h[2] = bytes; h[3] = rg->page;
++          if (why == 64U + unsigned(MxKind::Rep)) {
++            unsigned k = 0, unit = 4; bool w66 = false, w48 = false; std::uint8_t opc = 0;
++            for (; k < 6; ++k) { const auto b = std::uint8_t(bytes >> (8U * k)); if (b == 0x66) w66 = true; else if ((b & 0xf0U) == 0x40U) w48 = (b & 8U) != 0; else if (b != 0xf3 && b != 0xf2 && b != 0x67) { opc = b; break; } }
++            unit = !(opc & 1U) ? 1U : w48 ? 8U : w66 ? 2U : 4U;
++            const bool copy = (opc & 0xfeU) == 0xa4U;
++            const auto len = regs[ECX] * unit, si = regs[ESI], di = regs[EDI];
++            const unsigned r = (eflags & 0x400U) ? 0U : len >= 0x1000U ? 1U : (!ram_lane_ && len >= 1024U) ? 2U :
++                (copy && (si & 0xfffU) + len > 0x1000U) ? 3U : (di & 0xfffU) + len > 0x1000U ? 4U :
++                (copy && (di - si < len || si - di < len)) ? 5U : 6U;
++            ++mxj_rep_why[r];
++            if (r == 6U) ++mxj_rep_why[len < 16 ? 7 : len < 128 ? 8 : 9];
++          }
 +        }
 +#endif
 +      }
