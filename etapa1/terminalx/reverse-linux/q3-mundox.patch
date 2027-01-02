@@ -11875,10 +11875,10 @@ index 0df3bdc..cfab46b 100644
      wim_stop_=0;
 diff --git a/pc-android/native/x86_mundo_x_arm64.inc b/pc-android/native/x86_mundo_x_arm64.inc
 new file mode 100644
-index 0000000..80015c2
+index 0000000..fe3999b
 --- /dev/null
 +++ b/pc-android/native/x86_mundo_x_arm64.inc
-@@ -0,0 +1,5723 @@
+@@ -0,0 +1,5763 @@
 +// Núcleo Mundo X nativo: a plan that keeps coming back is emitted once as ARM64 code and from
 +// then on runs on the phone's processor itself, with nothing dispatching its operations one by one.
 +//
@@ -15812,7 +15812,7 @@ index 0000000..80015c2
 +        // (cruza de página, hacia atrás, encimado, páginas enteras) lo parte y lo hace C++.
 +        const bool copying = (op.opcode & 0xfeU) == 0xa4U;
 +        const unsigned shift = Asm::size_of(op.width);
-+        const auto end = a.label(), fits = a.label(), small = a.label(), middle = a.label(), tail = a.label(), again = a.label(), written = a.label();
++        const auto end = a.label(), fits = a.label(), small = a.label(), middle = a.label(), tail = a.label(), again = a.label(), written = a.label(), masked = a.label();
 +        a.field(true, EF, o_flags, 4);
 +        a.tbz(EF, 10, true, here_out);                                   // hacia atrás
 +        a.field(true, F0, o_regs + 8U * ECX, 8);
@@ -15834,7 +15834,10 @@ index 0000000..80015c2
 +          a.field(true, A, o_regs + 8U * ESI, 8);
 +          if (op.seg == FS || op.seg == GS) { a.field(true, T4, op.seg == FS ? o_fs : o_gs, 8); a.add(true, A, A, T4); }
 +          resolve(false, 1, here_out);
++#if defined(MUNDO_X_MEDIR_REP_SIN_MASCARA)
 +          a.cbnz(true, MK, here_out);
++#endif
++          { const auto plain = a.label(); a.mov(true, F0, MK); a.cbz(true, MK, plain); a.add(true, F0, MK, IN); a.bind(plain); }   // la máscara del origen, en su sitio
 +          a.add(true, T4, IN, F1);
 +          a.cmp(true, T4, B);
 +          a.b_cond(Asm::HI, here_out);
@@ -15842,7 +15845,9 @@ index 0000000..80015c2
 +        }
 +        a.field(true, A, o_regs + 8U * EDI, 8);
 +        resolve(true, 1, here_out);
++#if defined(MUNDO_X_MEDIR_REP_SIN_MASCARA)
 +        a.cbnz(true, MK, here_out);
++#endif
 +        a.add(true, T4, IN, F1);
 +        a.cmp(true, T4, B);
 +        a.b_cond(Asm::HI, here_out);
@@ -15856,6 +15861,8 @@ index 0000000..80015c2
 +          a.w(0x9E660000U | (0U << 5) | R);                              // y en x3, repetido
 +        }
 +        lane_fence();
++        // La memoria guardada con máscara (el Éter óptico) se copia y se llena aquí mismo, quitando y poniendo la máscara.
++        if (copying) { a.orr(true, T4, MK, F0); a.cbnz(true, T4, masked); } else a.cbnz(true, MK, masked);
 +        a.mov(true, T5, F1);                                             // lo que falta
 +        a.cmp_imm(true, F1, 16);
 +        a.b_cond(Asm::CC, small);
@@ -15878,6 +15885,39 @@ index 0000000..80015c2
 +        a.add(true, HA, HA, T5);
 +        a.w(0x3C800000U | (0x1f0U << 12) | (HA << 5) | 0U);              // stur q0, [dst, #-16]
 +        a.b(written);
++        {
++          const auto m_again = a.label(), m_small = a.label();
++          a.bind(masked);
++          if (copying) { a.cbz(true, MK, here_out); a.cbz(true, F0, here_out); }
++          a.add(true, T6, MK, IN);                                       // la máscara del destino, en su sitio
++          a.mov(true, T5, F1);
++          a.bind(m_again);
++          a.cmp_imm(true, T5, 16);
++          a.b_cond(Asm::CC, m_small);
++          if (copying) {
++            a.w(0x3CC10400U | (F2 << 5) | 0U);                           // ldr q0, [src], #16
++            a.w(0x3CC10400U | (F0 << 5) | 2U);                           // ldr q2, [máscara del origen], #16
++            a.w(0x6E201C00U | (2U << 16) | (0U << 5) | 0U);              // eor v0, v0, v2
++          }
++          a.w(0x3CC10400U | (T6 << 5) | 2U);                             // ldr q2, [máscara del destino], #16
++          a.w(0x6E201C00U | (2U << 16) | (0U << 5) | 1U);                // eor v1, v0, v2
++          a.w(0x3C810400U | (HA << 5) | 1U);                             // str q1, [dst], #16
++          a.sub_imm(T5, T5, 16);
++          a.b(m_again);
++          a.bind(m_small);
++          a.cbz(true, T5, written);
++          if (copying) {
++            a.w(0x38401400U | (F2 << 5) | R);                            // ldrb w3, [src], #1
++            a.w(0x38401400U | (F0 << 5) | T4);                           // ldrb w4, [máscara del origen], #1
++            a.eor(true, R, R, T4);
++          }
++          a.w(0x38401400U | (T6 << 5) | T4);                             // ldrb w4, [máscara del destino], #1
++          a.eor(true, T7, R, T4);
++          a.w(0x38001400U | (HA << 5) | T7);                             // strb w7, [dst], #1
++          if (!copying) a.w(0x93C00000U | (R << 16) | (8U << 10) | (R << 5) | R);   // ror x3, x3, #8: el patrón, byte a byte
++          a.sub_imm(T5, T5, 1);
++          a.b(m_small);
++        }
 +        a.bind(small);
 +        for (unsigned n = 8; n >= op.width; n >>= 1) {
 +          const auto skip = a.label();
