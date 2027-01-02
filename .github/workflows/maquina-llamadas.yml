@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   medir:
-    name: Perfil de la maquina, donde se va el tiempo, ARM real (31)
+    name: Entrada de tabla cambiada no suelta todo y tabla de traducciones de 4096 (ahora) contra como estaba (antes), ARM real (32)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -22,39 +22,27 @@ jobs:
         sudo apt-get update -qq
         sudo apt-get install -y cmake ninja-build zlib1g-dev autoconf automake libtool perl pkg-config unzip zip libegl-dev libgles-dev libegl1 libgles2 mesa-vulkan-drivers
         bash "$RL/restaurar-q3.sh"
-    - name: Compilar con nombres para el perfil
+    - name: Compilar las tres
       shell: bash
       run: |
         set -euo pipefail
         PRIME="${PRIME:-$RUNNER_TEMP/q3/laplace/salto-1/Q3-Salto-1/Prime}"
-        export CXXFLAGS="-g1 -fno-omit-frame-pointer"
-        cmake -S "$PRIME" -B "$RUNNER_TEMP/t" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
-        cmake --build "$RUNNER_TEMP/t" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu 2>&1 | tail -2
-        sudo apt-get install -y -qq linux-tools-common linux-tools-generic "linux-tools-$(uname -r)" > /dev/null 2>&1 || sudo apt-get install -y -qq linux-tools-common linux-tools-generic > /dev/null 2>&1 || true
-        sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 || true
-        which perf && perf --version || ls /usr/lib/linux-tools*/ 2>/dev/null | head
-    - name: Linux arrancado, con perfil
+        for k in ahora antes; do
+          export CXXFLAGS="-DMUNDO_X_CONTAR_ENLACES $([ $k = antes ] && echo -DMUNDO_X_MEDIR_SOLTAR_AL_CAMBIAR)"
+          cmake -S "$PRIME" -B "$RUNNER_TEMP/t$k" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed -lEGL -lGLESv2" > /dev/null
+          cmake --build "$RUNNER_TEMP/t$k" --parallel 4 --target reverse_windows_linux_boot_probe_ubuntu 2>&1 | tail -1
+        done
+    - name: Linux arrancado, las tres
       shell: bash
       run: |
         set +e +o pipefail
         lscpu | grep -i "model name" || true
-        PERF=$(which perf || ls /usr/lib/linux-tools*/perf 2>/dev/null | head -1)
-        perf() { "$PERF" "$@"; }
-        k=perfil; v=1
-        for n in 1; do
-          p=$(find "$RUNNER_TEMP/t" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
+        for v in 1 2 3; do for n in 1 8; do for k in $([ $((v % 2)) = 1 ] && echo ahora antes || echo antes ahora); do
+          p=$(find "$RUNNER_TEMP/t$k" -name reverse_windows_linux_boot_probe_ubuntu -type f | head -1)
           d="$RUNNER_TEMP/d$n"; rm -rf "$d"
           s=$(date +%s.%N)
-          PROBE_CORES=$n PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether timeout 300 sudo -E perf record -e cpu-clock -F 999 -g -o "$RUNNER_TEMP/perf$n.data" -- "$p" "$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso" "$d" 200000000000 'root@mundo-x' 'for k in 1 2 3; do i=0; while [ $i -lt 300 ]; do /bin/busybox true; i=$((i+1)); done; i=0; while [ $i -lt 500 ]; do (true); i=$((i+1)); done; done; echo LIS""TO|' 'LISTO' > "$RUNNER_TEMP/o.txt" 2>&1 || { echo "=== NO ACABO turno $k"; tail -c 600 "$RUNNER_TEMP/o.txt" | tr '\r' '\n' | tail -8 | cut -c1-200 | sed 's/^/=== cola /'; }
+          PROBE_CORES=$n PROBE_LAPLACE=act PROBE_BRANCHES=prepare PROBE_IDENTITY=4 PROBE_OPTICAL=ether timeout 200 "$p" "$GITHUB_WORKSPACE/etapa1/terminalx/linux/terminal-x.iso" "$d" 200000000000 'root@mundo-x' 'for k in 1 2 3; do i=0; while [ $i -lt 300 ]; do /bin/busybox true; i=$((i+1)); done; i=0; while [ $i -lt 500 ]; do (true); i=$((i+1)); done; done; echo LIS""TO|' 'LISTO' > "$RUNNER_TEMP/o.txt" 2>&1 || { echo "=== NO ACABO turno $k"; tail -c 600 "$RUNNER_TEMP/o.txt" | tr '\r' '\n' | tail -8 | cut -c1-200 | sed 's/^/=== cola /'; }
           e=$(date +%s.%N)
-          echo "=== PERFIL procesadores $((2*n)): pared $(echo "$e - $s" | bc) s"
-          sudo chmod a+r "$RUNNER_TEMP/perf$n.data"
-          echo "=== $((2*n)) POR HILO"; sudo "$PERF" report --no-inline -i "$RUNNER_TEMP/perf$n.data" --stdio --no-children --sort comm --call-graph=none 2>&1 | grep -v "^#\|^$" | head -12 | sed "s/^/=== $((2*n)) H /"
-          echo "=== $((2*n)) POR BIBLIOTECA"; sudo "$PERF" report --no-inline -i "$RUNNER_TEMP/perf$n.data" --stdio --no-children --sort dso --call-graph=none 2>&1 | grep -v "^#\|^$" | grep "%" | head -12 | sed "s/^/=== $((2*n)) B /"
-          echo "=== $((2*n)) POR FUNCION"; sudo "$PERF" report --no-inline -i "$RUNNER_TEMP/perf$n.data" --stdio --no-children --sort symbol --call-graph=none 2>&1 | grep -v "^#\|^$" | grep "%" | head -70 | cut -c1-230 | sed "s/^/=== $((2*n)) F /"
-          echo "=== $((2*n)) POR LINEA"; sudo timeout 1200 "$PERF" report --no-inline -i "$RUNNER_TEMP/perf$n.data" --stdio --no-children --sort srcline --call-graph=none 2>&1 | grep -v "^#\|^$" | grep "%" | head -110 | cut -c1-200 | sed "s/^/=== $((2*n)) L /"
-          for sym in steady_clock::now page_fault mxn_enter tlb_flush_mmu_tlbonly.part.0 step_observed; do
-            echo "=== $((2*n)) QUIEN LLAMA A $sym"; sudo timeout 300 "$PERF" report --no-inline -i "$RUNNER_TEMP/perf$n.data" --stdio --no-children --symbol-filter="$sym" -g caller,0.3,callee --max-stack 6 2>&1 | grep -v "^#\|^$" | head -40 | cut -c1-200 | sed "s/^/=== $((2*n)) Q /"
-          done
-          echo "=== $((2*n)) CON SUS LLAMADAS"; sudo "$PERF" report --no-inline -i "$RUNNER_TEMP/perf$n.data" --stdio --children --sort symbol --call-graph=none 2>&1 | grep -v "^#\|^$" | grep "%" | head -45 | cut -c1-230 | sed "s/^/=== $((2*n)) C /"
-        done
+          echo "=== ENLACES $k procesadores $((2*n)) vuelta $v: pared $(echo "$e - $s" | bc) s"
+          grep -a "^\[mx\] enlaces que\|^\[mx\] contextos\|^\[mx\] vueltas a C\|^\[mx\] nativo\|^\[mx\] a medias\|^\[mx\] negadas\|^\[mx\] traducciones\|^\[mx\] nucleo\|^\[pt\]\|^\[probe\] Mundo X: pasos\|^\[probe\] pasos\|Segmentation\|segfault" "$RUNNER_TEMP/o.txt" | cut -c1-900 | sed "s/^/=== $k $((2*n)) /"
+        done; done; done
